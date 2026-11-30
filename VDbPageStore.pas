@@ -136,6 +136,16 @@ type
     True donerse sayfa imaji P'ye yazilmis olmalidir; diskten okunmaz. }
   TVdbPageMissProc = function(PageNo: LongWord; P: PVdbPage): Boolean of object;
 
+  { SKILL9 (Fix 9aa): SERBEST BIRAKMA GUVENLIK KANCASI. FreePage, sayfanin
+    "bos" oldugu bilgisini bu oturumun onbellek gorunumunden alir. Gorunum,
+    WAL'in yazilmis ucunun gerisinde kaldiysa (baska oturum commit etmis ve
+    bu oturum onu henuz uygulamamissa) sayfa aslinda doludur; serbest
+    birakmak o satirlari sessizce siler. True = serbest birakma GUVENLI,
+    False = ERTELE (sayfa bos gorunse bile freelist'e girmez; yalniz yer
+    sizar, veri kaybolmaz). Motor bu kancayi WAL ucu ile gorunumu
+    karsilastirarak doldurur. }
+  TVdbFreeSafeFunc = function(PageNo: LongWord): Boolean of object;
+
   TVdbPageNoArray = array of LongWord;
 
   { v3.40 / SKILL3 §12.1 (disk dolu): YAZMA HATASI ENJEKSIYONU.
@@ -213,6 +223,13 @@ type
       FFreeBits: TBits;
       FTrunkBits: TBits;
       FFreeIndexReady: Boolean;
+      { SKILL9 (Fix 1): serbest liste "nesli". Indeks yalniz kendi
+        gordugu zincire aittir. Dis meta (baska bir surecin commit'i)
+        benimsendiginde zincir degisir; FFreeEra artirilir ve eski indeks
+        GECERSIZ sayilir. Kendi FreePage/AllocPage duzenlemelerimiz zinciri
+        indeksle birlikte guncelledigi icin era'yi ARTIRMAZ. }
+      FFreeEra: QWord;
+      FFreeIndexEra: QWord;
       FLSN: LongWord;
       { v3.31 DELTA TAZELEME. FLSN meta sayfadaki (yapısal) LSN'dir ve veri-
         yalnız commit'lerde geride kalabilir. FViewLsn ise onbellek + heap
@@ -244,6 +261,21 @@ type
       FPageFlushPages: Int64;
       FPageFlushLastMs: Integer;
       FPageFlushTotalMs: Int64;
+      { SKILL9 teshis: StaleOnDisk korumasi yuzunden YAZILMADAN atilan
+        kirli cerceve sayisi. Coklu yazici veri kaybi arastirmasinda
+        kullanilir: atilan imaj bu oturumun commit edilmis satirlarini
+        tasiyorsa WAL budanmasiyla birlikte kalici kayip olusur. }
+      FStaleSkips: Int64;
+      { SKILL9 (Fix 9v teshis): InstallPage'in gelen imaji attigi iki yol
+        ayri sayilir. Yerel islem korumasi (Dirty + TxnMark = FTxnId) normal
+        bir durumdur; MONOTON LSN kurali yuzunden atilan imaj ise once
+        "icerik monoton" varsayimina dayanir. Bu sayac o varsayimin coklu
+        yazarda ne kadar devreye girdigini olcer. }
+      FDiscardLocalTxn: Int64;
+      FDiscardStaleImage: Int64;
+      { SKILL9 (Fix 9w teshis): tazeleme kancasi hata verip neslin geri
+        alindigi durum sayisi. }
+      FRefreshFailures: Int64;
       FMetaDirty: Boolean;
       { v3.1: meta sayfanin YAPISAL icerigi (sayfa sayisi / freelist) diskte
         bayat mi? Commit yalnizca bu True iken meta cercevesi yazar; yalniz
@@ -258,6 +290,36 @@ type
         cikisinda tersi. FLocked = (FLockedShared or FLockedExcl). }
       FLockedShared: Boolean;
       FLockedExcl: Boolean;
+      { SKILL9 (Fix 9aq, TESHIS): kilit alinirken hangi yolun icinde
+        oldugumuz ('open:ex', 'write:ex', 'dataw:ex', 'refresh:ex',
+        'iowrite:ex', 'rel:sh', ...). Aclik teshisinde, kilidi tutan
+        handle'in hangi kod yolunda takildigini gormek icin. }
+      FStage: string;
+      { SKILL9 (Fix 9at, TESHIS): FStage'in en son ne zaman kuruldugu
+        (GetTickCount64 ms). Aclik dokumunde 'yas' alani bunu gosterir:
+        yas buyukse store gercekten o asamada TAKILMISTIR, kucukse yalnizca
+        oradan gecmis olabilir (bayat etiket). }
+      FStageAt: QWord;
+      { SKILL9 (Fix 9at, TESHIS): asama gecis sayaci. Aclik dokumunde
+        'n' alani: kucukse store o asamada TAKILMIS, buyukse ayni asamaya
+        defalarca donuyor (dongu) demektir. Ikisi farkli kok neden. }
+      FStageSeq: QWord;
+      { SKILL9 (Fix 9bb, TESHIS): kilit defteri (halka kayit). f9ba
+        olcumu: ana oturum yazma fazi bittikten sonra BOSTA iken veri
+        dosyasinda PAYLASIMLI kilidi tutuyordu (rd=1 os=S); yazicilar bu
+        yuzden 211 sn bekledi. Kaynak kural (bkz. VDbSync.pas): oturum
+        bosta iken hicbir kilit yoktur. Hangi cagrinin paylasimli kilidi
+        birakmadan ciktigini gormek icin son N kilit gecisi tutulur.
+        Yalniz VDB_LOCKLOG=1 iken doldurulur; uretimde maliyet sifir. }
+      FLedger: array[0..15] of string;
+      FLedgerIx: Integer;
+      { SKILL9 (Fix 9be, TESHIS): defterin ILK N kaydi (halka donmeden).
+        f9bd olcumu: kilit sizintisi surecin ilk ifadelerinde BIR KEZ olusuyor,
+        sonra her ifade net-sifir; 16'lik halka dondugu icin kaynak kayboluyordu.
+        Bu dizi yalniz VDB_LOCKLOG=1 iken dolar ve hata dokumune GIRMEZ;
+        test yalniz ilk sizinti aninda okur. }
+      FLedgerHead: array[0..511] of string;
+      FLedgerHeadN: Integer;
       { P-184: AcquireDataWrite/ReleaseDataWrite kiralanma derinligi.
         Ic ice kiralama lock'u derinlestirmez; Release YALNIZCA en dis
         kiralama bitince kilidi birakir (eskiden ic Release dis kilidi
@@ -277,6 +339,13 @@ type
         (islemin goruntusu sabit kalir). Bkz. RefreshIfStale. Sayac:
         ic ice islemler icin. }
       FDeferCount: Integer;
+      { SKILL9 (Fix 9q): Bu OTURUMDA COMMIT EDILMEMIS YAZMA VAR. Bu haldeyken
+        baska bir surec commit ederse onbellegi TAM tazelemek YASAK (yerel
+        kirli is kaybolur). Okuma yolu eski goruntuyu sunmaya devam eder;
+        yazma yolu (commit/checkpoint) ise TEKRARLANABILIR bir hata alir.
+        Onceden burada motordan firlatilan ve yakalanmayan bir istisna
+        surecu olduruyordu (olculdu: soak ana oturumu, sade bir SELECT). }
+      FRefreshBlocked: Boolean;
       { v3.18 dilim 6: ACILIS tam kilidi rezervasyonsuz alir (AcquireWriteOpen).
         Rezervasyon islemleri siralar; acilis yalniz kisa kritik bolum icin
         tam kilide ihtiyac duyar. }
@@ -303,6 +372,9 @@ type
       FWriteCsInit: Boolean;
       { v3.16: islem kapsamli paylasimli kilit derinligi (yazan oturum). }
       FReadDepth: Integer;
+      { SKILL9 (Fix 9bf, TESHIS): rd 0'dan 1'e cikarken hangi yolun actigini
+        saklar. Bosta rd=1 kaldiginda sizintinin KAYNAGINI adlandirir. }
+      FReadMark: string;
       { v3.16: meta sayfanin (sayfa 0) son gorulen HAM 4 KB imaji. Tam
         kilit alindiktan sonra diskteki imajla karsilastirilir; farkliysa
         baska bir surec commit etmistir -> onbellek dusurulur + meta
@@ -358,6 +430,11 @@ type
       FBusyMs: Integer;
       FOnSpill: TVdbPageSpillProc;
       FOnMiss: TVdbPageMissProc;
+      { SKILL9 (Fix 9aa): serbest birakma guvenlik kancasi (bkz. tip). }
+      FOnFreeSafe: TVdbFreeSafeFunc;
+      { SKILL9 (Fix 9aa): gorunum WAL ucunun gerisindeyken ertelenen
+        serbest birakma sayisi (teshis). }
+      FDeferredFree: Int64;
       { v3.40: disk dolu/kisa yazma enjeksiyonu (yalniz test). }
       FOnWriteFault: TVdbWriteFaultFunc;
       FSpillActive: Boolean;
@@ -417,6 +494,8 @@ type
     procedure WriteBytesChecked(Pos: Int64; const Buf; Len: Integer);
     procedure WritePageAt(PageNo: LongWord; P: PVdbPage);
     function StaleOnDisk(PageNo: LongWord; P: PVdbPage): Boolean;
+    function DiskNewerLiveCells(PageNo: LongWord; P: PVdbPage;
+      out DiskLive: Integer): Boolean;
     procedure CheckFreshRead(PageNo: LongWord; P: PVdbPage);
     { v3.38 / SKILL3 §5.3: diskten okunan imajin butunlugu. Sihirli sayi
       ve sayfa numarasi her zaman; CRC `VerifyOnRead` acikken denetlenir.
@@ -477,6 +556,12 @@ type
       bozuksa EVdbPageStore firlatir (sessiz onarim YOK). FreeIndexClear
       indeksi gecersiz kilar (dosya acma/kapama, yeniden baslatma). }
     procedure FreeIndexClear;
+    { SKILL9 (Fix 1): dis meta benimsendiginde cagrilir. Indeksi hemen
+      serbest birakmaz (ucuz yol korunur) ama nesli artirir; FreeIndexValid
+      False olur ve indeks zincirden YENIDEN kurulur. }
+    procedure FreeIndexInvalidate;
+    { Indeks hem hazir hem de guncel nesle ait mi? }
+    function FreeIndexValid: Boolean;
     procedure FreeIndexEnsure;
     procedure FreeIndexEnsureSize;
   public
@@ -496,6 +581,11 @@ type
       ABusyMs: Integer = VDB_DEF_BUSY_MS);
     property ReadOnly: Boolean read FReadOnly;
     property BusyTimeoutMs: Integer read FBusyMs;
+    { SKILL9 (Fix 9q): bu oturumda commit edilmemis yazma varken tam tazeleme
+      yapilamaz. Motor bu bayragi FInTxn ile birlikte kurar (bkz. SetInTxn).
+      Okuma yolu bayrakliyken tazeleme DENEMEZ; yazma yolu tekrarlanabilir
+      hata alir. }
+    property RefreshBlocked: Boolean read FRefreshBlocked write FRefreshBlocked;
     { P-58c: tek surecli erisim modu. True iken dosya kilidi syscall'lari
       atlanir (bkz. FExclusiveAccess). Varsayilan False. }
     property ExclusiveAccess: Boolean read FExclusiveAccess write FExclusiveAccess;
@@ -519,6 +609,15 @@ type
       kilit var mi? Hicbir kilidi degistirmez. B-07 hata yolu sizinti
       kapisi bunu kullanir. }
     function LockBookProbe(out AShared: Boolean): Boolean;
+    { SKILL9 (Fix 9bd, TESHIS): okuma derinligi. FReadDepth yalniz bir yerde
+      1'e kurulur (AcquireRead) ve bir yerde azalir (ReleaseRead); bosta 0
+      olmalidir. f9bc olcumu: ana oturum yazma fazi bittikten sonra BOSTA iken
+      rd=1 ve veri dosyasinda PAYLASIMLI kilit kaliyor (211 s aclik). Bu alan
+      sizintinin hangi ifade grubundan sonra olustugunu test tarafinda
+      yakalamak icin okunur; hicbir kilidi degistirmez. }
+    function DebugReadDepth: Integer;
+    { SKILL9 (Fix 9bf, TESHIS): bosta kalan okuma derinliginin kaynagi. }
+    function ReadMarkText: string;
     { Test/teshis: acik yazma islemi rezervasyon derinligi (FHoldDepth).
       Artirma/azaltma 1:1 olmalidir; kapanista sifirlanir. }
     property LockHoldDepth: Integer read FHoldDepth;
@@ -570,6 +669,25 @@ type
       okumasidir (diskte yoklama yapmaz). Baska bir surec commit ettiginde
       deger degisir; sema katmani bunu tazelik damgasi olarak kullanir. }
     function GenStamp: QWord;
+    { SKILL9 (Fix 9aq, TESHIS): bu deponun su anda hangi kod yolunda
+      oldugunu isaretler; aclik teshisinde tum canli depolarla birlikte
+      tek hata satirinda dokulur (bkz. VDbStoreStagesText). }
+    procedure Trace(const AStage: string);
+    { SKILL9 (Fix 9bb, TESHIS): kilit gecisini halka kayda yazar; yalniz
+      VDB_LOCKLOG=1 iken calisir. Amac: bosta kalan paylasimli kilidin
+      hangi cagridan sonra birakilmadigini olcmek. }
+    procedure NoteL(const AWhat: string);
+    { SKILL9 (Fix 9bb, TESHIS): son kilit gecislerini tek satir olarak
+      dondurur (bkz. NoteL). Kilit hata dokumune eklenir. }
+    function LedgerText: string;
+    { SKILL9 (Fix 9be, TESHIS): defterin halka DONMEDEN onceki ilk kayitlari
+      (en fazla AMax). Sizintinin kaynagini (acilis mi, ilk ifade mi) bulmak
+      icin; hata dokumune eklenmez. }
+    function LedgerHeadText(AMax: Integer): string;
+    { SKILL9 (Fix 9bm, TESHIS): halka defter 16 kayitla dolup dondugu icin
+      nadir olaylari (basarisiz commit'in uygulanmis olup olmadigi) tutmak
+      uzere dogrudan stdout'a tek satir yazar. Yalniz VDB_LOCKLOG=1 iken. }
+    procedure NoteEv(const AWhat: string);
     { P-146: `.gen` degisiklik sayacinin CANLI degeri. GenStamp'tan farkli
       olarak onbellekli FSigGen'i DEGIL, eslenmis sayfayi okur; bu yuzden
       baska bir backend/surecin commit'i ANINDA gorunur. Backend'ler arasi
@@ -640,8 +758,12 @@ type
     { Pini birakir. Dirty=True ise sayfa sonraki Flush'ta yazilir. }
     procedure Release(PageNo: LongWord; Dirty: Boolean = False);
 
-    { Sayfayi freelist'e geri verir. Sayfa pinli OLMAMALIDIR. }
-    procedure FreePage(PageNo: LongWord);
+    { Sayfayi freelist'e geri verir. Sayfa pinli OLMAMALIDIR.
+      SKILL9 (Fix 9aa): artik Boolean doner. False = bu oturumun gorunumu
+      WAL ucunun gerisinde oldugu icin serbest birakma ERTELENDI; sayfa
+      freelist'e GIRMEDI (bos gorunen sayfa heap sayfasi olarak kalir).
+      Cagiran, False halinde sayfayi heap saymaya devam etmelidir. }
+    function FreePage(PageNo: LongWord): Boolean;
 
     { Kirli sayfalari yazar, meta sayfayi gunceller. DoSync=True ise
       fsync eder (P-DUR sozlesmesi: commit fsync eder). }
@@ -654,6 +776,18 @@ type
       tazeleme mimarisi eklenene kadar KULLANILMAZ. Ayrinti:
       docs/finalization/ACCELERATED_STABILITY_REPORT.md. }
     procedure DropCache;
+
+    { SKILL9 (Fix 2): TAM yenileme icin onbellek dusurme.
+      DropCache'ten farki: KIRLI ve VDbPage imaji OLMAYAN cerceveleri
+      (freelist trunk) de atar. Cunku WAL budanmisken diskteki meta yeni
+      zinciri gosterir; bellekte kalan eski trunk imaji yeni uyelik
+      indeksiyle CELISIR (cift tahsis / 'trunk sihirli sayisi bozuk').
+      Guvenlik: once TUM cercevelerde Pins=0 dogrulanir; etkin isleme
+      (TxnMark=FTxnId) ait kirli trunk cercevesi varsa HICBIR SEY
+      degistirilmeden hata verilir (fail-closed). Kirli NORMAL sayfalar
+      korunur: StaleOnDisk / InstallPage LSN karsilastirmasi onlari
+      guvenle uzlastirir ve sema katmani bozulmaz. }
+    procedure DropCacheForFullRefresh;
 
     { P1-3: durabilite (fsync) hatasindan sonra BELLEK GORUNUMUNU atar.
       WAL son durabil noktaya geri kirpildigi icin bellekte kalan kirli
@@ -773,6 +907,9 @@ type
     { Onbellekte bulunmayan sayfa icin alternatif kaynak (WAL tamponu). }
     property OnMiss: TVdbPageMissProc read FOnMiss write FOnMiss;
 
+    { SKILL9 (Fix 9aa): serbest birakma oncesi guvenlik denetimi. }
+    property OnFreeSafe: TVdbFreeSafeFunc read FOnFreeSafe write FOnFreeSafe;
+
     { v3.40 / SKILL3 §12.1: yazma hatasi enjeksiyonu (yalniz test; nil =
       gercek disk). Bkz. TVdbWriteFaultFunc. }
     property OnWriteFault: TVdbWriteFaultFunc
@@ -808,6 +945,19 @@ type
     property FreeCount: LongWord read FFreeCount;
     property LSN: LongWord read FLSN;
     property ViewLsn: LongWord read FViewLsn;
+    { SKILL9 teshis: StaleOnDisk nedeniyle yazilmadan atilan kirli cerceve
+      sayisi (monoton artan sayac). }
+    property StaleSkips: Int64 read FStaleSkips;
+    { SKILL9 (Fix 9v): InstallPage'in attigi imajlar, iki ayri neden. }
+    property DiscardLocalTxn: Int64 read FDiscardLocalTxn;
+    property DiscardStaleImage: Int64 read FDiscardStaleImage;
+    { SKILL9 (Fix 9w): tazeleme kancasi hatasi yuzunden neslin geri
+      alindigi durum sayisi. }
+    property RefreshFailures: Int64 read FRefreshFailures;
+    { SKILL9 teshis: bu deponun YEREL kilit durumu tek satirda. Zaman asimina
+      dusen oturumun kendi kilidi mi sizmis, yoksa kilidi gercekten baska bir
+      oturum/handle mi tutuyor ayirt etmek icin. Karar vermez. }
+    function LockStateText: string;
     { v3.38: okunan sayfada CRC de denetlensin mi? Varsayilan True.
       Kapatmak bozuk sayfayi sessizce kabul etmek demektir; yalniz olcum
       icin kullanilmalidir. }
@@ -828,6 +978,33 @@ type
     { RESTORE dogrulamasi: 16 baytlik anahtar dogrulayici. }
     property KeyCheck: TBytes read FKeyCheck;
   end;
+
+{ SKILL9 (Fix 9v): SUREC GENELI teshis sayaclari. Ayni surecte birden fazla
+  oturum (her biri kendi deposuyla) olabildigi icin depo basina sayaclar
+  tek basina yetersiz; kaybin hangi oturumda olustugunu gormek icin toplam
+  gerekir. Bu sayaclar hicbir karari etkilemez, yalnizca teshis icindir. }
+var
+  VdbStatStaleDiskSkips: Int64 = 0;
+  VdbStatDiscardLocalTxn: Int64 = 0;
+  VdbStatDiscardStaleImage: Int64 = 0;
+  { SKILL9 (Fix 9w): tazeleme kancasi hata verip neslin geri alindigi
+    durumlar. Sifirdan buyukse "bir kez bayat kalmis olabilir" demektir;
+    kayip kosularinda bu sayac ile nesil yarisi iliskisi dogrulanir. }
+  VdbStatRefreshFail: Int64 = 0;
+  { SKILL9 (Fix 9aa): gorunum WAL ucnun gerisindeyken ERTELENEN serbest
+    birakma sayisi. Sifirdan buyukse koruma gercekten devreye girmis
+    demektir; kayip kosularinda bu sayac ile kaybin iliskisi dogrulanir. }
+  VdbStatDeferredFree: Int64 = 0;
+  { SKILL9 (Fix 9ab): serbest birakma cagrisi sayaci ve bunlardan kacinin
+    cagri ANINDA gorunumu bayatken geldigi. Kayip kosusunda hangi yolun
+    tetiklendigini gormek icin; hicbir karari etkilemez. }
+  VdbStatFreeCalls: Int64 = 0;
+  VdbStatFreeGenStale: Int64 = 0;
+  { SKILL9 (Fix 9ab): DoCommit'in 4. adim guvenlik agi (tampon bos -> yalniz
+    meta yazildi) kac kez tetiklendi. Satir islemi uygulanmis ama hicbir
+    sayfa kirletilmemisse commit "basarili" doner ve satirlar kaybolur;
+    bu sayac o yolun gercekten olustugunu gosterir. }
+  VdbStatMetaOnlyCommit: Int64 = 0;
 
 implementation
 
@@ -1085,6 +1262,93 @@ end;
 
 { ==================================================================== yasam }
 
+{ SKILL9 (Fix 9aq, TESHIS): surec icindeki canli depo orneklerinin
+  kayit defteri. Aclik kosusunda "hangi oturum hangi kod yolunda, hangi
+  kilitleri tutuyor" sorusunu tek hata satirindan cevaplamak icin. } 
+var
+  GStgSlots: array[0..63] of TVdbPageStore;
+  GStgCs: TRTLCriticalSection;
+  GStgCsInit: Boolean = False;
+
+procedure StgAdd(S: TVdbPageStore);
+var
+  i: Integer;
+begin
+  if not GStgCsInit then Exit;
+  EnterCriticalSection(GStgCs);
+  try
+    for i := 0 to High(GStgSlots) do
+      if GStgSlots[i] = nil then
+      begin
+        GStgSlots[i] := S;
+        Break;
+      end;
+  finally
+    LeaveCriticalSection(GStgCs);
+  end;
+end;
+
+procedure StgDel(S: TVdbPageStore);
+var
+  i: Integer;
+begin
+  if not GStgCsInit then Exit;
+  EnterCriticalSection(GStgCs);
+  try
+    for i := 0 to High(GStgSlots) do
+      if GStgSlots[i] = S then GStgSlots[i] := nil;
+  finally
+    LeaveCriticalSection(GStgCs);
+  end;
+end;
+
+function VDbStoreStagesText: string;
+var
+  i: Integer;
+  S: TVdbPageStore;
+  one: string;
+  sh: Boolean;
+  ownOk: Boolean;
+begin
+  Result := '';
+  if not GStgCsInit then Exit;
+  for i := 0 to High(GStgSlots) do
+  begin
+    S := GStgSlots[i];
+    if S = nil then Continue;
+    { SKILL9 (Fix 9at): 'yas' = bu asamaya kac ms once girildi, 'n' = kac
+      kez asama degistirdi. Yas buyuk + n kucuk -> store GERCEKTEN o adimda
+      takilmis; n buyuk -> ayni asamaya defalarca donuyor (dongu). }
+    one := Format('s%d:%s yas=%d n=%d excl=%d auto=%d hold=%d res=%d dw=%d rd=%d wd=%d',
+      [i, S.FStage, Int64(GetTickCount64) - Int64(S.FStageAt), Int64(S.FStageSeq),
+       Ord(S.FLockedExcl), Ord(S.FAutoWrite), S.FHoldDepth,
+       Ord(S.FReserved), S.FDataWriteDepth, S.FReadDepth, S.FWriteDepth]);
+    if S.FStream <> nil then
+    begin
+      one := one + Format(' h=%d', [S.FStream.Handle]);
+      { SKILL9 (Fix 9at) BAYRAK/OS KARSILASTIRMASI: defter (book) disinda
+        GERCEK isletim sistemi kilidi de sorulur. os=S iken FLockedShared
+        False ise bayrak ile OS ayrisiktir; tam bu ayrisiklik bir donem
+        (Fix 9aj/9ak) aclik uretiyordu. os: - yok, S paylasimli, X tam. }
+      ownOk := VDbLockHeld(S.FStream, sh);
+      if not ownOk then
+        one := one + ' os=-'
+      else if sh then
+        one := one + ' os=S'
+      else
+        one := one + ' os=X';
+    end;
+    if S.FGenStream <> nil then
+      one := one + Format(' g=%d', [S.FGenStream.Handle]);
+    { SKILL9 (Fix 9bb): kilit defteri (bkz. NoteL); yalniz VDB_LOCKLOG=1. }
+    if S.LedgerText <> '' then
+      one := one + ' rlog=' + S.LedgerText;
+    if Result = '' then Result := one else Result := Result + ' | ' + one;
+  end;
+  { Fix 9aw: motorun fsync adimi da dokumde gorunsun (bkz. VDbSyncProbe). }
+  Result := Result + ' senk=' + VDbSyncProbeText;
+end;
+
 constructor TVDbPageStore.Create(const APath: string;
   APoolPages: Integer);
 var
@@ -1130,15 +1394,20 @@ begin
   FWriteDepth := 0;
   FDataWriteDepth := 0;  { P-184 }
   FReadDepth := 0;
+  FLedgerIx := 0;
+  FLedgerHeadN := 0;
   { B-05: rezervasyon derinligi de nesne olusturulurken sifirdir. }
   FHoldDepth := 0;
   FLockedShared := False;
   FLockedExcl := False;
+  FStage := 'yeni';
+  FStageAt := GetTickCount64;
   FAutoWrite := False;
   FDropGenOnClose := False;
   { v3.33: bu depo yasarken `.gen`in ayaklarimizin altindan silinmesini
     onlemek icin surec ici kayit. Destroy'da dusurulur. }
   GenRefAdd(FPath);
+  StgAdd(Self);
 end;
 
 destructor TVDbPageStore.Destroy;
@@ -1162,7 +1431,80 @@ begin
   { v3.33: Close calistiktan SONRA kayittan dusurulur; boylece kendi
     Close'u hala "son oturum" sayilir ve `.gen`i silebilir. }
   GenRefDrop(FPath);
+  StgDel(Self);
   inherited Destroy;
+end;
+
+procedure TVDbPageStore.Trace(const AStage: string);
+begin
+  FStage := AStage;
+  FStageAt := GetTickCount64;
+  Inc(FStageSeq);
+end;
+
+{ SKILL9 (Fix 9bb, TESHIS): kilit defteri. Yalniz VDB_LOCKLOG=1 iken
+  doldurulur; her gecis tek satir, halka 16 kayit. Amac: bosta kalan
+  paylasimli kilidin hangi cagridan sonra birakilmadigini olcmek. }
+function LockLogOn: Boolean;
+var
+  v: string;
+begin
+  v := Trim(SysUtils.GetEnvironmentVariable('VDB_LOCKLOG'));
+  Result := (v = '1') or SameText(v, 'true');
+end;
+
+procedure TVDbPageStore.NoteL(const AWhat: string);
+var
+  s: string;
+begin
+  if not LockLogOn then Exit;
+  s := Format('%s rd=%d sh=%d ex=%d wd=%d dw=%d hd=%d t%d',
+    [AWhat, FReadDepth, Ord(FLockedShared), Ord(FLockedExcl),
+     FWriteDepth, FDataWriteDepth, FHoldDepth,
+     {$IFDEF WINDOWS}GetCurrentThreadId{$ELSE}0{$ENDIF}]);
+  FLedger[FLedgerIx] := s;
+  FLedgerIx := (FLedgerIx + 1) mod Length(FLedger);
+  if FLedgerHeadN <= High(FLedgerHead) then
+  begin
+    FLedgerHead[FLedgerHeadN] := s;
+    Inc(FLedgerHeadN);
+  end;
+end;
+
+procedure TVDbPageStore.NoteEv(const AWhat: string);
+begin
+  if not LockLogOn then Exit;
+  WriteLn('BILGI ev ', AWhat, ' t', GetCurrentThreadId);
+end;
+
+function TVDbPageStore.LedgerHeadText(AMax: Integer): string;
+var
+  i, n: Integer;
+begin
+  Result := '';
+  if not LockLogOn then Exit;
+  n := FLedgerHeadN;
+  if (AMax > 0) and (n > AMax) then n := AMax;
+  for i := 0 to n - 1 do
+  begin
+    if Result <> '' then Result := Result + ' | ';
+    Result := Result + FLedgerHead[i];
+  end;
+end;
+
+function TVDbPageStore.LedgerText: string;
+var
+  i, ix: Integer;
+begin
+  Result := '';
+  if not LockLogOn then Exit;
+  for i := 0 to Length(FLedger) - 1 do
+  begin
+    ix := (FLedgerIx + i) mod Length(FLedger);
+    if FLedger[ix] = '' then Continue;
+    if Result <> '' then Result := Result + ' | ';
+    Result := Result + FLedger[ix];
+  end;
 end;
 
 procedure TVDbPageStore.SetEncryptionKey(const AKey: TBytes);
@@ -1257,6 +1599,7 @@ var
   crc: LongWord;
   q: PLongWord;
   fileLen: Int64;
+  diskPages, diskTrunk, diskFree, diskLsn: LongWord;
 begin
   if FStream.Size < VDB_PAGE_SIZE then
     raise EVdbPageStore.Create('dosya cok kucuk (baslik sayfasi yok)');
@@ -1281,10 +1624,34 @@ begin
   crc := q^;
   if VDbCrc32Of(buf, VDB_PAGE_BODY_END) <> crc then
     raise EVdbPageStore.Create('baslik sayfasi CRC tutmadi (bozuk dosya)');
-  Move(buf[12], FPageCount, SizeOf(FPageCount));
-  Move(buf[16], FFreeTrunk, SizeOf(FFreeTrunk));
-  Move(buf[20], FFreeCount, SizeOf(FFreeCount));
-  Move(buf[24], FLSN, SizeOf(FLSN));
+  { SKILL9 (KRITIK): META ARTIK MONOTON BENIMSENIR. Diskteki baslik sayfasi
+    YALNIZ Flush/SaveMeta aninda yazilir; WAL ile commit eden bir oturumun
+    bellegi ondan ILERIDEDIR (ornek: olculen yeni sayfa 26; baslik hala
+    26 sayfa diyordu). Eski kod kosulsuz diskteki degerleri aliyordu: her
+    tazelemede FPageCount/FLSN GERIYE dusuyor, AllocPage ayni sayfa
+    numarasini ikinci kez tahsis ediyor ve canli satirlari eziyordu
+    (olculen: 'freelist tutarsiz: sayfa 26 ... 2 canli hucre').
+    Kural: disk meta BELLEKTEN ESKI DEGILSE (diskLsn >= FLSN) benimsenir;
+    aksi halde bellek korunur. Sayfa sayaci ve LSN asla geri gitmez. }
+  Move(buf[12], diskPages, SizeOf(diskPages));
+  Move(buf[16], diskTrunk, SizeOf(diskTrunk));
+  Move(buf[20], diskFree, SizeOf(diskFree));
+  Move(buf[24], diskLsn, SizeOf(diskLsn));
+  if diskLsn >= FLSN then
+  begin
+    FPageCount := diskPages;
+    FFreeTrunk := diskTrunk;
+    FFreeCount := diskFree;
+    FLSN := diskLsn;
+    { Dis zincir benimsendi -> bellektedeki uyelik indeksi gecersiz. }
+    FreeIndexInvalidate;
+  end
+  else
+  begin
+    { Disk meta BELLEKTEN ESKI: hicbir alan benimsenmez. Sayfa sayaci ile
+      freelist'in ayni kaynaktan gelmesi ZORUNLU oldugu icin kismi benimseme
+      yapilmaz (yoksa sayfa numaralari ile zincir uyusmaz). }
+  end;
   Move(buf[28], FCreated, SizeOf(FCreated));
   Move(buf[VDB_META_DBID], FDbId, SizeOf(FDbId));
   CheckEncryptionOnOpen(buf);
@@ -1310,6 +1677,9 @@ begin
   end
   else
     Move(buf[0], FMetaSig[0], VDB_PAGE_SIZE);
+  { SKILL9 (Fix 1): uyelik indeksi yalniz disk zinciri BENIMSENDIGINDE
+    gecersizlesir (yukarida). Burada kosulsuz gecersizlestirmek her
+    tazelemede zincirin bastan taranmasina yol acardi. }
   FSigLSN := FLSN;
 end;
 
@@ -1347,13 +1717,17 @@ begin
     if PLongWord(@hdr[0])^ = VDB_FILE_MAGIC then
     begin
       diskLsn := PLongWord(@hdr[24])^;
-      if diskLsn > FLSN then FLSN := diskLsn;
       diskPages := PLongWord(@hdr[12])^;
-      if diskPages > FPageCount then
+      { SKILL9: meta BIR BUTUN olarak benimsenir. Diskin LSN'i ilerideyse
+        onun sayfa sayisi ve o sayfa sayisina ait freelist basi birlikte
+        alinir; aksi halde sayfa numaralari ile zincir uyusmaz. }
+      if diskLsn > FLSN then
       begin
+        FLSN := diskLsn;
         FPageCount := diskPages;
         FFreeTrunk := PLongWord(@hdr[16])^;
         FFreeCount := PLongWord(@hdr[20])^;
+        FreeIndexInvalidate;
       end;
     end;
   end;
@@ -1430,22 +1804,60 @@ end;
 procedure TVDbPageStore.LockExclusive;
 var
   t0: QWord;
+  ownHeld, ownShared: Boolean;
+  ownCode: Integer;
 begin
+  { SKILL9 (Fix 9ak) KENDI KENDINI KILITLEME (olculen 30 s aclik):
+    Bayraklar ile kilit defteri/OS durumu ayrisabiliyor. Aclik kosusunda
+    probe=EX- SH- (bir handle gercekten TAM kilit tutuyor), defter=h<N>:X,
+    oturumun kendi bayraklari ise bos (excl=0) cikti; ayni handle uzerindeki
+    kalinti kilit LockFileEx'i reddettiriyor ve oturum kendi kendini
+    kilitliyor (yazici 0 satir, 211 s = 5 x 30 s acilis denemesi).
+    Bu yuzden tam kilit istenmeden ONCE bu handle'in defterde kayitli kilidi
+    birakilir. VDbUnlockStream defterde yuva yoksa OS'e DOKUNMAZ; kayit varsa
+    UnlockFileEx cagirir. Nested EX (FLockedExcl=True) buraya gelmez ve
+    korunur. }
+  if not FLockedExcl then VDbUnlockStream(FStream);
   t0 := GetTickCount64;
   repeat
-    if VDbLockStream(FStream, False) then Exit;
+    if VDbLockStream(FStream, False) then
+    begin
+      { SKILL9 (Fix 9bh, TESHIS): tam kilidi beklerken gecen sure. Yalniz
+        yavas (>= 500 ms) alislar deftere yazilir; hizli yolda maliyet yok. }
+      if GetTickCount64 - t0 >= 500 then
+        NoteL(Format('lx:yavas ms=%d', [GetTickCount64 - t0]));
+      Exit;
+    end;
     if GetTickCount64 - t0 >= QWord(FBusyMs) then Break;
     Sleep(1);
   until False;
+  NoteL(Format('lx:hata ms=%d st=%s', [GetTickCount64 - t0, FStage]));
+  { SKILL9 (Fix 9ak teshis): bu handle'in defterde kayitli kilidi.
+    0=yok, 1=paylasimli, 2=tam. probe ile birlikte okunur. }
+  ownHeld := VDbLockHeld(FStream, ownShared);
+  if not ownHeld then ownCode := 0
+  else if ownShared then ownCode := 1
+  else ownCode := 2;
   if FBusyMs > 0 then
     raise EVdbPageStore.Create(Format(
       'veritabani mesgul: yazar kilidi %d ms icinde alinamadi ' +
-      '(baska bir yazma oturumu acik): %s',
-      [FBusyMs, FPath]))
+      '(baska bir yazma oturumu acik): %s [yerel: yol=%s excl=%d auto=%d ' +
+      'dw=%d hold=%d res=%d rd=%d wd=%d h=%d defter=%s probe=%s own=%d ' +
+      'acik=%s durum=%s]',
+      [FBusyMs, FPath, FStage, Ord(FLockedExcl), Ord(FAutoWrite),
+       FDataWriteDepth, FHoldDepth, Ord(FReserved), FReadDepth, FWriteDepth,
+       FStream.Handle, VDbLockBookText, VDbLockProbeText(FPath), ownCode,
+       VDbOpenStreamsText, VDbStoreStagesText]))
   else
-    raise EVdbPageStore.Create(
+    raise EVdbPageStore.Create(Format(
       'veritabani mesgul: yazar kilidi alinamadi ' +
-      '(baska bir yazma oturumu acik): ' + FPath);
+      '(baska bir yazma oturumu acik): %s [yerel: yol=%s excl=%d auto=%d ' +
+      'dw=%d hold=%d res=%d rd=%d wd=%d h=%d defter=%s probe=%s own=%d ' +
+      'acik=%s durum=%s]',
+      [FPath, FStage, Ord(FLockedExcl), Ord(FAutoWrite),
+       FDataWriteDepth, FHoldDepth, Ord(FReserved), FReadDepth, FWriteDepth,
+       FStream.Handle, VDbLockBookText, VDbLockProbeText(FPath), ownCode,
+       VDbOpenStreamsText, VDbStoreStagesText]));
 end;
 
 
@@ -1457,6 +1869,15 @@ begin
     raise EVdbPageStore.Create('kapali veritabani: yazar rezervasyonu alinamaz');
   { Kilitten once birak: yoksa yukaridaki karsilikli kilitlenme olusur. }
   ReleaseReadForUpgrade;
+  { SKILL9 (Fix 9bx): rezervasyon ZATEN bu store'daysa yeniden alinmaz.
+    Bayt-araligi kilidi ayni SURECTE de cakisir; `AcquireWrite` yolu
+    FReserved := True kurup FHoldDepth = 0 biraktiginda (acik islem yok,
+    kilit store'a ait) sonraki `AcquireWriteHold`/Checkpoint kendi
+    rezervasyonuyla cakisip "yazar rezervasyonu alinamadi" veriyordu.
+    Olculen: maint_lock ML2b (sure_ms=0) ve bench_scale 100000 (taze
+    dosyada, tek surec) ayni imza. Sahiplik zaten bizde: islem yok. }
+  if FReserved then Exit;
+  VDbSyncProbe('rezerve:bekliyor');
   t0 := GetTickCount64;
   repeat
     if VDbLockGenReserve(FGenStream) then Exit;
@@ -1483,6 +1904,7 @@ var
   buf: TVdbPageBuf;
   len: Int64;
   g: QWord;
+  oldGen: QWord;
 begin
   { v3.16: ONCE 8 baytlik degisiklik sayaci okunur. Degismediyse 4 KB meta
     sayfayi okumaya GEREK YOK.
@@ -1499,6 +1921,19 @@ begin
   FStream.ReadBuffer(buf, VDB_PAGE_SIZE);
   if (FGenStream = nil) and (Length(FMetaSig) = VDB_PAGE_SIZE) and
      CompareMem(@buf[0], @FMetaSig[0], VDB_PAGE_SIZE) then Exit;
+  { SKILL9 (Fix 9q): YEREL COMMIT EDILMEMIS YAZMA VARKEN TAM TAZELEME
+    YASAK. Olculen: coklu yazici soak'in ana oturumu, sade bir SELECT
+    sirasinda (baska oturum commit etmisken) motorun firlattigi ve
+    yakalanmayan istisna ile SURECU olduruyordu. Burada FIZIKSEL durum
+    henuz DEGISTIRILMEDEN (LoadMeta/FSigGen ONCESI) tekrarlanabilir bir
+    hata verilir: yazma yolu bayat tabanla devam ETMEZ (fail-closed),
+    cagiran islemi yeniden dener. Okuma yolu buraya HIC gelmez
+    (RefreshIfStale once FRefreshBlocked'a bakar). Nesil tuketilmedigi
+    icin, engel kalkinca tazeleme yeniden denenir. }
+  if FRefreshBlocked then
+    raise EVdbPageStore.Create(
+      'onbellek tazelenmeli: acik islem varken baska bir surec commit etti; ' +
+      'islem yeniden denenmeli');
   { v3.31 DELTA TAZELEME: DropCache ARTIK BURADA DEGIL.
     Onbellek bosaltilmaz; tazelenecek sayfalar kurtarma (WAL) tarafindan
     InstallPage ile yerinde guncellenir. Karar motorda: ViewLsn < WAL
@@ -1509,11 +1944,48 @@ begin
   FPhysSize := len;
   LoadMeta;
   { v3.16: baska bir surec commit etti — WAL gorunumunu de tazele. }
+  oldGen := FSigGen;
   FSigGen := ReadGen;
-  if Assigned(FOnRefreshed) then
-    FOnRefreshed(Self)
-  else
-    DropCache;
+  { SKILL9 (Fix 9w) OLCULEN SESSIZ KAYIP - NESIL ERKEN TUKETILIYORDU:
+    ONCEDEN `FSigGen := ReadGen` tazeleme KANCA'sindan (FOnRefreshed) ONCE
+    atanip oyle birakiliyordu. Kanca yarida hata verirse (pin, imaj
+    kurulumu, WAL uygulama) nesil YINE de ilerlemis kalirdi; sonraki her
+    cagri 1591'deki hizli yoldan `g = FSigGen` diyip CIKAR ve bu oturum
+    SONSUZA KADAR bayat sayfa onbellegiyle yazar. Bayat sayfa yeni LSN ile
+    WAL'e/diske gidince diger oturumun o sayfadaki durabil commit'leri
+    sessizce silinir (olculdu: bitisik blok, tek sayfa, atma sayaclari 0).
+    Artik nesil YALNIZ tazeleme BASARIYLA bitince tuketilmis kalir; hata
+    halinde eski nesle DONULUR ki bir sonraki cagri yeniden tazelesin. }
+  try
+    if Assigned(FOnRefreshed) then
+      FOnRefreshed(Self)
+    else
+      DropCache;
+    { SKILL9 (Fix 9ag) OLCULEN ACLIK - OKUMA YOLUNDA TAM KILIT KALIYORDU:
+      tazeleme kancasi (motor StoreRefreshed -> DropCacheForFullRefresh ->
+      Flush) yazma yolundan gecer ve `EnsureIoWrite` SURECLER ARASI tam
+      kilidi alip `FAutoWrite` isaretini kurar. Bu isaret normalde yalniz
+      DoCommit/Checkpoint'in finally'sinde temizlenir; OKUMA yolunda ise
+      temizleyen yoktu. Sonuc: sade bir SELECT'ten sonra oturum tam kilidi
+      elinde tutuyor, diger oturumlar 30 s busy timeout'unda donuyor ve
+      yazici 0 satirla bitiyordu (olculen: 30 kosuda 3, `gecen=211s
+      satir=0`, WAL'de commit varken tablo bos). Tazeleme bir okuma
+      islemidir: kanca ister basarili ister hatali bitsin, tazeleme
+      sirasinda OTOMATIK alinan tam kilit BURADA birakilir. Yazma yolu
+      etkilenmez: orada tam kilit `AcquireDataWrite` tarafindan tutulur ve
+      `FAutoWrite` kurulmaz, dolayisiyla `EndIoWrite` hicbir sey yapmaz. }
+    EndIoWrite;
+  except
+    FSigGen := oldGen;
+    EndIoWrite;
+    Inc(FRefreshFailures);
+    Inc(VdbStatRefreshFail);
+    raise;
+  end;
+  { Tazeleme SURERKEN baska bir oturum daha commit ettiyse nesli ilerletme:
+    bir sonraki cagri yeniden tazelesin (konservatif). }
+  if ReadGen <> FSigGen then
+    FSigGen := oldGen;
 end;
 
 procedure TVDbPageStore.RefreshUnderExclusive;
@@ -1528,16 +2000,28 @@ begin
     FLockedShared := False;
     FLocked := False;
   end;
+  Trace('refresh:ex');
   LockExclusive;
   try
     RefreshIfStaleForce;
   finally
+    { SKILL9 (Fix 9aj) BAYRAK/OS AYRISIKLIGI: tazeleme yazma yolundan gecer
+      (Flush -> EnsureIoWrite) ve tam kilidi alip FAutoWrite/FLockedExcl
+      kurar. Asagidaki kosulsuz VDbUnlockStream kilidi birakiyor ama
+      bayraklar True kaliyordu; sonraki AcquireDataWrite "kilit zaten
+      bizde" diyip LockExclusive'i ATLIYOR (olculen: probe=EX- SH- ile
+      kilitli kalan oturumlar, 211 s'lik aclik kosulari, defterde
+      h<diger>:X). Kilidi birakan her yol bayraklari da temizler. }
+    FAutoWrite := False;
     VDbUnlockStream(FStream);
+    FLockedExcl := False;
+    FLocked := False;
     if hadShared then
     begin
       FLockedShared := TakeSharedLock;
       FLocked := FLockedShared;
     end;
+    NoteL('rux:bitti');
   end;
 end;
 
@@ -1551,6 +2035,7 @@ begin
     if FHoldDepth > 0 then Exit;
     if FWriteDepth > 0 then Exit;
     FReadDepth := 0;
+    FReadMark := '';
     if FLockedShared then
     begin
       VDbUnlockStream(FStream);
@@ -1597,6 +2082,10 @@ begin
     boyunca taze. Bu yuzden `.gen` dosyasini anahtar basina 3 kez yoklamak
     (olculen 7,37 us x 3) gereksizdi — seri toplu yazmada tazelik bedava. }
   if FHoldDepth > 0 then Exit;
+  { SKILL9 (Fix 9q): yerel commit edilmemis yazma varken okuma yolu
+    tazeleme YAPMAZ; oturumun kendi tutarli goruntusu sunulur. Aksi halde
+    motor tam tazelemeyi reddedip okumayi olduruyordu (olculen cokme). }
+  if FRefreshBlocked then Exit;
   RefreshIfStaleForce;
 end;
 
@@ -1614,10 +2103,12 @@ begin
     FLockedShared := False;
     FLocked := False;
   end;
+  Trace('iowrite:ex');
   LockExclusive;
   FLockedExcl := True;
   FLocked := True;
   FAutoWrite := True;
+  NoteL('eiw:ex');
 end;
 
 { v3.16: guvenlik agi kilidini birak (bkz. FAutoWrite). }
@@ -1638,6 +2129,7 @@ begin
     FLockedShared := TakeSharedLock;
     FLocked := FLockedShared;
   end;
+  NoteL('eiw:bitti');
 end;
 
 { v3.16: `<db>.gen` — surecler arasi degisiklik sayaci. }
@@ -1973,6 +2465,7 @@ begin
       Windows'ta da ayni sizinti varydi (aralik kilidi sızar), yalnizca
       yarisma pencerelerinde gorunmuyordu. }
     try
+      Trace('write:ex');
       LockExclusive;
     except
       if (FHoldDepth = 0) and FReserved then
@@ -2012,6 +2505,7 @@ begin
       raise;
     end;
     FWriteDepth := 1;
+    NoteL('aw:ex');
   finally
     LeaveCriticalSection(FWriteCs);
   end;
@@ -2048,12 +2542,16 @@ begin
   try
     if FWriteDepth > 0 then
     begin
+      if FReadDepth = 0 then
+        FReadMark := 'ar:wd st=' + FStage;
       Inc(FReadDepth);
+      NoteL('ar:wd');
       Exit;
     end;
     if FReadDepth > 0 then
     begin
       Inc(FReadDepth);
+      NoteL('ar:nest');
       Exit;
     end;
     { v3.22: yazar rezervasyonu BIZDEYKEN (FHoldDepth > 0) baska bir surec
@@ -2065,7 +2563,10 @@ begin
       sayaci dusurur. }
     if FHoldDepth > 0 then
     begin
+      if FReadDepth = 0 then
+        FReadMark := 'ar:hold st=' + FStage;
       Inc(FReadDepth);
+      NoteL('ar:hold');
       Exit;
     end;
     if not FLockedShared then
@@ -2080,8 +2581,27 @@ begin
         mi? Degistiyse bu oturum ESKI inode'u okuyor demektir - fail-closed. }
       EnsureFileIdentity;
       RefreshIfStale;
+      { SKILL9 (Fix 9ag devami): tazeleme kancasi yazma yolundan gecebilir ve
+        `EnsureIoWrite` paylasimli kilidi BIRAKIP tam kilidi alir. Tazeleme
+        donusu tam kilidi biraktiginda (RefreshIfStaleForce sonundaki
+        EndIoWrite) oturum KILITSIZ kalirdi; oysa okuma yolu paylasimli
+        kilitle korunmalidir. Bu yuzden kilit gercekten elide degilse
+        paylasimli kilit YENIDEN alinir; alinamazsa fail-closed hata verilir
+        (kilitsiz okuma yok). }
+      if (FDataWriteDepth = 0) and (FWriteDepth = 0) and
+         (not FLockedExcl) and (not FLockedShared) then
+      begin
+        FLockedShared := TakeSharedLock;
+        if not FLockedShared then
+          raise EVdbPageStore.Create(
+            'veritabani mesgul: paylasimli kilit alinamadi (baska bir surec ' +
+            'tam kilitli): ' + FPath);
+        FLocked := True;
+      end;
     end;
     FReadDepth := 1;
+    FReadMark := 'ar:kilit st=' + FStage;
+    NoteL('ar:kilit');
   finally
     LeaveCriticalSection(FWriteCs);
   end;
@@ -2092,8 +2612,16 @@ begin
   if FStream = nil then Exit;
   EnterCriticalSection(FWriteCs);
   try
-    if FReadDepth <= 0 then Exit;
+    if FReadDepth <= 0 then
+    begin
+      { SKILL9 (Fix 9be, TESHIS): eslesmeyen/FAZLA ReleaseRead daha once
+        gorunmezdi (bu erken cikis NoteL'den once). Artik defterde adi var. }
+      NoteL('rr:bos');
+      Exit;
+    end;
+    NoteL('rr:giris');
     Dec(FReadDepth);
+    if FReadDepth = 0 then FReadMark := '';
     if FReadDepth > 0 then Exit;
     { v3.16 guvenlik agi: yazma sirasinda otomatik yukseltilen tam kilidi
       islem sonunda birak (once tam, sonra paylasimli karari). }
@@ -2115,6 +2643,7 @@ begin
       FLockedShared := False;
       FLocked := False;
     end;
+    NoteL('rr:bitti');
   finally
     LeaveCriticalSection(FWriteCs);
   end;
@@ -2134,6 +2663,16 @@ begin
   Result := VDbLockHeld(FStream, AShared);
 end;
 
+function TVDbPageStore.DebugReadDepth: Integer;
+begin
+  Result := FReadDepth;
+end;
+
+function TVDbPageStore.ReadMarkText: string;
+begin
+  Result := FReadMark;
+end;
+
 procedure TVDbPageStore.ReleaseWrite;
 var
   t0: QWord;
@@ -2141,6 +2680,23 @@ begin
   if FStream = nil then Exit;
   EnterCriticalSection(FWriteCs);
   try
+    { SKILL9 (Fix 9aj) OLCULEN TAM KILIT SIZINTISI: EnsureIoWrite, yazma
+      derinligi 0 iken (SaveMeta/Flush/checkpoint oncesi) tam kilidi alip
+      FAutoWrite kurar; FWriteDepth ise 0 kalir. Buradaki eski erken cikis
+      (FWriteDepth <= 0) yuzunden tam kilit ve bayraklar HIC temizlenmiyor,
+      kilit oturum kapanana kadar tutuluyordu (olculen: probe=EX- SH-,
+      diger oturumlar 30 s busy timeout, 211 s'lik aclik kosulari).
+      ReleaseRead bu temizligi zaten yapiyordu; simdi simetrik hale geldi. }
+    if FAutoWrite then
+    begin
+      FAutoWrite := False;
+      if FLockedExcl then
+      begin
+        VDbUnlockStream(FStream);
+        FLockedExcl := False;
+        FLocked := False;
+      end;
+    end;
     if FWriteDepth <= 0 then Exit;
     Dec(FWriteDepth);
     if FWriteDepth > 0 then Exit;
@@ -2176,6 +2732,7 @@ begin
       end;
       FLocked := FLockedShared;
     end;
+    NoteL('rw:bitti');
   finally
     LeaveCriticalSection(FWriteCs);
   end;
@@ -2347,16 +2904,22 @@ begin
     if FDataWriteDepth > 0 then
     begin
       Inc(FDataWriteDepth);
+      NoteL('adw:nest');
       Exit;
     end;
     { Kisa yazma yolu zaten tam kilidi tutuyor olabilir. }
-    if FLockedExcl then Exit;
+    if FLockedExcl then
+    begin
+      NoteL('adw:ex-vardi');
+      Exit;
+    end;
     if FLockedShared then
     begin
       VDbUnlockStream(FStream);
       FLockedShared := False;
       FLocked := False;
     end;
+    Trace('dataw:ex');
     LockExclusive;
     FLockedExcl := True;
     FLocked := True;
@@ -2374,6 +2937,7 @@ begin
       raise;
     end;
     FDataWriteDepth := 1;   { P-184: kilit artik bu API'nin. }
+    NoteL('adw:ex');
   finally
     LeaveCriticalSection(FWriteCs);
   end;
@@ -2389,7 +2953,11 @@ begin
     { P-184: kilit bu API'den degilse (kisa yazma yolu tutuyor) DOKUNMA —
       eskiden buradaki kosulsuz unlock dis sahibinin kilidini calardi.
       Ic ice kiralamada yalniz en dis Release kilidi birakir. }
-    if FDataWriteDepth = 0 then Exit;
+    if FDataWriteDepth = 0 then
+    begin
+      NoteL('rdw:yok');
+      Exit;
+    end;
     Dec(FDataWriteDepth);
     if FDataWriteDepth > 0 then Exit;
     { Veri penceresi kapandi: degisiklik sayacini SIMDI artir. Acik islem
@@ -2411,6 +2979,7 @@ begin
       end;
       FLocked := FLockedShared;
     end;
+    NoteL('rdw:bitti');
   finally
     LeaveCriticalSection(FWriteCs);
   end;
@@ -2421,6 +2990,7 @@ procedure TVDbPageStore.OpenEx(ACreate: Boolean; AReadOnly: Boolean;
 var
   exists: Boolean;
   t0: QWord;
+  xT0: QWord;
   needUpgrade: Boolean;
   ver32: LongWord;
   z, storedId: QWord;
@@ -2434,6 +3004,11 @@ begin
   if AReadOnly and not exists then
     raise EVdbPageStore.Create('salt-okunur acilis: dosya yok: ' + FPath);
   FBusyMs := ABusyMs;
+  { SKILL9 (Fix 9ar): acilisin IC asamalari ayri ayri isaretlenir. f9aq/3
+    olcumu: bir store `open:ex excl=1` ile 30 sn gorunuyordu; "kilidi aldi
+    ama nerede takildi" sorusu yalniz asama ile cevaplanabilir. Uretimde
+    maliyet tek string atamasi; teshis ciktisi yalniz kilit hatasinda. }
+  Trace('open:file');
   try
     { P-84: VDbOpenStreamNoFlock — Unix'te FPC'nin FileOpen'i paylasim
       modunu acilis aninda flock(SH,NB) olarak uygular; baska surec EX
@@ -2481,18 +3056,23 @@ begin
       anda ACIK olabilir; yazma aninda sirayla tam kilide yukselir. }
     if not AReadOnly then
     begin
+      Trace('open:ex');
       LockExclusive;
+      xT0 := GetTickCount64;
       FLockedExcl := True;
       FLocked := True;
+      Trace('open:locked');
     end
     else
     begin
+      Trace('open:sh');
       if not TakeSharedLock then
         raise EVdbPageStore.Create(
           'veritabani mesgul: paylasimli kilit alinamadi (baska bir surec ' +
           'tam kilitli): ' + FPath);
       FLockedShared := True;
       FLocked := True;
+      Trace('open:locked');
     end;
     try
       FPhysSize := FStream.Size;
@@ -2537,6 +3117,7 @@ begin
       try
         { P-84: kilitlenmesiz acis (bkz. VDbOpenStreamNoFlock) — .gen
           sayac dosyasi da yazarlar arasi paylasilir. }
+        Trace('open:gen');
         FGenStream := VDbOpenStreamNoFlock(FPath + '.gen', False, False);
       except
         { SALT-OKUNUR OTURUM DOSYA OLUSTURMAZ: `.gen` yoksa nil kalir
@@ -2608,14 +3189,19 @@ begin
           VDbFlushStream(FGenStream);
         end;
         { P1-1: tablo kapsamli sayac bolgesi (eski dosyada buyutulur). }
+        Trace('open:scope');
         EnsureScopeArea;
         { v3.25: sayac eslemesi (yalniz okuma hizlandirmasi). }
+        Trace('open:map');
         MapGen;
         { v3.16: her YAZAR oturum acilisi sayaci bir kez ilerletir: acilis
           sirasinda yazilan meta (surum yukseltmesi) boylece diger sureclere
           de bildirilmis olur. Maliyet: oturum basina 8 bayt. }
         if not AReadOnly then
+        begin
+          Trace('open:bump');
           BumpGen;
+        end;
         end;
       end;
       { v3.31: onbellek bos, diskteki meta kadar taze. Kurtarma bunu
@@ -2625,11 +3211,18 @@ begin
         iki surec ayni anda acik olabilir; kilit yalniz islem basina alinir. }
       if FLockedExcl or FLockedShared then
       begin
+        { SKILL9 (Fix 9bh, TESHIS): yazma acilisinda tam kilidin ne kadar
+          tutuldugu. Uzun sure (ozellikle .gen fsync) diger oturumlarin
+          LockExclusive 30 s penceresini yakiyor olabilir. }
+        if FLockedExcl then
+          NoteL(Format('oex:xms=%d', [GetTickCount64 - xT0]));
+        Trace('open:unlock');
         VDbUnlockStream(FStream);
         FLockedExcl := False;
         FLockedShared := False;
         FLocked := False;
       end;
+      Trace('open:done');
     except
       if FLockedShared or FLockedExcl then VDbUnlockStream(FStream);
       FLocked := False;
@@ -2905,6 +3498,17 @@ begin
           selfShared := True;
           Continue;
         end;
+        { SKILL9 (Fix 9c) - UZUN TAM KILIT. `TakeSharedLock` FBusyMs boyunca
+          bekler; yine de alinamadiysa elde HICBIR kilit yoktur ve disk
+          icerigi okunabilir durumdadir: karsi taraf yalnizca UZUN bir tam
+          kilit tutuyordur (olculen: cok yazicili soak'ta tam onbellek
+          tazeleme sirasinda 44 okuma hatasi). Bu bir bozulma degil, gecici
+          bir kilittir; bu yuzden kisa bir ara verip YENI tur deneriz.
+          Fail-closed korunur: tur siniri (8) asilirsa hata acikca yukselir.
+          Kilit ZATEN bizde ise yukaridaki dal calismaz ve gercek bozulma
+          hemen bildirilir. }
+        Sleep(20);
+        Continue;
       end;
       raise EVdbPageStore.Create(Format(
         'sayfa %d okunamadi (konum %d, dosya boyu %d, mantiksal sayfa %d,' +
@@ -3150,6 +3754,57 @@ begin
     diskLsn := 0;
   end;
   Result := diskLsn > PageHdr(P)^.LSN;
+end;
+
+function TVDbPageStore.DiskNewerLiveCells(PageNo: LongWord; P: PVdbPage;
+  out DiskLive: Integer): Boolean;
+{ SKILL9 (Fix 9x) - BAYAT CERCEVE ILE YANLIS SERBEST BIRAKMA/TAHSIS.
+  FreePage/AllocPage'un canli-hucre korumasi ONBELLEKTEKI imaja bakar.
+  Cerceve bayatsa (diskte daha yeni LSN'li imaj varsa) koruma sessizce
+  atlanir: dolu sayfa serbest listeye girer, sonra baska tahsis onu
+  PageInit ile siler. Olculen: tek sayfa = 24 bitisik onayli satir kaybi,
+  tum teshis sayaclari 0. Burada disk imaji dogrudan okunur; disk daha
+  yeniyse ve canli hucre tasiyorsa cagiran islemi REDDEDER (fail-closed,
+  veri kaybi yerine acik hata). Disk imaji gecersiz/okunamazsa False
+  doner: eski davranis korunur (yanlis pozitif uretmemek icin). }
+var
+  diskLsn: LongWord;
+  img: TVdbPageBuf;
+  env, plain: TBytes;
+begin
+  Result := False;
+  DiskLive := 0;
+  if PageNo = VDB_HDR_PAGE then Exit;
+  if PageNo >= FPageCount then Exit;
+  if not IsVdbPageImage(P) then Exit;
+  diskLsn := 0;
+  try
+    if FEncrypted then
+    begin
+      SetLength(env, VDB_ENC_ENVELOPE);
+      ReadBytesAt(OffsetOf(PageNo), env[0], VDB_ENC_ENVELOPE, PageNo);
+      if not VDbPageOpen(FKey, FSalt, PageNo, env, plain) then Exit;
+      Move(plain[0], img, VDB_PAGE_SIZE);
+      if IsVdbPageImage(@img) and (PageHdr(@img)^.PageNo = PageNo) then
+        diskLsn := PageHdr(@img)^.LSN
+      else
+        Exit;
+    end
+    else
+    begin
+      ReadBytesAt(OffsetOf(PageNo), img, VDB_PAGE_SIZE, PageNo);
+      if IsVdbPageImage(@img) and (PageHdr(@img)^.PageNo = PageNo) and
+         (PageCrcCalc(@img) = PageCrcStored(@img)) then
+        diskLsn := PageHdr(@img)^.LSN
+      else
+        Exit;
+    end;
+  except
+    Exit;
+  end;
+  Result := diskLsn > PageHdr(P)^.LSN;
+  if Result and (PageTypeOf(@img) = VDB_PAGE_HEAP) then
+    DiskLive := PageLiveCount(@img);
 end;
 
 function TVDbPageStore.PickVictim: Integer;
@@ -3432,7 +4087,7 @@ begin
   fs := nil;
   try
     try
-      fs := VDbOpenStreamNoFlock(S.FPath, True, False);
+      fs := VDbOpenStreamNoFlock(S.FPath, True, False, 'pf');
     except
       Exit;   // tum slotlar gecersiz kalir -> seri okuma
     end;
@@ -3776,6 +4431,19 @@ begin
   FreeAndNil(FTrunkBits);
 end;
 
+procedure TVDbPageStore.FreeIndexInvalidate;
+begin
+  { Zincir disaridan degisti: mevcut bit kumeleri artik bu zinciri
+    anlatmiyor. Bellek ucuz olsun diye hemen bosaltmiyoruz; nesil farki
+    indeksi gecersiz kilar ve bir sonraki ihtiyacta yeniden kurulur. }
+  Inc(FFreeEra);
+end;
+
+function TVDbPageStore.FreeIndexValid: Boolean;
+begin
+  Result := FFreeIndexReady and (FFreeIndexEra = FFreeEra);
+end;
+
 procedure TVDbPageStore.FreeIndexEnsureSize;
 begin
   if FFreeBits = nil then FFreeBits := TBits.Create;
@@ -3796,8 +4464,10 @@ var
   P: PVdbPage;
   seen: TDictionary<LongWord, Boolean>;
   e: string;
+  era: QWord;
 begin
-  if FFreeIndexReady then Exit;
+  if FreeIndexValid then Exit;
+  era := FFreeEra;
   FreeIndexEnsureSize;
   FFreeBits.ClearAll;
   FTrunkBits.ClearAll;
@@ -3850,6 +4520,12 @@ begin
   finally
     seen.Free;
   end;
+  { Kurulum sirasinda dis meta benimsenip zincir degistiyse bu indeks
+    karisik bir zinciri anlatir: VALID SAYILMAZ (fail-closed). }
+  if FFreeEra <> era then
+    raise EVdbPageStore.Create(
+      'freelist indeksi: kurulum sirasinda zincir nesli degisti');
+  FFreeIndexEra := era;
   FFreeIndexReady := True;
 end;
 
@@ -4040,25 +4716,53 @@ begin
   end;
 end;
 
-procedure TVDbPageStore.FreePage(PageNo: LongWord);
+function TVDbPageStore.FreePage(PageNo: LongWord): Boolean;
 var
   trunk, cnt: LongWord;
   P: PVdbPage;
   e: string;
+  diskLive: Integer;
 begin
+  Result := False;
   if FStream = nil then
     raise EVdbPageStore.Create('depo acik degil');
+  Inc(VdbStatFreeCalls);
+  if (FGenStream <> nil) and (ReadGen <> FSigGen) then
+    Inc(VdbStatFreeGenStale);
   if (PageNo = 0) or (PageNo >= FPageCount) then
     raise EVdbPageStore.Create(Format('FreePage: gecersiz sayfa %d', [PageNo]));
   if FindFrame(PageNo) >= 0 then
     if FFrames[FindFrame(PageNo)].Pins > 0 then
       raise EVdbPageStore.Create(Format('FreePage: sayfa %d hala pinli', [PageNo]));
 
+  { SKILL9 (Fix 9aa) OLCULEN SESSIZ KAYIP: serbest birakma karari bu
+    oturumun onbellek gorunumunden verilir ("sayfada canli hucre kalmadi").
+    Gorunum WAL'in yazilmis ucunun GERISINDE kaldiysa (baska bir oturum
+    commit etmis, bu oturum o cerceveleri henuz uygulamamissa) sayfa
+    gercekte DOLUDUR. Sayfayi freelist'e vermek, o oturumun commit edilmis
+    satirlarini bir sonraki tahsisin PageInit'i ile sessizce siler.
+    Olculdu (main thread CRUD + checkpoint, 20 kosuda 1): yazici 17870
+    commit, yeniden acilista 17834; kayip TEK ve BITISIK 36 satir, tum
+    teshis sayaclari 0 (sessiz yol).
+    Kural: gorunum WAL ucuna YETISMEDIYSE serbest birakma ERTELENIR.
+    Sayfa bos bir heap sayfasi olarak kalir (yalniz yer sizar); bir sonraki
+    tazeleme/commit'te yeniden degerlendirilir. Veri kaybi yerine yer
+    sizintisi tercih edilir. }
+  if Assigned(FOnFreeSafe) and (not FOnFreeSafe(PageNo)) then
+  begin
+    Inc(FDeferredFree);
+    Inc(VdbStatDeferredFree);
+    Exit(False);
+  end;
+
   { Sprint D (5.1): DOUBLE-FREE korumasi. Onceden ayni sayfa ikinci kez
     serbest birakilinca sessizce ikinci bir girdi olusuyordu; iki farkli
     tahsis ayni sayfayi alip birbirinin verisini eziyordu. Trunk sayfalari
     da normal girdi olarak eklenemez. }
   FreeIndexEnsure;
+  if not FreeIndexValid then
+    raise EVdbPageStore.Create(
+      'FreePage: freelist uyelik indeksi kurulamadi (guvenli islem yok)');
   FreeIndexEnsureSize;
   if FTrunkBits[PageNo] then
     raise EVdbPageStore.CreateFmt(
@@ -4072,6 +4776,14 @@ begin
     AllocPage'daki F-22 kontrolu ayni kuralin ikinci savunmasidir. }
   if GetPageInternal(PageNo, False, P) then
   begin
+    if DiskNewerLiveCells(PageNo, P, diskLive) then
+    begin
+      Release(PageNo, False);
+      raise EVdbPageStore.CreateFmt(
+        'FreePage: sayfa %d diskte daha yeni imajda %d canli hucre tasiyor ' +
+        '(bayat cerceve ile serbest birakma reddedildi)',
+        [PageNo, diskLive]);
+    end;
     if IsVdbPageImage(P) and (PageTypeOf(P) = VDB_PAGE_HEAP) and
        (PageLiveCount(P) > 0) then
     begin
@@ -4097,7 +4809,7 @@ begin
     FTrunkBits[PageNo] := True;
     FMetaDirty := True;
     FStructDirty := True;
-    Exit;
+    Exit(True);
   end;
 
   { Trunk sayfalari VDbPage formati kullanmaz; dogrulamayi TrunkCheck yapar. }
@@ -4124,7 +4836,7 @@ begin
     FTrunkBits[PageNo] := True;
     FMetaDirty := True;
     FStructDirty := True;
-    Exit;
+    Exit(True);
   end;
 
   TrunkSetEntry(P, cnt, PageNo);
@@ -4135,6 +4847,7 @@ begin
   FFreeBits[PageNo] := True;
   FMetaDirty := True;
   FStructDirty := True;
+  Result := True;
 end;
 
 function TVDbPageStore.AllocPage(PageType: Byte; out PageNo: LongWord;
@@ -4144,6 +4857,7 @@ var
   tp: PVdbPage;
   e: string;
   extended: Boolean;
+  diskLive: Integer;
 begin
   Result := False;
   P := nil;
@@ -4151,6 +4865,14 @@ begin
   extended := False;
   if FStream = nil then
     raise EVdbPageStore.Create('depo acik degil');
+
+  { SKILL9 (Fix 1): tahsis ONCESI uyelik indeksi guncel nesle getirilir.
+    Dis commit sonrasi FFreeTrunk/FFreeCount benimsenmis ama bit kumeleri
+    eski zinciri anlatiyor olabilir; bayat indeksle tahsis YAPILMAZ. }
+  FreeIndexEnsure;
+  if not FreeIndexValid then
+    raise EVdbPageStore.Create(
+      'AllocPage: freelist uyelik indeksi kurulamadi (guvenli tahsis yok)');
 
   while (FFreeTrunk <> 0) do
   begin
@@ -4171,7 +4893,7 @@ begin
       Release(trunk, False);
       PageNo := trunk;
       FFreeTrunk := nextTrunk;
-      if FFreeIndexReady then FTrunkBits[PageNo] := False;
+      if FreeIndexValid then FTrunkBits[PageNo] := False;
       FMetaDirty := True;
       FStructDirty := True;
       Break;
@@ -4180,7 +4902,7 @@ begin
     PageNo := TrunkEntry(tp, cnt);
     { Sprint D (5.1): girisi indeksten de dusur; ayni sayfa ikinci kez
       tahsis edilemez. }
-    if FFreeIndexReady then
+    if FreeIndexValid then
     begin
       if not FFreeBits[PageNo] then
       begin
@@ -4220,6 +4942,14 @@ begin
   try
     if not GetPageInternal(PageNo, False, P) then
       raise EVdbPageStore.Create(Format('AllocPage: sayfa %d okunamadi', [PageNo]));
+    if DiskNewerLiveCells(PageNo, P, diskLive) then
+    begin
+      FFreeIndexReady := False;
+      raise EVdbPageStore.CreateFmt(
+        'freelist tutarsiz: sayfa %d diskte daha yeni imajda %d canli hucre ' +
+        'tasiyor (bayat indeksle tahsis reddedildi)',
+        [PageNo, diskLive]);
+    end;
     { F-22 SAVUNMA: serbest listeden alinan bir sayfa BOS olmali. Serbest
       birakilan sayfa tanimi geregi bostur ve yalnizca FreePage bu listeye
       yazar; dolu bir heap sayfasinin listeden gelmesi bir tutarsizliktir.
@@ -4227,9 +4957,11 @@ begin
       Artik veri kaybi yerine yuksek sesle dururuz (VERIFY ile teshis). }
     if IsVdbPageImage(P) and (PageTypeOf(P) = VDB_PAGE_HEAP) and
        (PageLiveCount(P) > 0) then
+    begin
       raise EVdbPageStore.Create(Format(
         'freelist tutarsiz: sayfa %d serbest listede ama %d canli hucre tasiyor',
         [PageNo, PageLiveCount(P)]));
+    end;
     PageInit(P, PageNo, PageType);
   except
     if P <> nil then
@@ -4252,11 +4984,14 @@ end;
 procedure TVDbPageStore.Flush(DoSync: Boolean);
 var
   i, written: Integer;
+  skipped: Integer;
+  locLsn: LongWord;
   t0, ms: QWord;
 begin
   if FStream = nil then Exit;
   t0 := GetTickCount64;
   written := 0;
+  skipped := 0;
   { v3.31: tazeleme sirasinda yeni sayfa no'su FPageCount'i artirmis olabilir
     ama disk buyutulmemisti (paylasimli kilit). Burada yazma kilidi altinda
     dosya mantiksal boyuna buyutulur; aksi halde WritePageAt EOF'a yazar ve
@@ -4269,6 +5004,10 @@ begin
       PageSeal(@FFrames[i].Data);
       if StaleOnDisk(FFrames[i].PageNo, @FFrames[i].Data) then
       begin
+        { SKILL9 (Fix 9bv, TESHIS): bayat diye atilan her kirli cerceveyi
+          isimlendir. Olculen ariza: checkpoint sonrasi sema katalogu kaydi
+          kayboluyor ve freelist ile sayfa imaji celisiyor (f9bu_9). }
+        locLsn := PageHdr(@FFrames[i].Data)^.LSN;
         { C-1/C-16: baska surec daha yeni bir imaji yazmis. Eski imaji
           uzerine yazmak o commit'i siler; cerceve diskteki GUNCEL
           surumle tazelenir ve temizlenir (okumalar eski veri
@@ -4276,6 +5015,13 @@ begin
         try
           ReadPageAt(FFrames[i].PageNo, @FFrames[i].Data);
           FFrames[i].Dirty := False;
+          Inc(FStaleSkips);
+          Inc(VdbStatStaleDiskSkips);
+          Inc(skipped);
+          if LockLogOn then
+            NoteEv(Format('fl:bayat p=%d yer=%u disk=%u',
+              [Int64(FFrames[i].PageNo), Int64(locLsn),
+               Int64(PageHdr(@FFrames[i].Data)^.LSN)]));
         except
           FFrames[i].Dirty := True;
         end;
@@ -4289,6 +5035,8 @@ begin
     end;
   if FMetaDirty then
     SaveMeta;
+  if (skipped > 0) and LockLogOn then
+    NoteEv(Format('fl:bitti yaz=%d bayat=%d', [Int64(written), Int64(skipped)]));
   if DoSync then
     VDbFlushStream(FStream);
   { SKILL2 §20.2 (G2): yalniz is yapan flush'i say; bos cagrilar
@@ -4327,6 +5075,77 @@ begin
       FFrames[i].Ref := False;
       FFrames[i].TxnMark := 0;
     end;
+  FClock := 0;
+end;
+
+procedure TVDbPageStore.DropCacheForFullRefresh;
+var
+  i: Integer;
+begin
+  { SKILL9 (Fix 2): TAM yenileme icin onbellek dusurme (bkz. tanim).
+    ONCE hicbir sey degistirmeden guvenlik onkosullari dogrulanir. }
+  for i := 0 to High(FFrames) do
+    if (FFrames[i].PageNo <> 0) and (FFrames[i].Pins > 0) then
+      raise EVdbPageStore.CreateFmt(
+        'tam tazeleme: sayfa %d hala pinli (onbellek dusurulemez)',
+        [FFrames[i].PageNo]);
+  { SKILL9 (Fix 9a): "etkin islem" onkosulu BURADAN KALDIRILDI.
+    Olculen ariza: cok yazarli soak'ta tam tazeleme, ACIK SQL ISLEMI
+    OLMadigi halde (motorun FInTxn = False) "etkin islemin sayfasi N kirli"
+    ile reddediliyordu (ayni sayfa 581/824/938 icin tekrar tekrar; 60 s'de
+    6 gercek hata). Neden: depo katmaninda "acik islem" olcutu TxnMark =
+    FTxnId'dir ve bu, son EndTxn'den BU YANA kirletilmis her cerceveyi
+    kapsar; cerceveler commit disi ic yollarda (pending kurulumu, tazeleme,
+    trunk guncellemesi) da kirletilip isaretlenir, yani bu olcut gercek bir
+    SQL islemini gostermez.
+    Dogru ve YETKILI onkosul MOTORDA vardir: StoreRefreshed, tam yola
+    girmeden once `if FInTxn then raise` ile acik islemi reddeder (bkz.
+    VDbPageEngine.StoreRefreshed). Bu kosul saglandiginda depodaki kirli
+    cerceveler ya (a) WAL'de fsync'li commit imajlaridir ya da (b) ic
+    metaveridir; ikisi de yetkili gorunumden (disk + WAL + pending) daha
+    yeni degildir. Bu yuzden cercevelerin dusurulmesi guvenlidir.
+    Pinli cerceve onkosulu KORUNUR: pinli cerceve hala okunuyordur. }
+
+  { SKILL9 (Fix 9h) - TAM TAZELEMENIN YERI VE TABANI DEGISTI.
+    (1) Taban: artik WAL govdesi BASTAN uygulanir (MinLSN = 0), yani
+    "disk + tum WAL govdesi" eksiksiz bir kaynaktir; onceden MinLSN =
+    HeaderLsn idi ve HeaderLsn altinda kalan, diske inmemis yabanci
+    cerceveler sessizce atlaniyordu (olculen: 60 s'de 568-6649 satir,
+    HATA = 0, VERIFY temiz).
+    (2) Yer: tazeleme artik islem BASINDA yapilir (CommitBatch icinde
+    degil); yani bu oturumun yeni yazma kumesi sayfalara HENUZ dokunmamis
+    olur. Commit aninda tazelemek, bayat imaji diske yazip daha dusuk
+    LSN'li gercek imajin onune gecirebiliyordu. }
+
+  { SKILL9 (Fix 9j DENENDI ve GERI ALINDI) - `Flush(False)` KALDIRILMASI
+    denendi; OLCULEN SONUC: "EVdbHeap: sayfa N taninmiyor (acilis
+    taramasi)" selleri ve kayip (8/8 kosu FAIL). Gerekce: WAL bir
+    checkpoint'te budanmis olabilir; o durumda yalniz bellekte kalan
+    (henuz diske inmeyen) sayfa imaji HICBIR kaynakta kalmaz. Bu yuzden
+    dusurmeden ONCE diske yazma ZORUNLUDUR.
+    Bu noktada tazeleme islem BASINDADIR: kirli cerceveler yalnizca ONCEDEN
+    COMMIT EDILMIS imajlardir; yazma StaleOnDisk korumasiyla yapilir (diskte
+    daha yeni imaj varsa bu oturumun imaji yazilmaz). }
+  if not FReadOnly then
+    Flush(False);
+
+  for i := 0 to High(FFrames) do
+  begin
+    if FFrames[i].PageNo = 0 then Continue;
+    { KIRLI cerceveler de dusurulur. Deney: bayat kirli bir sayfa, tam
+      tazelemeden sonra commit tarafindan YENI LSN ile damgalaninca
+      StaleOnDisk korumasi devre disi kaliyor ve baska oturumun onayli
+      silmesini eziyordu (dirty_refresh). Tam tazelemede yetkili gorunum
+      disk + WAL (HeaderLsn ustu) + pending'tir; kirli cerceve hicbir
+      zaman ondan daha yeni degildir. }
+    if FHashKey <> nil then
+      HashDel(FFrames[i].PageNo);
+    FFrames[i].PageNo := 0;
+    FFrames[i].Pins := 0;
+    FFrames[i].Dirty := False;
+    FFrames[i].Ref := False;
+    FFrames[i].TxnMark := 0;
+  end;
   FClock := 0;
 end;
 
@@ -4937,8 +5756,8 @@ begin
         'InstallPage: sayfa %d pinli (kurtarma sirasinda beklenmiyordu)', [PageNo]));
     { C-16: bu islemde kirletilmis cerceve hicbir LSN kosuluyla ezilmez:
       islenmemis yerel is her zaman korunur. Kirli ama islemsiz cerceve
-      yalniz daha yeni gecerli imajla, temiz cerceve ise her imajla
-      degistirilebilir.
+      yalniz daha yeni gecerli imajla degistirilebilir; temiz cerceve icin
+      de ayni monoton LSN kurali gecerlidir (Fix 9n, asagida).
 
       v3.32 DUZELTME (olculen veri kaybi): kosul eskiden `TxnMark <> 0`
       idi, yani BITMIS islemlerin isareti de koruma sayiliyordu.
@@ -4951,10 +5770,31 @@ begin
       yalniz su anki islem kirlettiyse korunur, gecmis islemlerin
       imajlari WAL'de durabildir ve tazelenebilir. }
     if FFrames[idx].Dirty and (FFrames[idx].TxnMark = FTxnId) then
+    begin
+      Inc(FDiscardLocalTxn);
+      Inc(VdbStatDiscardLocalTxn);
       Exit;
-    if IsVdbPageImage(P) and FFrames[idx].Dirty and
+    end;
+    { SKILL9 (Fix 9n) DUZELTME - OLCULEN SESSIZ KAYIP (36 satir, sayfa
+      duzeyinde): ayni kural TEMIZ cerceve icin de gecerlidir. Temiz
+      cerceve "her imajla degistirilebilir" varsayimi yanlisti: cerceve
+      diskten (baska oturumun checkpoint'i) DAHA YENI bir imaj tasiyabilir,
+      WAL'de ise o sayfanin ESKI cercevesi kalmis olabilir. Eski imaji
+      temiz cerceveye kurmak sayfayi geri sarar; cerceve kirli isaretlenip
+      Flush'ta diske yazilir ve aradaki commit'lerin satirlari KALICI
+      olarak silinir (olculdu: yazici 97934, taze RO 97898; son satir
+      yerinde, kayip ORTA aralikta - tek sayfa). Bu yuzden sayfa LSN'i
+      MONOTONDUR: gecerli iki imajdan KUCUK LSN'li GELEN imaj her zaman
+      atilir (yerlesik imaj korunur).
+      Meta sayfa haric (meta LSN'i FLSN'dir; ayri kurallarla benimsenir). }
+    if (PageNo <> VDB_HDR_PAGE) and IsVdbPageImage(P) and
+       IsVdbPageImage(PVdbPage(@FFrames[idx].Data)) and
        (PageHdr(P)^.LSN <= PageHdr(PVdbPage(@FFrames[idx].Data))^.LSN) then
+    begin
+      Inc(FDiscardStaleImage);
+      Inc(VdbStatDiscardStaleImage);
       Exit;
+    end;
     Move(P^, FFrames[idx].Data, VDB_PAGE_SIZE);
     if AViewOnly then
     begin
@@ -4977,6 +5817,18 @@ begin
         FTxnDirty[FTxnDirtyCount] := idx;
         Inc(FTxnDirtyCount);
       end;
+    end;
+    { SKILL9 (Fix 1): meta imaji YERLESIK cerceveye kuruldugunda da
+      mantiksal alanlar benimsenmeli; aksi halde FFreeTrunk/FFreeCount
+      bellek gorunumunde BAYAT kalir ve uyelik indeksi yanlis zinciri
+      anlatir. }
+    if (PageNo = VDB_HDR_PAGE) and AViewOnly then
+    begin
+      Move(FFrames[idx].Data[12], FPageCount, 4);
+      Move(FFrames[idx].Data[16], FFreeTrunk, 4);
+      Move(FFrames[idx].Data[20], FFreeCount, 4);
+      Move(FFrames[idx].Data[24], FLSN, 4);
+      FreeIndexInvalidate;
     end;
     Exit;
   end;
@@ -5003,6 +5855,8 @@ begin
       Move(buf[16], FFreeTrunk, 4);
       Move(buf[20], FFreeCount, 4);
       Move(buf[24], FLSN, 4);
+      { SKILL9 (Fix 1): WAL'deki meta imaji yeni zinciri gosteriyor. }
+      FreeIndexInvalidate;
       Exit;
     end;
     { Meta sayfa her zaman DUZ metindir (sir tutmaz, sifreleme zarfi yok). }
@@ -5021,9 +5875,39 @@ begin
       sayfa sifir kalir (meta sayfa sayisi arttigi icin acilista "taninmiyor"
       ya da "okunamadi" hatasi). Bu yuzden yalnizca YENI sayfalar KIRLI
       isaretlenir; guncelleme durumunda dosyada zaten bir surum vardir ve
-      yazan surec kendi imajini yazar. }
+      yazan surec kendi imajini yazar.
+
+      SKILL9 (Fix 9e) DUZELTME - OLCULEN VERI KAYBI: "guncelleme durumunda
+      dosyada zaten bir surum vardir" varsayimi YANLISTIR. Diskteki surum
+      ESKI bir LSN tasiyabilir; yeni imaj yalniz WAL'dedir ve yazan oturum
+      onu henuz diske indirmemis olabilir. Bu oturum imaji TEMIZ kurarsa
+      metadaki LSN (bu oturumda FWal.HeaderLsn'e esitlenir) "bu LSN'e kadar
+      her sey diskte" iddiasini tasir; oysa sayfa diskte degildir. Sonraki
+      tam yenileme cerceveyi dusurur, WAL budanir ve commit KALICI olarak
+      kaybolur. Olculdu: iki yazar (ana oturum + yazici thread), yazici
+      134998 basarili INSERT bildirdi, taze salt-okunur oturum 134140
+      gordu (858 kayip), HATA=0 - yani hata degil SESSIZ kayip.
+      Bu yuzden TUM gorunum imajlari KIRLI isaretlenir: bu oturum onlari
+      meta LSN ilerlemeden ONCE diske yazar (Flush: once sayfalar, sonra
+      meta). Yazma salt-okunur oturumda yapilmaz (orada Flush de yoktur). }
+    { SKILL9 (Fix 9k) DUZELTME - OLCULEN "yinelenen anahtar" / kayip:
+    tam tazeleme onbellegi BOSALTIR; WAL govdesi bastan uygulanirken her
+    cerceve `LoadFrame(PageNo, P)` ile KOSULSUZ kuruluyordu. Ama WAL'de bir
+    sayfanin DISKTEKINDEN ESKI bir imaji da bulunabilir (baska oturumun
+    checkpoint'i sayfayi yazmis, WAL'de o sayfanin eski cercevesi kalmis;
+    ya da kendi Flush'imiz yazmis). Kosulsuz kurulum bu ESKI imaji benimser:
+    bolunmus bir sayfada anahtar iki sayfada birden gorunur (Open:
+    'yinelenen anahtar ... (sayfa N)') ve o satirlar kaybolur. Olculdu:
+    8 kosuda 4 FAIL, 186 satir kayip.
+    Bu yuzden AViewOnly kurulumu da yerlesik-cerceve daliyla AYNI kurala
+    uyar: diskte daha yeni bir imaj varsa (StaleOnDisk) WAL imaji ATILIR.
+    StaleOnDisk gecersiz/yarim disk imajinda, yeni sayfada ve meta/trunk
+    sayfalarinda False doner; yani yalnizca gercekten daha yeni ve gecerli
+    bir disk imaji bu kurulumu engeller. }
+    if StaleOnDisk(PageNo, P) then
+      Exit;
     LoadFrame(PageNo, P);
-    if isNew then
+    if not FReadOnly then
     begin
       idx := FindFrame(PageNo);
       if idx >= 0 then
@@ -5103,5 +5987,30 @@ begin
   FMetaDirty := True;
   Result := FLSN;
 end;
+
+function TVDbPageStore.LockStateText: string;
+var
+  sh: Boolean;
+begin
+  { SKILL9 teshis: yalniz okuma; hicbir kilidi degistirmez. VDbLockHeld
+    defterdeki (bellek ici) kayda bakar, OS'e sormaz. }
+  sh := False;
+  if FStream <> nil then
+    VDbLockHeld(FStream, sh);
+  Result := Format('excl=%d auto=%d dw=%d hold=%d res=%d rd=%d wd=%d ' +
+    'defter_sh=%d gen_lock=%d readgen=%u siggen=%u',
+    [Ord(FLockedExcl), Ord(FAutoWrite), FDataWriteDepth, FHoldDepth,
+     Ord(FReserved), FReadDepth, FWriteDepth, Ord(sh),
+     Ord((FGenStream <> nil) and FReserved), ReadGen, FSigGen]);
+end;
+
+initialization
+  { SKILL9 (Fix 9aq): canli depo kayit defteri (teshis). }
+  InitCriticalSection(GStgCs);
+  GStgCsInit := True;
+
+finalization
+  GStgCsInit := False;
+  DoneCriticalSection(GStgCs);
 
 end.

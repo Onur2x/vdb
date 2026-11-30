@@ -84,28 +84,42 @@ end;
 { Taze, salt okunur oturumda anahtar durumu. }
 function FreshHas(AKey: Integer; out AVal: string): Boolean;
 var
+  Own: IVdbBackend;
   R: TVdbBackendV3;
   B: TBytes;
 begin
   AVal := '';
-  R := TVdbBackendV3.CreateReadOnly(GDb);
+  Own := nil;
+  R := nil;
   try
+    { Fix 9an: ara belim olmadan TInterfacedObject sizar; acik kalan
+      handle paylasimli kilidi tutup ayni surecteki yazarin tam kilidini
+      engelleyebilir. }
+    Own := TVdbBackendV3.CreateReadOnly(GDb);
+    R := Own as TVdbBackendV3;
     Result := R.Get(AKey, B);
     if Result then AVal := ValStr(B);
   finally
     R := nil;
+    Own := nil;
   end;
 end;
 
 function FreshCount: Integer;
 var
+  Own: IVdbBackend;
   R: TVdbBackendV3;
 begin
-  R := TVdbBackendV3.CreateReadOnly(GDb);
+  Own := nil;
+  R := nil;
   try
+    { Fix 9an: bkz. FreshHas. }
+    Own := TVdbBackendV3.CreateReadOnly(GDb);
+    R := Own as TVdbBackendV3;
     Result := R.Count;
   finally
     R := nil;
+    Own := nil;
   end;
 end;
 
@@ -144,14 +158,16 @@ begin
   B.Engine.Checkpoint(True);            { B imajini DISKE indir }
   s := '';
   Chk('B_silme_kalici', not FreshHas(VICTIM, s), 'taze_var=' + BoolToStr(FreshHas(VICTIM, s), True));
-  B := nil;
+  { Fix 9an: sinif tipi degiskene `:= nil` nesneyi serbest BIRAKMAZ
+    (TInterfacedObject referansi sayilmaz); handle + kilit sizar. }
+  FreeAndNil(B);
 
   { -- 3. A: tam tazeleme + ayni sayfaya yeniden yaz --------------------- }
   A.BeginBatch;
   A.Put(ANCHOR, Val('a1'));
   A.CommitBatch;
   A.Engine.Checkpoint(True);
-  A := nil;
+  FreeAndNil(A);                        { Fix 9an: bkz. B }
 
   { -- 4. Taze okuma: B'nin silmesi geri geldi mi? ----------------------- }
   s := '';
@@ -165,7 +181,7 @@ begin
     try
       ok := (A as TVdbBackendV3).Verify(rep);
     finally
-      A := nil;
+      FreeAndNil(A);                    { Fix 9an: bkz. B }
     end;
   end;
   Chk('verify_temiz', ok, rep);

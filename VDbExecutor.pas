@@ -19603,37 +19603,32 @@ begin
   // R-18 izin: genel yolun cagirdigi AYNI metot, AYNI sira (cumle basina bir kez).
   FT.RequirePriv(tbl, Ord(pkInsert));
 
-  if nrows = 1 then
+  { TEK ve COK satir AYNI atomiklik: otomatik commit'te kendi batch'imizi acariz.
+    ONCEDEN tek satir batch'siz yaziliyordu (eski "hizli serit"): FT.Insert
+    satiri motora uyguluyor, ardindan Exec'in Flush'i (FEng.Commit) basarisiz
+    olursa satir BELLEKTE kaliyordu. Komut hata dondurdugu halde sonraki
+    basarili flush o satiri KALICI yapiyor, ayni INSERT'in yeniden denemesi de
+    'duplicate PK' veriyordu (olculdu: coklu yazar, iki backend). Batch ile
+    hata yolu AbortBatch'tir: motora HICBIR SEY uygulanmaz. }
+  bi := 0;
+  if not FT.Backend.InBatch then
   begin
-    // Tek satir: eski hizli serit davranisi (batch YOK).
-    // R-19 RLS: genel yolun cagirdigi AYNI metot.
-    RlsRequireInsert(tbl, cnames, rows[0]);
-    // PK/UNIQUE/NOT NULL/CHECK/AutoInc/FK denetimleri FT.Insert icerisinde.
-    FT.Insert(tbl, cnames, rows[0], @td);   // P-55: GetTable atla
-  end
-  else
-  begin
-    // Cok satir: genel yol ile ayni ATOMIKLIK (batch yoksa tumu icin ac).
-    bi := 0;
-    if not FT.Backend.InBatch then
+    FT.BeginBatch;
+    bi := 1;
+  end;
+  try
+    for bi2 := 0 to nrows - 1 do
     begin
-      FT.BeginBatch;
-      bi := 1;
+      TickAbort;   // P-176: cok satirli INSERT de iptal edilebilir
+      RlsRequireInsert(tbl, cnames, rows[bi2]);   // R-19
+      FT.Insert(tbl, cnames, rows[bi2], @td);   // P-55
     end;
-    try
-      for bi2 := 0 to nrows - 1 do
-      begin
-        TickAbort;   // P-176: cok satirli INSERT de iptal edilebilir
-        RlsRequireInsert(tbl, cnames, rows[bi2]);   // R-19
-        FT.Insert(tbl, cnames, rows[bi2], @td);   // P-55
-      end;
-      if bi = 1 then FT.CommitBatch;
-    except
-      { B-6: asil hatayi abort hatasi maskelemesin. }
-      if bi = 1 then
-        try FT.AbortBatch; except end;
-      raise;
-    end;
+    if bi = 1 then FT.CommitBatch;
+  except
+    { B-6: asil hatayi abort hatasi maskelemesin. }
+    if bi = 1 then
+      try FT.AbortBatch; except end;
+    raise;
   end;
 
   Res.Affected := nrows;
@@ -19659,6 +19654,7 @@ var
   s, tbl: string;
   cnames, vals: TStrArray;
   td: TTableDef;
+  ownB: Boolean;
 
   procedure SkipWs;
   begin
@@ -19781,8 +19777,19 @@ begin
   for pi := 0 to nv - 1 do
     vals[pi] := AParams[pi];
 
-  RlsRequireInsert(tbl, cnames, vals);
-  FT.Insert(tbl, cnames, vals, @td);   // P-55: GetTable atla
+  { TEK satir da ATOMIK olmali (bkz. ExecFastLiteralInsert): kendi batch'imizi
+    acariz, hata yolunda AbortBatch motora hicbir sey uygulamamis olur. }
+  ownB := not FT.Backend.InBatch;
+  if ownB then FT.BeginBatch;
+  try
+    RlsRequireInsert(tbl, cnames, vals);
+    FT.Insert(tbl, cnames, vals, @td);   // P-55: GetTable atla
+    if ownB then FT.CommitBatch;
+  except
+    if ownB then
+      try FT.AbortBatch; except end;
+    raise;
+  end;
 
   Res.Affected := 1;
   Res.LastTable := tbl;

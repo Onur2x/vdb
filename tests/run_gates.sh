@@ -162,6 +162,19 @@ build_gate sql_authorization "$ROOT/tests/sql_authorization/sql_authorization.lp
 build_gate sql_atomicity   "$ROOT/tests/sql_atomicity/sql_atomicity.lpr"
 build_gate wal_recovery    "$ROOT/tests/wal_recovery/wal_recovery.lpr"
 build_gate freelist        "$ROOT/tests/freelist/freelist.lpr"
+
+# SKILL9 (Fix 9n): bayat WAL imaji temiz cercevenin uzerine yazilamaz.
+# Sayfa LSN'i monotondur: kucuk LSN'li gelen imaj atilir. Kapi hizli
+# (milisaniye) ve deterministiktir; olculen 36 satirlik sessiz kaybin
+# sayfa duzeyindeki mekanizmasini kilitler.
+build_gate stale_image_guard "$ROOT/tests/stale_image_guard/stale_image_guard.lpr"
+
+# SKILL9 (Fix 9bc): "oturum bosta iken hicbir kilit yoktur" kurali. Kilit
+# kapisinin derinlik/yigin uyusmazligi, bosta paylasimli byte-range kilit
+# birakip cok yazarli acliga (211 s, 0 satir) yol aciyordu. Kapi tek backend
+# uzerinde iki parcacikla ic ice ifadeler kosar ve is bittikten sonra hem OS
+# yoklamasiyla hem kilit defteriyle kilit kalmadigini dogrular.
+build_gate gate_idle_lock "$ROOT/tests/gate_idle_lock/gate_idle_lock.lpr"
 build_gate limits          "$ROOT/tests/limits/limits_gate.lpr"
 build_gate sql_memory      "$ROOT/tests/sql_memory/sql_memory.lpr"
 build_gate cache_pressure  "$ROOT/tests/cache_pressure/cache_pressure.lpr"
@@ -275,6 +288,8 @@ run_gate btree_disk     "$WORK/btree_disk"     btree_disk
 run_gate sql_scale      "$WORK/sql_scale"      sql_scale
 run_gate sql_index_scale "$WORK/sql_index_scale" sql_index_scale
 run_gate soak           "$WORK/soak"           soak
+run_gate stale_image_guard "$WORK/stale_image_guard" stale_image_guard
+run_gate gate_idle_lock  "$WORK/gate_idle_lock"  gate_idle_lock
 
 # SKILL12: disk indeksi. Olcek kapisi CI'da 200k satir ile kosar; elle
 # daha buyuk deger verilebilir (10M 32-bit ikilide CREATE INDEX'in bellek

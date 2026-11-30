@@ -68,6 +68,18 @@ type
     FlushTotalMs: Int64;
   end;
 
+  { SKILL9 (Fix 2b): tam onbellek tazeleme bildirimi. Motor v3 tam
+    tazeleme yaptiginda cagrilir; SQL sema onbellegi (TVTableDb) bu
+    bildirimle kendi katalogunu tazeler. `User` cagiranin baglamidir.
+    Geri cagrim motor kilitleri altinda calisir: yalnizca BAYRAK kurulmali;
+    I/O, kilit alma veya istisna YASAK. v2 bu arayuzu UYGULAMAZ. }
+  TVdbFullRefreshProc = procedure(User: Pointer);
+
+  IVDbStoreRefreshNotify = interface
+    ['{9F3C2A61-7B4E-4C58-9A11-6D2E8F0B4C73}']
+    procedure SetFullRefreshHandler(AProc: TVdbFullRefreshProc; AUser: Pointer);
+  end;
+
   { M11: yalnizca temel KV islemleri (transaction/WAL/indeks disarida). }
   IVDbKvStore = interface
     ['{6D8B2E71-4C1A-4F6E-9E3B-7A5C0D2F1A44}']

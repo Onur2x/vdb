@@ -199,7 +199,8 @@ type
     procedure Signal;
   end;
 
-  TVdbBackendV3 = class(TInterfacedObject, IVDbBackend)
+  TVdbBackendV3 = class(TInterfacedObject, IVDbBackend,
+    IVDbStoreRefreshNotify)
   private
     type
       TBatchRec = record
@@ -356,6 +357,17 @@ type
           hatayla durur (veri kaybi YOK). Farkli anahtarlar: iki surec de
           commit eder; yazarlar artik TAMAMEN sirali degildir. }
         Optimistic: Boolean;
+        { SKILL9 (Fix 9o): yazar rezervasyonu SU AN bu kumede mi tutuluyor?
+          BeginBatch rezervasyonu BEKLEMEDEN dener; alabilirse islem boyunca
+          tutar (seri yol, sifir ek maliyet). Alamazsa kume rezervasyonsuz
+          acilir (baska oturumun acik islemi engellenmez) ve rezervasyon
+          COMMIT aninda BLOKLAYARAK alinir. Commit'te rezervasyon alininca
+          `.gen` nesli degismisse depo KENDI kendini tazeler
+          (RefreshUnderExclusive -> tam tazeleme), bu yuzden sayfa imajlari
+          daima en guncel tabandan kurulur. Iyimser mod (before-image +
+          ertelenmis tazeleme) KULLANILMAZ: olculen 719 satirlik kaybin
+          kaynagi buydu. }
+        Reserved: Boolean;
         { F-45 (SKILL6 01): bu YAZMA KUMESI icin SERIALIZABLE dogrulamasi.
           BeginBatch'te oturumun bekleyen bayragindan kopyalanir; commit
           aninda YALNIZ bu kume okunur. Ayni backend'i paylasan diger
@@ -555,6 +567,21 @@ type
       { Sayac kuruldu mu? False ise tutulan harita guvenilmez; ilk COUNT
         isteginde tam taramayla kurulur. }
       FTagCountsValid: Boolean;
+      { SKILL9 (Fix 9b) - SAYACIN TABANI. Sayac OTURUM YERELDIR: acilista
+        bir kez kurulur ve yalnizca BU oturumun yazmalariyla guncellenir.
+        Baska bir oturum ayni tabloya satir eklediginde sayac sessizce
+        ESKIR; olculen ariza: 126.351 satirli tabloda `COUNT(*)` 0 dondu
+        (ana oturum ayni sayida satiri ekleyip silince anahtar sayacdan
+        silindi, diger oturumun satirlari hic sayilmadi). Bu yuzden sayac
+        yalnizca TABANI hala guncelken guvenilirdir:
+          FTagCountsDurableLsn = o sirada okunan durabil LSN
+          FTagCountsOwnLsn     = o sirada motorun oturum LSN'i
+        Baska bir oturum commit ettiginde durabil LSN ilerler; tazeleme
+        gorunumu ilerlettiginde oturum LSN'i degisir. Ikisinden biri
+        tutmuyorsa CountTable -1 doner ve yurutucu DOGRULAMALI tam tarama
+        yapar (fail-closed: yanlis sayim yerine pahali dogru sayim). }
+      FTagCountsDurableLsn: QWord;
+      FTagCountsOwnLsn: QWord;
       { v3.2: otomatik sikistirma (H25). Varsayilan KAPALI; commit'ten SONRA
         yalniz esik asilinca calisir. Hata commit'i bozmaz. }
       FAutoCompactOn: Boolean;
@@ -680,10 +707,14 @@ type
     procedure TagBuildCb(Key: QWord; Data: PByte; Len: Integer);
     procedure RebuildTagCounts;
     function LoadTagCountsFromIdx: Boolean;
+    { SKILL9 (Fix 9b): sayacin tabanini (durabil + oturum LSN) damgalar. }
+    procedure NoteTagCountsBase;
     procedure GetTagSummary(out Tags: TVdbIdxTagArray);
     procedure MergeTagDeltas;
     { Sprint 3.3: VACUUM/Compact yardimcilari. }
     procedure CompactCb(Key: QWord; const Value: TBytes);
+    { SKILL9 (Fix 9bx): bakim oncesi acik yazma islemi yoklamasi. }
+    procedure RequireNoOpenWriteTxn;
     procedure SwapDbFile(const NewFilePath: string);
     { v3.2: ALTER DATABASE KEY. Yeni dosya yeni anahtar/parola ile yazilir;
       basarisizlikta ESKI kimlik bilgileri geri kurulur (dosya .bak'tan
@@ -727,6 +758,9 @@ type
     destructor Destroy; override;
 
     property Engine: TVdbPageEngine read FEng;
+    { SKILL9 (Fix 2b): IVDbStoreRefreshNotify uygulamasi. Yalnizca kayit
+      tutulur; geri cagrim motorun tam tazeleme sonunda ateslenir. }
+    procedure SetFullRefreshHandler(AProc: TVdbFullRefreshProc; AUser: Pointer);
     property IsReadOnly: Boolean read FReadOnly;
     property BusyMs: Integer read FBusyMs;
     { v3.63 (SKILL5 7.1): bakim kilidi bekleme suresi (ms, varsayilan 3000).
@@ -954,6 +988,7 @@ uses
   VDbCpuProf;
 {$ENDIF}
 
+
 {$IFDEF APPLPROF}
 { P-72 arastirma: ApplyBatch icindeki ucisan yollarin (Insert/Tag/Log)
   QPC tabanli alt zamanlarindan paylarini gormek icin olcum birimi.
@@ -1124,6 +1159,15 @@ begin
     Result := TVdbPageEngine.CreateWithKey(APath, FKey, FPoolPages)
   else
     Result := TVdbPageEngine.Create(APath, FPoolPages);
+end;
+
+procedure TVdbBackendV3.SetFullRefreshHandler(AProc: TVdbFullRefreshProc;
+  AUser: Pointer);
+begin
+  { SKILL9 (Fix 2b): yalnizca kayit. Motor bunu tam tazeleme sonunda
+    (kilitleri altinda) cagirir. }
+  if FEng <> nil then
+    FEng.SetOnFullRefresh(AProc, AUser);
 end;
 
 { --------------------------------------------------- v4: degisim gunlugu }
@@ -1305,6 +1349,17 @@ end;
 threadvar
   VdbGateHeld: array[0..7] of TVdbGate;
   VdbGateHeldN: Integer;
+  { SKILL9 (Fix 9bc): bu is parcaciginin HER kapi icin kendi derinligi.
+    OLCULEN KUSUR (f9bb): derinlik paylasilan FDepth alaninda tutuluyordu
+    ama yigin threadvar'di. Iki ic ice giris + iki cikista yigindan TEK
+    kayit dusuruluyor, digeri BAYAT kaliyordu. Sonraki giris bayat kaydi
+    gorup FCs.Enter ve OnFirstEnter'i ATLIYOR; baska bir parcacigin Leave'i
+    FDepth sifira inmedigi icin OnLastLeave'i atliyordu. Sonuc: AcquireRead
+    ile ReleaseRead eslesmiyor, FReadDepth=1 ve VERI DOSYASINDA PAYLASIMLI
+    KILIT oturum BOSTA iken asili kaliyor (olculen: rd=1 sh=1 os=S,
+    yazicilar 30 s x 5 = 211 s aclik, 0 satir). Derinlik artik her
+    parcacigin kendi kaydinda; FDepth yalnizca rapor icin eslenir. }
+  VdbGateDepth: array[0..7] of Integer;
 
 constructor TVdbGate.Create;
 begin
@@ -1351,6 +1406,9 @@ begin
   for i := 0 to VdbGateHeldN - 1 do
     if VdbGateHeld[i] = Self then
     begin
+      { SKILL9 (Fix 9bc): derinlik PARCACIGA ozel tutulur; paylasilan
+        FDepth yalnizca eslenir (bkz. threadvar yorumu). }
+      Inc(VdbGateDepth[i]);
       Inc(FDepth);
       if FDepth > FMaxDepth then FMaxDepth := FDepth;
       Exit;
@@ -1368,6 +1426,7 @@ begin
       IntToStr(High(VdbGateHeld) + 1) + ')');
   end;
   VdbGateHeld[VdbGateHeldN] := Self;
+  VdbGateDepth[VdbGateHeldN] := 1;
   Inc(VdbGateHeldN);
   if Assigned(OnFirstEnter) then
   try
@@ -1375,6 +1434,7 @@ begin
   except
     Dec(VdbGateHeldN);
     VdbGateHeld[VdbGateHeldN] := nil;
+    VdbGateDepth[VdbGateHeldN] := 0;
     FDepth := 0;
     FCs.Leave;
     raise;
@@ -1382,22 +1442,40 @@ begin
 end;
 
 procedure TVdbGate.Leave;
+var
+  i, j: Integer;
 begin
-  if FDepth <= 0 then
-    raise EVdbBackendV3.Create('kilit hatasi: sahip olunmayan kilitten cikis');
-  Dec(FDepth);
-  if FDepth = 0 then
-  begin
-    if (VdbGateHeldN > 0) and (VdbGateHeld[VdbGateHeldN - 1] = Self) then
+  { SKILL9 (Fix 9bc): cikis, BU parcacigin kendi kaydina gore yapilir.
+    Eski kod paylasilan FDepth'e bakiyordu; iki ic ice giris + iki cikista
+    yiginda bayat kayit kaliyor, sonraki giris kapiyi/OnFirstEnter'i atliyor
+    ve paylasimli kilit bosta asili kaliyordu (olculen: rd=1 os=S, 211 s
+    aclik). Artik derinlik parcaciga ozel; FDepth yalnizca eslenir. }
+  i := -1;
+  for j := 0 to VdbGateHeldN - 1 do
+    if VdbGateHeld[j] = Self then
     begin
-      Dec(VdbGateHeldN);
-      VdbGateHeld[VdbGateHeldN] := nil;
+      i := j;
+      Break;
     end;
-    try
-      if Assigned(OnLastLeave) then OnLastLeave;
-    finally
-      FCs.Leave;
-    end;
+  if i < 0 then
+    raise EVdbBackendV3.Create('kilit hatasi: sahip olunmayan kilitten cikis');
+  Dec(VdbGateDepth[i]);
+  if FDepth > 0 then Dec(FDepth);
+  if VdbGateDepth[i] > 0 then Exit;
+  { Bu parcacigin son cikisi: kaydi yigindan dusur (yuva kayabilir). }
+  for j := i to VdbGateHeldN - 2 do
+  begin
+    VdbGateHeld[j] := VdbGateHeld[j + 1];
+    VdbGateDepth[j] := VdbGateDepth[j + 1];
+  end;
+  Dec(VdbGateHeldN);
+  VdbGateHeld[VdbGateHeldN] := nil;
+  VdbGateDepth[VdbGateHeldN] := 0;
+  FDepth := 0;
+  try
+    if Assigned(OnLastLeave) then OnLastLeave;
+  finally
+    FCs.Leave;
   end;
 end;
 
@@ -1415,14 +1493,30 @@ end;
 
 procedure TVdbBackendV3.StoreReadEnter;
 begin
+  { SKILL9 (Fix 9ba, TESHIS): FEngCs kapisi ilk kez alinirken veri dosyasinda
+    PAYLASIMLI kilit alinir (bkz. FEngCs.OnFirstEnter). Aclik olcumunde ana
+    is parcacigi 201 sn boyunca `rd=1 os=S` tutuyordu; bu iz kapiyi ALIP
+    birakmadigini (kapi sizintisi) mu yoksa kapi icinde bir yerde bekledigini
+    ayirir. Uretimde maliyet tek string atamasi. }
+  VDbSyncProbe('gate:enter');
   if FEng <> nil then
+  begin
+    { SKILL9 (Fix 9be, TESHIS): kapi giris/cikisini depo kilit defterine de
+      yaz; boylece AcquireRead/ReleaseRead eslesmesi kapiyla AYNI satirlarda
+      gorunur (once yalniz per-thread senk= kaydinda ayriydi). }
+    FEng.Store.NoteL('gate:in');
     FEng.Store.AcquireRead;
+  end;
 end;
 
 procedure TVdbBackendV3.StoreReadLeave;
 begin
+  VDbSyncProbe('gate:leave');
   if FEng <> nil then
+  begin
+    FEng.Store.NoteL('gate:out');
     FEng.Store.ReleaseRead;
+  end;
 end;
 
 function TVdbBackendV3.DebugLockMaxDepth: Integer;
@@ -1957,6 +2051,7 @@ begin
   NeedBefore := False;
   SnapDirty := False;
   Optimistic := False;
+  Reserved := False;
   StartStoreGen := 0;
   StartStoreGenOk := False;
   Serializable := False;
@@ -2209,37 +2304,61 @@ begin
   if (FEng = nil) or (not FCheckpointBg) then Exit;
   if InterlockedExchange(FBgCkPending, 0) = 0 then Exit;
   if FEng.Store.ReadOnly then Exit;
-  { Rezervasyon/tam kilit alinamazsa (baska surec yaziyor) ERTELE. }
+  { SKILL9 (Fix 9ao) KILIT SIRASI - OLCULEN KARSILIKLI KILITLENME:
+    Tek dogru sira `.gen` rezervasyonu -> veri dosyasi tam kilidi
+    (bkz. AcquireWrite ve Commit yolu). Burada ONCE AcquireDataWrite ile veri
+    kilidi alinip Checkpoint icinde (Fix 9ad) rezervasyon isteniyordu; yani
+    sira TERSTI. Rezervasyonu tutup veri kilidini bekleyen normal bir yazarla
+    checkpoint karsilikli kilitleniyordu (olculen: yazici 0 satir, 211 s =
+    7 x 30 s busy timeout; kilit defterinde main res=1 iken diger handle X).
+    Artik rezervasyon ONCE ve BEKLEMEDEN alinir; alinamazsa checkpoint
+    ertelenir (30 s bos bekleme yok). }
   try
-    FEng.Store.AcquireDataWrite;
+    if not FEng.Store.TryAcquireWriteHold then
+    begin
+      InterlockedExchange(FBgCkPending, 1);
+      Exit;
+    end;
   except
-    InterlockedExchange(FBgCkPending, 1);   // sonraki yoklamada yeniden dene
+    InterlockedExchange(FBgCkPending, 1);
     Exit;
   end;
   try
-    FEngCs.Enter;
+    { Rezervasyon bizdeyken baska yazar commit edemez; veri kilidi kisa
+      sure icin alinir. Alinamazsa ERTELE. }
     try
-      canRun := (not FEng.InTxn) and (not BatchOpen) and
-        (FCheckpointBytes > 0) and (FEng.Wal.Bytes >= FCheckpointBytes);
-      if (not canRun) and (FEng.InTxn or BatchOpen) then
-        InterlockedExchange(FBgCkPending, 1);   // islem bitince yeniden dene
-      if canRun then
-      begin
-        try
-          FEng.Checkpoint(True);
-          Inc(FBgCkRuns);
-          FBgCkErr := '';
-          MaybeLogPrune;
-        except
-          on E: Exception do
-            FBgCkErr := E.Message;   // commit yolu bundan etkilenmez
+      FEng.Store.AcquireDataWrite;
+    except
+      InterlockedExchange(FBgCkPending, 1);   // sonraki yoklamada yeniden dene
+      Exit;
+    end;
+    try
+      FEngCs.Enter;
+      try
+        canRun := (not FEng.InTxn) and (not BatchOpen) and
+          (FCheckpointBytes > 0) and (FEng.Wal.Bytes >= FCheckpointBytes);
+        if (not canRun) and (FEng.InTxn or BatchOpen) then
+          InterlockedExchange(FBgCkPending, 1);   // islem bitince yeniden dene
+        if canRun then
+        begin
+          try
+            FEng.Checkpoint(True);
+            Inc(FBgCkRuns);
+            FBgCkErr := '';
+            MaybeLogPrune;
+          except
+            on E: Exception do
+              FBgCkErr := E.Message;   // commit yolu bundan etkilenmez
+          end;
         end;
+      finally
+        FEngCs.Leave;
       end;
     finally
-      FEngCs.Leave;
+      FEng.Store.ReleaseDataWrite;
     end;
   finally
-    FEng.Store.ReleaseDataWrite;
+    FEng.Store.ReleaseWriteHold;
   end;
 end;
 
@@ -3987,6 +4106,13 @@ begin
   FTagCounts.AddOrSetValue(tag, cur + 1);
 end;
 
+procedure TVdbBackendV3.NoteTagCountsBase;
+begin
+  if (FEng = nil) then Exit;
+  FTagCountsDurableLsn := FEng.Store.DurableLsn;
+  FTagCountsOwnLsn := FEng.Store.LSN;
+end;
+
 procedure TVdbBackendV3.RebuildTagCounts;
 { Sayaci motorun GERCEK iceriginden yeniden kurar. Kalici bir kayit yoktur;
   bu yuzden cokme/bayatlik kaynakli yanlis sayim mumkun degildir. Pahali
@@ -3998,6 +4124,7 @@ begin
   if not Assigned(FRowTag) then Exit;
   FEng.ScanAllRaw(TagBuildCb);
   FTagCountsValid := True;
+  NoteTagCountsBase;
 end;
 
 function TVdbBackendV3.LoadTagCountsFromIdx: Boolean;
@@ -4018,6 +4145,7 @@ begin
       FTagCounts.AddOrSetValue(tags[i].Tag, tags[i].Count);
   FTagCountsValid := True;
   Result := True;
+  NoteTagCountsBase;
 end;
 
 procedure TVdbBackendV3.GetTagSummary(out Tags: TVdbIdxTagArray);
@@ -4077,6 +4205,11 @@ begin
     if not FTagCountsValid then
       RebuildTagCounts;
     if not FTagCountsValid then Exit;
+    { SKILL9 (Fix 9b): sayac OTURUM YERELDIR. Tabani degistiyse (baska bir
+      oturum commit etti ya da gorunum ilerledi) sessiz yanlis sayim yerine
+      -1 don ve yurutucuye DOGRULAMALI tam tarama yaptir. }
+    if (FEng.Store.DurableLsn <> FTagCountsDurableLsn) or
+       (FEng.Store.LSN <> FTagCountsOwnLsn) then Exit;
     if FTagCounts.TryGetValue(TableFilter, cur) then Result := cur
     else Result := 0;
   finally
@@ -4090,13 +4223,34 @@ procedure TVdbBackendV3.BeginBatch;
 var
   s: TWriteSet;
   sid: Cardinal;
-  gotReserve: Boolean;
-  gotDefer: Boolean;
   gotSer: Boolean;
+  gotReserve: Boolean;
 begin
   RequireWritable;
   sid := VdbBackendSessionId;
-  gotDefer := False;
+  FEng.Store.NoteEv(Format('bb:giris sid=%d kume=%d', [Int64(sid), FSets.Count]));
+  { SKILL9 (Fix 9d/9o) - YAZARLAR SAYFA DUZEYINDE SERILESTIRILIR.
+    Olculen kayip (60 s coklu yazici): yazici 124181 INSERT bildirdi,
+    yeniden acilista 123462 satir vardi -> 719 ONAYLI SATIR SESSIZCE
+    KAYBOLDU. Anahtar cakismasi yoktu; kayip SAYFA duzeyindeydi (iki
+    oturum ayni sayfayi farkli tabanlardan yazdi).
+    Fix 9d rezervasyonu BEGIN'de BLOKLAYARAK aliyordu; bu, ayni surecte
+    iki yazilabilir backend acan mesru kullanimi (ve serializable_tx
+    kapisini) kirdi: ikinci BEGIN 30 sn bekleyip 'mesgul' hatasi veriyordu.
+    Fix 9o: rezervasyon BEGIN'de BEKLEMEDEN denenir. Alinirsa islem
+    boyunca tutulur (eski seri yol aynen korunur). Alinamazsa islem
+    rezervasyonsuz acilir; yazimlar zaten bellekte birikir (Asil sayfa
+    yazimi ApplyBatch'te, COMMIT icinde olur). Rezervasyon COMMIT aninda
+    BLOKLAYARAK alinir ve alinir alinmaz `.gen` nesli degistiyse depo
+    TAM tazeleme yapar (AcquireWriteHold -> RefreshUnderExclusive ->
+    StoreRefreshed). Boylece ApplyBatch daima en guncel tabandan kurulur.
+    Iyimser mod (before-image + ertelenmis tazeleme) ARTIK KULLANILMAZ. }
+  gotReserve := FEng.Store.TryAcquireWriteHold;
+  try
+  { SKILL9 (Fix 9h): tazeleme, yazma rezervasyonu ALINDIYSA islem basinda
+    yapilir; rezervasyon tutuldugu icin commit'e kadar gecerlidir. }
+  if gotReserve then
+    FEng.RefreshForeign;
   FEngCs.Enter;
   try
     if FSets.TryGetValue(sid, s) then
@@ -4104,64 +4258,50 @@ begin
       { F-45: islem zaten aciksa SET TRANSACTION yok sayilir; bekleyen
         bayrak bir sonraki BEGIN'i yanlislikla etkilemesin diye silinir. }
       FPendingSerializable.Remove(sid);
-      Exit;   // zaten acik
-    end;
-    { v3.16: SURELER ARASI COK YAZARLILIK. Yazarlar SIRAYLA girer: acik
-      islem boyunca YAZAR REZERVASYONU tutulur, ayni dosyaya baska bir
-      surec yazacaksa busy timeout boyunca bekler.
-      v3.18: artik islem boyunca TAM kilit DEGIL, yalniz rezervasyon
-      tutulur; VERI kilidi commit penceresinde alinir. Boylece uzun bir
-      islem OKUYUCULARI bloklamaz.
-      v3.18 dilim 6: rezervasyon BEKLEMEDEN denenir. Alinirsa bugunku seri
-      yol aynen isler (sifir ek maliyet, before-image gerekmez). Alinamazsa
-      islem ACIK kalmaz: IYIMSER MOD'a gecilir -- yazimlar bellekte birikir,
-      islem goruntusu sabitlenir (okuma tazelemesi ertelenir) ve cakisma
-      denetimi COMMIT aninda anahtar bazinda yapilir. Ayni anahtara iki surec
-      yazdiysa commit ACIK hatayla durur (veri kaybi yok). }
-    gotReserve := FEng.Store.TryAcquireWriteHold;
-    try
-      s := AcquireSet(sid);
-      s.StartGen := FCommitGen;
-      { F-45 (SKILL6 01): SERIALIZABLE bayragi OTURUM bazli bekleyen
-        kayittan bu YAZMA KUMESINE kopyalanir ve kayit silinir. Boylece
-        ayni backend'i paylasan baska bir baglanti SET TRANSACTION
-        SERIALIZABLE yaptiginda bu islem etkilenmez. }
-      s.Serializable := False;
-      if FPendingSerializable.TryGetValue(sid, gotSer) then
+      { Bu cagri icin alinan fazladan rezervasyon derinligi birakilir;
+        acik kumenin kendi rezervasyonu korunur. }
+      if gotReserve then
       begin
-        s.Serializable := gotSer;
-        FPendingSerializable.Remove(sid);
+        FEng.Store.ReleaseWriteHold;
+        gotReserve := False;
       end;
-      { F-42: SERIALIZABLE dogrulamasi icin CANLI store nesli de saklanir.
-        FCommitGen yalnizca bu surec/sunucudaki commit'leri sayar; `.gen`
-        sayaci baska surecin commit'ini de gorur. }
-      s.StartStoreGenOk := FEng.Store.TryReadGen(s.StartStoreGen);
-      if not gotReserve then
-      begin
-        s.Optimistic := True;
-        { Before-image ZORUNLU: cakisma ancak "ben baslarken deger neydi"
-          bilgisiyle yakalanabilir. Goruntu sabit kalsin diye okuma yolunun
-          tazelemesi islem boyunca ertelenir. }
-        s.NeedBefore := True;
-        FEng.Store.BeginDeferRefresh;
-        gotDefer := True;
-      end;
-      FSets.AddOrSetValue(sid, s);
-      { P-22: onbellek — sonraki OwnSet/GetBatchOpen cagrilari kilitsiz.
-        R2-B-2 yayin sirasi: once SID, sonra isaretci (isaretci en son).
-        Boylece kilitsiz okuyucu isaretciyi gordugunde SID de hazirdir. }
-      FBatchSetSid := sid;
-      FBatchSet := s;
-    except
-      { B-5: iyimser modda ertelenen tazeleme sayaci, islem kurulamadan
-        cikilirsa artik kalmasin. Sirayla: once defer, sonra rezervasyon
-        (AbortBatch'in finally bloguyla ayni sira). }
-      if gotDefer then FEng.Store.EndDeferRefresh;
-      if gotReserve then FEng.Store.ReleaseWriteHold;
-      raise;
+      Exit;
     end;
+    s := AcquireSet(sid);
+    s.StartGen := FCommitGen;
+    { F-45 (SKILL6 01): SERIALIZABLE bayragi OTURUM bazli bekleyen
+      kayittan bu YAZMA KUMESINE kopyalanir ve kayit silinir. Boylece
+      ayni backend'i paylasan baska bir baglanti SET TRANSACTION
+      SERIALIZABLE yaptiginda bu islem etkilenmez. }
+    s.Serializable := False;
+    if FPendingSerializable.TryGetValue(sid, gotSer) then
+    begin
+      s.Serializable := gotSer;
+      FPendingSerializable.Remove(sid);
+    end;
+    { F-42: SERIALIZABLE dogrulamasi icin CANLI store nesli de saklanir.
+      FCommitGen yalnizca bu surec/sunucudaki commit'leri sayar; `.gen`
+      sayaci baska surecin commit'ini de gorur. }
+    s.StartStoreGenOk := FEng.Store.TryReadGen(s.StartStoreGen);
+    { SKILL9 (Fix 9o): rezervasyon BEGIN'de alinabildiyse islem boyunca
+      bizde kalir; alinamadiysa COMMIT aninda bloklayarak alinir. Iyimser
+      mod ve before-image yolu KULLANILMAZ. }
+    s.Optimistic := False;
+    s.NeedBefore := False;
+    s.Reserved := gotReserve;
+    FSets.AddOrSetValue(sid, s);
+    { P-22: onbellek - sonraki OwnSet/GetBatchOpen cagrilari kilitsiz.
+      R2-B-2 yayin sirasi: once SID, sonra isaretci (isaretci en son).
+      Boylece kilitsiz okuyucu isaretciyi gordugunde SID de hazirdir. }
+    FBatchSetSid := sid;
+    FBatchSet := s;
   finally
     FEngCs.Leave;
+  end;
+  except
+    { Yazma kumesi kurulamadiysa rezervasyon SIZMAZ. }
+    if gotReserve then FEng.Store.ReleaseWriteHold;
+    raise;
   end;
 end;
 
@@ -4179,6 +4319,23 @@ var
   { F-45: SERIALIZABLE nesil okumasi (okunamazsa konservatif reddet). }
   serGenNow: QWord;
   serGenOk: Boolean;
+  { SKILL9 (Fix 9u): commit kaydi WAL'e yazildi VE fsync tamamlandi mi?
+    Yalnizca bu bayrak True iken "durabil commit sonrasi istisna" ifadeyi
+    DUSURMEZ; fsync'in kendisi basarisizsa (bayrak False) hata yukari
+    cikmaya devam eder. }
+  durableOk: Boolean;
+  { SKILL9 (Fix 9bg, OLCULEN ACLIK KOK NEDENI): FEngCs.Enter ile onun
+    Leave'i arasina giren `AcquireDataWrite` istisna atarsa (30 s tam kilit
+    zaman asimi) satir 4371'deki try'ye hic girilmez; Leave CALISMAZ.
+    Kapi (ve dolayisiyla okuma derinligi + paylasimli kilit) sonsuza kadar
+    acik kalir; sonraki her islem reentry olur ve yazici 211 s ac kalir.
+    Bu bayrak, hangi istisna yolundan cikilirsa cikilsin kapiyi birakir. }
+  engcsHeld: Boolean;
+  { SKILL9 (Fix 9bm, TESHIS): basarisiz commit uygulanmis satirlari gorunumde
+    birakiyor mu? ApplyBatch calisti mi, commit tamamlandi mi; thrown yol
+    finally'de olculur. }
+  applied: Boolean;
+  commitOk: Boolean;
 {$IFDEF CPUPROF}
   p0, p1, p2, p3, p4, p5, p6, p7, p8, p9: Int64;
 {$ENDIF}
@@ -4189,34 +4346,42 @@ begin
   RequireWritable;
   s := OwnSet;
   if s = nil then
-  begin
     Exit;
-  end;
   syncLsn := 0;
   pendExc := nil;
   recErr := '';
-  { v3.18 dilim 6: iyimser modda rezervasyon COMMIT aninda alinir (busy
-    timeout boyunca bekler) ve ertelenen tazeleme kapatilir. Kilit sirasi
+  durableOk := False;
+  engcsHeld := False;
+  applied := False;
+  commitOk := False;
+  { SKILL9 (Fix 9d/9o): rezervasyon BEGIN'de alinamadiysa (baska oturum
+    acik islem tutuyordu) COMMIT aninda BLOKLAYARAK alinir. Kilit sirasi
     BeginBatch ile ayni (once rezervasyon, sonra FEngCs) -- kilitlenme yok.
+    Rezervasyon alinir alinmaz `.gen` nesli degistiyse depo KENDI KENDINI
+    TAM tazeler (RefreshUnderExclusive -> StoreRefreshed); boylece
+    ApplyBatch en guncel tabandan kurulur ve sayfa duzeyinde kayip olmaz.
     Rezervasyon alinamazsa hata yukari cikar; yazma kumesi ACIK kalir ve
     cagiran AbortBatch ile kapatir (veri kaybi yok). }
-  if s.Optimistic then
+  if not s.Reserved then
   begin
-    FEng.Store.EndDeferRefresh;
-    { v3.18 DUZELTME — KILITLENME (olculdu: prochk 1/20 "yazar kilidi
-      20000 ms icinde alinamadi"). Iyimser islem commit anina kadar
-      PAYLASIMLI kilidi tutuyordu. Iki yazar ayni anda commit ederse:
-      A rezervasyonu alir ve tam kilidi ister, B paylasimliyi tutar ve
-      rezervasyonu ister -> 20 sn sonunda biri duser. Rezervasyonu
-      BEKLEMEDEN once paylasimli kilidi birak; cakisma denetimi zaten
-      tam kilit altinda taze veriyle yapilir. }
-    FEng.Store.ReleaseReadForUpgrade;
-    FEng.Store.AcquireWriteHold;
+    FEng.Store.Trace('cm:hold');
+    VDbSyncProbe('cm:hold-bekliyor');
+    if not FEng.Store.TryAcquireWriteHold then
+    begin
+      FEng.Store.NoteEv('cm:hold-blok');
+      FEng.Store.AcquireWriteHold;
+    end;
+    VDbSyncProbe('cm:hold-alindi');
+    s.Reserved := True;
   end;
   { v3.16: yazma kilidi hata yolunda da birakilmali (kilit sizintisi =
     dosyanin baska surecler icin kapanmasi). }
   try
+  VDbSyncProbe('cm:engcs-bekliyor');
   FEngCs.Enter;
+  engcsHeld := True;
+  VDbSyncProbe('cm:engcs-alindi');
+  FEng.Store.NoteEv('cm:enter');
   { R2-C-2: yeni commit denemesi onceki teshis metnini temizler. FEngCs
     altinda yazilir; GetLastCommitProblem de ayni kilit altinda okur. }
   FLastCommitProblem := '';
@@ -4225,7 +4390,16 @@ begin
     uzun bir islem okuyuculari bloklamaz (olculdu: 2 sn'lik islem
     sirasinda 20 okuma, en yuksek gecikme tek haneli ms). }
   FEng.Store.AcquireDataWrite;
+  FEng.Store.NoteEv('cm:dw');
+  FEng.Store.Trace('commit:body');
   try
+    { SKILL9 (Fix 9h/9o): tazeleme, rezervasyon alinmasiyla BIRLIKTE olur.
+      BeginBatch'te rezervasyon alindiysa (Fix 9h) tazeleme orada yapildi ve
+      rezervasyon islem boyunca tutuldu. Rezervasyon ancak COMMIT'te alindiysa
+      tazelemeyi `AcquireWriteHold` yapar: `.gen` nesli degistiyse
+      RefreshUnderExclusive -> StoreRefreshed TAM tazeleme calisir. Her iki
+      durumda da ApplyBatch en guncel tabandan kurulur; bayat imaj diske
+      yazilmaz. }
     if Assigned(FBeforeCommit) then
       FBeforeCommit;        // kisit denetimi: hata firlatirsa kaplama durur
     { v3.18 dilim 6: iyimser modda surec ICI baska bir kume commit ettiyse
@@ -4292,6 +4466,8 @@ begin
         yazilan satirlar icin sayac tutarli kalsin. }
       FlushTagRun;
     end;
+    applied := True;
+    FEng.Store.NoteEv('cm:applied');
     { v3.41 / SKILL3 12.1 (olculdu: disk_full DF8c): parti ici etiket
       degisimleri ONCEDEN burada, motor commit'inden ONCE sayaca isleniyordu.
       Commit basarisiz olunca (or. WAL yazimi disk dolu) sayac +10 kaliyor,
@@ -4346,29 +4522,48 @@ begin
         { C-6: LogFinish/MaybeCheckpoint istisna atarsa durabilite beklemesi
           ATLANMAMALI. Istisnayi burada yakala; kilitler birakildiktan sonra
           AwaitDurable garanti edilir ve hata yeniden yukseltilir. }
-        LogFinish;
+        { SKILL9 (Fix 9r): COMMIT ARTIK WAL'DE DURABIL. Asagidaki bakim
+          adimlari (log, checkpoint, otomatik sikistirma) basarisiz olursa
+          commit BASARISIZ SAYILMAZ. Aksi halde cagiran islem "tekrarlanabilir"
+          hatayi gorup ayni INSERT'i yeniden denerdi ve satir ikinci kez
+          uygulanip 'duplicate PK' uretirdi (olculdu: coklu yazici soak,
+          HATA=2317). Checkpoint'in basarisiz olmasi veri kaybi degildir:
+          veri WAL'de durabildir ve sonraki commit/checkpoint yeniden dener.
+          Hata YUTULMAZ: LastCommitProblem'de gorunur. }
+        try
+          FEng.Store.Trace('commit:maint');
+          LogFinish;
 {$IFDEF CPUPROF}
-        p1 := CpuProfNow; CP[2] := CP[2] + (p1 - p2);
+          p1 := CpuProfNow; CP[2] := CP[2] + (p1 - p2);
 {$ENDIF}
-        { MaybeCheckpoint kendi icinde WAL bariyerini (AwaitDurable) yapar;
-          WAL budanirsa syncLsn zaten durabil hale gelir. }
-        MaybeCheckpoint;
-        { v3.24: VACUUM olduysa syncLsn ESKI motora aitti; yeni motorun
-          WAL'i bos oldugu icin beklemek sonsuz dongu olurdu (olculdu:
-          70.000 fsync/s, ilerleme yok). VACUUM zaten Checkpoint(True) ile
-          her seyi fsync etti. }
-        if MaybeAutoCompact then
-          syncLsn := 0;
+          { MaybeCheckpoint kendi icinde WAL bariyerini (AwaitDurable) yapar;
+            WAL budanirsa syncLsn zaten durabil hale gelir. }
+          MaybeCheckpoint;
+          { v3.24: VACUUM olduysa syncLsn ESKI motora aitti; yeni motorun
+            WAL'i bos oldugu icin beklemek sonsuz dongu olurdu (olculdu:
+            70.000 fsync/s, ilerleme yok). VACUUM zaten Checkpoint(True) ile
+            her seyi fsync etti. }
+          FEng.Store.Trace('commit:compact');
+          if MaybeAutoCompact then
+            syncLsn := 0;
+          FEng.Store.Trace('commit:auto');
 {$IFDEF CPUPROF}
-        CP[3] := CP[3] + (CpuProfNow - p1);
+          CP[3] := CP[3] + (CpuProfNow - p1);
 {$ENDIF}
+        except
+          on E: Exception do
+            FLastCommitProblem := 'commit sonrasi bakim hatasi: ' + E.Message;
+        end;
       except
         pendExc := TObject(AcquireExceptionObject);
       end;
     end;
   finally
+    FEng.Store.Trace('commit:rel');
     FEng.Store.ReleaseDataWrite;
+    FEng.Store.Trace('commit:reldone');
     FEngCs.Leave;
+    engcsHeld := False;
   end;
 {$IFDEF CPUPROF}
   p1 := CpuProfNow;
@@ -4377,8 +4572,18 @@ begin
     istisnayla bitse bile (syncLsn <> 0) bekleme GARANTI edilir. }
   if syncLsn <> 0 then
   begin
+    { SKILL9 (Fix 9av, TESHIS): aclik kosusunda ana oturum 'commit:compact'
+      etiketiyle 201 sn gorunuyor ve PAYLASIMLI kilidi birakmiyor. O etiket
+      en son MaybeAutoCompact oncesi kurulur; sonrasinda hicbir etiket
+      kurulmadigi icin takilmanin yeri bilinmiyordu. Asamalar ayrilir. }
+    FEng.Store.Trace('commit:await');
+    VDbSyncProbe('cm:await-bekliyor');
     try
       FEng.AwaitDurable(syncLsn);
+      VDbSyncProbe('cm:await-bitti');
+      { SKILL9 (Fix 9u): fsync TAMAM. Bundan sonra olusan istisna veri
+        kaybi degil, yalnizca bakim/temizlik sorunudur. }
+      durableOk := True;
     except
       { R2-C-2: ikincil AwaitDurable (fsync) hatasi ARTIK YUTULMAZ.
         ONCEDEN `tmpExc.Free` ile sessizce atiliyordu: istemci yalniz
@@ -4479,9 +4684,99 @@ begin
     end;
   end;
   if pendExc <> nil then
-    raise Exception(pendExc);
+  begin
+    { SKILL9 (Fix 9u) - DURABLE-THEN-RAISE YASAGI.
+      OLCULEN HATA (soak, 15 s, 10 kosuda 1): `CommitNoSync` commit kaydini
+      WAL'e yazip `ASyncLsn`'i doldurduktan SONRA bir istisna atiyordu
+      (DoCommit'in commit sonrasi adimlari). Backend `pendExc` kurup
+      durabiliteyi bekliyor, sonra burada HATAYI YUKSELTIYORDU. Satir
+      durabil oldugu halde ifade basarisiz donuyor, cagiran AYNI INSERT'i
+      yeniden deniyor ve `duplicate PK` aliyordu (olcum: id 22 durabil,
+      ifade hicbir zaman basarili donmedi; taze okuma satir=1 fazla).
+      Artik fsync tamamlandiysa (durableOk) commit BASARILI sayilir; sorun
+      `FLastCommitProblem`'de gorunur kalir ve sayac tabani gecersiz
+      kilinir. fsync basarisizsa (durableOk = False) hata AYNEN yukari
+      cikar: durabil olmayan commit sessizce basarili sayilmaz. }
+    if durableOk then
+    begin
+      if pendExc is Exception then
+        msg := Exception(pendExc).Message
+      else
+        msg := pendExc.ClassName;
+      FEngCs.Enter;
+      try
+        FLastCommitProblem := 'commit sonrasi istisna (durabil): ' + msg;
+        FTagCountsValid := False;
+        if BatchTagDelta <> nil then BatchTagDelta.Clear;
+      finally
+        FEngCs.Leave;
+      end;
+      pendExc.Free;
+      pendExc := nil;
+    end
+    else
+      raise Exception(pendExc);
+  end;
+  { SKILL9 (Fix 9b): basarili commit sonrasi sayacin tabani guncellenir.
+    DurableOnFlush acikken durabil LSN de ilerler; kapaliyken oturum LSN'i
+    ilerler. Boylece kendi yazmalarimiz sayaci gecersiz kilmaz; BASKA
+    oturumun commit'i ise taban uyusmazligi olarak yakalanir. }
+  { SKILL9 (Fix 9s): durabil commit TAMAM. Bu noktadan sonra bir istisna
+    ifadeyi DUSURMEZ; yoksa cagiran ayni INSERT'i yeniden dener ve
+    duplicate PK alir. Sorun FLastCommitProblem'da gorunur kalir. }
+  try
+    if FTagCountsValid then
+      NoteTagCountsBase;
+  except
+    on E: Exception do
+      FLastCommitProblem := 'commit sonrasi sayac tabani: ' + E.Message;
+  end;
+  commitOk := True;
+  FEng.Store.NoteEv(Format('cm:ok lsn=%u sync=%u view=%u',
+    [Int64(FEng.Store.LSN), Int64(syncLsn), Int64(FEng.Store.ViewLsn)]));
+  VDbSyncProbe('cm:bitti');
   finally
+    { SKILL9 (Fix 9o): commit basarisiz olsa da kume ACIK kalabilir; tutulan
+      rezervasyon bayragi SIFIRLANMALI, aksi halde AbortBatch ikinci kez
+      birakmaya calisir ve ayni depoyu paylasan baska oturumun
+      rezervasyonunu dusurebilir. }
+    s := OwnSet;
+    { SKILL9 (Fix 9bq): commit HIC uygulanmadan basarisiz olduysa (ornegin
+      AcquireDataWrite paylasimli kilidi alamadi) bekleyen kume ACIK kalirsa
+      basarisiz ifadenin satirlari oturum gorunumunde gorunur ve SONRAKI
+      basarili commit ile KALICI olur; ayni ifadenin yeniden denemesi de
+      'duplicate PK' alir (olculdu: f9bo/f9bp). Temizlik BURADA yapilir:
+      kapi hala bu parcacikta oldugu icin AbortBatch'in kapi girisinde
+      kilit catismasina takilip temizligi kacirmasi onlenir. }
+    if engcsHeld and (not applied) and (not commitOk) and (s <> nil) then
+    begin
+      FSets.Remove(s.Session);
+      FEng.Store.NoteEv(Format('cm:iptal n=%d', [s.Order.Count]));
+      if s.TagDelta <> nil then s.TagDelta.Clear;
+      { SKILL9 (Fix 9bs): atilan kumenin etiket deltalari sayacta kalirsa
+        sessiz sayim kaymasi olusur (olculdu: f9bq, oturum sayimi ile
+        yeniden acilis arasinda +10/-1 fark). Hangi delta girislerinin bu
+        kumeye ait oldugu guvenilir bicimde ayrilamadigi icin sayac
+        GECERSIZ kilinir; sonraki COUNT gercek icerikten yeniden kurulur. }
+      FTagCountsValid := False;
+      FBatchSet := nil;
+      FBatchSetSid := 0;
+      if FSets.Count = 0 then FUndo.Clear;
+      ReleaseSet(s);
+      s := nil;
+    end;
+    if s <> nil then s.Reserved := False;
     FEng.Store.ReleaseWriteHold;
+    { Fix 9bg: yukaridaki ic finally'ye hic girilmediyse (AcquireDataWrite
+      istisnasi) kapiyi burada birak; aksi halde okuma kilidi sizar. }
+    if engcsHeld then
+    begin
+      FEngCs.Leave;
+      engcsHeld := False;
+    end;
+    { Fix 9bm (TESHIS): uygulanmis ama tamamlanmamis commit. }
+    if applied and (not commitOk) then
+      FEng.Store.NoteEv('cm:FAIL-applied');
   end;
 {$IFDEF CPUPROF}
   CP[5] := CP[5] + (CpuProfNow - p2);
@@ -4491,22 +4786,34 @@ end;
 procedure TVdbBackendV3.AbortBatch;
 var
   s: TWriteSet;
-  optimistic: Boolean;
+  reserved: Boolean;
 begin
+  FEng.Store.NoteEv('ab:giris');
   RequireWritable;
+  FEng.Store.NoteEv('ab:rw');
   s := OwnSet;
-  if s = nil then Exit;
-  optimistic := s.Optimistic;
+  if s = nil then
+  begin
+    FEng.Store.NoteEv('ab:yok');
+    Exit;
+  end;
+  reserved := s.Reserved;
   try
   FEngCs.Enter;
+  FEng.Store.NoteEv('ab:gate');
   try
     LogAbort;               // yarim islem gunluge SIZMAZ
+    FEng.Store.NoteEv('ab:log');
     FSets.Remove(s.Session);
+    FEng.Store.NoteEv(Format('ab:batch n=%d', [s.Order.Count]));
     { v3.41 / SKILL3 12.1: iptal edilen partinin etiket deltalari ATILIR.
       ONCEDEN burada temizlenmiyordu; deltalar bir sonraki basarili commit'te
       sayaca eklenip `SELECT COUNT(*)`'i sisirebiliyordu. Kume serbest
       birakilmadan ONCE, kendi delta nesnesi uzerinden temizlenir. }
     if s.TagDelta <> nil then s.TagDelta.Clear;
+    { SKILL9 (Fix 9bs): iptal edilen kumenin deltalari sayacta kalmasin;
+      sayac gecersiz kilinip sonraki COUNT'ta gercek icerikten kurulur. }
+    FTagCountsValid := False;
     { P-22: onbellek temizle. R2-B-2: once isaretci, sonra SID. }
     FBatchSet := nil;
     FBatchSetSid := 0;
@@ -4517,10 +4824,11 @@ begin
     FEngCs.Leave;
   end;
   finally
-    { v3.18 dilim 6: iyimser modda BeginBatch'te rezervasyon ALINMADI,
-      birakilacak bir sey yok; yalniz ertelenen tazelemeyi kapat. }
+    { SKILL9 (Fix 9o): rezervasyon yalniz BEGIN'de alinabildiyse bizde;
+      alinamadiysa birakilacak bir sey yok. Ertelenmis tazeleme artik
+      kullanilmadigi icin EndDeferRefresh zararsiz (sayac 0). }
     FEng.Store.EndDeferRefresh;
-    if not optimistic then FEng.Store.ReleaseWriteHold;
+    if reserved then FEng.Store.ReleaseWriteHold;
   end;
 end;
 
@@ -4950,6 +5258,7 @@ begin
   begin
     FTagCounts.Clear;
     FTagCountsValid := True;
+    NoteTagCountsBase;
   end
   else
     FTagCountsValid := False;
@@ -5286,6 +5595,14 @@ begin
     raise EVdbBackendV3.Create('acik parti varken VACUUM yapilamaz');
   FEngCs.Enter;
   try
+  { SKILL9 (Fix 9bx) SIRA: bakim kilidi yoklamasi motor isinden ONCE.
+    Olculen: baska bir oturumun ACIK yazma islemi varken once
+    `FEng.Checkpoint` cagriliyordu; checkpoint artik yazar rezervasyonu
+    istedigi icin hata `yazar rezervasyonu alinamadi` olarak ve ANINDA
+    (busy timeout 0) geliyordu; kapinin bekledigi ret mesaji
+    'bakim kilidi alinamadi' idi (maint_lock ML2b). Ayrica dogru davranis
+    da budur: acik yazma islemi varken bakim HIC baslamaz. }
+  RequireNoOpenWriteTxn;
   if FDirty then
   begin
     FEng.Commit(True);
@@ -5293,6 +5610,7 @@ begin
     LogFinish;
   end;
   FEng.Checkpoint(True);
+  FEng.Store.Trace('bakim:compact');
   { Sprint 3.10: CANLI dosyayi ikinci kez ACMA — Unix'te flock cakisir. }
   OldBytes := VDbFileBytes(FPath);
 
@@ -5548,6 +5866,39 @@ begin
     end;
   finally
     FAutoCompactBusy := False;
+  end;
+end;
+
+{ SKILL9 (Fix 9bx): `.gen` uzerindeki yazar rezervasyonu bir baska oturumun
+  ACIK yazma islemi tarafindan tutuluyorsa bakim (VACUUM/Compact) hic
+  baslamaz; SwapDbFileWith'in kullandigi ayni fail-closed yoklama ve ayni
+  ret mesaji. FMaintenanceLockMs kadar 10 ms araliklarla denenir. }
+procedure TVdbBackendV3.RequireNoOpenWriteTxn;
+var
+  genProbe: THandleStream;
+  t0: QWord;
+begin
+  if not FileExists(FPath + '.gen') then Exit;
+  genProbe := VDbOpenProbeStream(FPath + '.gen');
+  try
+    t0 := GetTickCount64;
+    while not VDbLockStream(genProbe) do
+    begin
+      if GetTickCount64 - t0 >= QWord(FMaintenanceLockMs) then
+        raise EVdbBackendV3.Create(
+          'bakim kilidi alinamadi: acik bir yazma islemi var (' + FPath +
+          '); ' + IntToStr(FMaintenanceLockMs) + ' ms beklendi, dosya ' +
+          'DEGISTIRILMEDI. Islemleri bitirip yeniden deneyin');
+      Sleep(10);
+    end;
+  finally
+    { THandleStream.Free handle'i KAPATMAZ: kilidi acikca birakmazsak bu
+      surec, `.gen` uzerindeki tam kilidi proses omru boyunca tutar ve
+      sonraki her yazar rezervasyonu (checkpoint/commit) kendi kendine
+      cakisir (olculen: ML1 tek surecte VACUUM "yazar rezervasyonu
+      alinamadi"). SwapDbFileWith ile ayni desen. }
+    VDbUnlockStream(genProbe);
+    genProbe.Free;
   end;
 end;
 

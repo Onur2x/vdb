@@ -92,6 +92,10 @@ type
     Commits: Integer;
     TornTail: Boolean;        // kuyrukta bozuk/kesik kayit vardi
     Bytes: Int64;
+    { SKILL9 (Fix 9g): kurtarmada GERCEKTEN uygulanmis (commit kaydi
+      okunmus) en buyuk LSN. FWrittenLsn'den farki: o, okunan her gecerli
+      kaydin LSN'ini (commit kaydi okunmamis cerceveler dahil) kapsar. }
+    AppliedLsn: LongWord;
   end;
 
   TVdbPageWal = class
@@ -397,30 +401,57 @@ var
   S: THandleStream;
   buf: array[0..VDB_WAL_DB_IDBYTES - 1] of Byte;
   magic, ver: LongWord;
+  tries: Integer;
 begin
   Result := False;
   AId := nil;
   p := DbFilePath;
   if p = '' then Exit;
-  if not FileExists(p) then Exit;
+  if not FileExists(p) then
+    Exit;
   S := nil;
   try
     try
       { Kilit istemeyen acilis: motor veri dosyasinda tam/paylasimli kilit
         tutuyor olabilir (bkz VDbSync.VDbOpenStreamNoFlock). }
       S := VDbOpenStreamNoFlock(p, True, False);
-      if S.Size < VDB_WAL_DB_IDBYTES then Exit;
-      S.Position := 0;
-      S.ReadBuffer(buf[0], VDB_WAL_DB_IDBYTES);
     except
-      { Okunamayan dosya -> kimlik yok; cagiran guvenli tarafa karar verir. }
+      on E: Exception do
+        Exit;
+    end;
+    if S.Size < VDB_WAL_DB_IDBYTES then
       Exit;
+    { SKILL9 (Fix 2e): kimlik okumasi KISA SUREN kilit penceresine denk
+      gelebilir. Windows'ta baska surecin bayt-araligi kilidi okumayi
+      ERROR_LOCK_VIOLATION ile reddeder; FPC bunu "Stream read error" yapar.
+      Acik stream uzerinde sinirli sayida yeniden denenir (20 x 5 ms).
+      Bozuk sihirli sayi gibi KALICI durumlar burada YUTULMAZ: dongu kirilir
+      ve asagidaki magic kontrolu reddeder. }
+    tries := 0;
+    while True do
+    begin
+      try
+        S.Position := 0;
+        S.ReadBuffer(buf[0], VDB_WAL_DB_IDBYTES);
+        Break;
+      except
+        on E: Exception do
+        begin
+          Inc(tries);
+          { Okunamayan dosya -> kimlik yok; cagiran guvenli tarafa karar
+            verir. }
+          if tries >= 20 then
+            Exit;
+          Sleep(5);
+        end;
+      end;
     end;
   finally
     S.Free;
   end;
   Move(buf[0], magic, 4);
-  if magic <> VDB_WAL_DB_MAGIC then Exit;
+  if magic <> VDB_WAL_DB_MAGIC then
+    Exit;
   Move(buf[4], ver, 4);
   SetLength(AId, VDB_WAL_DBID_LEN);
   Move(buf[VDB_WAL_DB_CREATED], AId[0], 8);
@@ -1212,6 +1243,7 @@ var
   startPos, goodPos: Int64;
   hdrLsn: LongWord;
   maxLsn: LongWord;
+  appliedMaxLsn: LongWord;
   hdr: array[0..VDB_WAL_REC_HDR - 1] of Byte;
   magic, lsn, payLen, pageNo, crc: LongWord;
   calc: LongWord;
@@ -1262,6 +1294,7 @@ begin
     daha onceki yazarlara ait kayitlardir. FWrittenLsn yalnizca yukari
     guncellenir (asla geri cekilmez). }
   maxLsn := FLSN;
+  appliedMaxLsn := 0;
   { v3.29: artimsal tarama. Konum YALNIZ (a) cagiran istediyse, (b) onceki
     tarama gecerli bir konum biraktiysa, (c) WAL basligi DEGISMEDIYSE
     (dosya kesilmedi) ve (d) konum dosya sinirinda ise kullanilir. }
@@ -1378,6 +1411,16 @@ begin
       pendingCount := 0;
       Inc(Stats.Commits);
       FLSN := lsn;
+      { SKILL9 (Fix 9g): yalniz COMMIT KAYDI okunan LSN "uygulandi"
+        sayilir. Onceki hal `maxLsn`i her gecerli kayittan (commit kaydi
+        okunmamis cerceveler dahil) yukseltiyordu; motor bu degeri
+        FWrittenLsn uzerinden SetLSN/SetViewLsn yapinca gorunum,
+        UYGULANMAMIS bir commit'in LSN'ine cikiyor; sonraki tazeleme
+        MinLSN=ViewLsn ile o cerceveleri atliyor ve WAL budamasi onlari
+        kalici olarak siliyordu (olculen sessiz kayip: coklu yazici
+        60 s'de ~700-1100 satir). }
+      if lsn > appliedMaxLsn then
+        appliedMaxLsn := lsn;
       { v3.2: AS OF icin sinirli kurtarma — pencere basi burada biter.
         Okumayi kes; kalan kayitlar "yirtik kuyruk" DEGILDIR. }
       if (MaxCommits > 0) and (Stats.Commits >= MaxCommits) then
@@ -1412,11 +1455,13 @@ begin
   { v3.19: kurtarma sonrasi WAL'de yazilmis sayilan en son LSN, kurtarilan
     son commit'in LSN'idir. R2-C-YENI-1: yalniz YUKARI guncelle - MinLSN
     ile atlanan kayitlar yuzunden degeri geri cekmek, fsync'i atlayan
-    yanlis "durabil" onayina yol acabilir. }
-  if FLSN > maxLsn then
-    maxLsn := FLSN;
-  if maxLsn > FWrittenLsn then
-    FWrittenLsn := maxLsn;
+    yanlis "durabil" onayina yol acabilir.
+    SKILL9 (Fix 9g): FWrittenLsn artik UYGULANMIS commit LSN'inden
+    (appliedMaxLsn) turetilir; okunan ama commit kaydi okunmamis
+    cercevelerin LSN'i durabilite/gorunum filigranini SISIRMEZ. }
+  if appliedMaxLsn > FWrittenLsn then
+    FWrittenLsn := appliedMaxLsn;
+  Stats.AppliedLsn := appliedMaxLsn;
   FScanPos := goodPos;
   FScanHdrLsn := hdrLsn;
   { v3.35: kurtarma govdeyi bastan sona (veya artimsal olarak) taradi;
@@ -1424,6 +1469,8 @@ begin
     goodPos son gecerli kayittan SONRASIDIR, yani guvenli sinirdir. }
   if goodPos > FTailPos then
     FTailPos := goodPos;
+  if FLSN > maxLsn then
+    maxLsn := FLSN;
   if maxLsn > FTailLsn then
     FTailLsn := maxLsn;
   Result := True;
@@ -1634,12 +1681,13 @@ begin
       Baslik da YAZILMAZ: yarim kalmis bir geciste (crash) dosyanin ESKI
       hali oldugu gibi gecerlidir. Bekleyen bellek tamponu da ATILMAZ:
       diske yazilmamis bir commit'i sessizce silmek veri kaybi olurdu.
-      FWrittenLsn geri cekilmez; tarama sirasinda gorulen en buyuk LSN'e
-      kadar yukseltilir. }
+      FWrittenLsn geri cekilmez; ancak SKILL9 (Fix 9g): burada maxLsn ile
+      YUKSELTILMEZ - maxLsn, commit kaydi okunmamis cercevelerin LSN'ini de
+      kapsar ve durabilite/gorunum filigranini uygulanmamis bir commit'e
+      cikarirdi (sessiz kayip). Yalniz cagirana ait checkpoint LSN'i
+      yukseltir; o LSN bu oturumun uyguladigi commit'tir. }
     if CheckpointLSN > FWrittenLsn then
       FWrittenLsn := CheckpointLSN;
-    if maxLsn > FWrittenLsn then
-      FWrittenLsn := maxLsn;
     { v3.35: kuyruk bilgisi de gorulen en buyuk LSN'e kadar yukseltilir. }
     if maxLsn > FTailLsn then
       FTailLsn := maxLsn;

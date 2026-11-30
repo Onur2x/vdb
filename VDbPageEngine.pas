@@ -88,6 +88,12 @@ type
 
   TVdbOpenProbe = procedure(Stage: Integer; Us: Int64) of object;
 
+  { SKILL9 (Fix 2b): tam onbellek tazeleme bildirimi. `User` cagiranin
+    baglamidir (TVTableDb ornegi); motor yalnizca tipi bilmeden tasir.
+    Geri cagrim motor kilitleri altinda calisir: yalnizca bayrak kurulmali,
+    I/O veya kilit alma YAPILMAMALIDIR. }
+  TVdbFullRefreshEvent = procedure(User: Pointer);
+
   TVdbPageEngine = class
   private
     type
@@ -163,6 +169,9 @@ type
       { Sprint C (4.2): test kancasi - RecoverAfterDurabilityFailure basinda
         istisna firlatir; POISONED yolunu kapida dogrular. }
       FDebugFailRecovery: Boolean;
+      { SKILL9 (Fix 2b): tam tazeleme bildirimi (bkz TVdbFullRefreshEvent). }
+      FOnFullRefresh: TVdbFullRefreshEvent;
+      FOnFullRefreshUser: Pointer;
       { P-182: /metrics icin motor sayaclari. }
       FCommitCount: Int64;
       FCheckpointCount: Int64;
@@ -193,10 +202,17 @@ type
     { v3.19: Commit'in gercek govdesi. ASyncLsn = WAL'e yazilan en son LSN
       (yazilacak kayit yoksa 0). DoSync=False ise fsync yapilmaz. }
     function DoCommit(DoSync: Boolean; out ASyncLsn: LongWord): Boolean;
+    { SKILL9 (Fix 9q): FInTxn TEK NOKTADAN yonetilir. Depoya da ayni bilgi
+      aktarilir; depo bu halde tam tazeleme YAPMAZ (okuma: yerel goruntu,
+      yazma: tekrarlanabilir hata). Onceden bunu yalniz motor biliyordu ve
+      depo yazma yolunda istisna firlatinca surec oluyordu (olculdu). }
+    procedure SetInTxn(AValue: Boolean);
     function GetEncrypted: Boolean;
     function GetReadOnly: Boolean;
     procedure OnSpill(PageNo: LongWord; P: PVdbPage);
     function OnMiss(PageNo: LongWord; P: PVdbPage): Boolean;
+    { SKILL9 (Fix 9aa): serbest birakma guvenlik denetimi (bkz. govde). }
+    function FreeIsSafe(PageNo: LongWord): Boolean;
     procedure SetWalStats(const AStats: TVdbWalStats);
     { v3.32 TEK DOSYA: checkpoint sonrasi yan dosyalari (`.idx`, bos `.wal`)
       temizler. ACheckpointOk=False ise HICBIR dosyaya dokunmaz. }
@@ -303,6 +319,17 @@ type
       budar. Cokme sonrasi acilista otomatik yapilir. }
     function Checkpoint(DoSync: Boolean = True): Boolean;
 
+    { SKILL9 (Fix 9d): YAZMADAN ONCE YABANCI COMMIT'LERI UYGULA.
+      Cok yazarli yukte baska bir oturumun fsync'li commit'i (durabil LSN)
+      bu oturumun gorunumunden (ViewLsn) ilerideyse, o commit'lerin sayfa
+      imajlari onbellege UYGULANIR. Boylece yazma kumesi eski sayfa
+      imajlari uzerine kurulmaz; sayfa duzeyi sessiz ezme (olculen: 60 s
+      coklu yazici kosusunda 1108 basarili INSERT kaybi) olusmaz.
+      WAL budanmissa (ViewLsn < HeaderLsn) veri yalnizca DISKTEDIR:
+      artimsal uygulama yetmez, tam tazeleme yapilir ve cagiran islemi
+      yeniden dener. Donus: en az bir yabanci commit uygulandiysa True. }
+    function RefreshForeign: Boolean;
+
     function GetCount: Integer;
     property Count: Integer read GetCount;
 
@@ -338,6 +365,10 @@ type
     property Poisoned: Boolean read FPoisoned;
     property PoisonReason: string read FPoisonReason;
     procedure DebugFailRecovery(AValue: Boolean);
+    { SKILL9 (Fix 2b): tam onbellek tazelemesi TAMAMLANDIKTAN sonra cagrilir
+      (motor kilitleri altinda). Yalnizca bayrak kuran bir yordam baglanmali;
+      I/O veya kilit alma YASAK. AUser geri cagrima aynen gecilir. }
+    procedure SetOnFullRefresh(AEvent: TVdbFullRefreshEvent; AUser: Pointer);
     { POISONED ise ecInvalidState firlatir; degilse hicbir sey yapmaz. }
     procedure EnsureUsable;
     { Acilista `.odb.idx` hizli yolu kullanildi mi? Kullanilmadiysa tam
@@ -455,7 +486,7 @@ begin
     FStore.SetEncryptionKey(FKey);
   { WAL yolu: <db>.wal. Boylece tek dosya adi sozlesmesi korunur. }
   FWal := TVdbPageWal.Create(ADbPath + '.wal');
-  FInTxn := False;
+  SetInTxn(False);
   FRecoverLimit := 0;
   FWalMaxBytes := VDB_WAL_MAX_BYTES;
   FPendingIdx := TDictionary<LongWord, Integer>.Create;
@@ -470,6 +501,8 @@ begin
   FPoisoned := False;
   FPoisonReason := '';
   FDebugFailRecovery := False;
+  FOnFullRefresh := nil;
+  FOnFullRefreshUser := nil;
   { v3.3: ICERIK damgasi. Her motor ornegi farkli bir ust 32 bit tabani alir,
     boylece yeni bir motor (or. VACUUM/RESTORE sonrasi) eski bir zone map
     damgasiyla CAKISAMAZ. Alt 32 bit yalnizca VERI DEGISTIREN commit'lerde
@@ -553,6 +586,16 @@ var
   needFull: Boolean;
 begin
   if (FWal = nil) or (FStore = nil) then Exit;
+  { SKILL9 (Fix 9bt): `st` yerel bir kayittir ve FPC onu SIFIRLAMAZ. Tam
+    tazeleme yolunda `FWal.Recover` yalnizca WAL'de govde varsa calisiyor,
+    ama asagida `if st.Commits > 0 then SetViewLsn(st.AppliedLsn)` KOSULSUZ
+    okunuyordu. WAL bosken (baska oturum checkpoint ile budadiysa) bu,
+    cop bir AppliedLsn'i gorunum LSN'ine yazip oturumu commit'lerin
+    OTESINE tasiyor: okuma eksik satir gorur, sema katalogu kaybolur,
+    freelist ile sayfa imaji celisir (olculdu: f9bs_2 +10, f9bs_6
+    'sema katalogu okunamadi' ve 'freelist tutarsiz: sayfa 1 ... 11 canli
+    hucre'). Kayit her yolda sifirdan baslar. }
+  FillChar(st, SizeOf(st), 0);
   if FStore.Encrypted then
     FWal.SetEncryptionKey(FStore.Key, FStore.Salt);
 
@@ -571,7 +614,7 @@ begin
       FWal.Recover(ApplyReadOnly, st, FRecoverLimit, 0, False);
       SetWalStats(st);
       if st.Commits > 0 then
-        FStore.SetViewLsn(FWal.WrittenLsn);
+        FStore.SetViewLsn(st.AppliedLsn);
     end
     else
       FStore.SetViewLsn(FStore.LSN);
@@ -596,23 +639,42 @@ begin
     LSN'ine cekiyor ve veri-yalniz commit'lerde meta GERIDE kalabiliyordu.
     Artik taban ViewLsn'dir.
     FRecoverLimit > 0 (AS OF) kismi kurtarmadir; delta yoluna girmez. }
-  needFull := (FRecoverLimit > 0) or (FStore.ViewLsn < FWal.HeaderLsn);
+  { SKILL9 (Fix 9l DENENDI ve GERI ALINDI) - "yalniz gerekliyse tam
+    tazeleme" (needFull = FRecoverLimit > 0 veya ViewLsn < HeaderLsn)
+    denendi; OLCULEN SONUC: 8 kosuda 5 FAIL, veri kaybi geri dondu
+    (main/2: yazici 118959 INSERT, yeniden acilista 118038 -> 921 kayip,
+    HATA=0). Yani artimsal yol (MinLSN = ViewLsn) pratikte EKSIKSIZ
+    DEGILDIR; Fix 9i invaryanti tek basina yetmiyor (baska oturumun
+    checkpoint budamasi HeaderLsn'i bu oturumun gorunumune gore one
+    tasiyabiliyor, ViewLsn < HeaderLsn kontrolu bunu her zaman
+    yakalamiyor). Tam tazeleme bu yuzden ZORUNLU kalir; maliyeti ve yan
+    etkisi (FHeap.Open) performans/ayri ariza olarak izlenir. }
+  needFull := True;
 
   if needFull then
   begin
-    { BILINEN SINIR (SKILL8): DropCache YALNIZ temiz cerceveleri atar.
-      Yerlesik kirli bir cerceve (bu oturumun daha onceki commit'inden,
-      dosyaya henuz inmemis imaj) dosyadaki daha yeni imajin uzerine
-      yazilabilir; WAL kurtarma cogu durumda daha yeni imaji InstallPage ile
-      geri kurar (tests/dirty_refresh bunu dogrular: 5/5 PASS), ancak WAL'de
-      kurtarilacak kare kalmadiginda bu koruma yoktur.
-      Kirli cerceveleri de atan bir DropCacheAll denendi: TAM tazelemede
-      calisiyor, ancak sema katmani store tazelemesinden haberdar olmadigi
-      icin "diskte 4 tablo, bellekte 3 tablo" durumunu ortaya cikardi ve
-      DDL'i reddetti (tests/bench_report, gates14 FAIL). Sema tazeleme
-      mimarisi eklenmeden bu degisiklik guvenli degildir; geri alindi.
-      Ayrintili bulgu: docs/finalization/ACCELERATED_STABILITY_REPORT.md. }
-    FStore.DropCache;
+    { SKILL9 (Fix 9bu, TESHIS): tam tazeleme/checkpoint LSN zincirini izle.
+      Olculen ariza: tam tazeleme sonrasi sema katalogu bos gorunuyor ve
+      freelist ile sayfa imaji celisiyor (f9bs_6, f9bt_3). }
+    FStore.NoteEv(Format('sr:tam view=%u lsn=%u dur=%u hdr=%u hasContent=%d',
+      [Int64(FStore.ViewLsn), Int64(FStore.LSN), Int64(FStore.DurableLsn),
+       Int64(FWal.HeaderLsn), Ord(FWal.HasContent)]));
+    { SKILL9 (Fix 2): TAM yenilemede onbellekteki TUM cerceveler (kirli
+      olanlar dahil) atilir. KIRLI BIR CERCEVEYI KORUMAK TEMEL OLARAK
+      GUVENLI DEGILDIR: bu oturumun sonraki commit'i onu YENI LSN ile
+      damgalar, Flush'taki StaleOnDisk korumasi devre disi kalir ve baska
+      oturumun onayli imaji ezilir (dirty_refresh ile kanitlandi). Yetkili
+      gorunum daima disk + WAL(>HeaderLsn) + pending'tir; acik islem yokken
+      bellekteki kirli imaj ondan daha yeni olamaz. Karar ve guvenlik
+      onkosullari store icindedir (DropCacheForFullRefresh, fail-closed).
+      Acik islem varken tam tazeleme YAPILMAZ: once kontrol, sonra
+      mutasyon. Eskiden kontrol DropCache'ten SONRA idi; hata halinde
+      onbellek zaten kismen dusurulmustu. }
+    if FInTxn then
+      raise EVdbPageEngine.Create(
+        'baska bir surec commit etti; acik islem varken onbellek ' +
+        'tazelenemez (islem kilidi tutulmamis)');
+    FStore.DropCacheForFullRefresh;
     if FWal.HasContent then
     begin
       { MinLSN = HeaderLsn: o LSN'e kadar zaten veri dosyasinda.
@@ -620,18 +682,41 @@ begin
         bastan tarar.
         v3.31: yalnizca onbellege kur (paylasimli kilit altinda yazma
         EWriteError uretir); imaj WAL'de fsync'li. }
-      FWal.Recover(ApplyRecoveredView, st, FRecoverLimit, FWal.HeaderLsn, True);
+      FWal.Recover(ApplyRecoveredView, st, FRecoverLimit, 0, True);
       SetWalStats(st);
       if st.Commits > 0 then
         FStore.SetLSN(FWal.WrittenLsn);
       InstallPending(True);
     end;
-    { Tam yeniden yukleme bitti: gorunum, veri dosyasinin duzeyidir.
-      Meta LSN'i geride kaldiysa (veri-yalniz commit'ler) burada
+    { Tam yeniden yukleme bitti. Onbellek dusurulup disk + TUM WAL
+      govdesi yeniden uygulandi; uygulanmis durumun LSN'i st.AppliedLsn'dir.
+      SKILL9 (Fix 9i): gorunum buraya esitlenir, `FStore.LSN`e DEGIL -
+      FLSN meta/baslik LSN'i ile ileri tasinir (commit kaydi okunmamis
+      cerceveler dahil) ve gorunumu onlarin otesine tasimak o commit'leri
+      SONSUZA KADAR atlatir (olculen 143 satir kayip). }
+    if st.Commits > 0 then
+      FStore.SetViewLsn(st.AppliedLsn);
+    FStore.NoteEv(Format('sr:bitti commits=%d applied=%u view=%u lsn=%u',
+      [st.Commits, Int64(st.AppliedLsn), Int64(FStore.ViewLsn),
+       Int64(FStore.LSN)]));
+    { Meta LSN'i geride kaldiysa (veri-yalniz commit'ler) burada
       duzeltilir; aksi halde NextLSN LSN yeniden kullanimi yapardi. }
     if FStore.LSN < FWal.HeaderLsn then
       FStore.SetLSN(FWal.HeaderLsn);
-    FStore.SetViewLsn(FStore.LSN);
+    { SKILL9 (Fix 9m) - DURABIL LSN TABANI (Fix 2h ile ayni gerekce).
+      Baska oturumun checkpoint'i WAL'i budayinca bu oturumun WAL gorunumu
+      bosalabilir (HeaderLsn = 2, yani "govde yok") ve tam tazeleme sonrasi
+      FLSN kucuk kalir. Diskteki sayfalar ise daha YUKSEK LSN tasir: okuma
+      `bayat` verir ve checkpoint WAL'i yanlis (kucuk) LSN'e kirpar.
+      Olculen belirti: `wal_main header=2 written=2 tail=4024`, ardindan
+      `EVdbHeap: yinelenen anahtar $0 (sayfa 1)`. `.gen` durabil LSN'i
+      yalnizca fsync basarili olduktan sonra yazilir ve monotondur; diske
+      inmis her sayfanin LSN'i ondan buyuk olamaz. Gorunum de en az bu
+      tabana esitlenir (aksi halde okuma bayat sayfa gorur). }
+    if FStore.DurableLsn > FStore.LSN then
+      FStore.SetLSN(FStore.DurableLsn);
+    if FStore.ViewLsn < FStore.LSN then
+      FStore.SetViewLsn(FStore.LSN);
     { v3.17: dizin (Anahtar -> sayfa/slot) ESKI kalirsa yazma, baska
       surecin kullandigi sayfalari yeniden tahsis edip satirlari EZER
       (prochk yakaladi). Tam yolda dizin bastan kurulur. }
@@ -643,6 +728,15 @@ begin
           'tazelenemez (islem kilidi tutulmamis)');
       FHeap.Open;
     end;
+    { SKILL9 (Fix 2b): ust katmana (SQL sema onbellegi) HABER VER. Tam
+      tazeleme onbellekteki TUM cerceveleri attigi icin sema sayfasi da
+      yeniden diskten okunur; sema katmani kendi FTables kopyasini
+      tazelemezse diskteki yeni tablolar ("lc" gibi) katalogdan dusmus
+      gorunur ve GuardSchemaLoss DDL'i hakli olarak reddeder. Geri cagrim
+      MOTOR KILITLERI ALTINDA calisir: yalnizca bir BAYRAK kurmali; I/O,
+      kilit alma veya istisna YASAK (burada yalnizca atesleriz). }
+    if Assigned(FOnFullRefresh) then
+      FOnFullRefresh(FOnFullRefreshUser);
     Exit;
   end;
 
@@ -670,7 +764,11 @@ begin
     if st.Commits > 0 then
     begin
       FStore.SetLSN(FWal.WrittenLsn);
-      FStore.SetViewLsn(FWal.WrittenLsn);
+      { SKILL9 (Fix 9i): gorunum yalnizca GERCEKTEN uygulanan commit'lerin
+        en buyugune esitlenir (AppliedLsn). WrittenLsn commit kaydi
+        okunmamis cerceveleri de kapsayabilir; gorunumu onlarin otesine
+        tasimak o commit'leri sonsuza kadar atlatir. }
+      FStore.SetViewLsn(st.AppliedLsn);
     end;
     InstallPending(True);
     { v3.17: dizin bayat kalirsa yazma satir EZER. v3.31: tam tarama yerine
@@ -703,6 +801,7 @@ var
 
 begin
   if Assigned(VdbOpenProbe) then tPrev := OpenNowUs;
+  FStore.Trace('eng:store');
   FStore.OpenEx(ACreate, AReadOnly, ABusyMs);
   Mark(VDB_OPEN_PROBE_STORE);
   { v3.31 (C/6): surecler arasi grup fsync. `.gen`'deki durabil LSN ile
@@ -710,10 +809,13 @@ begin
   FDurableLsn := FStore.DurableLsn;
   if FStore.Encrypted then
     FWal.SetEncryptionKey(FStore.Key, FStore.Salt);
+  FStore.Trace('eng:wal');
   FWal.Open(AReadOnly);
   Mark(VDB_OPEN_PROBE_WAL);
   FStore.OnSpill := OnSpill;
   FStore.OnMiss := OnMiss;
+  { SKILL9 (Fix 9aa): serbest birakma guvenlik kancasi. }
+  FStore.OnFreeSafe := FreeIsSafe;
   { v3.16: cok surec — baska bir surec commit edince WAL gorunumunu tazele. }
   FStore.OnRefreshed := StoreRefreshed;
 
@@ -722,16 +824,23 @@ begin
     kilit altinda yazma yapilamaz. Bu yuzden yazan oturumda acilis TAM kilit
     altinda yapilir, sonunda paylasimliya inilir. }
   if not AReadOnly then
-    FStore.AcquireWriteOpen
+  begin
+    FStore.Trace('eng:acq');
+    FStore.AcquireWriteOpen;
+  end
   else
+  begin
     { v3.18: SALT-OKUNUR acilis da PAYLASIMLI kilit altinda yapilir. Once RO
       oturum kilidi oturum boyu tuttugu icin bu gerekmiyordu gorunuyordu;
       artik kilit ifade basina oldugu icin acilis (WAL imajlari, `.odb.idx`
       yuklemesi, heap dizini) kilitsiz kalirdi ve tam o anda commit eden bir
       yazarla yarisa girip YARIM/ESKI goruntu okuyabilirdi. Acilis bitince
       birakilir; RO oturum diske yine hicbir sey yazmaz. }
+    FStore.Trace('eng:acq');
     FStore.AcquireRead;
+  end;
   try
+    FStore.Trace('eng:recover');
     if FWal.HasContent then
     begin
       if AReadOnly then
@@ -740,9 +849,10 @@ begin
         katmaninda bellek imaji olarak tutulur ve okuma oradan karsilanir. }
       FWal.Recover(ApplyReadOnly, st, FRecoverLimit);
       SetWalStats(st);
-      { v3.31: gorunum LSN'i kurtarilan son commit. RO oturum diske yazmaz. }
+      { v3.31: gorunum LSN'i kurtarilan son commit. RO oturum diske yazmaz.
+        SKILL9 (Fix 9i): AppliedLsn - uygulanmis commit'lerin en buyugu. }
       if st.Commits > 0 then
-        FStore.SetViewLsn(FWal.WrittenLsn);
+        FStore.SetViewLsn(st.AppliedLsn);
       FHeap := TVdbHeap.Create(FStore);
       FIdxUsed := False;
       FIdxErr := '';
@@ -750,8 +860,21 @@ begin
         FHeap.Open
       else
         FIdxUsed := True;
-      FInTxn := False;
+      SetInTxn(False);
       ClearPending;
+      { SKILL9 (Fix 2h-b): bu dal `Exit` ile erken cikar; asagidaki ortak
+        durabil-LSN tabani calismaz. WAL'de TAMAMLANMIS commit varsa gorunum
+        zaten o commit'in LSN'indedir (izolasyon: daha yeni bir commit'in
+        sayfalari okunmamali), o yuzden taban UYGULANMAZ. Commit yoksa
+        gorunum basliktaki eski LSN'de kalirdi ve baska oturumun checkpoint
+        ettigi sayfa bayat gorunurdu; bu durumda taban guvenlidir cunku
+        disktaki durum durabil durumun ta kendisidir. }
+      if st.Commits = 0 then
+      begin
+        FDurableLsn := FStore.DurableLsn;
+        if (FDurableLsn <> 0) and (FStore.ViewLsn < FDurableLsn) then
+          FStore.SetViewLsn(FDurableLsn);
+      end;
       Mark(VDB_OPEN_PROBE_RECOVER);
       Mark(VDB_OPEN_PROBE_HEAP);
       Mark(VDB_OPEN_PROBE_FINISH);
@@ -767,12 +890,47 @@ begin
       Kurtarma sonrasi FLSN, gercek son commit LSN'ine esitlenir. }
     if st.Commits > 0 then
       FStore.SetLSN(FWal.WrittenLsn);
-    FStore.SetViewLsn(FStore.LSN);
     if st.Frames > 0 then
       FStore.Flush(True);
   end;
+  { SKILL9 (Fix 2h) - ACILISTA GORUNUM TABANI. Belirti: cok yazarli
+    yukte `VdbOpenWithBusyTimeout` ara sira
+    `EVdbPageStale: sayfa N bayat: disk LSN X > gorunum LSN Y` ile
+    dusuyordu (olculdu: bench_scale S8, 'acilis: sayfa 56 bayat:
+    disk LSN 734 > gorunum LSN 709'). Kok neden: acilis basligi (meta
+    sayfa) okundugunda baska bir oturumun checkpoint'i veri sayfalarini
+    ZATEN yazmis, basligi henuz ilerletmemis olabiliyor. `.gen` durabil
+    LSN'i yalnizca fsync BASARILI olduktan sonra yazilir ve monotondur;
+    dolayisiyla diske inmis her sayfanin LSN'i bu degerden buyuk olamaz.
+    Gorunum (ve FLSN) en az durabil LSN'e esitlenir. Bu bir GEVSETME
+    degildir: durabil LSN'in ustundeki sayfalar hala `CheckFreshRead` ile
+    reddedilir. FLSN'i de esitlemek zorunludur; aksi halde yeni commit
+    daha kucuk bir LSN uretir ve LSN monotonlugu bozulur.
+    ONEMLI (2h-b): bu taban `if FWal.HasContent` blogunun ICINDE
+    OLAMAZ. Baska oturumun checkpoint'i WAL'i BUDADIGINDA yeni oturum
+    BOS WAL ile acilir; blok atlanirsa gorunum basliktaki eski LSN'de
+    kalir ve heap taramasi checkpoint'in yazdigi sayfayi bayat gorur.
+    Olculen ariza tam olarak bu durumdu (ayni LSN'ler tekrarlandi:
+    disk 734 > gorunum 709). Bu yuzden taban kurtarma blogunun DISINDA,
+    hem bos hem dolu WAL icin uygulanir.
+    Salt-okunur oturumda FLSN degistirilmez (RO diske yazmaz, meta
+    kirletilmez); yalnizca gorunum durabil LSN'e kadar ilerletilir. }
+  FDurableLsn := FStore.DurableLsn;
+  if AReadOnly then
+  begin
+    if (FDurableLsn <> 0) and (FStore.ViewLsn < FDurableLsn) then
+      FStore.SetViewLsn(FDurableLsn);
+  end
+  else
+  begin
+    if (FDurableLsn <> 0) and (FStore.LSN < FDurableLsn) then
+      FStore.SetLSN(FDurableLsn);
+    if FStore.ViewLsn < FStore.LSN then
+      FStore.SetViewLsn(FStore.LSN);
+  end;
   Mark(VDB_OPEN_PROBE_RECOVER);
 
+  FStore.Trace('eng:heap');
   FHeap := TVdbHeap.Create(FStore);
   FIdxUsed := False;
   FIdxErr := '';
@@ -785,19 +943,21 @@ begin
   Mark(VDB_OPEN_PROBE_HEAP);
 
   { Kurtarma sonrasi temiz bir taban: her sey diskte ve fsync'li. }
+  FStore.Trace('eng:flush');
   if FWal.HasContent then
   begin
     FStore.Flush(True);
     FWal.Truncate(FStore.LSN);
   end;
   finally
+    FStore.Trace('eng:rel');
     if not AReadOnly then
       FStore.ReleaseWrite
     else
       FStore.ReleaseRead;
   end;
   Mark(VDB_OPEN_PROBE_FINISH);
-  FInTxn := False;
+  SetInTxn(False);
   ClearPending;
 end;
 
@@ -894,19 +1054,29 @@ begin
   begin
     closeOk := False;
     try
-      FStore.AcquireDataWrite;
+      { SKILL9 (Fix 9ao) KILIT SIRASI: `.gen` rezervasyonu ONCE, veri kilidi
+        SONRA (bkz. AcquireWrite/Commit). Burada once yalniz AcquireDataWrite
+        alinip Checkpoint icinde rezervasyon istenirse sira ters olur ve
+        rezervasyonu tutan bir yazarla karsilikli kilitlenme olusur. }
+      if not FStore.TryAcquireWriteHold then
+        FStore.AcquireWriteHold;
       try
-        Checkpoint(True);
-        { v3.32 TEK DOSYA: WAL tutamacini KILIT ALTINDA kapat. Windows'ta
-          acik tutamak varken DeleteFile basarisiz olur; ayrica kapanis
-          ile ayni anda baska bir surec WAL'e yazamasin. FWal.Close
-          idempotenttir (asagida tekrar cagrilir). }
-        if FWal <> nil then
-          FWal.Close;
-        DropSideFiles(True);
-        closeOk := True;
+        FStore.AcquireDataWrite;
+        try
+          Checkpoint(True);
+          { v3.32 TEK DOSYA: WAL tutamacini KILIT ALTINDA kapat. Windows'ta
+            acik tutamak varken DeleteFile basarisiz olur; ayrica kapanis
+            ile ayni anda baska bir surec WAL'e yazamasin. FWal.Close
+            idempotenttir (asagida tekrar cagrilir). }
+          if FWal <> nil then
+            FWal.Close;
+          DropSideFiles(True);
+          closeOk := True;
+        finally
+          FStore.ReleaseDataWrite;
+        end;
       finally
-        FStore.ReleaseDataWrite;
+        FStore.ReleaseWriteHold;
       end;
     except
       { Kapanis zinciri kirilmaz. Kilit alinamadiysa checkpoint ATLANIR:
@@ -918,6 +1088,7 @@ begin
   end;
   FStore.OnSpill := nil;
   FStore.OnMiss := nil;
+  FStore.OnFreeSafe := nil;
   ClearPending;
   FreeAndNil(FHeap);
   { v3.32 TEK DOSYA: `.gen` temizligini store yapar cunku silme, tam
@@ -942,7 +1113,7 @@ end;
 
 procedure TVdbPageEngine.SimulateCrash;
 begin
-  FInTxn := False;
+  SetInTxn(False);
   if FStore <> nil then
   begin
     FStore.OnSpill := nil;
@@ -959,6 +1130,13 @@ end;
 procedure TVdbPageEngine.DebugFailRecovery(AValue: Boolean);
 begin
   FDebugFailRecovery := AValue;
+end;
+
+procedure TVdbPageEngine.SetOnFullRefresh(AEvent: TVdbFullRefreshEvent;
+  AUser: Pointer);
+begin
+  FOnFullRefresh := AEvent;
+  FOnFullRefreshUser := AUser;
 end;
 
 procedure TVdbPageEngine.EnsureUsable;
@@ -1001,7 +1179,7 @@ begin
     WAL o bolumu geri kirpti. Diskteki durabil taban yeniden yuklenir. }
   FStore.DiscardView;
   ClearPending;
-  FInTxn := False;
+  SetInTxn(False);
   { 1b) v3.41 / disk_full DF8 (olculen hayalet satir): basarisiz commit'in
     cerceveleri WAL'in BELLEK tamponunda kalir -- Commit, cagiran tekrar
     deneyebilsin diye bilerek korur. Onbellek bosaltildigi icin sonraki
@@ -1058,13 +1236,16 @@ begin
   if i >= 0 then
   begin
     Move(P^, FPending[i].Data^, VDB_PAGE_SIZE);
-    { C-16: damga CRC'den once (ust sinir FStore.LSN; commit'te gercek
-      commit LSN ile ezilir). Yalniz gercek VDbPage imajlarinda LSN alani
-      vardir: freelist trunk sayfalari ham bicimdedir ve 20. bayt onlarin
-      IKINCI girdisidir; oraya damga yazmak trunk'i bozar. Meta sayfada da
-      damga yoktur. }
+    { SKILL9 (Fix 9z2) - OLCULEN SESSIZ KAYIP: damga KOSULSUZ yaziliyordu.
+      Cerceve bir islem icinde damgalanmissa LSN'i NextLSN (FStore.LSN'den
+      BUYUK) olabilir; kosulsuz yazim onu FStore.LSN'e DUSURUYORDU. Dusuk
+      LSN'li pending imaj sonra monoton kural (Fix 9n) geregi "bayat"
+      sayilip atiliyor ya da daha eski icerikle yeni cercevenin uzerine
+      yaziliyordu. LSN SAYFA BASINA MONOTONDUR: damga yalnizca YUKARI
+      cekilir, asla geri alinmaz. }
     if (PageNo <> VDB_HDR_PAGE) and
-       (PageHdr(PVdbPage(FPending[i].Data))^.Magic = VDB_PAGE_MAGIC) then
+       (PageHdr(PVdbPage(FPending[i].Data))^.Magic = VDB_PAGE_MAGIC) and
+       (PageHdr(PVdbPage(FPending[i].Data))^.LSN < FStore.LSN) then
       PageHdr(PVdbPage(FPending[i].Data))^.LSN := FStore.LSN;
     PageSeal(PVdbPage(FPending[i].Data));
     FPending[i].Mark := FStore.TxnMarkOf(PageNo);
@@ -1081,10 +1262,14 @@ begin
   FPending[i].Mark := FStore.TxnMarkOf(PageNo);
   GetMem(FPending[i].Data, VDB_PAGE_SIZE);
   Move(P^, FPending[i].Data^, VDB_PAGE_SIZE);
-  { C-16: damga CRC'den once (ust sinir FStore.LSN). Trunk/meta imajlarinda
-    LSN alani yoktur; damga yalniz gercek VDbPage imajlarina yazilir. }
+  { C-16 / Fix 9z2: damga CRC'den once; LSN SAYFA BASINA MONOTONDUR, bu
+    yuzden yalniz YUKARI cekilir. Cerceve islem icinde NextLSN ile
+    damgalanmis olabilir; kosulsuz yazim onu dusurur ve imaj sonradan
+    "bayat" sayilip atilirdi (olculen kayip). Trunk/meta imajlarinda LSN
+    alani yoktur; damga yalniz gercek VDbPage imajlarina yazilir. }
   if (PageNo <> VDB_HDR_PAGE) and
-     (PageHdr(PVdbPage(FPending[i].Data))^.Magic = VDB_PAGE_MAGIC) then
+     (PageHdr(PVdbPage(FPending[i].Data))^.Magic = VDB_PAGE_MAGIC) and
+     (PageHdr(PVdbPage(FPending[i].Data))^.LSN < FStore.LSN) then
     PageHdr(PVdbPage(FPending[i].Data))^.LSN := FStore.LSN;
   { Cerceveden tahliye aninda CRC BAYAT olabilir (sayfa henuz
     muhurlenmemis). Pending imaji sonradan OnMiss ile okunup
@@ -1114,6 +1299,43 @@ begin
   { Kirli sayfa diske YAZILMAZ; WAL tamponuna alinir. Depo bu sayfayi
     onbellekten cikarir, sonraki okuma OnMiss ile buradan gelir. }
   AddPending(PageNo, P);
+end;
+
+{ SKILL9 (Fix 9aa): SERBEST BIRAKMA GUVENLIK DENETIMI.
+  "Sayfada canli hucre kalmadi" karari bu oturumun onbellek gorunumunden
+  verilir. Gorunum WAL'in yazilmis ucunun (WrittenLsn) GERISINDE kaldiysa,
+  baska bir oturumun commit'i bu onbellege henuz UYGULANMAMISTIR; sayfa
+  gercekte dolu olabilir. Bu durumda serbest birakma ERTELENIR: sayfa bos
+  bir heap sayfasi olarak kalir, yalniz yer sizar - commit edilmis satirlar
+  korunur. Gorunum yetistiginde (sonraki tazeleme/commit) karar yeniden
+  verilir; o zaman "bos" bilgisi guvenilirdir.
+  Olculen kayip: main thread CRUD + checkpoint, 20 kosuda 1 kez; yazici
+  17870 commit, yeniden acilista 17834 - TEK ve BITISIK 36 satir, tum
+  teshis sayaclari 0.
+  ViewLsn = 0: gorunum henuz kurulmadi (dogrudan depo kullanimi) -> denetim
+  yapilmaz. }
+function TVdbPageEngine.FreeIsSafe(PageNo: LongWord): Boolean;
+var
+  g: QWord;
+begin
+  Result := True;
+  if FStore.ReadOnly then Exit;
+  { Fix 9ab: asil guvenilir olcut NESIL SAYACIDIR. WrittenLsn yalniz bu
+    oturumun gordugu WAL ucunu bilir; baska bir surecin yeni commit'ini
+    gormez (olcum: koruma hic tetiklenmedi, serbest_erteleme=0). ReadGen
+    ise her commit'te ilerleyen paylasimli sayactir ve tek bellek
+    erisimidir. Nesil FSigGen'den ileriyse bu oturumun gorunumu en az bir
+    commit geridedir -> serbest birakma ERTELENIR. }
+  g := FStore.ReadGen;
+  if (g <> 0) and (g <> FStore.GenStamp) then
+  begin
+    Result := False;
+    Exit;
+  end;
+  if FWal = nil then Exit;
+  if FStore.ViewLsn = 0 then Exit;
+  if FWal.WrittenLsn > FStore.ViewLsn then
+    Result := False;
 end;
 
 function TVdbPageEngine.OnMiss(PageNo: LongWord; P: PVdbPage): Boolean;
@@ -1176,35 +1398,35 @@ function TVdbPageEngine.Insert(Key: QWord; const Value: TBytes): Boolean;
 begin
   RequireWritable;
   Result := FHeap.Insert(Key, Value);
-  if Result then FInTxn := True;
+  if Result then SetInTxn(True);
 end;
 
 function TVdbPageEngine.Insert(Key: QWord; Data: PByte; DataLen: Integer): Boolean;
 begin
   RequireWritable;
   Result := FHeap.Insert(Key, Data, DataLen);
-  if Result then FInTxn := True;
+  if Result then SetInTxn(True);
 end;
 
 function TVdbPageEngine.Update(Key: QWord; const Value: TBytes): Boolean;
 begin
   RequireWritable;
   Result := FHeap.Update(Key, Value);
-  if Result then FInTxn := True;
+  if Result then SetInTxn(True);
 end;
 
 function TVdbPageEngine.Update(Key: QWord; Data: PByte; DataLen: Integer): Boolean;
 begin
   RequireWritable;
   Result := FHeap.Update(Key, Data, DataLen);
-  if Result then FInTxn := True;
+  if Result then SetInTxn(True);
 end;
 
 function TVdbPageEngine.Delete(Key: QWord): Boolean;
 begin
   RequireWritable;
   Result := FHeap.Delete(Key);
-  if Result then FInTxn := True;
+  if Result then SetInTxn(True);
 end;
 
 function TVdbPageEngine.TryGet(Key: QWord; out Value: TBytes): Boolean;
@@ -1307,6 +1529,7 @@ begin
     (Checkpoint sonrasi WrittenLsn = CheckpointLSN olur; checkpoint veriyi
     zaten fsync ettigi icin eski hedefin atlanmasi dogrudur.) }
   if ALsn > FWal.WrittenLsn then Exit;
+  VDbSyncProbe('await:giris');
   while True do
   begin
     leader := False;
@@ -1353,13 +1576,17 @@ begin
         Exit;
       end;
       err := '';
+      VDbSyncProbe('fsync:lider-flush');
       try
         FWal.SyncDurable;
       except
         on E: Exception do
           err := E.Message;
       end;
+      VDbSyncProbe('fsync:lider-bitti');
+      VDbSyncProbe('fsync:cs-bekliyor');
       FSyncCs.Enter;
+      VDbSyncProbe('fsync:cs-alindi');
       try
         { B-18: SetDurableLsn istisna atarsa bile FSyncBusy temizlenmeli ve
           bekleyenler uyandirilmali; aksi halde grup fsync kilitli kalir.
@@ -1371,7 +1598,9 @@ begin
             if target > FDurableLsn then
               FDurableLsn := target;
             { v3.31: surecler arasi bildirim — yalnizca basarili fsync'ten SONRA. }
+            VDbSyncProbe('fsync:lsn-yaz');
             FStore.SetDurableLsn(target);
+            VDbSyncProbe('fsync:lsn-yazildi');
             { SKILL2 §19.2: commit DURABIL. Buradan sonra olum commit'i
               kaybettiremez. }
             CrashPoint(VDB_CRASH_STAGE_COMMIT_POST_SYNC);
@@ -1392,7 +1621,10 @@ begin
         raise EVdbPageEngine.Create('WAL fsync hatasi: ' + err);
     end
     else
+    begin
+      VDbSyncProbe('fsync:bekleyen');
       FSyncEvt.WaitFor(20);
+    end;
   end;
 end;
 
@@ -1409,6 +1641,15 @@ begin
       [AStats.Frames, AStats.Commits])
   else
     FWalRecoveryWarn := '';
+end;
+
+procedure TVdbPageEngine.SetInTxn(AValue: Boolean);
+begin
+  FInTxn := AValue;
+  { SKILL9 (Fix 9q): depo ayni bilgiyi kullanir. Depo tarafi yalniz bu
+    bayrak ACIKKEN tam tazelemeyi reddeder/erteler. }
+  if FStore <> nil then
+    FStore.RefreshBlocked := AValue;
 end;
 
 function TVdbPageEngine.DoCommit(DoSync: Boolean; out ASyncLsn: LongWord): Boolean;
@@ -1516,6 +1757,7 @@ begin
         olusursa commit'i gorunur kilmak icin meta imaji yazilir. }
   if FWal.BufferedCount = 0 then
   begin
+    Inc(VdbStatMetaOnlyCommit);
     FStore.BuildMetaImage(meta);
     FWal.AppendFrame(VDB_HDR_PAGE, @meta, LSN);
   end;
@@ -1555,7 +1797,7 @@ begin
   {$ENDIF}
 
   FStore.EndTxn;
-  FInTxn := False;
+  SetInTxn(False);
   { v3.16: motoru DOGRUDAN kullanan oturumlar islem kilidi acmaz; guvenlik
     aginin aldigi tam kilit burada birakilir (backend yolunda FWriteDepth>0
     oldugu icin no-op). }
@@ -1577,14 +1819,103 @@ var
 begin
   { v3.29: Checkpoint'in "pending -> onbellek" adimi. Diske yazma, fsync ve
     WAL budama YAPILMAZ; bu yuzden veri kaybi riski yoktur (bkz
-    StoreRefreshed gerekcesi). Yalnizca pinli olmayan, onbellekte BULUNMAYAN
-    imajlar kurulur: bir sayfa onbellekte varsa cerceve imaji pending
-    kopyasindan her zaman daha yeni/esittir. }
+    StoreRefreshed gerekcesi).
+
+    SKILL9 (Fix 9z): onceden yalnizca YERLESIK OLMAYAN imajlar kuruluyordu
+    ("cerceve her zaman daha yeni" varsayimi). Bu varsayim yanlisti: icerigi
+    daha eski ama LSN'i daha yuksek bir cerceve, daha yeni pending imajin
+    sessizce atilmasina yol aciyordu. Artik her pending imaj kurulur;
+    monoton LSN kurali (Fix 9n) hangi imajin kalacagina karar verir. }
   for i := 0 to FPendingCount - 1 do
-    if not FStore.IsResident(FPending[i].PageNo) then
-      FStore.InstallPage(FPending[i].PageNo, PVdbPage(FPending[i].Data),
-        AViewOnly);
+    FStore.InstallPage(FPending[i].PageNo, PVdbPage(FPending[i].Data),
+      AViewOnly);
   ClearPending;
+end;
+
+{ SKILL9 (Fix 9d) - gerekce bildirimde; burada YALNIZ uygulama var.
+  Cagri yeri: TVdbBackendV3.CommitBatch, ApplyBatch'ten once. Yazma
+  kumesinin satir islemleri (s.Order) HENUZ uygulanmamistir; ApplyBatch
+  bunlari taze sayfalar uzerinde uygular. Bu yuzden onbellegi tazelemek
+  (hatta tamamen dusurmek) yarim kalmis bir satir islemi birakmaz. }
+function TVdbPageEngine.RefreshForeign: Boolean;
+var
+  st: TVdbWalStats;
+  i: Integer;
+begin
+  Result := False;
+  if (FStore = nil) or (FWal = nil) then Exit;
+  if FStore.ReadOnly then Exit;
+  { AS OF kismi kurtarma modunda gorunum sabittir; tazeleme yapilmaz. }
+  if FRecoverLimit <> 0 then Exit;
+  FWal.Refresh(False);
+
+  { SKILL9 (Fix 9h-b) - TETIK: VARSAYIM DEGIL, WAL BASLIGI.
+    Onceki tetik `FStore.ViewLsn >= FStore.DurableLsn` idi; durabil LSN
+    yalnizca fsync BASARILI olduktan sonra ilerler. Yabanci bir commit
+    WAL'e yazilmis (commit kaydi append edilmis) ama fsync'i henuz
+    tamamlanmamisken bu kosul saglanabiliyordu: tazeleme atlanir, bayat
+    imaj daha yuksek LSN ile yazilir, yabanci satirlar yine kaybolur
+    (olculdu: 60 s'de 143 satir; ayni kosu tekrarinda 0 - yani yaris
+    penceresi). Olcut `FWal.WrittenLsn`dir: `FWal.Refresh(False)` sonrasi
+    bu deger WAL basligindaki COMMIT'LI govde ucunu gosterir, yani baska
+    oturumun append ettigi her commit burada gorunur (fsync beklenmez).
+    `HeaderLsn` KULLANILMAZ: baslik, commit kaydi olmayan cerceve
+    bolgesini de kapsadigi icin WrittenLsn'den buyuk kalir ve her ifadede
+    gereksiz tam tazeleme (olculdu: yazar kilidi asimi) tetikler. }
+  if (FStore.ViewLsn >= FWal.WrittenLsn) and
+     (FStore.ViewLsn >= FStore.DurableLsn) then Exit;
+
+  { SKILL9 (Fix 9i) - ARTIMSAL, GUVENLI TABAN. Adim adim olculen yol:
+    (a) MinLSN = HeaderLsn: HeaderLsn commit kaydi olmayan bolgeyi de
+        kapsadigi icin her ifadede tazeleme tetikliyordu (yazar kilidi
+        asimi).
+    (b) MinLSN = ViewLsn + tam onbellek dusurme + MinLSN = 0: DOGRU ama
+        her yabanci commit'te TUM WAL'i bastan uyguluyordu. WAL 100 bin
+        commit'e cikinca tek ifade saniyeler surdu (olculdu: 60 s'lik kosu
+        gecen=180s, yazar acilisi 5 sn busy penceresinde zaman asimi).
+    Dogru taban TEK bir degerdir: "bu oturumun uyguladigi son commit LSN'i".
+    Invaryant: `FStore.ViewLsn` her zaman, ALTINDA HIC BOSLUK OLMADAN
+    uygulanmis son commit'in LSN'idir:
+      - kendi commit'imizde DoCommit ViewLsn'i kendi LSN'ine cikarir
+        (onbellege uygulanmis);
+      - kurtarma yollarinda ViewLsn = st.AppliedLsn (GERCEKTEN uygulanan
+        commit'lerin en buyugu), WrittenLsn DEGIL: WrittenLsn commit kaydi
+        okunmamis cerceveleri de kapsayabilir ve ViewLsn'i onlarin otesine
+        tasimak, o commit'leri SONSUZA KADAR atlatir (olculen 143 satir).
+    Yazma rezervasyonu islem boyunca bizde oldugu icin tazelemeden sonra
+    commit'e kadar YABANCI commit eklenemez; taban bu yuzden commit aninda
+    da gecerlidir. Yerlesik KIRLI cerceve sorunu kalmaz: cercevenin LSN
+    damgasi <= taban iken yabanci imaj daha yenidir ve `InstallPage`
+    tarafindan benimsenir. }
+  if FInTxn then
+    raise EVdbPageEngine.Create(
+      'baska bir surec commit etti; acik islem varken onbellek ' +
+      'tazelenemez (islem kilidi tutulmamis)');
+  FWal.Recover(ApplyRecoveredView, st, 0, FStore.ViewLsn, True);
+  SetWalStats(st);
+  if st.Commits > 0 then
+  begin
+    if st.AppliedLsn > FStore.LSN then
+      FStore.SetLSN(st.AppliedLsn);
+    FStore.SetViewLsn(st.AppliedLsn);
+  end;
+  InstallPending(True);
+  if st.Frames > 0 then
+  begin
+    if FStore.LSN < FWal.WrittenLsn then
+      FStore.SetLSN(FWal.WrittenLsn);
+    if FHeap <> nil then
+      FHeap.ReindexPages(FWal.AppliedPages);
+  end;
+  Result := st.Commits > 0;
+
+  { Kapanis denetimi: hala gorunum durabil LSN'in gerisindeyse tazeleme
+    basarisiz demektir; bayat imajla YAZMAK yerine commit reddedilir
+    (cagiran islemi yeniden dener). }
+  if FStore.ViewLsn < FStore.DurableLsn then
+    raise EVdbPageEngine.Create(
+      'yazma cakismasi: gorunum durabil LSN gerisinde kaldi; ' +
+      'islem yeniden denenmeli');
 end;
 
 function TVdbPageEngine.Checkpoint(DoSync: Boolean): Boolean;
@@ -1600,7 +1931,20 @@ begin
     raise EVdbPageEngine.Create('motor acik degil');
   { v3.2: salt-okunur oturumda checkpoint yok; disk zaten yazilamaz. }
   if FStore.ReadOnly then Exit(True);
+  { SKILL9 (Fix 9ad) - CHECKPOINT ile yazicilari SERILESTIR. Olculen sessiz
+    kayip (tek sayfa, bitisik satir blogu) YALNIZ checkpoint acikken
+    olusuyordu: checkpoint, WAL'i tarayip dosyaya indirip budarken baska
+    oturumlar commit etmeye devam edebiliyordu (checkpoint yalniz dosya
+    kilidi tutuyordu, yazar rezervasyonunu DEGIL). Bu durumda tarama/budama
+    goruntusu ile commit sirasi ic ice girebiliyor ve onayli bir commit'in
+    cerceveleri dosyaya inmeden budanabiliyordu. Checkpoint artik yazar
+    rezervasyonunu da alir: baska bir yazar commit edemez, WAL checkpoint
+    boyunca sakindir. Maliyet yalniz checkpoint suresi kadar yazicilari
+    bekletmektir (performans oncelik degil; veri kaybi kabul edilemez). }
+  if not FStore.TryAcquireWriteHold then
+    FStore.AcquireWriteHold;
   CrashPoint(VDB_CRASH_STAGE_CP_BEGIN);
+  FStore.Trace('cp:body');
   { v3.59 / SKILL5 8.1: kilit SIZINTISI. Checkpoint sirasinda ilk sayfa
     yazimi `WritePageAt` -> `EnsureIoWrite` uzerinden SURECLER ARASI tam
     (exclusive) dosya kilidini alir ve `FAutoWrite` isaretini kurar. Kilidi
@@ -1613,13 +1957,22 @@ begin
   try
   { Tahliye edilmis sayfalar once dosyaya, sonra onbellekteki kirli
     sayfalar yazilir. InstallPage tahliye tetiklemez.
-    Onemli: bir sayfa onbellekte varsa cerceve imaji pending kopyasindan
-    HER ZAMAN daha yeni/esittir (yuklemede kirli isaretlenir). O yuzden
-    pending yalnizca YERLESIK OLMAYAN sayfalar icin kurulur; aksi halde
-    eski imaj yeni cercevenin uzerine yazilirdi. }
+
+    SKILL9 (Fix 9z) DUZELTME - OLCULEN SESSIZ KAYIP (tek sayfa, bitisik
+    satir blogu): burada pending imajlar YALNIZCA yerlesik olmayan sayfalar
+    icin kuruluyordu. "Sayfa onbellekteyse cerceve imaji pending kopyasindan
+    her zaman daha yeni/esittir" varsayimi yanlisti: cerceve DIZI icerigi
+    daha eski olup LSN'i daha yuksek olabiliyor (pending imaj tahliye aninda
+    FStore.LSN ile damgalanir; o damga bazen ust sinirdir, icerigin gercek
+    revizyonu degil). Bu durumda daha yeni pending imaj sessizce ATILIYOR,
+    ayni checkpoint'te WAL budaniyor ve o commit'ler KALICI olarak
+    kayboluyordu (tum teshis sayaclari 0 kaliyordu - sessiz yol).
+    Dogru kural: pending imaji HER ZAMAN kur; hangi imajin kalacagina
+    InstallPage'in monoton LSN kurali (Fix 9n) karar verir. Pinli sayfada
+    InstallPage gurultulu hata verir; sessiz veri kaybi yerine hata
+    tercih edilir. }
   for i := 0 to FPendingCount - 1 do
-    if not FStore.IsResident(FPending[i].PageNo) then
-      FStore.InstallPage(FPending[i].PageNo, PVdbPage(FPending[i].Data));
+    FStore.InstallPage(FPending[i].PageNo, PVdbPage(FPending[i].Data));
   ClearPending;
   { C-1: bu surecin HIC GORMEDIGI baska sureclerin onayli commit imajlari
     da Truncate'ten ONCE dosyaya inmeli. Artimsal WAL taramasi yalnizca
@@ -1633,21 +1986,27 @@ begin
   if FRecoverLimit = 0 then
     repeat
       for i := 0 to FPendingCount - 1 do
-        if not FStore.IsResident(FPending[i].PageNo) then
-          FStore.InstallPage(FPending[i].PageNo, PVdbPage(FPending[i].Data));
+        FStore.InstallPage(FPending[i].PageNo, PVdbPage(FPending[i].Data));
       ClearPending;
       st.Commits := 0;
       if FWal.HasContent then
       begin
-        { MinLSN = gorunum LSN'i: onbellegin/diskin zaten yansittigi
-          kayitlar atlanir. Sonlanma: ViewLsn uygulanan her commit'te
-          ilerler; sonraki tur ayni kayitlari atlar (st.Commits = 0) ve
-          tahliye kaynakli pending de kurulmus olur. }
+        { SKILL9 (Fix 9i) - taban = UYGULANMIS son commit LSN'i
+          (FStore.ViewLsn). Onceden MinLSN = gorunum LSN'i idi ama gorunum
+          FLSN/WrittenLsn'e esitlenerek uygulanmamis cercevelerin otesine
+          cikarilabiliyordu; o cerceveler ne uygulaniyor ne diske yaziliyor,
+          sonunda `FWal.Truncate(FStore.LSN)` ile kalici siliniyordu
+          (olculen sessiz kayip). 9i invaryanti: ViewLsn altinda bosluk
+          yoktur, bu yuzden MinLSN = ViewLsn hem dogru hem O(delta)'dir
+          (MinLSN = 0 tum WAL'i her checkpoint'te yeniden oynatiyordu;
+          olculen: tek ifade 120 sn). Gorunum de yalnizca GERCEKTEN
+          uygulanmis commit'in LSN'i (st.AppliedLsn) kadar ilerler. }
         FWal.Recover(ApplyRecoveredView, st, 0, FStore.ViewLsn, True);
         if st.Commits > 0 then
         begin
-          FStore.SetLSN(FWal.WrittenLsn);
-          FStore.SetViewLsn(FWal.WrittenLsn);
+          if st.AppliedLsn > FStore.LSN then
+            FStore.SetLSN(st.AppliedLsn);
+          FStore.SetViewLsn(st.AppliedLsn);
         end;
       end;
     until (st.Commits = 0) and (FPendingCount = 0);
@@ -1660,7 +2019,9 @@ begin
         Karsilastirma store LSN'i ile YAPILMAZ: WAL bosken (acilis sonrasi,
         geri yuklenmis/yedek kopya) store LSN durabil tabandan buyuk olabilir
         ve bu bir kusur degildir; sayfalar zaten diskte durabildir. }
+      VDbSyncProbe('cp:fsynccs-bekliyor');
       FSyncCs.Enter;
+      VDbSyncProbe('cp:fsynccs-alindi');
       try
         if FDurableLsn < FWal.WrittenLsn then
           raise EVdbPageEngine.CreateFmt(
@@ -1685,8 +2046,18 @@ begin
   CrashPoint(VDB_CRASH_STAGE_CP_AFTER_FLUSH);
   if DoSync then
   begin
+    { SKILL9 (Fix 9m): WAL yalnizca DURABIL tabanin altina budanir. FLSN
+      herhangi bir nedenle durabil LSN'in gerisinde kaldiysa (olculen:
+      baska oturumun checkpoint'i bu oturumun WAL gorunumunu bosalttiginda)
+      daha kucuk bir LSN'e kirpmak BASKA oturumlarin onayli cercevelerini
+      kalici siler. Taban yukari cekilir; budama asla geri gitmez. }
+    if FStore.DurableLsn > FStore.LSN then
+      FStore.SetLSN(FStore.DurableLsn);
     { WAL artik yalnizca DURABIL checkpoint sinirina kadar budanir. }
     FWal.Truncate(FStore.LSN);
+    FStore.NoteEv(Format('cp:trunc lsn=%u view=%u dur=%u written=%u hdr=%u',
+      [Int64(FStore.LSN), Int64(FStore.ViewLsn), Int64(FStore.DurableLsn),
+       Int64(FWal.WrittenLsn), Int64(FWal.HeaderLsn)]));
     CrashPoint(VDB_CRASH_STAGE_CP_AFTER_TRUNC);
   end;
   { v3.16: guvenlik agi kilidini birak (bkz. Commit). v3.59: artik
@@ -1699,6 +2070,7 @@ begin
   CrashPoint(VDB_CRASH_STAGE_CP_DONE);
   Result := True;
   finally
+    FStore.ReleaseWriteHold;
     FStore.EndIoWrite;
   end;
 end;

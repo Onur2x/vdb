@@ -47,6 +47,29 @@ function VDbLockStream(S: THandleStream; AShared: Boolean = False): Boolean;
 procedure VDbUnlockStream(S: THandleStream);
 // Bu handle uzerinde BIZIM tuttugumuz kilit var mi (teshis/kapi icin).
 function VDbLockHeld(S: THandleStream; out AShared: Boolean): Boolean;
+// SKILL9 (Fix 9ah) TESHIS: surec geneli kilit defterinin dokumu. Windows'ta
+// kilitler SUREK ici handle basina tutulur; zaman asiminda "kim tutuyor"
+// sorusunu yanitlamak icin her tutulan yuva handle+tip olarak listelenir.
+function VDbLockBookText: string;
+// SKILL9 (Fix 9ai) TESHIS: dosyada OS duzeyinde GERCEKTEN tutulan kilit ne?
+// Defterden bagimsiz, ayri bir handle ile denenir ('EX+'/'EX- SH+'/'EX- SH-').
+function VDbLockProbeText(const APath: string): string;
+// SKILL9 (Fix 9am) TESHIS: ACIK STREAM KAYIT DEFTERI.
+// Zaman asimi mesajinda kilit defteri yalniz handle NUMARASINI veriyor; OS
+// handle numaralarini geri donusturebildigi icin "kim acti" sorusu
+// numaradan cozulemiyor. Burada acilis aninda yol + tur kaydedilir; dokum
+// yalnizca HALA ACIK (GetFileType <> FILE_TYPE_UNKNOWN) handle'lari
+// listeler, yani kapatma kancasi gerekmez.
+procedure VDbNoteOpenStream(H: THandle; const APath, AKind: string);
+function VDbOpenStreamsText: string;
+
+{ SKILL9 (Fix 9aw, TESHIS): "en son hangi ic islem nerede bekliyor" izi.
+  Kilit hatasi dokumune eklenir. Amac: 201 sn suren aclikta ana is parcacigi
+  AwaitDurable icinde mi, icindeki hangi adimda (lider flush / bekleme)
+  oldugunu gormek. Uretimde maliyet tek string atamasi; cikti yalniz kilit
+  hatasinda basilir. }
+procedure VDbSyncProbe(const AText: string);
+function VDbSyncProbeText: string;
 
 { v3.18: DEGISIKLIK SAYACI (<db>.gen) REZERVASYON kilidi.
   NEDEN AYRI: VDbLockStream Windows'ta TUM dosyayi (offset 0, 2^64 bayt)
@@ -97,7 +120,7 @@ function VDbFileBytes(const Path: string): Int64;
   fd alan kurucusu yok); Windows'ta TFileStream oldugu gibi kullanilir.
   Hata: EFOpenError (OpenEx'in except yolu aynen calisir). }
 function VDbOpenStreamNoFlock(const APath: string; AReadOnly: Boolean;
-  ACreate: Boolean): THandleStream;
+  ACreate: Boolean; const AKind: string = 'store'): THandleStream;
 
 { v3.63 (SKILL5 7.1): BAKIM kilidi icin PROBE handle.
   NEDEN AYRI: FPC'nin TFileStream'i Windows'ta FILE_SHARE_DELETE istemez;
@@ -158,6 +181,14 @@ uses
 
 const
   VDB_LOCK_SLOTS = 64;
+
+{$IFDEF WINDOWS}
+{ FPC 3.2.4'un Windows biriminde bildirilmemis; teshis icin dogrudan
+  kernel32'den cagrilir (Vista ve sonrasi). }
+function GetFinalPathNameByHandleW(hFile: THandle; lpszFilePath: PWideChar;
+  cchFilePath: DWORD; dwFlags: DWORD): DWORD; stdcall;
+  external 'kernel32.dll' name 'GetFinalPathNameByHandleW';
+{$ENDIF}
 
 type
   TVDbLockSlot = record
@@ -221,6 +252,290 @@ begin
     end;
   finally
     LeaveCriticalSection(GLockCs);
+  end;
+end;
+
+function VDbLockBookText: string;
+{$IFDEF WINDOWS}
+var
+  i: Integer;
+  parts: string;
+{$ENDIF}
+begin
+  Result := '';
+  {$IFDEF WINDOWS}
+  parts := '';
+  LockBookInit;
+  EnterCriticalSection(GLockCs);
+  try
+    for i := 0 to VDB_LOCK_SLOTS - 1 do
+      if GLockSlots[i].Held then
+      begin
+        if parts <> '' then parts := parts + ' ';
+        if GLockSlots[i].Shared then
+          parts := parts + Format('h%d:S', [GLockSlots[i].Handle])
+        else
+          parts := parts + Format('h%d:X', [GLockSlots[i].Handle]);
+      end;
+  finally
+    LeaveCriticalSection(GLockCs);
+  end;
+  Result := parts;
+  {$ENDIF}
+end;
+
+{ SKILL9 (Fix 9ai) TESHIS: dosyada GERCEKTEN tutulan kilit var mi? Kilit
+  defterine guvenmeden, AYRI bir handle ile dener: once tam (EX), sonra
+  paylasimli (SH). Cikti: 'EX+' / 'EX-' / 'SH+' / 'SH-'.
+  Yorum: EX- SH+ -> ortada yalniz PAYLASIMLI bir kilit var (kimse yazamiyor
+  ama okuyucular girebiliyor); EX- SH- -> tam kilit tutuluyor (bir yazar
+  oturumu ya da sizan bir handle). Defter 'Held' dese bile OS gercegi budur;
+  ikisinin ayrismasi kilit defterinin bayat yuva/kimlik hatasidir. }
+function VDbLockProbeText(const APath: string): string;
+{$IFDEF WINDOWS}
+var
+  S: THandleStream;
+  ov: TOverlapped;
+  exOk, shOk: Boolean;
+{$ENDIF}
+begin
+  Result := '';
+  {$IFDEF WINDOWS}
+  if not FileExists(APath) then Exit('yok');
+  S := nil;
+  exOk := False;
+  shOk := False;
+  try
+    try
+      S := TFileStream.Create(APath, fmOpenReadWrite or fmShareDenyNone);
+    except
+      Exit('acilamadi');
+    end;
+    FillChar(ov, SizeOf(ov), 0);
+    exOk := Windows.LockFileEx(S.Handle,
+      LOCKFILE_EXCLUSIVE_LOCK or LOCKFILE_FAIL_IMMEDIATELY, 0,
+      $FFFFFFFF, $FFFFFFFF, @ov);
+    if exOk then
+      Windows.UnlockFileEx(S.Handle, 0, $FFFFFFFF, $FFFFFFFF, @ov);
+    FillChar(ov, SizeOf(ov), 0);
+    shOk := Windows.LockFileEx(S.Handle,
+      LOCKFILE_FAIL_IMMEDIATELY, 0, $FFFFFFFF, $FFFFFFFF, @ov);
+    if shOk then
+      Windows.UnlockFileEx(S.Handle, 0, $FFFFFFFF, $FFFFFFFF, @ov);
+  finally
+    S.Free;
+  end;
+  if exOk then Result := 'EX+'
+  else if shOk then Result := 'EX- SH+'
+  else Result := 'EX- SH-';
+  {$ENDIF}
+end;
+
+const
+  VDB_OPEN_SLOTS = 128;
+
+type
+  TVdbOpenSlot = record
+    H: THandle;
+    Path: string;
+    Kind: string;
+    { SKILL9 (Fix 9ap teshis): handle'i ACAN is parcacigi. Aclik kosusunda
+      "ayni surecte ikinci bir handle TAM kilit tutuyor" goruluyor; hangi
+      is parcaciginin actigi bilinmeden sizinti kaynagi bulunamiyor. }
+    Tid: Cardinal;
+  end;
+
+type
+  { Fix 9ay: iz THREAD BASINA tutulur. Tek global slot, aclik kosusunda
+    yazici thread'in "rezerve:bekliyor" iziyle ana thread'in "fsync:..."
+    izini birbirinin uzerine yaziyordu; hangi thread'in nerede oldugu
+    okunamiyordu. Simdi her thread kendi yuvasina yazar. }
+  TVdbSyncSlot = record
+    Tid: Cardinal;
+    Text: string;
+    At: QWord;
+  end;
+
+var
+  GOpenSlots: array[0..VDB_OPEN_SLOTS - 1] of TVdbOpenSlot;
+  GOpenCs: TRTLCriticalSection;
+  GOpenInit: Boolean = False;
+  GSyncSlots: array[0..7] of TVdbSyncSlot;
+
+procedure OpenBookInit;
+begin
+  if GOpenInit then Exit;
+  InitCriticalSection(GOpenCs);
+  GOpenInit := True;
+end;
+
+procedure VDbNoteOpenStream(H: THandle; const APath, AKind: string);
+var
+  i, slot: Integer;
+begin
+  if H = 0 then Exit;
+  OpenBookInit;
+  slot := -1;
+  EnterCriticalSection(GOpenCs);
+  try
+    for i := 0 to VDB_OPEN_SLOTS - 1 do
+      if (GOpenSlots[i].H <> 0) and (GOpenSlots[i].H = H) then
+      begin
+        slot := i;
+        Break;
+      end;
+    if slot < 0 then
+      for i := 0 to VDB_OPEN_SLOTS - 1 do
+        if GOpenSlots[i].H = 0 then
+        begin
+          slot := i;
+          Break;
+        end;
+    if slot < 0 then
+      Exit;
+    GOpenSlots[slot].H := H;
+    GOpenSlots[slot].Path := APath;
+    GOpenSlots[slot].Kind := AKind;
+    {$IFDEF WINDOWS}
+    GOpenSlots[slot].Tid := Windows.GetCurrentThreadId;
+    {$ELSE}
+    GOpenSlots[slot].Tid := 0;
+    {$ENDIF}
+  finally
+    LeaveCriticalSection(GOpenCs);
+  end;
+end;
+
+function VDbHandleRealPath(AHandle: THandle): string;{$IFDEF WINDOWS}
+var
+  buf: array[0..1023] of WideChar;
+  n: DWORD;
+  ws: WideString;
+  i: Integer;
+{$ENDIF}
+begin
+  { SKILL9 (Fix 9as, TESHIS): kayit defterindeki yol ACILIS anindaki
+    yoldur; handle numarasi kapanip yeniden kullanildiginda (baska bir
+    stream ayni numarayi aldiginda) defterdeki not BAYAT kalabilir ve
+    "ayni dosya iki kez acik" gibi YANLIS bir tablo cizer. Bu yuzden
+    canli handle'in GERCEK yolunu da okuruz; ikisi farkliysa not bayattir. }
+  Result := '';
+  {$IFDEF WINDOWS}
+  n := GetFinalPathNameByHandleW(AHandle, @buf[0], 1024, 0);
+  if (n = 0) or (n >= 1024) then Exit;
+  SetLength(ws, n);
+  for i := 0 to Integer(n) - 1 do
+    ws[i + 1] := buf[i];
+  { "\\?\" onekini at. }
+  if Copy(ws, 1, 4) = '\\?\' then ws := Copy(ws, 5, Length(ws));
+  Result := UTF8Encode(ws);
+  {$ENDIF}
+end;
+
+function VDbOpenStreamsText: string;
+var
+  i: Integer;
+  parts: string;
+  real: string;
+begin
+  Result := '';
+  OpenBookInit;
+  parts := '';
+  EnterCriticalSection(GOpenCs);
+  try
+    for i := 0 to VDB_OPEN_SLOTS - 1 do
+      if GOpenSlots[i].H <> 0 then
+      begin
+        {$IFDEF WINDOWS}
+        if GetFileType(GOpenSlots[i].H) = FILE_TYPE_UNKNOWN then
+        begin
+          GOpenSlots[i].H := 0;
+          Continue;
+        end;
+        {$ENDIF}
+        if parts <> '' then parts := parts + ' | ';
+        parts := parts + Format('h%d:%s@%s/t%d',
+          [GOpenSlots[i].H, GOpenSlots[i].Kind, GOpenSlots[i].Path,
+           GOpenSlots[i].Tid]);
+        real := VDbHandleRealPath(GOpenSlots[i].H);
+        if real <> '' then
+          parts := parts + '=>' + real;
+      end;
+  finally
+    LeaveCriticalSection(GOpenCs);
+  end;
+  Result := parts;
+end;
+
+{ Fix 9aw: motorun son bilinen ic adimi. Yalniz teshis icin; motorun
+  davranisini degistirmez. Kritik bolge Open defteriyle paylasilir; cagri
+  sikligi cok dusuk (yalniz fsync sinirinda). }
+procedure VDbSyncProbe(const AText: string);
+var
+  i, slot: Integer;
+  tid: Cardinal;
+begin
+  OpenBookInit;
+  {$IFDEF WINDOWS}
+  tid := Windows.GetCurrentThreadId;
+  {$ELSE}
+  tid := 0;
+  {$ENDIF}
+  EnterCriticalSection(GOpenCs);
+  try
+    slot := -1;
+    for i := 0 to High(GSyncSlots) do
+      if GSyncSlots[i].Tid = tid then
+      begin
+        slot := i;
+        Break;
+      end;
+    if slot < 0 then
+      for i := 0 to High(GSyncSlots) do
+        if GSyncSlots[i].Tid = 0 then
+        begin
+          slot := i;
+          Break;
+        end;
+    if slot < 0 then
+    begin
+      { Yuva dolu: en eski izi dusur (teshis amacli; kayip kabul edilebilir). }
+      slot := 0;
+      for i := 1 to High(GSyncSlots) do
+        if GSyncSlots[i].At < GSyncSlots[slot].At then
+          slot := i;
+    end;
+    GSyncSlots[slot].Tid := tid;
+    GSyncSlots[slot].Text := AText;
+    GSyncSlots[slot].At := GetTickCount64;
+  finally
+    LeaveCriticalSection(GOpenCs);
+  end;
+end;
+
+function VDbSyncProbeText: string;
+var
+  i: Integer;
+  one: string;
+  snap: array[0..7] of TVdbSyncSlot;
+  now: QWord;
+begin
+  Result := '';
+  OpenBookInit;
+  EnterCriticalSection(GOpenCs);
+  try
+    for i := 0 to High(GSyncSlots) do
+      snap[i] := GSyncSlots[i];
+  finally
+    LeaveCriticalSection(GOpenCs);
+  end;
+  now := GetTickCount64;
+  for i := 0 to High(snap) do
+  begin
+    if snap[i].Text = '' then Continue;
+    one := Format('t%d:%s yas=%d', [snap[i].Tid, snap[i].Text,
+      Int64(now) - Int64(snap[i].At)]);
+    if Result = '' then Result := one else Result := Result + ' | ' + one;
   end;
 end;
 
@@ -350,15 +665,25 @@ begin
   LockBookInit;
   EnterCriticalSection(GLockCs);
   try
-    { v3.18 DUZELTME: defterde kilit YOKSA OS'e hic dokunma. Onceden her
-      cagri kosulsuz UnlockFileEx yapiyordu; defter ile OS ayrisabiliyor,
-      sonra yazar kendi (hayalet) paylasimli kilidi yuzunden 20 s bekliyordu. }
+    { SKILL9 (Fix 9al) DEFTER/OS AYRISIKLIGI - OLCULEN KILIT SIZINTISI:
+      Eski hal defterde (handle basina) yuva yoksa ya da bayatsa OS'e HIC
+      dokunmuyordu. Olcum (f9ak run 8): oturumun kendi bayraklari bos
+      (excl=0 auto=0) ve defterde kendi handle'i icin yuva YOK (own=0), ama
+      probe=EX- SH- yani gercek bir TAM kilit hala tutuluyor; yazici 30 s
+      bekleyip 0 satirla dusuyor (211 s = 5 x 30 s). Yani defter kaydi
+      kayboldugunda (handle geri donusumu / bayat yuva) OS kilidi SUREC
+      olumune kadar siziyor ve oturum KENDI KENDINI kilitliyor.
+      Cozum: UnlockFileEx KOSULSUZ cagrilir; defter yuvalari varsa ayrica
+      temizlenir. Kilit yoksa Windows ERROR_NOT_LOCKED doner (zararsiz).
+      Ayni handle ayni stream demektir; baska sahibin kilidi birakilamaz. }
     idx := LockSlotOf(S.Handle, False);
-    if (idx < 0) or (not GLockSlots[idx].Held) then Exit;
     FillChar(ov, SizeOf(ov), 0);
     Windows.UnlockFileEx(S.Handle, 0, $FFFFFFFF, $FFFFFFFF, @ov);
-    GLockSlots[idx].Held := False;
-    GLockSlots[idx].Shared := False;
+    if idx >= 0 then
+    begin
+      GLockSlots[idx].Held := False;
+      GLockSlots[idx].Shared := False;
+    end;
   finally
     LeaveCriticalSection(GLockCs);
   end;
@@ -488,7 +813,7 @@ end;
 {$ENDIF}
 
 function VDbOpenStreamNoFlock(const APath: string; AReadOnly: Boolean;
-  ACreate: Boolean): THandleStream;
+  ACreate: Boolean; const AKind: string = 'store'): THandleStream;
 {$IFDEF UNIX}
 var
   fd: Integer;
@@ -515,6 +840,9 @@ begin
   else
     Result := TFileStream.Create(APath, fmOpenReadWrite or fmShareDenyNone);
   {$ENDIF}
+  { SKILL9 (Fix 9am): acik stream kayit defterine yaz (teshis). }
+  if Result <> nil then
+    VDbNoteOpenStream(Result.Handle, APath, AKind);
 end;
 
 function VDbOpenProbeStream(const APath: string): THandleStream;
@@ -554,6 +882,9 @@ begin
       'Unable to open file "%s": %s', [APath, SysErrorMessage(fpGetErrno)]);
   Result := TVDbFdStream.Create(fd);
   {$ENDIF}
+  { SKILL9 (Fix 9am): probe da kayda gecer (bakim yolu). }
+  if Result <> nil then
+    VDbNoteOpenStream(Result.Handle, APath, 'probe');
 end;
 
 function VDbFileIdentity(const APath: string; out AId: QWord): Boolean;

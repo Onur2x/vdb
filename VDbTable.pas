@@ -407,6 +407,14 @@ type
       replication gibi henuz arayuzde olmayan cagrilar icin), fakat
       satir/sema yolu tamamen FKvB uzerinden gecer. }
     FKvB: IVDbBackend;
+    { SKILL9 (Fix 2b): motor tam onbellek tazelemesi yaptiginda SQL sema
+      onbellegi (FTables) BAYAT kalir: diskteki yeni tablolar katalogdan
+      dusmus gorunur ve GuardSchemaLoss DDL'i reddeder. Motor yalnizca bir
+      sayac artirir (geri cagrim kilitler altinda; I/O yasak); bu katman
+      bir sonraki YAZMA kilidinde katalogu yeniden yukler. }
+    FRefreshNotify: IVDbStoreRefreshNotify;
+    FStoreRefreshGen: Integer;
+    FSchemaLoadedGen: Integer;
     // KR-7: Coklu Okuma Kilidi (TMultiReadExclusiveWriteSynchronizer).
     // SELECT sorgulari LockRead/UnlockRead ile paralel calisir;
     // INSERT/UPDATE/DELETE/DDL Lock/Unlock (yazma kilidi) ile serialize edilir.
@@ -427,6 +435,12 @@ type
     FDiskIdx: TDictionary<Int64, TDixHolder>;
     FDiskIdxHits: Int64;      // SKILL12: diskten SERVIS edilen okuma sayisi
     FDiskIdxBuilds: Int64;    // SKILL12: diske YAZILAN indeks sayisi
+    { SKILL9 (Fix 9s): heap commit DURABIL olduktan sonra kosan bakim
+      adimlarindan (disk indeksi yazimi, ertelenmis indeks insasi, kayit
+      noktasi temizligi) biri istisna atarsa ifade FAIL edilmemeli: satirlar
+      zaten kalicidir ve cagiran ayni INSERT'i yeniden denerse duplicate PK
+      alir. Sorun burada GORUNUR tutulur, yutulmaz. }
+    FLastPostCommitErr: string;
     FPkIdx: TDictionary<Word, TIdxEntries>;  // PK lazy index (tableId -> sorted)
     FPkIdxDirty: TDictionary<Word, Boolean>; // PK index kirli mi?
     // P-17a (2026-10-16): AutoInc sayaci SICAK yolda ayri sozlukte tutulur.
@@ -755,6 +769,10 @@ type
     function RowLockOwner(const Table, Pk: string): Cardinal;
   private
     procedure DoCheckDeferred;
+    { SKILL9 (Fix 9by): commit eden oturumun ertelenen satiri var mi?
+      Kanca backend basina tektir; bu yardimci, baska oturumun
+      ertelenen satirlarini yanlislikla denetlemeyi onler. }
+    function HasDeferredFor(ASid: Cardinal): Boolean;
     procedure CheckRestrict(const T: TTableDef; const ParentVals: TStrArray;
       const Mode, NewVal: string; const RefColFilter: Integer = -1);
     // FK CASCADE/SET NULL icin: satiri dogrudan yazar (kisit denetimi
@@ -841,6 +859,9 @@ type
     function EngGateHeldNow: Boolean;
     { Kurucularin ortak alan kurulumu (Sprint 2.7). }
     procedure InitCore;
+    { SKILL9 (Fix 2b): motorun tam tazeleme bildirimi - YALNIZCA sayac
+      artirir (motor kilitleri altinda cagrilir; I/O ve kilit YASAK). }
+    procedure NoteStoreRefreshed;
     // Satirin TUM indekslerine ait anahtarlarini hesaplar (cok kolonlu destek)
     procedure IdxKeysOfRow(const T: TTableDef; const Vals: TStrArray;
       out Keys: TStrArray);
@@ -856,6 +877,12 @@ type
       indeksler ve ertelenen kisit listesi atilir; sema diskten yeniden
       yuklenir. Indeksler ilk okumada tembel yeniden kurulur. }
     procedure ReloadSchema;
+    { SKILL9 (Fix 2b): motor tam tazeleme yaptiysa ve bu oturumun sema
+      degisikligi yoksa FTables'i diskten YENIDEN yukler. YAZMA kilidi
+      altinda cagrilmalidir (TVTableDb.Lock bunu yapar). FSchemaDirty ise
+      DOKUNMAZ: yarim DDL'in uzerine yazmak yerine GuardSchemaLoss karar
+      verir (fail-closed). }
+    procedure RefreshSchemaIfStoreRefreshed;
     // ddl/dml
     procedure CreateTable(const Name: string; const Cols: TColArray; PkIndex: Integer;
       const Checks: TWhereGroups; const Fks: array of TFkDef;
@@ -1144,6 +1171,9 @@ function IdxColsOfTable(TableId: Word; ColIdx: Integer): TIntArray;
       diskten okunuyor demektir (RAM'e yuklenmedi). }
     property DiskIdxHits: Int64 read FDiskIdxHits;
     property DiskIdxBuilds: Int64 read FDiskIdxBuilds;
+    { SKILL9 (Fix 9s): son commit'te DURABIL yazimdan SONRA olusan bakim
+      sorunu; bos ise sorun yok. Commit yine basarilidir. }
+    property PostCommitError: string read FLastPostCommitErr;
   end;
 
 const
@@ -1372,6 +1402,19 @@ function VdbSortParallelEnabled: Boolean;
 procedure VdbSetWriteSession(AId: Cardinal);
 function VdbGetWriteSession: Cardinal;
 
+{ SKILL9 (Fix 9by): ertelenen kisit kancasi TEK bir nesneye baglanamaz.
+  Ayni backend uzerinde birden fazla TVTableDb (farkli oturumlar) canli
+  olabiliyor. Eski kod her Open'da kancayi son nesneye yaziyor ve nesne
+  yikilinca backend SERBEST BELLEGE isaret eden bir method pointer ile
+  kaliyordu. Olculen sonuc: COMMIT sirasinda EAccessViolation
+  (CheckDeferredNow, satir 8775) ve o commit'in sessiz kaybi. Artik kanca
+  backend basina YASAYAN bir tasiyiciya aittir; tasiyici canli TVTableDb
+  nesnelerini gezer ve YALNIZ commit eden oturumun ertelenen satirlarini
+  denetler. }
+function VDbDeferredHookFor(const ABackend: IVDbBackend): TDbCommitHook;
+procedure VDbRegisterDeferredTv(ATv: TVTableDb);
+procedure VDbUnregisterDeferredTv(ATv: TVTableDb);
+
 {$IFDEF APPLPROF}
   { P-74 arastirma: TVTableDb.Insert satir yolu icin RDTSC alt zamanlari
     (QPC burada fazla pahali — dongu toplami ~800 ns). p67diag -dAPPLPROF
@@ -1386,6 +1429,99 @@ implementation
 uses
   VDbMM, // P-110: ozel bellek yoneticisi (initialization'da kurulur)
   VDbSync, VDbParallel, VDbDecimal;
+
+type
+  { SKILL9 (Fix 9by): backend basina yasayan ertelenen-kisit kancasi.
+    Nesne backend'den daha uzun yasar; backend onu yalnizca method pointer
+    olarak tutar, bu yuzden serbest bellege isaret etmesi mumkun degil. }
+  TDeferredHook = class
+  private
+    { Backend KIMLIGI: arayuz referansi TUTULMAZ (backend'in yikilmasini
+      geciktirmemek icin) yalnizca isaretci degeri. }
+    FBackendId: PtrUInt;
+  public
+    procedure Run;
+  end;
+
+var
+  GHookCs: TCriticalSection;
+  GHookObjects: TList;   // TDeferredHook (sahipli)
+  GTvLive: TList;        // canli TVTableDb (sahipsiz)
+
+procedure TDeferredHook.Run;
+var
+  i: Integer;
+  Tv: TVTableDb;
+  sid: Cardinal;
+begin
+  sid := VDbGetTxnSession;
+  GHookCs.Enter;
+  try
+    for i := 0 to GTvLive.Count - 1 do
+    begin
+      Tv := TVTableDb(GTvLive[i]);
+      if PtrUInt(Pointer(Tv.FKvB)) <> FBackendId then Continue;
+      if Tv.FDeferredRows.Count = 0 then Continue;
+      if not Tv.HasDeferredFor(sid) then Continue;
+      Tv.CheckDeferredNow;
+    end;
+  finally
+    GHookCs.Leave;
+  end;
+end;
+
+function VDbDeferredHookFor(const ABackend: IVDbBackend): TDbCommitHook;
+var
+  i: Integer;
+  h: TDeferredHook;
+  id: PtrUInt;
+begin
+  Result := nil;
+  if ABackend = nil then Exit;
+  id := PtrUInt(Pointer(ABackend));
+  GHookCs.Enter;
+  try
+    for i := 0 to GHookObjects.Count - 1 do
+      if TDeferredHook(GHookObjects[i]).FBackendId = id then
+      begin
+        Result := TDeferredHook(GHookObjects[i]).Run;
+        Exit;
+      end;
+    h := TDeferredHook.Create;
+    h.FBackendId := id;
+    GHookObjects.Add(h);
+    Result := h.Run;
+  finally
+    GHookCs.Leave;
+  end;
+end;
+
+procedure VDbRegisterDeferredTv(ATv: TVTableDb);
+begin
+  if ATv = nil then Exit;
+  GHookCs.Enter;
+  try
+    if GTvLive.IndexOf(ATv) < 0 then
+      GTvLive.Add(ATv);
+  finally
+    GHookCs.Leave;
+  end;
+end;
+
+procedure VDbUnregisterDeferredTv(ATv: TVTableDb);
+var
+  ix: Integer;
+begin
+  if ATv = nil then Exit;
+  GHookCs.Enter;
+  try
+    ix := GTvLive.IndexOf(ATv);
+    if ix >= 0 then
+      GTvLive.Delete(ix);
+  finally
+    GHookCs.Leave;
+  end;
+end;
 
 {$IFDEF APPLPROF}
 { Windows birimi KASITLI cekilmez (SysUtils golgeleme riski). }
@@ -6096,6 +6232,15 @@ end;
 { Sprint 2.7 (2026-10-24): motoru dogrudan arayuzden alan kurucu. `Kv` nil
   kalir: v3 sayfa motorunda v2'ye ozgu cekirdek islemler (Verify/Backup/
   arsiv/replication) yoktur; onlari kullanan yollar v3'te cagrilmamalidir. }
+{ SKILL9 (Fix 2b): motor geri cagrimi. YALNIZCA sayac artirir; bu
+  noktada motor kilitleri tutuluyor, I/O veya kilit alma kilitlenme
+  yaratirdi. Katalog tazeleme bir sonraki YAZMA kilidinde yapilir. }
+procedure TVdbStoreRefreshThunk(User: Pointer);
+begin
+  if User <> nil then
+    TVTableDb(User).NoteStoreRefreshed;
+end;
+
 constructor TVTableDb.CreateBackend(const ABackend: IVDbBackend);
 begin
   inherited Create;
@@ -6106,10 +6251,22 @@ begin
   FKvB := ABackend;
   FKvB.SetRowTagFunc(@VDbRowTagOf);
   InitCore;
+  { SKILL9 (Fix 2b): v3 motoru tam tazeleme bildirimini destekliyorsa
+    baglan. v2 bu arayuzu uygulamaz; nil kalir (davranis degismez). }
+  if Supports(ABackend, IVDbStoreRefreshNotify, FRefreshNotify) then
+    FRefreshNotify.SetFullRefreshHandler(@TVdbStoreRefreshThunk, Self);
+end;
+
+procedure TVTableDb.NoteStoreRefreshed;
+begin
+  InterlockedIncrement(FStoreRefreshGen);
 end;
 
 procedure TVTableDb.InitCore;
 begin
+  { SKILL9 (Fix 2b): nesil sayaclari. -1 = "katalog kesin bayat". }
+  FStoreRefreshGen := 0;
+  FSchemaLoadedGen := 0;
   FLock := TMultiReadExclusiveWriteSynchronizer.Create;
   FTables := TDictionary<string, TTableDef>.Create;
   FById := TDictionary<Word, string>.Create;
@@ -6168,6 +6325,15 @@ var
   fdef: TFunctionDef;
   i: Integer;
 begin
+  { SKILL9 (Fix 9by): kanca tarayicisindan ONCE cikar; bundan sonra bu
+    nesne uzerinde denetim cagrilmaz (serbest bellek erisimi olmaz). }
+  VDbUnregisterDeferredTv(Self);
+  { SKILL9 (Fix 2b): motor kancasini birak (cift kapanisa karsi guvenli). }
+  if FRefreshNotify <> nil then
+  begin
+    FRefreshNotify.SetFullRefreshHandler(nil, nil);
+    FRefreshNotify := nil;
+  end;
   StopConcBuilders;   // R-22: surmekte olan insalar durdurulur (INVALID kalir)
   // Yikimda sahiplik engeli uygulanmaz: kaynaklar her durumda serbest kalmali.
   FSnapOwner := 0;
@@ -6240,8 +6406,22 @@ procedure TVTableDb.Lock;
 begin
   { P-60: ExclusiveAccess modunda MREW kilidi atla — tek is parcacigi
     sozlesmesinde kilit gereksiz. }
-  if FKvB.ExclusiveAccess then Exit;
+  if FKvB.ExclusiveAccess then
+  begin
+    RefreshSchemaIfStoreRefreshed;
+    Exit;
+  end;
   FLock.BeginWrite;
+  try
+    { SKILL9 (Fix 2b): YAZMA kilidi alindiktan ve FLock TUTULURKEN sema
+      tazelemesi yapilir. Bu noktada baska bir okuyucu/yazar yoktur;
+      ReloadSchema sozlukleri guvenle degistirir. Hata halinde kilit
+      birakilir (aksi halde oturum kilitli kalirdi). }
+    RefreshSchemaIfStoreRefreshed;
+  except
+    FLock.EndWrite;
+    raise;
+  end;
 end;
 
 procedure TVTableDb.Unlock;
@@ -6270,11 +6450,28 @@ end;
 procedure TVTableDb.LoadSchema;
 var
   sl, parts, cp: TStringList;
-  i, j: Integer;
+  i, j, tries: Integer;
   t: TTableDef;
   s: string;
   b: TBytes;
   raw: RawByteString;
+  bigFile: Boolean;
+  { SKILL9 (Fix 2d): sema tazelemesi hata verirse eski katalogu geri kurmak
+    icin gecici kopya (yalniz isaretci kopyasi; tablo tanimlari paylasilir). }
+  oldTables: TDictionary<string, TTableDef>;
+  oldById: TDictionary<Word, string>;
+  { SKILL9 (Fix 2f): RBAC/RLS koleksiyonlari da ParseLines tarafindan
+    DOLDURULUR; tazelemede geri kurulabilmeleri icin anlik goruntu. }
+  oldRoles: TDictionary<string, TRoleDef>;
+  oldRls: TDictionary<string, Boolean>;
+  oldGrants: array of TGrantDef;
+  oldPol: array of TPolicyDef;
+  oldNext: Integer;
+  kt: TPair<string, TTableDef>;
+  kb: TPair<Word, string>;
+  kr: TPair<string, TRoleDef>;
+  kl: TPair<string, Boolean>;
+  kt2: Integer;
 
 procedure ParseLines(Lines: TStrings);
      var
@@ -6726,28 +6923,127 @@ procedure ParseLines(Lines: TStrings);
   end;
 
 begin
-  FTables.Clear; FById.Clear; FNextId := 1;
-  FOpenTDefValid := False;   // B-4: sema yeniden yuklendi
-  SetLength(FIntentDrop, 0);
   sl := TStringList.Create; parts := TStringList.Create; cp := TStringList.Create;
   try
     parts.Delimiter := '|'; parts.StrictDelimiter := True;
     cp.Delimiter := ','; cp.StrictDelimiter := True;
     // 1) katalog .odb icinde mi?
-    if FKvB.Get(VDB_SCHEMA_KEY, b) and (Length(b) > Length(VDB_SCHEMA_TAG)) then
+    { SKILL9 (Fix 2c): katalog kaydi okunurken baska bir oturumun tam
+      tazelemesi ile yarisabilir; `FKvB.Get` bu durumda istisna degil
+      "bulunamadi" doner. Dosya tek sayfadan buyukse katalog kaydinin
+      GERCEKTEN var olmasi beklenir: sinirli sayida yeniden denenir. Yeni
+      (bos) dosyada bekleme YOKTUR. }
+    bigFile := FKvB.GetDataFileSize > 4096;
+    tries := 0;
+    SetLength(b, 0);
+    while True do
+    begin
+      try
+        if FKvB.Get(VDB_SCHEMA_KEY, b) and (Length(b) > Length(VDB_SCHEMA_TAG)) then
+          Break;
+      except
+        on E: Exception do
+        begin
+          { SKILL9 (Fix 2g): 'mesgul' (paylasimli kilit alinamadi) yaninda
+            BAYAT okuma da GECICIDIR: baska oturum checkpoint ettiyse disk
+            imajinin LSN'i bu oturumun gorunumunden buyuktur (EVdbPageStale).
+            Istisna, pinli bir cerceve yuzunden tazelemenin reddedilmesiyle
+            yukselir; bu noktada pin birakilmistir, sonraki denemede
+            tazeleme basarir. Baska hata maskelenmez; deneme siniri asilirsa
+            hata acikca yukselir. Yeni (bos) dosyada bekleme YOKTUR. }
+          if (not bigFile) or (tries >= 60) or
+             ((Pos('mesgul', E.Message) = 0) and
+              ((Pos('bayat: disk LSN', E.Message) = 0) or
+               (Pos('onbellek tazelenmeli', E.Message) = 0))) then
+            raise;
+        end;
+      end;
+      Inc(tries);
+      if (not bigFile) or (tries >= 60) then Break;
+      Sleep(2);
+    end;
+    if Length(b) > Length(VDB_SCHEMA_TAG) then
     begin
       SetLength(raw, Length(b));
       Move(b[0], raw[1], Length(b));
       if Copy(raw, 1, Length(VDB_SCHEMA_TAG)) = VDB_SCHEMA_TAG then
       begin
         sl.Text := Copy(raw, Length(VDB_SCHEMA_TAG) + 2, MaxInt);
-        ParseLines(sl);
+        { SKILL9 (Fix 2d): mutasyon (Clear + Parse) HATA OLURSA eski sema
+          geri kurulur; onbellek yarim katalogla kalmaz. }
+        oldTables := TDictionary<string, TTableDef>.Create;
+        oldById := TDictionary<Word, string>.Create;
+        oldRoles := TDictionary<string, TRoleDef>.Create;
+        oldRls := TDictionary<string, Boolean>.Create;
+        SetLength(oldGrants, FGrants.Count);
+        for kt2 := 0 to High(oldGrants) do oldGrants[kt2] := FGrants[kt2];
+        SetLength(oldPol, FPolicies.Count);
+        for kt2 := 0 to High(oldPol) do oldPol[kt2] := FPolicies[kt2];
+        try
+          for kt in FTables do oldTables.AddOrSetValue(kt.Key, kt.Value);
+          for kb in FById do oldById.AddOrSetValue(kb.Key, kb.Value);
+          for kr in FRoles do oldRoles.AddOrSetValue(kr.Key, kr.Value);
+          for kl in FRlsOn do oldRls.AddOrSetValue(kl.Key, kl.Value);
+          oldNext := FNextId;
+          try
+            FTables.Clear; FById.Clear; FNextId := 1;
+            { SKILL9 (Fix 2f): RBAC/RLS koleksiyonlari da TEMIZLENMELI.
+              ParseLines bunlari eklemeli doldurur; temizlenmezse tazeleme
+              ikinci kez ayni anahtari ekler ve FRlsOn.Add
+              'EListError: Duplicates not allowed in dictionary' atar
+              (sql_authorization AU2/AU5/AU7 FAIL'inin kok nedeni), ayrica
+              FPolicies/FGrants cogalir. }
+            FRoles.Clear; FGrants.Clear; FRlsOn.Clear; FPolicies.Clear;
+            FOpenTDefValid := False;   // B-4: sema yeniden yuklendi
+            SetLength(FIntentDrop, 0);
+            ParseLines(sl);
+          except
+            FTables.Clear; FById.Clear;
+            for kt in oldTables do FTables.AddOrSetValue(kt.Key, kt.Value);
+            for kb in oldById do FById.AddOrSetValue(kb.Key, kb.Value);
+            FRoles.Clear; FGrants.Clear; FRlsOn.Clear; FPolicies.Clear;
+            for kr in oldRoles do FRoles.AddOrSetValue(kr.Key, kr.Value);
+            for kl in oldRls do FRlsOn.AddOrSetValue(kl.Key, kl.Value);
+            for kt2 := 0 to High(oldGrants) do FGrants.Add(oldGrants[kt2]);
+            for kt2 := 0 to High(oldPol) do FPolicies.Add(oldPol[kt2]);
+            FNextId := oldNext;
+            raise;
+          end;
+        finally
+          oldTables.Free; oldById.Free; oldRoles.Free; oldRls.Free;
+        end;
         Exit;
       end;
     end;
     // 2) eski surum tasiyici: schema.dat varsa ice aktar
-    if not FileExists(SchemaPath) then Exit;
+    if not FileExists(SchemaPath) then
+    begin
+      { SKILL9 (Fix 2c): dosya tek sayfadan buyukse katalog kaydinin
+        GERCEKTEN var olmasi gerekir (tablo olusturmak katalogu yazar).
+        Buraya kadar okunamadiysa sessizce BOS sema ile devam etmek
+        "tablo yok" gibi yanlis durumlara yol acar; fail-closed hata
+        verilir. Yeni/bos dosyada (bigFile False) sessiz donus korunur. }
+      if bigFile then
+        raise EVDbException.Create(ecSchemaCorrupt,
+          'sema katalogu okunamadi: dosya dolu ama katalog kaydi yok ' +
+          '(bozuk katalog veya tazeleme yarisi)');
+      { SKILL9 (Fix 9t): BOS katalog "kesin guncel" SAYILMAZ. Olculen:
+        yazici oturum, ana oturumun DDL'i diske inmeden ONCE acildiysa bos
+        katalogla aciliyor ve nesil degismedigi icin bir daha HIC
+        tazelenmiyordu; 15 s boyunca 408 bin kez 'tablo yok: t'. -1 =
+        "katalog kesin bayat" (bkz. Fix 2b): bir sonraki yazma kilidi
+        katalogu yeniden yukler. Dolu katalogda bu isaret KULLANILMAZ. }
+      FSchemaLoadedGen := -1;
+      Exit;
+    end;
     sl.LoadFromFile(SchemaPath);
+    { SKILL9 (Fix 2d): Clear artik burada (okuma once yapilir). }
+    FTables.Clear; FById.Clear; FNextId := 1;
+    { SKILL9 (Fix 2f): RBAC/RLS de temizlenir (bkz. yukaridaki tazeleme
+      yolu); aksi halde eski sema.dat ice aktariminda anahtarlar cogalir. }
+    FRoles.Clear; FGrants.Clear; FRlsOn.Clear; FPolicies.Clear;
+    FOpenTDefValid := False;
+    SetLength(FIntentDrop, 0);
     ParseLines(sl);
     SaveSchema; // .odb icine yaz
     DeleteFile(SchemaPath); // tek dosya kalsin
@@ -7525,6 +7821,13 @@ procedure TVTableDb.Open(const Dir: string);
 begin
   FDir := IncludeTrailingPathDelimiter(Dir);
   LoadSchema;
+  { SKILL9 (Fix 2b): simdi yuklenen katalog GUNCEL nesli temsil eder.
+    SKILL9 (Fix 9t): ANCAK yuklenen katalog BOSSA bu iddia GECERSIZDIR;
+    LoadSchema bu durumda -1 ("kesin bayat") birakir ve o isaret korunur. }
+  if FTables.Count > 0 then
+    FSchemaLoadedGen := FStoreRefreshGen
+  else
+    FSchemaLoadedGen := -1;
   // SKILL12: sema yuklendikten SONRA, artik var olmayan indekslerin disk
   // dosyalari silinir. Aksi halde DROP TABLE/DROP INDEX sonrasi dosya
   // kalir; ayni tablo kimligi + ayni kolon/AYNI DAMGA ile yeniden
@@ -7532,9 +7835,13 @@ begin
   PruneDiskIdxFiles;
   { R-11: COMMIT oncesi ertelenmis kisit denetimini VDb'ye bagla.
     Buraya baglanmazsa `SET CONSTRAINTS ALL DEFERRED` sonrasi FK
-    ihlaleri hicbir zaman denetlenmez ve bozuk veri kalici olur. }
+    ihlaleri hicbir zaman denetlenmez ve bozuk veri kalici olur.
+    SKILL9 (Fix 9by): kanca artik backend basina YASAYAN tasiyiciya
+    baglanir; bu nesne yikildiginda backend serbest bellege isaret
+    etmez (olculen EAccessViolation). }
   FCommitHook := DoCheckDeferred;
-  FKvB.SetBeforeCommit(FCommitHook);
+  VDbRegisterDeferredTv(Self);
+  FKvB.SetBeforeCommit(VDbDeferredHookFor(FKvB));
   // Indeksler BURADA kurulmaz (tembel): ilk okumada TryGetMemIndex
   // veriden kurar. 95.000 satirlik tabloda dosya acilisi 4,5 sn -> ~0 ms.
 end;
@@ -7601,6 +7908,40 @@ begin
   ClearSchemaSnapshot;
   ClearDeferredOwn;   // R2-B-3: baska oturumun girdileri korunur
   LoadSchema;
+end;
+
+procedure TVTableDb.RefreshSchemaIfStoreRefreshed;
+var
+  g, before: Integer;
+begin
+  { SKILL9 (Fix 2b): tam tazeleme sonrasi sema onbellegi bayatlar. Nesil
+    esitse hicbir is yapilmaz (yazma yolunda her cumlede cagrilir; maliyet
+    tek karsilastirma). FSchemaDirty iken DOKUNMA: yarim DDL'in uzerine
+    diskteki semayi yazmak, o DDL'i sessizce kaybederdi. }
+  if FRefreshNotify = nil then Exit;
+  if FStoreRefreshGen = FSchemaLoadedGen then Exit;
+  if FSchemaDirty then Exit;
+  { Yenileme SURERKEN yeni bir tam tazeleme SAYACI artirirsa, okunan
+    imaj yine bayat olabilir: bu yuzden NESLI ONCEDEN saklariz; sayac
+    ilerlediyse bir sonraki yazma kilidi tekrar yeniler. }
+  g := FStoreRefreshGen;
+  before := FTables.Count;
+  ReloadSchema;
+  { SKILL9 (Fix 2c): ReloadSchema katalog kaydini okurken baska bir oturumun
+    tam tazelemesi ile yarisabilir; `FKvB.Get` bu durumda istisna degil
+    "bulunamadi" doner ve katalog BOS kalir (LoadSchema once FTables.Clear
+    yapar). Olculen sonuc: ayni TVTableDb'de tek bir `tablo yok: t` hatasi.
+    Bos katalog ASLA sessizce kabul edilmez: once bir kez yeniden denenir,
+    hala bossa fail-closed hata verilir (yanlis "tablo yok" durumuna
+    dusulmez). Nesil ilerlemediyse sonraki yazma kilidi yine dener. }
+  if (FTables.Count = 0) and (before > 0) then
+  begin
+    ReloadSchema;
+  end;
+  if (FTables.Count = 0) and (before > 0) then
+    raise EVDbException.Create(ecSchemaCorrupt,
+      'sema onbellegi tazelenemedi: katalog bos okundu (tazeleme yarisi)');
+  FSchemaLoadedGen := g;
 end;
 
 procedure TVTableDb.ResetBatchTableCache;
@@ -7675,6 +8016,15 @@ begin
 end;
 
 procedure TVTableDb.CommitBatch;
+  { SKILL9 (Fix 9s): durabil commit sonrasi bakim adimi hatasi. Istisnayi
+    YUTMAYIZ; adim adiyla kaydederiz, commit basarili kalir. }
+  procedure NotePost(const AAdim: string; AE: Exception);
+  begin
+    if FLastPostCommitErr <> '' then
+      FLastPostCommitErr := FLastPostCommitErr + '; ' + AAdim + ': ' + AE.Message
+    else
+      FLastPostCommitErr := AAdim + ': ' + AE.Message;
+  end;
 begin
   FlushAutoIncCache;           // P-31: sayac onbellegini sozluge yazdir
   ResetBatchTableCache;
@@ -7684,18 +8034,38 @@ begin
   // uygulanir (dosyaya yazilmaz; damga hala eski). Boylece commit sonrasi
   // tek is kaldi: agaci yeni damgayla yazmak.
   PrepareDiskIdxCommit;
+  FLastPostCommitErr := '';
   FKvB.CommitBatch;
   // SKILL12: disk indeksleri HEAP COMMIT'INDEN SONRA yazilir. Sirayla:
   //   (1) heap WAL commit + fsync  -> yeni LSN = L
   //   (2) disk agaci Commit, damga = L
   // Arada cokme olursa damga != L olur ve acilista indeks veriden
   // yeniden insa edilir; yani indeks asla "eski ama gecerli" gorunmez.
-  FlushDiskIdxOnCommit;
+  { SKILL9 (Fix 9s): bu noktadan sonrasi DURABIL commit'in BAKIMIDIR.
+    Her adim ayri sarilir: biri patlasa da digerleri kosar ve ifade
+    BASARILI doner (aksi halde cagiran yeniden dener -> duplicate PK). }
+  try
+    FlushDiskIdxOnCommit;
+  except
+    on E: Exception do NotePost('disk indeksi yazimi', E);
+  end;
   // SKILL12: islem icinde kurulan indeksler (DDL batch'i) ertelenmisti;
   // simdi diske yazilir. Sira: once heap damgasi ilerledi, sonra agac.
-  PersistPendingDiskIdx;
-  ClearSavepoints;   // v3.2
-  ClearSchemaSnapshot;
+  try
+    PersistPendingDiskIdx;
+  except
+    on E: Exception do NotePost('ertelenmis indeks', E);
+  end;
+  try
+    ClearSavepoints;   // v3.2
+  except
+    on E: Exception do NotePost('kayit noktasi temizligi', E);
+  end;
+  try
+    ClearSchemaSnapshot;
+  except
+    on E: Exception do NotePost('sema yedegi temizligi', E);
+  end;
   // F2-7: Sema kalici olarak yazildi; "kasitli silindi" isaretleri artik
   // gerekli degil. Temizlenmezse GuardSchemaLoss sonraki gercek kayiplari
   // (koruma) sessizce atlar.
@@ -7738,6 +8108,10 @@ begin
   // R2-B-3: yalniz kendi (ve sahibi 0) girdilerimiz silinir.
   ClearDeferredOwn;
   RestoreSchemaSnapshot;
+  { SKILL9 (Fix 2b): yedek, islem basinda alinan katalogdur. Islem icinde
+    bir tam tazeleme olduysa yedek DAHA ESKI olabilir; bir sonraki yazma
+    kilidi katalogu diskten yeniden yukler. }
+  FSchemaLoadedGen := -1;
   for kv in FTables do
     for j := 0 to High(kv.Value.Idx) do
       if not kv.Value.Idx[j].Invalid then   // R-22: INVALID indeks kurulmaz
@@ -7746,6 +8120,13 @@ end;
 
 procedure TVTableDb.Close;
 begin
+  { SKILL9 (Fix 2b): motor geri cagrimini birak; kapanan ornege isaret
+    eden bir kanca kalmamali. }
+  if FRefreshNotify <> nil then
+  begin
+    FRefreshNotify.SetFullRefreshHandler(nil, nil);
+    FRefreshNotify := nil;
+  end;
   FlushAutoIncCache;   // P-64: onbellekteki sayaci sozluge yazdir (yoksa SaveSchema bayat sayac yazar)
   ResetBatchTableCache;
   // sayaclari kalici yap; Close asla patlamaz
@@ -8488,6 +8869,17 @@ end;
 procedure TVTableDb.DoCheckDeferred;
 begin
   CheckDeferredNow;
+end;
+
+function TVTableDb.HasDeferredFor(ASid: Cardinal): Boolean;
+var
+  i: Integer;
+begin
+  Result := False;
+  for i := 0 to FDeferredRows.Count - 1 do
+    if (i >= FDeferredRowSids.Count) or (FDeferredRowSids[i] = 0) or
+       (FDeferredRowSids[i] = ASid) then
+      Exit(True);
 end;
 
 procedure TVTableDb.CheckDeferredNow;
@@ -13169,7 +13561,26 @@ end;
 function TVTableDb.GetTable(const Name: string): TTableDef;
 begin
   if not FTables.TryGetValue(VDbNorm(Name), Result) then
-    raise EVDbException.Create(ecTableNotFound, 'tablo yok: ' + Name);
+  begin
+    { SKILL9 (Fix 9p): BASKA OTURUMUN DDL'i HENUZ GORULMEMIS OLABILIR.
+      Olculen: coklu yazici soak'ta yazici, ana oturumun CREATE TABLE'ini
+      gormeden INSERT denedi ve 60 s boyunca 1.6 milyon kez "tablo yok: t"
+      aldi. Sema onbellegi yalnizca yazma yolunda tazeleniyordu; tablo
+      BULUNAMAYINCA hicbir tazeleme denenmiyordu ve hata kendini
+      besliyordu. Burada BIR KEZ tazeleyip yeniden dene. Tazeleme nesil
+      degismediyse ya da sema kirliyse hemen cikar (ucuz, DDL'i ezmez). }
+    RefreshSchemaIfStoreRefreshed;
+    { SKILL9 (Fix 9t): katalog TAMAMEN BOSSA "kesin guncel" degildir; bos
+      katalogdan tablo sorusu soruldugunda bir kez diskten yeniden yukle.
+      Dolu katalogda bu yol CALISMAZ (gercekten olmayan tablo ucuz hata
+      verir, sicak yolda ek I/O yok). Bos katalogda kaybedilecek bir sey
+      yoktur; yeniden yukleme de bos donerse hata aynen yukselir. }
+    if not FTables.TryGetValue(VDbNorm(Name), Result) then
+      if FTables.Count = 0 then
+        ReloadSchema;
+    if not FTables.TryGetValue(VDbNorm(Name), Result) then
+      raise EVDbException.Create(ecTableNotFound, 'tablo yok: ' + Name);
+  end;
 end;
 
 function TVTableDb.TableNames: TStrArray;
@@ -15604,8 +16015,24 @@ initialization
   VDbFloatFmt := DefaultFormatSettings;
   VDbFloatFmt.DecimalSeparator := '.';
   VDbFloatFmt.ThousandSeparator := #0;
+  { SKILL9 (Fix 9by): ertelenen-kisit kanca defteri. }
+  GHookCs := TCriticalSection.Create;
+  GHookObjects := TList.Create;
+  GTvLive := TList.Create;
 
 finalization
   VDbPredCacheClear;
+  { Kanca nesneleri backend'lerden bagimsiz yasar; burada birakilir. }
+  if GTvLive <> nil then GTvLive.Free;
+  if GHookObjects <> nil then
+  begin
+    while GHookObjects.Count > 0 do
+    begin
+      TObject(GHookObjects[0]).Free;
+      GHookObjects.Delete(0);
+    end;
+    GHookObjects.Free;
+  end;
+  if GHookCs <> nil then GHookCs.Free;
 
 end.

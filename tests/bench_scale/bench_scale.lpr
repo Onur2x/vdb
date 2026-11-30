@@ -634,13 +634,20 @@ var
   Tb: TVTableDb;
   Sq: TVSql;
   i: Integer;
+  { Hatanin hangi asamada ciktigini kaydet: acilis (dosya/backend),
+    sema (Tb.Open = katalog okuma) veya yazim (dongu). Bu etiket
+    teshis icin kalicidir; hata SINIFLANDIRMASINI degistirmez. }
+  stage: string;
 begin
+  stage := 'acilis';
   try
     VdbOpenWithBusyTimeout(FDb, Be, 5000, False);
     ApplyDurability(Be);
     Tb := TVTableDb.CreateBackend(Be);
     try
+      stage := 'sema';
       Tb.Open(ExtractFileDir(Be.FilePath));
+      stage := 'yazim';
       Sq := TVSql.Create(Tb);
       try
         for i := 0 to FLoops - 1 do
@@ -656,18 +663,33 @@ begin
                 commit etti; acik islem varken onbellek tazelenemez"
                 (VDbPageEngine bilincli guvenlik reddi). Ikinci metin
                 "kilidi" (yumusama t->d) yazar; bu yuzden desen olarak
-                "onbellek tazelenemez" kullanilir, "kilit" DEGIL. Ret
-                islemi hic uygulamaz: veri yazilmaz, kayip yoktur. }
+                "onbellek tazelenemez" kullanilir, "kilit" DEGIL.
+                Ucuncu mesru ret: "sayfa N bayat: disk LSN X > gorunum
+                LSN Y (baska surec checkpoint etmis; onbellek
+                tazelenmeli)" (EVdbPageStale, C-3). Yazma UYGULANMADAN
+                reddedilir; acik islem cerceveyi pinledigi icin otomatik
+                tazeleme yapilamaz ve hata cagirana doner. Bu bir veri
+                kaybi degil, acik reddir. Ret islemi hic uygulamaz:
+                veri yazilmaz, kayip yoktur.
+                Dorduncu mesru ret: iyimser yazma cakismasi
+                ("yazma cakismasi: $... baska bir oturum tarafindan
+                degistirildi (islem geri alindi)"). Cakisma denetimi
+                ApplyBatch'ten ONCE yapilir; islem geri alinmistir, tekrar
+                denemek SQLITE_BUSY ile ayni dogru davranistir. Veri
+                kaybolmaz: onceki deneme diske hic yazilmadi. }
               if (Pos('mesgul', LowerCase(E.Message)) > 0) or
                  (Pos('busy', LowerCase(E.Message)) > 0) or
-                 (Pos('onbellek tazelenemez', LowerCase(E.Message)) > 0) then
+                 (Pos('onbellek tazelenemez', LowerCase(E.Message)) > 0) or
+                 (Pos('yazma cakismasi', LowerCase(E.Message)) > 0) or
+                 ((Pos('bayat: disk lsn', LowerCase(E.Message)) > 0) and
+                  (Pos('onbellek tazelenmeli', LowerCase(E.Message)) > 0)) then
               begin
                 Inc(FRefused);
                 if FRefWhy = '' then
                   FRefWhy := E.Message;
               end
               else
-                FErr := E.Message;
+                FErr := stage + ': ' + E.Message;
             end;
           end;
         end;
@@ -680,7 +702,7 @@ begin
     end;
   except
     on E: Exception do
-      FErr := E.Message;
+      FErr := stage + ': ' + E.Message;
   end;
 end;
 

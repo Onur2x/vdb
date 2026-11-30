@@ -497,8 +497,10 @@ begin
       begin
         curNo := 0;   // Release/FreePage burada; except tekrar denemesin
         FStore.Release(pageNo, False);
-        FStore.FreePage(pageNo);
-        Dec(FOvfPages);
+        { SKILL9 (Fix 9aa): FreePage artik Boolean; ertelenen serbest
+          birakma sayfa tipini degistirmez (sayfa heap sayfasi kalir). }
+        if FStore.FreePage(pageNo) then
+          Dec(FOvfPages);
         raise EVdbHeap.Create('tasma sayfasina sigmadi (ic hata)');
       end;
       FStore.Release(pageNo, True);
@@ -513,10 +515,13 @@ begin
       if curNo <> 0 then
       begin
         FStore.Release(curNo, False);
-        FStore.FreePage(curNo);
-        if FOvfPages > 0 then Dec(FOvfPages);
-        if curNo < LongWord(Length(FPageType)) then
-          FPageType[curNo] := 0;
+        { SKILL9 (Fix 9aa): ertelenen serbest birakma sayfa tipini degistirmez. }
+        if FStore.FreePage(curNo) then
+        begin
+          if FOvfPages > 0 then Dec(FOvfPages);
+          if curNo < LongWord(Length(FPageType)) then
+            FPageType[curNo] := 0;
+        end;
       end;
       if nextNo <> 0 then
         FreeOverflow(nextNo);
@@ -660,10 +665,14 @@ begin
     if PageGetCell(P, 0, d, dl) and (dl >= 4) then
       Move(d^, nextNo, 4);
     FStore.Release(pageNo, False);
-    FStore.FreePage(pageNo);
-    if FOvfPages > 0 then Dec(FOvfPages);
-    if pageNo < LongWord(Length(FPageType)) then
-      FPageType[pageNo] := 0;
+    { SKILL9 (Fix 9aa): yalniz gercekten serbest birakilan sayfa icin sayac
+      ve tip guncellenir; ertelenen sayfa heap sayfasi kalir. }
+    if FStore.FreePage(pageNo) then
+    begin
+      if FOvfPages > 0 then Dec(FOvfPages);
+      if pageNo < LongWord(Length(FPageType)) then
+        FPageType[pageNo] := 0;
+    end;
     pageNo := nextNo;
   end;
 end;
@@ -1016,7 +1025,13 @@ begin
   FStore.Release(L.PageNo, True);
   if empty and (L.PageNo <> FWritePage) then
   begin
-    FStore.FreePage(L.PageNo);
+    { SKILL9 (Fix 9aa): "bos" karari bu oturumun onbellek gorunumunden
+      verilir; gorunum WAL ucunun gerisindeyse depo serbest birakmayi
+      ERTELER (False). O zaman sayfa heap sayfasi olarak kalir: satirlar
+      korunur, yalniz yer sizar. Sayaci/tipi YALNIZ gercek serbest
+      birakmada guncelle. }
+    if not FStore.FreePage(L.PageNo) then
+      Exit(True);
     if FHeapPages > 0 then Dec(FHeapPages);
     { P-75: sayfa artik heap degil. ONCEDEN FPageType guncellenmiyordu;
       sayfa freelist'e (trunk'a) dustukten sonra FSpaceHints'teki BAYAT

@@ -55,7 +55,7 @@ uses
   {$IFDEF UNIX}cthreads,{$ENDIF}
   {$IFDEF WINDOWS}Windows,{$ENDIF}
   SysUtils, Classes, Generics.Collections,
-  VDbBackendV3, VDbPageEngine, VDbTable, VDbSql, VDbPageStore;
+  VDbBackendApi, VDbBackendV3, VDbPageEngine, VDbTable, VDbSql, VDbPageStore;
 
 {$IFDEF WINDOWS}
 const
@@ -310,13 +310,21 @@ end;
 function VerifyDb(const APath: string; out ARep: string): Boolean;
 var
   BeC: TVdbBackendV3;
+  BOwn: IVdbBackend;
 begin
   ARep := '';
   Result := False;
   BeC := nil;
+  BOwn := nil;
   try
     try
-      BeC := TVdbBackendV3.CreateReadOnly(APath);
+      { Fix 9an: backend ARABELIM degiskende tutulur. Sinif tipi degiskene
+        atanan TInterfacedObject'in referansi birakilmaz; `:= nil` nesneyi
+        serbest birakmaz, depo handle'i ve paylasimli kilidi surec sonuna
+        kadar acik kalir. Ayni surecte sonradan istenen tam kilit bu
+        yuzden alinamaz (olculen: 30 sn x 5 deneme = 211 sn, 0 satir). }
+      BOwn := TVdbBackendV3.CreateReadOnly(APath);
+      BeC := BOwn as TVdbBackendV3;
       Result := BeC.Engine.VerifyEx(vmFull, True, ARep);
     except
       on E: Exception do
@@ -324,6 +332,7 @@ begin
     end;
   finally
     BeC := nil;
+    BOwn := nil;
   end;
 end;
 
