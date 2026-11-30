@@ -332,6 +332,11 @@ begin
   RunStage(3, 'cp', [30]);
   RunStage(4, 'cp', [30]);
   RunStage(5, 'cp', [30]);
+  { SKILL10 §7: rezervasyon oncesi/sonrasi, kurtarma sonrasi, truncate oncesi. }
+  RunStage(8, 'cp', [30]);
+  RunStage(9, 'cp', [30]);
+  RunStage(10, 'cp', [30]);
+  RunStage(11, 'cp', [30]);
 
   { Commit icinde kesme.
     Stage 6: fsync YOK -> commit kaybi serbest (20 veya 30), tutarsizlik yasak.

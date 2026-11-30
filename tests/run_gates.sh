@@ -169,6 +169,13 @@ build_gate freelist        "$ROOT/tests/freelist/freelist.lpr"
 # sayfa duzeyindeki mekanizmasini kilitler.
 build_gate stale_image_guard "$ROOT/tests/stale_image_guard/stale_image_guard.lpr"
 
+# SKILL10 (F17): checkpoint'in WAL tarama tabani oturum gorunumu (ViewLsn)
+# degil, ana dosyaya kalicilastirilmis checkpoint siniridir. Kapi ayni
+# surecte iki backend, ayri OS sureci, arka arkaya checkpoint ve bos WAL
+# varyantlarini kosar; A'nin CANLI gorunumu + taze RO + reopen ayni kumeyi
+# gormelidir. Yalniz reopen dogru diye PASS verilmez.
+build_gate checkpoint_view_consistency "$ROOT/tests/checkpoint_view_consistency/checkpoint_view_consistency.lpr"
+
 # SKILL9 (Fix 9bc): "oturum bosta iken hicbir kilit yoktur" kurali. Kilit
 # kapisinin derinlik/yigin uyusmazligi, bosta paylasimli byte-range kilit
 # birakip cok yazarli acliga (211 s, 0 satir) yol aciyordu. Kapi tek backend
@@ -290,6 +297,7 @@ run_gate sql_index_scale "$WORK/sql_index_scale" sql_index_scale
 run_gate soak           "$WORK/soak"           soak
 run_gate stale_image_guard "$WORK/stale_image_guard" stale_image_guard
 run_gate gate_idle_lock  "$WORK/gate_idle_lock"  gate_idle_lock
+run_gate checkpoint_view_consistency "$WORK/checkpoint_view_consistency" checkpoint_view_consistency
 
 # SKILL12: disk indeksi. Olcek kapisi CI'da 200k satir ile kosar; elle
 # daha buyuk deger verilebilir (10M 32-bit ikilide CREATE INDEX'in bellek

@@ -58,6 +58,12 @@ const
   VDB_CRASH_STAGE_CP_DONE         = 5;  // checkpoint tamamlandi
   VDB_CRASH_STAGE_COMMIT_PRE_SYNC = 6;  // commit kaydi WAL'de, fsync yok
   VDB_CRASH_STAGE_COMMIT_POST_SYNC= 7;  // commit durabil (fsync basarili)
+  { SKILL10 §7: checkpoint protokolunun 11 enjeksiyon noktasini tamamlayan
+    ek asamalar (asamalar 1-5 yukarida). }
+  VDB_CRASH_STAGE_CP_BEFORE_RESERVE = 8;  // rezervasyon/kilit alinmadan once
+  VDB_CRASH_STAGE_CP_AFTER_RESERVE  = 9;  // kilit alindi, pending kurulmadi
+  VDB_CRASH_STAGE_CP_AFTER_RECOVER  = 10; // WAL kurtarma bitti, flush yok
+  VDB_CRASH_STAGE_CP_BEFORE_TRUNC   = 11; // ana dosya fsync'li, WAL budanmadi
 
   { SKILL2 §23.2: butunluk denetleyici modlari.
     quick: baslik + freelist + sayfa kimligi (CRC hesaplanmaz — hizli)
@@ -169,6 +175,18 @@ type
       { Sprint C (4.2): test kancasi - RecoverAfterDurabilityFailure basinda
         istisna firlatir; POISONED yolunu kapida dogrular. }
       FDebugFailRecovery: Boolean;
+      { SKILL10: deterministik teshis kancasi - True iken checkpoint tarama
+        tabani KALICI sinir (FWal.HeaderLsn) yerine OTURUM GORUNUMU
+        (FStore.ViewLsn) kullanilir. Yalniz "duzeltme oncesi" davranisi
+        kapida yeniden uretmek icindir; uretimde DAIMA False. }
+      FDebugLegacyCpBase: Boolean;
+      { SKILL10: son checkpoint'in tarama tabani ve o anki LSN'ler. Kapida
+        "taban kalici sinir mi, oturum gorunumu mu" sorusunu deterministik
+        olarak olcmek icin; salt teshis. }
+      FDebugLastCpBase: LongWord;
+      FDebugLastCpHdr: LongWord;
+      FDebugLastCpView: LongWord;
+      FDebugLastCpWritten: LongWord;
       { SKILL9 (Fix 2b): tam tazeleme bildirimi (bkz TVdbFullRefreshEvent). }
       FOnFullRefresh: TVdbFullRefreshEvent;
       FOnFullRefreshUser: Pointer;
@@ -365,6 +383,13 @@ type
     property Poisoned: Boolean read FPoisoned;
     property PoisonReason: string read FPoisonReason;
     procedure DebugFailRecovery(AValue: Boolean);
+    { SKILL10: kapida "duzeltme oncesi" tarama tabanini yeniden uretir.
+      True: checkpoint tabani = oturum ViewLsn (eski, kusurlu davranis).
+      False (varsayilan): taban = kalici checkpoint siniri (FWal.HeaderLsn). }
+    procedure DebugSetLegacyCheckpointBase(AValue: Boolean);
+    { SKILL10: son checkpoint'in gercek tarama tabani ve o an olculen
+      LSN'ler. Yalniz teshis/kapi icin; davranisi degistirmez. }
+    procedure DebugLastCheckpoint(out ABase, AHdr, AView, AWritten: LongWord);
     { SKILL9 (Fix 2b): tam onbellek tazelemesi TAMAMLANDIKTAN sonra cagrilir
       (motor kilitleri altinda). Yalnizca bayrak kuran bir yordam baglanmali;
       I/O veya kilit alma YASAK. AUser geri cagrima aynen gecilir. }
@@ -501,6 +526,11 @@ begin
   FPoisoned := False;
   FPoisonReason := '';
   FDebugFailRecovery := False;
+  FDebugLegacyCpBase := False;
+  FDebugLastCpBase := 0;
+  FDebugLastCpHdr := 0;
+  FDebugLastCpView := 0;
+  FDebugLastCpWritten := 0;
   FOnFullRefresh := nil;
   FOnFullRefreshUser := nil;
   { v3.3: ICERIK damgasi. Her motor ornegi farkli bir ust 32 bit tabani alir,
@@ -1130,6 +1160,20 @@ end;
 procedure TVdbPageEngine.DebugFailRecovery(AValue: Boolean);
 begin
   FDebugFailRecovery := AValue;
+end;
+
+procedure TVdbPageEngine.DebugSetLegacyCheckpointBase(AValue: Boolean);
+begin
+  FDebugLegacyCpBase := AValue;
+end;
+
+procedure TVdbPageEngine.DebugLastCheckpoint(out ABase, AHdr, AView,
+  AWritten: LongWord);
+begin
+  ABase := FDebugLastCpBase;
+  AHdr := FDebugLastCpHdr;
+  AView := FDebugLastCpView;
+  AWritten := FDebugLastCpWritten;
 end;
 
 procedure TVdbPageEngine.SetOnFullRefresh(AEvent: TVdbFullRefreshEvent;
@@ -1923,6 +1967,7 @@ var
   i: Integer;
   st: TVdbWalStats;
   t0: LongWord;
+  cpBase: LongWord;
 begin
   t0 := GetTickCount;
   Result := False;
@@ -1941,9 +1986,11 @@ begin
     rezervasyonunu da alir: baska bir yazar commit edemez, WAL checkpoint
     boyunca sakindir. Maliyet yalniz checkpoint suresi kadar yazicilari
     bekletmektir (performans oncelik degil; veri kaybi kabul edilemez). }
+  CrashPoint(VDB_CRASH_STAGE_CP_BEFORE_RESERVE);
   if not FStore.TryAcquireWriteHold then
     FStore.AcquireWriteHold;
   CrashPoint(VDB_CRASH_STAGE_CP_BEGIN);
+  CrashPoint(VDB_CRASH_STAGE_CP_AFTER_RESERVE);
   FStore.Trace('cp:body');
   { v3.59 / SKILL5 8.1: kilit SIZINTISI. Checkpoint sirasinda ilk sayfa
     yazimi `WritePageAt` -> `EnsureIoWrite` uzerinden SURECLER ARASI tam
@@ -1983,6 +2030,30 @@ begin
     cagrida yeniden uygular; dongu limitin otesine gecerdi. Bu modda dongu
     calistirilmaz (tek seferlik kurtarma yukaridaki pending adiminda kalir;
     HEAD davranisi korunur). }
+  { SKILL10 - KALICI CHECKPOINT SINIRI ile OTURUM GORUNUMU AYRIMI.
+    Tarama tabani artik oturumun ViewLsn'i DEGIL, WAL basligindaki kalici
+    checkpoint siniridir (FWal.HeaderLsn). HeaderLsn, ana veritabani
+    dosyasinin bu LSN'e kadar TAMAMEN guncel ve fsync edilmis oldugunu
+    garanti eder (Truncate yalniz FStore.Flush(DoSync) sonrasi cagrilir).
+    Eski taban ViewLsn idi ve "ViewLsn altinda bosluk yoktur" varsayimina
+    dayaniyordu; bu varsayim YALNIZ oturum icin gecerlidir, GLOBAL degildir:
+    baska bir oturumun commit'i bu oturumun ViewLsn'ini ileri tasiyabilir
+    ama o commit'in sayfa imajlari bu onbellege hic gelmemis olabilir.
+    O durumda lsn <= ViewLsn diye atlanan cerceveler ne uygulanir ne diske
+    yazilir, sonra Truncate ile KALICI silinirdi (F17/W3).
+    Tabani kalici sinirdan baslatmak, aradaki tum onayli commit'leri
+    eksiksiz uygular. Maliyet O(son truncate'ten beri WAL govdesi)'dir;
+    basarili her checkpoint siniri ileri tasidigi icin O(delta) korunur. }
+  cpBase := FWal.HeaderLsn;
+  if FDebugLegacyCpBase then
+    cpBase := FStore.ViewLsn;
+  FDebugLastCpBase := cpBase;
+  FDebugLastCpHdr := FWal.HeaderLsn;
+  FDebugLastCpView := FStore.ViewLsn;
+  FDebugLastCpWritten := FWal.WrittenLsn;
+  FStore.NoteEv(Format('cp:basi hdr=%u view=%u lsn=%u written=%u dur=%u',
+    [Int64(cpBase), Int64(FStore.ViewLsn), Int64(FStore.LSN),
+     Int64(FWal.WrittenLsn), Int64(FStore.DurableLsn)]));
   if FRecoverLimit = 0 then
     repeat
       for i := 0 to FPendingCount - 1 do
@@ -1991,17 +2062,7 @@ begin
       st.Commits := 0;
       if FWal.HasContent then
       begin
-        { SKILL9 (Fix 9i) - taban = UYGULANMIS son commit LSN'i
-          (FStore.ViewLsn). Onceden MinLSN = gorunum LSN'i idi ama gorunum
-          FLSN/WrittenLsn'e esitlenerek uygulanmamis cercevelerin otesine
-          cikarilabiliyordu; o cerceveler ne uygulaniyor ne diske yaziliyor,
-          sonunda `FWal.Truncate(FStore.LSN)` ile kalici siliniyordu
-          (olculen sessiz kayip). 9i invaryanti: ViewLsn altinda bosluk
-          yoktur, bu yuzden MinLSN = ViewLsn hem dogru hem O(delta)'dir
-          (MinLSN = 0 tum WAL'i her checkpoint'te yeniden oynatiyordu;
-          olculen: tek ifade 120 sn). Gorunum de yalnizca GERCEKTEN
-          uygulanmis commit'in LSN'i (st.AppliedLsn) kadar ilerler. }
-        FWal.Recover(ApplyRecoveredView, st, 0, FStore.ViewLsn, True);
+        FWal.Recover(ApplyRecoveredView, st, 0, cpBase, True);
         if st.Commits > 0 then
         begin
           if st.AppliedLsn > FStore.LSN then
@@ -2010,6 +2071,7 @@ begin
         end;
       end;
     until (st.Commits = 0) and (FPendingCount = 0);
+  CrashPoint(VDB_CRASH_STAGE_CP_AFTER_RECOVER);
   if DoSync then
   begin
     if FWal.WrittenLsn > 0 then
@@ -2053,6 +2115,12 @@ begin
       kalici siler. Taban yukari cekilir; budama asla geri gitmez. }
     if FStore.DurableLsn > FStore.LSN then
       FStore.SetLSN(FStore.DurableLsn);
+    { SKILL10: baska bir oturumun daha ileri checkpoint siniri geri
+      cekilmesin. HeaderLsn, ana dosyanin o LSN'e kadar fsync'li oldugu
+      kalici sinirdir; budama tabani onun altina inemez. }
+    if FWal.HeaderLsn > FStore.LSN then
+      FStore.SetLSN(FWal.HeaderLsn);
+    CrashPoint(VDB_CRASH_STAGE_CP_BEFORE_TRUNC);
     { WAL artik yalnizca DURABIL checkpoint sinirina kadar budanir. }
     FWal.Truncate(FStore.LSN);
     FStore.NoteEv(Format('cp:trunc lsn=%u view=%u dur=%u written=%u hdr=%u',
