@@ -556,6 +556,8 @@ type
       FInApply: Boolean;
       { P-150 B-4: yalniz test ariza enjeksiyonu; 0 = kapali. }
       FDebugApplyFaultAfter: Integer;
+      { SKILL11: yalniz test ariza enjeksiyonu; uygulama SONRASI hata. }
+      FDebugFaultAfterApply: Boolean;
       { P-69: apply sirasinda etiket KOSUCUSU. Toplu INSERT'te ardisik
         satirlar ayni etiketi tasir; satir basina iki sozluk islemi
         (TryGetValue + AddOrSetValue) yerine kosucu sayaci birikir,
@@ -612,6 +614,9 @@ type
       { v3.24: yazma kumesi havuzu (bkz. FSetPool). }
       function AcquireSet(ASession: Cardinal): TWriteSet;
       procedure ReleaseSet(S: TWriteSet);
+      { SKILL11: iptal/temizlik yolunda kapi girisi GECICI bir kilit
+        catismasi yuzunden temizligi kacirmamali (bkz. AbortBatch). }
+      procedure EnterGateForCleanup;
       function GetBatchMap: TVdbKvIdxMap;
       function GetBatchOrder: TList<QWord>;
       function GetBatchTagDelta: TDictionary<Integer, Int64>;
@@ -948,6 +953,12 @@ type
       0 = kapali (uretim varsayilani). Yarim uygulama geri alma yolunu
       kapida dogrulamak icindir. }
     procedure DebugSetApplyFaultAfter(N: Integer);
+    { SKILL11: YALNIZ testler icin. True ise toplu yazim motora UYGULANDIKTAN
+      sonra, motor commit'i (WAL) yazilmadan once yapay istisna firlatilir.
+      "Uygulandi ama commit edilemedi" sinifini deterministik uretir;
+      CommitBatch'in syncLsn = 0 kurtarma yolunu (RecoverAfterDurabilityFailure)
+      dogrular. False = kapali (uretim varsayilani). }
+    procedure DebugSetFaultAfterApply(AValue: Boolean);
 
     { Sprint 3.2: checkpoint sonrasi bayt-bayt yedek; geri yukleme dosyayi
       atomik degistirir (eski dosya .bak kalir), WAL/idx temizlenir, motor
@@ -1527,6 +1538,11 @@ end;
 procedure TVdbBackendV3.DebugSetApplyFaultAfter(N: Integer);
 begin
   FDebugApplyFaultAfter := N;
+end;
+
+procedure TVdbBackendV3.DebugSetFaultAfterApply(AValue: Boolean);
+begin
+  FDebugFaultAfterApply := AValue;
 end;
 
 constructor TVdbBackendV3.Create(const ADbPath: string; ACreate: Boolean;
@@ -4336,6 +4352,11 @@ var
     finally'de olculur. }
   applied: Boolean;
   commitOk: Boolean;
+  { SKILL11: commit yolunda rezervasyon BU cagrida mi alindi (ya da
+    BeginBatch'ten mi devralindi)? Yalniz gercekten tutuluyorsa birakilir;
+    alim istisna ile bittiyse ReleaseWriteHold cagrilmaz (baska oturumun
+    rezervasyonunu dusurmemek icin). }
+  holdHeld: Boolean;
 {$IFDEF CPUPROF}
   p0, p1, p2, p3, p4, p5, p6, p7, p8, p9: Int64;
 {$ENDIF}
@@ -4354,14 +4375,21 @@ begin
   engcsHeld := False;
   applied := False;
   commitOk := False;
+  holdHeld := s.Reserved;
   { SKILL9 (Fix 9d/9o): rezervasyon BEGIN'de alinamadiysa (baska oturum
     acik islem tutuyordu) COMMIT aninda BLOKLAYARAK alinir. Kilit sirasi
     BeginBatch ile ayni (once rezervasyon, sonra FEngCs) -- kilitlenme yok.
     Rezervasyon alinir alinmaz `.gen` nesli degistiyse depo KENDI KENDINI
     TAM tazeler (RefreshUnderExclusive -> StoreRefreshed); boylece
     ApplyBatch en guncel tabandan kurulur ve sayfa duzeyinde kayip olmaz.
-    Rezervasyon alinamazsa hata yukari cikar; yazma kumesi ACIK kalir ve
-    cagiran AbortBatch ile kapatir (veri kaybi yok). }
+    SKILL11: blok ARTIK asagidaki try'nin ICINDE. Onceden try'nin disindaydi;
+    rezervasyon alinamazsa CommitBatch hicbir temizlik yapmadan cikiyor,
+    yazma kumesi FSets'te + FBatchSet'te YAYINDA kaliyordu. Cagiran
+    AbortBatch'i cagirmayi atlarsa (veya o da kapi girisinde kilit
+    catismasina takilirsa) sonraki ifadeler bu kume icinde calisir; basarisiz
+    ifadenin satiri gorunumde kalir ve ayni PK ile yeniden INSERT
+    'duplicate PK' alir (olculdu: s11x). Basarisiz COMMIT kume birakmaz. }
+  try
   if not s.Reserved then
   begin
     FEng.Store.Trace('cm:hold');
@@ -4373,10 +4401,8 @@ begin
     end;
     VDbSyncProbe('cm:hold-alindi');
     s.Reserved := True;
+    holdHeld := True;
   end;
-  { v3.16: yazma kilidi hata yolunda da birakilmali (kilit sizintisi =
-    dosyanin baska surecler icin kapanmasi). }
-  try
   VDbSyncProbe('cm:engcs-bekliyor');
   FEngCs.Enter;
   engcsHeld := True;
@@ -4511,6 +4537,13 @@ begin
         `CommitNoSync` de ayni yakalama blogunda: pendExc kurulur ve
         kurtarma asagida (syncLsn = 0 dali) yapilir. }
       try
+        { SKILL11 test kancasi: toplu yazim motora UYGULANDI, yazma kumesi
+          KAPANDI, motor commit'i (WAL) HENUZ yazilmadi. Uretimdeki gercek
+          "uygulandi ama commit edilemedi" penceresi budur (CommitNoSync
+          basarisizligi); asagidaki syncLsn = 0 kurtarma yolunu sinar. }
+        if FDebugFaultAfterApply then
+          raise EVdbBackendV3.Create(
+            'test: uygulama sonrasi enjekte edilen toplu yazim hatasi');
         FEng.CommitNoSync(syncLsn);
 {$IFDEF CPUPROF}
         p2 := CpuProfNow; CP[1] := CP[1] + (p2 - p1);
@@ -4679,6 +4712,21 @@ begin
       FTagCountsValid := False;
       if BatchTagDelta <> nil then BatchTagDelta.Clear;
       FLastCommitProblem := 'commit hatasi: ' + msg;
+      { SKILL11: "uygulandi ama commit edilemedi" yolunda yazma kumesi
+        kapanmadan istisna cikmis olabilir (or. uygulama ile kume kapanisi
+        arasinda beklenmeyen hata). Kume ACIK kalirsa oturum silinmis
+        gorur ve SONRAKI commit bu degisikligi kalici yapar. Motor durabil
+        tabandan geri alindigi icin kume tamamen ATILIR. }
+      if s <> nil then
+      begin
+        FSets.Remove(s.Session);
+        if s.TagDelta <> nil then s.TagDelta.Clear;
+        FBatchSet := nil;
+        FBatchSetSid := 0;
+        if FSets.Count = 0 then FUndo.Clear;
+        ReleaseSet(s);
+        s := nil;
+      end;
     finally
       FEngCs.Leave;
     end;
@@ -4748,25 +4796,45 @@ begin
       'duplicate PK' alir (olculdu: f9bo/f9bp). Temizlik BURADA yapilir:
       kapi hala bu parcacikta oldugu icin AbortBatch'in kapi girisinde
       kilit catismasina takilip temizligi kacirmasi onlenir. }
-    if engcsHeld and (not applied) and (not commitOk) and (s <> nil) then
+    { SKILL11: kosulda `(not applied)` VARDI; bu, "toplu yazim motora
+      UYGULANDI ama motor commit'i yazilamadi" durumunu disarida birakiyordu.
+      O durumda ApplyBatch'in etkisi RecoverAfterDurabilityFailure ile geri
+      alinir, ANCAK yazma kumesi FSets'te ACIK kalir: oturum hala silinmis
+      gorur (hayalet satir), sonraki basarili commit bu eski degisikligi
+      KALICI yapar (olculdu: afterapply taze=[21]) ve ayni PK ile yeniden
+      INSERT 'duplicate PK' alir. Basarisiz commit'in kumesi HER IKI halde
+      de atilmalidir.
+      SKILL11 (ek): temizlik ONCEDEN `engcsHeld` sartina bagliydi. Kume
+      kapanisi ile motor commit'i arasinda bir istisna cikarsa ic finally
+      kapiyi BIRAKMIS olur (engcsHeld = False) ve temizlik atlanir; kume
+      yine acik kalirdi. Kapi gerekirse burada YENIDEN alinir (kilit sirasi
+      gate -> havuz korunur). }
+    if (not commitOk) and (s <> nil) then
     begin
-      FSets.Remove(s.Session);
-      FEng.Store.NoteEv(Format('cm:iptal n=%d', [s.Order.Count]));
-      if s.TagDelta <> nil then s.TagDelta.Clear;
-      { SKILL9 (Fix 9bs): atilan kumenin etiket deltalari sayacta kalirsa
-        sessiz sayim kaymasi olusur (olculdu: f9bq, oturum sayimi ile
-        yeniden acilis arasinda +10/-1 fark). Hangi delta girislerinin bu
-        kumeye ait oldugu guvenilir bicimde ayrilamadigi icin sayac
-        GECERSIZ kilinir; sonraki COUNT gercek icerikten yeniden kurulur. }
-      FTagCountsValid := False;
-      FBatchSet := nil;
-      FBatchSetSid := 0;
-      if FSets.Count = 0 then FUndo.Clear;
-      ReleaseSet(s);
-      s := nil;
+      if not engcsHeld then
+        FEngCs.Enter;
+      try
+        FSets.Remove(s.Session);
+        FEng.Store.NoteEv(Format('cm:iptal n=%d', [s.Order.Count]));
+        if s.TagDelta <> nil then s.TagDelta.Clear;
+        { SKILL9 (Fix 9bs): atilan kumenin etiket deltalari sayacta kalirsa
+          sessiz sayim kaymasi olusur (olculdu: f9bq, oturum sayimi ile
+          yeniden acilis arasinda +10/-1 fark). Hangi delta girislerinin bu
+          kumeye ait oldugu guvenilir bicimde ayrilamadigi icin sayac
+          GECERSIZ kilinir; sonraki COUNT gercek icerikten yeniden kurulur. }
+        FTagCountsValid := False;
+        FBatchSet := nil;
+        FBatchSetSid := 0;
+        if FSets.Count = 0 then FUndo.Clear;
+        ReleaseSet(s);
+        s := nil;
+      finally
+        if not engcsHeld then
+          FEngCs.Leave;
+      end;
     end;
     if s <> nil then s.Reserved := False;
-    FEng.Store.ReleaseWriteHold;
+    if holdHeld then FEng.Store.ReleaseWriteHold;
     { Fix 9bg: yukaridaki ic finally'ye hic girilmediyse (AcquireDataWrite
       istisnasi) kapiyi burada birak; aksi halde okuma kilidi sizar. }
     if engcsHeld then
@@ -4781,6 +4849,39 @@ begin
 {$IFDEF CPUPROF}
   CP[5] := CP[5] + (CpuProfNow - p2);
 {$ENDIF}
+end;
+
+procedure TVdbBackendV3.EnterGateForCleanup;
+const
+  { Kapi girisi veri dosyasinda PAYLASIMLI kilit alir (FEngCs.OnFirstEnter
+    -> StoreReadEnter -> AcquireRead). Baska bir oturum o an TAM kilidi
+    tutuyorsa (commit'in kisa penceresi) alim basarisiz olur ve istisna
+    firlar. Bu istisna iptal/temizlik yolunda YUTULURSA yazma kumesi
+    yayinda kalir; sonraki ifadeler ayni kume icinde calisir, gorunumde
+    hayalet satir olusur ve ayni PK ile yeniden INSERT 'duplicate PK' alir
+    (olculdu: s11x/r3, ab:gate-bekle var / ab:gate yok, ayni yerde
+    'paylasimli kilit alinamadi'). Bu yuzden yalniz bu GECICI durumda
+    sinirli sure yeniden denenir; diger istisnalar aynen yukari cikar. }
+  WAIT_MS = 30000;
+var
+  t0: QWord;
+begin
+  t0 := GetTickCount64;
+  while True do
+  begin
+    try
+      FEngCs.Enter;
+      Exit;
+    except
+      on E: EVdbPageStore do
+      begin
+        if (Pos('paylasimli kilit alinamadi', E.Message) = 0) or
+           (GetTickCount64 - t0 >= QWord(WAIT_MS)) then
+          raise;
+        Sleep(1);
+      end;
+    end;
+  end;
 end;
 
 procedure TVdbBackendV3.AbortBatch;
@@ -4799,7 +4900,7 @@ begin
   end;
   reserved := s.Reserved;
   try
-  FEngCs.Enter;
+  EnterGateForCleanup;
   FEng.Store.NoteEv('ab:gate');
   try
     LogAbort;               // yarim islem gunluge SIZMAZ

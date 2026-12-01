@@ -752,10 +752,26 @@ begin
       (prochk yakaladi). Tam yolda dizin bastan kurulur. }
     if FHeap <> nil then
     begin
-      if FInTxn or (FPendingCount > 0) then
+      { SKILL11 (W0 duzeltmesi): ACIK ISLEM YOKKEN (FInTxn = False) kalan
+        bekleyen imgeler BU oturumun kendi spill ettigi kirli sayfalardir.
+        Baska bir oturumun checkpoint'i paylasilan WAL'i budadiginda
+        FWal.HasContent = 0 olur; yukaridaki apply blogu yalnizca
+        HasContent = 1 iken calistigi icin InstallPending cagrilmaz ve
+        FPendingCount > 0 kalir. Eski kosul (`FInTxn or (FPendingCount>0)`)
+        bu durumda da fail-closed firlatiyordu; oysa ortada acik islem YOK.
+        InstallPending yalnizca ONBELLEGE kurar: diske yazma, fsync ve WAL
+        budama YAPMAZ (bkz. InstallPending yorumu). Bu yuzden acik islem
+        yokken kurmak durabilite/atomiklik/izolasyonu ZAYIFLATMAZ; aksine
+        bekleyen imge zaten OnMiss ile ayni bicimde geri gelecektir.
+        Kurulmazsa FPendingCount kalici olarak sifirdan buyuk kalir ve her
+        okuma tam tazelemeyi yeniden tetikleyip burada firla(t)irdi
+        (olculen: s11c900 W0, 4 ardisik sr:tam/sr:bitti sonrasi istisna). }
+      if FInTxn then
         raise EVdbPageEngine.Create(
           'baska bir surec commit etti; acik islem varken onbellek ' +
           'tazelenemez (islem kilidi tutulmamis)');
+      if FPendingCount > 0 then
+        InstallPending(True);
       FHeap.Open;
     end;
     { SKILL9 (Fix 2b): ust katmana (SQL sema onbellegi) HABER VER. Tam

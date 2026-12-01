@@ -543,9 +543,26 @@ begin
     Be.DurableOnFlush := EnvInt('VDB_SOAK_DURABLE', 1) <> 0;
 end;
 
-procedure OpenDb;
+{ SKILL11 (W5): ana CRUD oturumu DAGIMA (`OpenDb`) yaziciyla SIMETRIK bir
+  busy timeout ile acilabilir. Onceden ana oturum busy=0 (aninda ret) ile
+  acilirken yazici thread 30 s busy ile aciliyordu; iki gercek istemci ayni
+  dosyaya yazarken busy=30 s taraf her yarisi kazaniyor, busy=0 taraf
+  rezervasyonda ACI kaliyordu (olculdu: 3838 retry, 120 s butce tukenip
+  zaman asimi -> W5). Bu bir veri butunlugu hatasi DEGILDI (W1/W3/W3b/W3c/W4
+  gecti, sayim tamdi); yalniz testin kendi asimetrisiydi. ABusyMs>0 verilirse
+  depo busy timeout ile acilir (busy=0 varsayilani korunur; diger cagri
+  yerleri degismez). Durabilite/atomiklik/izolasyon iddialari DEGISMEZ. }
+procedure OpenDb(ABusyMs: Integer = 0);
+var
+  BOwn: IVdbBackend;
 begin
-  Be := TVdbBackendV3.Create(GDb);
+  if ABusyMs > 0 then
+  begin
+    VdbOpenWithBusyTimeout(GDb, BOwn, ABusyMs, True, 0);
+    Be := BOwn as TVdbBackendV3;
+  end
+  else
+    Be := TVdbBackendV3.Create(GDb);
   ApplyDurability;
   Tb := TVTableDb.CreateBackend(Be);
   Tb.Open(GDir);
@@ -755,6 +772,35 @@ begin
   repeat
     try
       Be.Engine.Checkpoint(True);
+      Exit;
+    except
+      on E: Exception do
+      begin
+        if not TransientMsg(E.Message) then raise;
+        if NowMs - t0 >= RETRY_BUDGET_MS then raise;
+        CountOp(False, True);
+        Sleep(1);
+      end;
+    end;
+  until False;
+end;
+
+{ SKILL11 (W0, B secenegi): CloseDb/OpenDb cifti eskiden SARMALANMAMISTI.
+  Motorun kendi sozlesmesi (SetInTxn yorumu) "acik islem yokken bir tazeleme
+  gerekiyorsa cagiran yeniden denemeli" der; bu reddi (TransientMsg) butce
+  icinde yeniden dener. Her ret CountOp(False, True) ile RET olarak SAYILIR
+  -> ret sayisi gizlenmez, yalnizca HATA'ya donusmez. Durabilite/atomiklik/
+  izolasyon degismez: yalnizca bekleme + yeniden acilis. Rezervasyon
+  cakismasi gibi gecici redler burada artik W0'i dusurmez. }
+procedure ReopenDb(ABusyMs: Integer);
+var
+  t0: Int64;
+begin
+  t0 := NowMs;
+  repeat
+    try
+      CloseDb;
+      OpenDb(ABusyMs);
       Exit;
     except
       on E: Exception do
@@ -1405,7 +1451,11 @@ begin
   nthr := EnvInt('VDB_WRITE_THREADS', 0);
   if nthr < 0 then nthr := 0;
   if nthr > 2 then nthr := 2;
-  OpenDb;
+  { SKILL11 (W5): yazici threadleri 30 s busy ile aciliyor (bkz. TStressThread).
+    Ana CRUD oturumunu da AYNI busy timeout ile ac; boylece iki gercek istemci
+    esit kosulda yarisir ve hicbiri rezervasyonda sinirsiz ac kalmaz. Busy=0
+    varsayilani VDB_MAIN_BUSY_MS=0 ile geri alinabilir. }
+  OpenDb(EnvInt('VDB_MAIN_BUSY_MS', 30000));
   try
     Sq.Exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, s TEXT)');
     { TESHIS (SKILL9 6): ayri tablo deneyi icin ikinci tablo. }
@@ -1560,7 +1610,7 @@ begin
       firlatabilir; yakalanmazsa surec rc=217 ile coker ve hicbir W-kontrolu
       yazilmaz. Hata artik kaydedilir, sayi -1 olarak raporlanir. }
     try
-      cnt := IntQ('SELECT COUNT(*) FROM t');
+      cnt := IntQRetry('SELECT COUNT(*) FROM t');
     except
       on E: Exception do
       begin
@@ -1608,10 +1658,9 @@ begin
         CountOp(True, False);
       end;
     end;
-    CloseDb;
-    OpenDb;
+    ReopenDb(EnvInt('VDB_MAIN_BUSY_MS', 30000));
     try
-      cnt2 := IntQ('SELECT COUNT(*) FROM t');
+      cnt2 := IntQRetry('SELECT COUNT(*) FROM t');
       if nthr > 0 then
         WriteLn(Format('BILGI ariza teshisi: yazici_satir=%d ana_satir=%d ' +
           'maxid=%d beklenen=%d',
