@@ -1,0 +1,1853 @@
+# VDB V3 - Kod Incelemesi Bulgulari (REVIEW_FINDINGS)
+
+**Incelenen commit:** `4303490cebaba922b879ec9177507bdf6e931fed` (SKILL11A)
+**Inceleme tarihi:** 2 Aralik 2026
+**Yontem:** Kaynak kodu okuma + kendi olcumum (`tests/bench_scale`).
+**Kapsam dokumani:** `VDB_KOD_INCELEME_VE_AI_GELISTIRME_SKILL.md`
+
+## 0. Bu raporun siniri
+
+| Konu | Durum |
+|---|---|
+| Kaynak kodu okumasi | YAPILDI |
+| Bench olcumu (`tx_rollback`, `tx_commit`, diger fazlar) | YAPILDI (bu raporda sayilar var) |
+| Kapi paketi yeniden kosusu | YAPILDI (74 kapi PASS, 0 FAIL, 4 SKIP) |
+| Replikasyon guvenlik kapisi | YAPILDI (`tests/repl_security`, 18 PASS) |
+| Replikasyon fonksiyonel (primary->standby) | YAPILDI (`sec6`, applied=1, 5/5 satir) |
+| pg wire canli surucu matrisi | SKIP (gercek istemci yok) |
+| macOS / ARM64 | NOT-RUN (CI'da yok) |
+
+Durum etiketleri: **DOGRULANDI** (kaynaktan veya olcumden kanitlandi),
+**KISMEN** (mekanizma dogru, kapsami dar), **INCELENMELI** (bakilmadi),
+**OLCULMEDI** (mekanizma var, sayi yok).
+
+---
+
+## 1. Bulgu ozeti
+
+| ID | Onem | Bulgu | Durum |
+|---|---|---|---|
+| R-01 | P1 | Replikasyon TCP'de kimlik dogrulama ve sifreli tasima yok; dinleyici `0.0.0.0` | **KISMEN DUZELTILDI** (HMAC kimlik dogrulama + loopback kapandi; TLS acik) |
+| R-02 | P1 | Replikasyon alicisinda tek mesaj siniri 1 GiB; segment tamamen RAM'e aliniyor | DOGRULANDI |
+| R-03 | P2 | Slot dosyasi atomik yazilmiyor (temp+fsync+rename yok) | DOGRULANDI |
+| R-04 | P2 | Genisletilmis protokolde parametreli DML calismiyor (yalniz SELECT) | DOGRULANDI |
+| R-05 | P2 | `ROLLBACK` maliyeti O(N log N): her iptalde tum indeksler veriden yeniden kuruluyor | **DOGRULANDI + OLCULDU** |
+| R-06 | P2 | Platform matrisi yalniz Ubuntu x86_64 + Windows i386 | DOGRULANDI |
+| R-07 | P2 | TCP SQL tek bayrakla guvensiz disa acilabiliyor | DOGRULANDI |
+| R-08 | P3 | Buyuk birimlerin modulerligi | INCELENMELI |
+| R-09 | P3 | `ORDER BY` NULL maskesi iddiasi | INCELENMELI |
+| R-10 | P3 | `COPY` yalniz CSV odakli iddiasi | INCELENMELI |
+
+Ek olarak bu olcum sirasinda dokumanda olmayan uc performans bulgusu cikti
+(R-11, R-12, R-13). Bunlar R-05 ile ayni olcumden geldigi icin ayri
+listeleniyor.
+
+| ID | Onem | Bulgu | Durum |
+|---|---|---|---|
+| R-11 | P2 | `JOIN` ic ice dongu: 80k satirda 15.96 s (SQLite 4.3 ms, ~3.700x) | OLCULDU |
+| R-12 | P2 | `UPDATE ... WHERE <indekssiz kolon>` tam tarama + satir basina is: 4.23 s | OLCULDU |
+| R-13 | P2 | Bilesik indeks kurulumu 80k satirda 3.51 s (SQLite 30.6 ms, ~114x) | OLCULDU |
+| R-14 | P2 | v3 backend yolunda SQL ile `START REPLICATION ... TCP PORT` calismiyor (`TVTableDb.CreateBackend` `FKv`'yi nil birakiyor) | **DOGRULANDI** (duzeltilmedi) |
+
+Ikinci tur (cekirdek motor, Bolum 13). `CALISTIRILARAK` = kanit programiyla
+yeniden uretildi; `STATIK` = yalniz kod okundu, calistirilmadi.
+
+| ID | Onem | Bulgu | Durum |
+|---|---|---|---|
+| R-15 | P1 | `QUALIFY` hicbir satiri gecirmezse filtre uygulanmiyor, tum satirlar donuyor | DUZELTILDI |
+| R-16 | P1 | View uzerine `INSERT ... SELECT`, SELECT'in kaynak tablosunu base tablo ile eziyor (yanlis veri) | DUZELTILDI |
+| R-17 | P1 | View uzerine acik kolon listeli `INSERT` gecerli SQL oldugu halde reddediliyor | DUZELTILDI |
+| R-18 | P1 | `TryJoinAgg` hizli yolunda `HasNulls` kapisi yok: JOIN+aggregate NULL semantigi bozuk | DUZELTILDI |
+| R-19 | P1 | Paralel DECIMAL agregasyon birlestirmesi `SumD/MinD/MaxD` alanlarini atliyor, SUM/MIN/MAX 0 donuyor | DUZELTILDI |
+| R-20 | P1 | Ozyinelemesiz `UNION ALL` CTE ozyinelemeli sayiliyor: 100000 tura kadar bos donuyor (DoS) | DUZELTILDI |
+| R-21 | P1 | `FOR UPDATE` hizli yolda sessizce yok sayiliyor (kilit alinmiyor, hata da verilmiyor) | DUZELTILDI |
+| R-22 | P1 | `INSERT INTO t () VALUES ()` / `DEFAULT VALUES` RLS `WITH CHECK` denetimini atliyor, satir yaziliyor | DUZELTILDI |
+| R-23 | P2 | `INSERT ... RETURNING` yolunda `AFTER INSERT ... FOR EACH ROW` tetikleyicisi calismiyor | DUZELTILDI |
+| R-24 | P1 | `INSTEAD OF INSERT` view tetikleyicisi INSERT yetki denetimini atliyor | DUZELTILDI |
+| R-25 | - | `FSeenCteNames` sizintisi iddiasi | **REDDEDILDI** (test: sizinti yok; kod yolu olu) |
+| R-26 | P1 | `CYCLE` satiri delta'ya geri yaziliyor: dongu kesilmiyor, zaman asimina kadar donuyor | DUZELTILDI |
+| R-27 | P2 | `WITH RECURSIVE` anahtar sozcugu yok sayiliyor (parser `W`'yi sifirliyor) | **CALISTIRILARAK DOLAYLI DOGRULANDI**, acik |
+
+Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
+
+| ID | Onem | Bulgu | Durum |
+|---|---|---|---|
+| R-28 | **P0** | `ApplySegment` BATCHEND yazmiyor: arsivden/PITR ile uygulanan kayitlar yeniden acilista kirpiliyor | **DUZELTILDI** (once CALISTIRILARAK DOGRULANDI) |
+| R-29 | P1 | `MaybeRotateWal` rotasyonu ana dosya yazimindan once, arsiv kalici olmadan `.wal` kirpiliyor | STATIK |
+| R-30 | P1 | Basarisiz `CommitBatch` WAL kayitlarini silmiyor: geri alinan islem `ReplayWAL` ile geri geliyor | STATIK |
+| R-31 | P1 | `FinalizeInPlaceWrite` `SyncWrite=False` iken fsync'siz undo commit ediyor | STATIK |
+| R-32 | P1 | `RestoreFrom`/`Reopen` `DetectFormat` atliyor; baslik/CRC/`FDataStart` dogrulanmiyor | STATIK |
+| R-33 | P2 | `FWalLSN` kalici degil, her acilista 1'den basliyor | STATIK |
+| R-34 | P2 | `.wal` ilk olusturulurken dizin girdisi fsync edilmiyor | STATIK |
+| R-35 | P2 | `CommitBatch` `ClearSavepoints` cagirmiyor: bayat snapshot sonraki isleme sizabilir | STATIK |
+| R-36 | P2 | `RebuildTableKeys` kilitsiz tarama listelerini serbest birakiyor (use-after-free) | STATIK, guven dusuk |
+| R-37 | P3 | `RekeyWithPassword` yeni `.key`'i DB degismeden once kuruyor | STATIK |
+| R-38 | P3 | `Verify` BATCHEND/commit sart kosmuyor, kirpilacak kuyruga "OK" diyor | STATIK |
+| R-39 | P3 | `NowUnixMS` gercek ms degil (1 s kayma) | STATIK |
+| R-40 | P1 | `AcquireDataWrite` kilit yukseltmesi `try` disinda: busy'de kilit sessizce kayboluyor | STATIK |
+| R-41 | P2 | `ReleaseWrite`/`ReleaseDataWrite` sabit 5000 ms, hatayi yutuyor | STATIK |
+| R-42 | P3 | `AcquireWrite` yukseltme kurtarma dali olu kod | STATIK |
+| R-43 | P2 | `FHoldDepth` sahiplik bilmiyor (thread'ler birbirinin rezervasyonunu sayiyor) | STATIK |
+| R-44 | P2 | `AcquireDataWrite` `EnsureFileIdentity`/`RefreshIfStaleForce` sirasini atliyor | STATIK |
+| R-45 | P3 | `GenRefEnsure` kilitsiz tembel baslatma (cift init) | STATIK |
+| R-46 | P3 | `LoadMeta` `>=`, `SaveMeta` `>`: esit LSN'de sayfa sayisi geri gidebilir | STATIK, guven dusuk |
+| R-47 | P1 | Artimli yedekte freelist trunk sayfasi LSN gibi okunuyor: degismis trunk kopyalanmiyor | STATIK |
+| R-48 | P2 | `InstallPage` `FPageCount`'u `GrowTo`'dan once yayinliyor: hata halinde yazilmamis sayfa sayilir | STATIK |
+| R-49 | P2 | `Close` kilidi alamasa da `.gen` dosyasini siliyor: nesil sayaci ikiye bolunuyor | STATIK |
+| R-50 | P2 | Yedek kopyalari capraz-surec anlik goruntu kilidi tutmuyor: karisik sayfa imaji | STATIK |
+| R-51 | P2 | `EndIoWrite`/`ReleaseWrite` paylasimli kilidi geri alamazsa `FReadDepth` pozitif kaliyor | STATIK |
+| R-52 | P2 | `TryPrefetched` `CheckReadImage`'i atliyor: bozuk/torn sayfa onbellege giriyor | STATIK |
+
+---
+
+## 2. R-01 - Replikasyon kimlik dogrulamasi ve TLS yok (P1)
+
+**Dosya/satir**
+- `VDbNet.pas:251-254` - `VdbTcpListen(APort)` -> `VdbTcpListen('0.0.0.0', APort, ABacklog)`
+- `VDbReplication.pas:966` - `FListen := VdbTcpListen(FPort)` (host parametresi yok)
+- `VDbReplication.pas:1046-1085` - `ServeClient` el sikismasi
+
+**Kanit**
+El sikismasi yalniz uc alan tasir: `NETR_MAGIC` (4 bayt), `NETR_PROTO`
+(U32), `FSlotName` (string). Yanit: magic + proto + status. `st <>
+NETR_STATUS_OK` ise "slot reddedildi". Parola, sertifika, challenge veya
+HMAC adimi **yoktur**. `VDbReplication.pas` icinde `tls|ssl|password|
+parola|auth|certificate|secret|challenge` aramasi yalniz slot/LSN
+kelimelerine denk gelir.
+
+**Etki**
+Slot adini bilen ve porta erisebilen herkes tum WAL akisini okuyabilir.
+Dinleyici `0.0.0.0` oldugu icin bu, varsayilan olarak tum arayuzler
+demektir. WAL akisi satir verisinin tamamini icerir.
+
+**Cozum onerisi**
+1. Slot bazli paylasilan sir (en az 32 bayt) + HMAC-SHA256 challenge/response;
+   karsilastirma sabit zamanli.
+2. Istege bagli TLS (mevcut `VDbCrypto` altyapisi uzerinden) ve
+   `RequireTls` bayragi; varsayilan dinleyici adresi `127.0.0.1`.
+3. Yapilandirilmamis sirla uzak dinleme reddedilsin (fail-closed).
+
+**Test**
+Negatif kontrol sart: sirsiz istemci reddedilmeli, yanlis sir
+reddedilmeli, dogru sir kabul edilmeli; hicbiri `NETR_STATUS_OK` ile
+karismamali.
+
+### 2.1 Durum: KISMEN DUZELTILDI (2 Aralik 2026)
+
+**Once negatif kontrol yazildi ve KIRMIZI oldu** (`tests/repl_security`):
+```
+FAIL sec1_sir_kanitlanmadan_reddedildi - yanit status=0 (0=OK kabul edildi)
+FAIL sec4_akis_baslamadi - reddedilen istemciye akis mesaji geldi (tur=2)
+FAIL sec5_dinleme_loopback - loopback disi adres (172.27.80.1) KABUL edildi
+SONUC: 4 PASS, 3 FAIL, 2 NOTRUN
+```
+Bu uc satir, uc ayri iddianin canli kanitidir: sirsiz istemci kabul
+ediliyordu, akis (heartbeat) geliyordu ve LAN adresi dinleniyordu.
+
+**Duzeltme (`VDbReplication.pas`)**
+- Protokol v2: `NETR_PROTO = 2`, `NETR_CHALLENGE_LEN = 32`,
+  `NETR_STATUS_BADAUTH = 2`.
+- `SetReplicationAuthSecret` / `GetReplicationAuthSecret`; `REPL_MIN_SECRET_LEN = 16`.
+- El sikismasi: MAGIC -> proto -> slot -> **32 bayt rastgele challenge
+  (`VDbCryptRandom`)** -> istemci `HMAC-SHA256(secret, challenge||slot)` ->
+  sunucu sabit zamanli karsilastirma (`ReplConstTimeEq`) -> status.
+- `ServeClient`: v1 istemci, sirsiz slot, bozuk MAC -> `BADAUTH`; hicbir
+  durumda akis baslamaz.
+- Dinleme: `VdbResolveListenHost(FListenHost, True, err)` - trust modu
+  yalniz loopback; varsayilan `127.0.0.1`. Uzak dinleme acikca istenir.
+- Fail-closed: sir tanimli degilse `StartTcpSender` hic baslamaz.
+
+**Sonuc: 18 PASS / 0 FAIL / 0 NOTRUN**
+```
+PASS sec1_sir_kanitlanmadan_reddedildi - status=2
+PASS sec4_akis_baslamadi
+PASS sec2_yanlis_sir_reddedildi - status=2
+PASS sec3_dogru_sir_kabul - status=0
+PASS sec5_dinleme_loopback - 172.27.80.1 reddedildi, 127.0.0.1 kabul
+PASS sec6_akis_uygulandi - applied=1        (fonksiyonel: gercek akis)
+PASS sec6_veri_kopyalandi - standby satir=5
+PASS sec6_hata_yok - alici=[] gonderici=[]
+```
+
+`sec6` ayrica protokol degisikliginin gercek primary->standby akisini
+bozmadigini kanitlar: WAL segmenti gonderildi, alindi, uygulandi ve
+standby'de 5/5 satir gorundu.
+
+**Acik kalan:** TLS/sifreli tasima (madde 2) yapilmadi. Bugun tasima
+duz TCP'dir; kimlik dogrulama vardir, gizlilik yoktur. Bu yuzden durum
+"kismen duzeltildi" olarak isaretlenmistir. Teslim edilen koruma:
+yetkisiz okuma engellendi, ag dinleme kisitlandi.
+
+---
+
+## 3. R-02 - Replikasyon mesaj siniri ve bellek (P1)
+
+**Dosya/satir**
+- `VDbReplication.pas:1109` - `if dataLen > $40000000 then ... 'segment boyut siniri asildi'`
+- `VDbReplication.pas:1114` - `SetLength(data, Integer(dataLen))`
+- `VDbReplication.pas:1116` - `VdbRecvAll`
+- `VDbReplication.pas:905` - gonderici `SetLength(data, fs.Size)` (tum segment RAM'de)
+
+**Kanit**
+Sinir kontrolu tahsisten **once** yapiliyor (dogru sira), ama esik
+1 GiB'dir. Yani tek bir kotu niyetli veya bozuk mesaj, alicida 1 GiB'a
+kadar tek parca tahsis ettirebilir. Gonderici de segmentin tamamini
+bellege alir.
+
+**Etki**
+Bellek tukenmesi (DoS); buyuk segmentlerde alici ve gonderici tarafinda
+eszamanli yuksek RSS.
+
+**Cozum onerisi**
+1. Esigi segment boyutuyla sinirla (`wal_segment_size`), sabit bir ust
+   sinirla (orn. 16 MiB) ve yapilandirilabilir yap.
+2. Alici ve gonderici akisli (chunked) okuma/yazmaya gecsin; segment
+   bellege butun alinmasin.
+3. Sinir asimi ayri bir durum koduyla raporlansin (protokol hatasi ile
+   karismasin).
+
+**Test**
+Sinir-1 / sinir / sinir+1 mesajlari; bellek tepesi olcumu.
+
+---
+
+## 4. R-03 - Slot dosyasi atomik degil (P2)
+
+**Dosya/satir**
+- `VDbReplication.pas:766-793` - `SlotFileUpdate`
+
+**Kanit**
+`lines.LoadFromFile(AFile)` -> satir guncelle/ekle -> `lines.SaveToFile(AFile)`.
+Temp dosya, fsync, rename veya dosya kilidi yok. Cagri yerleri: alicida
+`slot.Active := True` sonrasi; gondericide **her ACK'te** (`~946-947`).
+
+**Etki**
+Yazma sirasinda cokme veya iki surecin eszamanli guncellemesi slot
+dosyasini yarim/karisik birakabilir. Bu dosya `restart_lsn` tasidigi icin
+bozulma WAL'in gereksiz yere yeniden gonderilmesine veya - daha kotusu -
+erken kirpilmasina yol acabilir.
+
+**Olumlu not:** ACK kirpma korumasi vardir (`~944`: `if ackLsn >
+UInt64(n) then ackLsn := UInt64(n)`, P-185). Yani "olmayan LSN'i
+kaydetme" riski kapatilmis; kalan risk atomiklik.
+
+**Cozum onerisi**
+Temp dosyaya yaz -> flush + fsync -> `MoveFileEx(MOVEFILE_REPLACE_EXISTING)`
+ile rename; guncellemeyi surec ici kilit altinda yap. Bozuk/eski dosya
+acilista reddedilsin (magic + surum + saglama).
+
+**Test**
+Yazma ortasinda surec oldurme (crash injection) -> acilista dosya ya eski
+ya yeni haliyle okunmali; yarim satir kabul edilmemeli.
+
+---
+
+## 5. R-04 - Genisletilmis protokolde parametreli DML yok (P2)
+
+**Dosya/satir**
+- `VDbPgWire.pas:2635` Parse, `2694` Bind, `2832` Describe, `2891` Execute,
+  `3002` Sync - hepsi mevcut
+- `VDbPgWire.pas:2450-2477` - `ExecutePortal` -> `FSql.OpenCursor(P.Sql, ...)`
+- `VDbSql.pas:3671` - `'OpenCursor yalniz SELECT kabul eder'`
+
+**Kanit**
+Bind'de parametre formati, NULL maskesi (`paramsNull`), OID varsayimi,
+portal yasam dongusu ve `maxRows`/`PortalSuspended` gercekten uygulanmis.
+Ancak Execute yolu `OpenCursor`'a gidiyor ve `OpenCursor` SELECT disinda
+istisna firlatiyor. Dolayisiyla parametreli `INSERT/UPDATE/DELETE`
+genisletilmis protokol uzerinden **calismiyor**.
+
+**Etki**
+PostgreSQL suruculeri (psycopg, asyncpg, Npgsql, JDBC) varsayilan olarak
+genisletilmis protokol kullanir. Bu yuzden "PostgreSQL uyumlu" iddiasi
+pratikte yalniz okuma icin gecerlidir; yazma yapan her surucu hata alir.
+
+**Cozum onerisi**
+`ExecutePortal`'da DML'i ayir: `OpenCursor` yerine parametreli
+`ExecParams` yoluna git; `CommandComplete` etiketi ve etkilenen satir
+sayisi uret. `Describe` icin gercek satir tanimi dondur (su an portal
+tanimi sinirli).
+
+**Test**
+Gercek surucu matrisi kapisi (`pg_client_matrix`) bu senaryoyu icermeli:
+parametreli INSERT -> SELECT ile dogrula -> parametreli UPDATE -> DELETE.
+Su an bu kapi ortam nedeniyle SKIP.
+
+---
+
+## 6. R-05 - `ROLLBACK` maliyeti O(N log N) (P2, olculdu)
+
+**Bu raporun en somut performans bulgusu.**
+
+**Dosya/satir**
+- `VDbTable.pas:8075` - `TVTableDb.AbortBatch`
+- `VDbTable.pas:10269` - `TVTableDb.BuildOneIndex`
+- `VDbTable.pas:10292` - `BuildIdxEntries` (tam tarama) + `SortIdxEntries*`
+- `VDbSql.pas:1847-1849` - tasarim notu: "ROLLBACK'te TVTableDb.AbortBatch
+  indeksleri veriden yeniden kurar."
+
+**Kanit (kaynak)**
+`AbortBatch` govdesi sonunda su dongu vardir:
+
+```pascal
+for kv in FTables do
+  for j := 0 to High(kv.Value.Idx) do
+    if not kv.Value.Idx[j].Invalid then
+      BuildOneIndex(kv.Value, j);
+```
+
+`BuildOneIndex` once `BuildIdxEntries` ile **tum tabloyu tarar**, sonra
+girdileri siralar. Yani tek bir `ROLLBACK`, veritabanindaki her tablonun
+her indeksini sifirdan kurar. Koddaki gerekce yorumu aynen sudur:
+"abort nadir, maliyet onemsiz".
+
+**Kanit (olcum - bu incelemede yapildi)**
+Komut: `bench_scale build/rb05 5000,20000,80000` (50 tekrar, ayni makine).
+Sureler `p50_us` (mikrosaniye):
+
+| Satir | 5.000 | 20.000 | 80.000 |
+|---|---:|---:|---:|
+| `tx_commit` (VDB) | 6.807 | 6.892 | 8.265 |
+| `tx_rollback` (VDB) | 52.719 | 186.077 | **3.707.840** |
+| `tx_rollback` (SQLite) | 10 | 11 | 11 |
+| **VDB ic oran** (rollback/commit) | **7,7x** | **27x** | **449x** |
+
+`tx_commit` boyutla neredeyse sabit kaliyor (6,8 -> 8,3 ms). `tx_rollback`
+ise 5k -> 20k arasi 3,5x, 20k -> 80k arasi **19,9x** buyuyor. Commit sabit
+kalirken rollback'in bu sekilde buyumesi, ek maliyetin **yalniz iptal
+yolunda** oldugunu ve boyutla arttigini kanitlar. Bu, motorlar arasi
+karsilastirmaya hic ihtiyac birakmayan bir kanittir.
+
+**Dokumandaki iddianin durumu**
+Dokuman "3,99 s / 10,92 us ~ 365.439x" diyor. Benim olcumum 80k satirda
+**3,71 s** ve **337.076x** veriyor; 100k satirda 3,99 s'e ulasmasi
+beklenir. Yani **iddia sayisal olarak gercektir** ve yeniden uretilmistir.
+
+Ancak orani oldugu gibi kullanmak yanilticidir: olcumde
+`PROFILE_MATCH=no` cikti (VDB `DurableOnFlush=1`, SQLite
+`synchronous=NORMAL`). Bu fark `tx_commit` icin anlamlidir, 3,7 s'i
+aciklayamaz. Bu yuzden dogru ifade **oran degil, motor ici asimetridir**:
+ayni motorda commit 8 ms, rollback 3,7 s.
+
+**Etki**
+- Savepoint/rollback yogun uygulamalarda (ORM hata yollari, `try/except`
+  ile geri alma) her iptal saniyeler surer.
+- Hata yolu yavasladigi icin kilit tutma suresi uzar; eszamanli yazarlar
+  busy ile reddedilir. Yani bu bir performans bulgusu oldugu kadar bir
+  **canlilik** riskidir.
+- `FUnusable` (SKILL11A) devreye girdiginde de ayni yol kullanilir.
+
+**Cozum onerisi**
+Iptal, indeksi yeniden kurmak yerine **yalniz iptal edilen degisiklikleri
+geri almalidir**:
+1. Batch sirasinda indeks girdileri icin bir geri alma gunlugu tut
+   (eklenen anahtarlar, silinen anahtarlar, degisen anahtarlar).
+2. `AbortBatch`'te bu gunlugu tersine uygula; `BuildOneIndex` cagirma.
+3. Yeniden kurma yalniz (a) indeks `Invalid` ise, (b) CONCURRENTLY
+   iptalinde, (c) sema geri yuklemesinde kalsin.
+4. Gerekirse "kirli indeks" isareti + tembel yeniden kurma.
+
+**Test**
+- Regresyon: `failed_delete_consistency` (56 kontrol) ve `serializable_tx`
+  ayni kalmali.
+- Yeni esik: `tx_rollback` p50, ayni boyutta `tx_commit` p50'nin
+  **20 katini** gecmemeli (bugun 449x). Bu esik bir *kabul kriteridir*,
+  mevcut davranisi mesrulastirmaz.
+- Dogruluk: iptal sonrasi indeks ile tam tarama ayni sonucu vermeli
+  (indeksli SELECT = indekssiz SELECT), 1000 dongu.
+
+---
+
+## 7. R-06 - Platform matrisi (P2)
+
+**Dosya/satir**
+- `.github/workflows/ci.yml:38` - `os: [ubuntu-latest, windows-latest]`
+- `.github/workflows/ci.yml:6-7` - yorum
+
+**Kanit**
+CI yalniz `ubuntu-latest` (x86_64) ve `windows-latest` (**i386**) uzerinde
+kosuyor. macOS ve ARM64 yok.
+
+**Dokumandaki hata**
+Dokuman "windows x86_64" diyor. Gercek: **i386**. 64 bit Windows'ta
+derleme/test yapilmiyor; bu, `Int64`/hizalama/`SizeOf(Pointer)` varsayimlari
+icin gercek bir kor nokta.
+
+**Cozum onerisi**
+`windows-latest` matrisine 64 bit hedef ekle; macOS ve ARM64 (en az derleme)
+ekle. Kapilar platform etiketli raporlansin.
+
+---
+
+## 8. R-07 - TCP SQL disa acilma (P2)
+
+**Dosya/satir**
+- `VDbSqlServer.pas:559-560` - `FBindHost := '127.0.0.1'; FAllowInsecureRemote := False;`
+- `VDbSqlServer.pas:742-749` - `ExposureError`; `if FAllowInsecureRemote then Exit;`
+
+**Kanit**
+Varsayilan guvenli (loopback + bayrak kapali). Ancak tek bir bayrak
+(`AllowInsecureRemote=True`) kimlik dogrulamasiz dinlemeyi aciyor.
+
+**Etki**
+Yapilandirma hatasi veya "hizli test" aliskanligi dogrudan acik bir SQL
+portuna donusur. Uyari metni var ama zorunlu bir bariyer yok.
+
+**Cozum onerisi**
+Bu bayragi kaldir; yerine kimlik dogrulama zorunlu olsun. Kimlik
+dogrulama yoksa uzak baglanti hic acilmasin. En azindan bayrak
+kullanildiginda surec baslangicinda kalici uyari + denetim kaydi yazilsin.
+
+---
+
+## 9. R-11 / R-12 / R-13 - Olculen ek performans bulgulari (P2)
+
+Hepsi ayni olcumden (`build/rb05/bench_scale.csv`), `p50_us`:
+
+| Faz | 5.000 VDB | 80.000 VDB | 80.000 SQLite | Oran |
+|---|---:|---:|---:|---:|
+| `join` | 639.008 | 15.960.798 | 4.327 | ~3.690x |
+| `update` (`WHERE grp=2`) | 141.374 | 4.228.873 | 10.803 | ~391x |
+| `index_composite` | 33.757 | 3.506.072 | 30.628 | ~114x |
+| `range_scan` | 2.312 | 42.019 | 45 | ~934x |
+| `bulk_insert` | 407.309 | 7.396.764 | 46.017 | ~161x |
+
+**Yorum (durust sinir)**
+- `join` ic ice dongu gibi davraniyor: 4x boyut artisinda ~6,5x sure.
+  Hash join veya indeksli ic dongu yok.
+- `update`/`range_scan` indekssiz kolonda tam tarama yapiyor; `grp`
+  kolonunda indeks yok (olcum semasinda). Bu bir *sema* etkisi olabilir,
+  motor hatasi olmayabilir - bu yuzden **INCELENMELI** olarak isaretliyorum
+  ve indeksli varyantla tekrar olculmesi gerekir.
+- `bulk_insert` ve `index_composite` farki buyuk olcude profil farkindan
+  (`DurableOnFlush=1` vs `NORMAL`) besleniyor olabilir; yine de 160x
+  tamamen bununla aciklanamaz.
+- `point_lookup` (118 -> 192 us), `order_by`, `scan`, `distinct`,
+  `result_stream`, `delete` makul aralikta. Motorun tamami yavas degil;
+  sorun belirli yollarda.
+
+Bu uc bulgu **R-05 kadar kesin degildir**; Stage E'de ayri olcum ister.
+
+---
+
+## 10. INCELENMELI kalanlar
+
+| ID | Konu | Neden bakilmadi |
+|---|---|---|
+| R-08 | Buyuk birimlerin modulerligi (`VDbSql.pas` 170 KB, `VDbTable.pas` cok buyuk) | Dosya bazli olcum yapilmadi |
+| R-09 | `ORDER BY` NULL maskesi iddiasi | Kod yolu okunmadi |
+| R-10 | `COPY` yalniz CSV odakli iddiasi | Kod yolu okunmadi |
+| - | Bolum 4 derin dogrulama (WAL/commit, txn, heap/freelist, backup/PITR) | Bu tur kapsam disi |
+
+Bunlar PASS sayilmaz; **INCELENMELI** olarak acik kalir.
+
+---
+
+## 10.1 R-14 - v3 backend yolunda SQL ile TCP replikasyon calismiyor (P2)
+
+**Dosya/satir**
+- `VDbTable.pas:6250` - `TVTableDb.CreateBackend`: `FKv := nil;`
+- `VDbTable.pas:1160` - `property Kv: TVDb read FKv`
+- `VDbExecutor.pas:25367` - `StartTcpSender(FT.Kv, ...)`
+
+**Kanit**
+`CreateBackend` yolunda `FKv` acikca nil yapiliyor, yalniz `FKvB`
+ataniyor. Bu yuzden `StartTcpSender(FT.Kv, ...)` her zaman `'motor yok'`
+hatasi verir. Bu, R-01 kapisi yazilirken kesfedildi: test `GTb.Kv` ile
+`StartTcpSender` cagirdiginda defalarca `'motor yok'` aldi ve cekirdek
+yola (`TVDb.Create` + `TVTableDb.Create`) gecmek zorunda kaldi.
+
+**Etki**
+v3 backend kullanan bir uygulama, SQL ile `START REPLICATION PRIMARY
+TCP PORT ...` verdiginde calismaz. Replikasyon yalniz cekirdek `TVDb`
+uzerinden kurulabilir. Bu, arayuz kullanicisi icin gorunmez bir
+yetersizliktir.
+
+**Durum**
+DOGRULANDI, **duzeltilmedi**. R-01 kapisi cekirdek yolu kullanarak
+kimlik dogrulamayi dogruluyor; R-14 ayri bir is olarak acik.
+
+---
+
+## 11. Test sayimi (bu tur)
+
+### 11.1 Ilk inceleme turu (olcum)
+
+| Kategori | Sayi |
+|---|---|
+| Kosulan kapi | 0 |
+| Kosulan bench | 1 (`bench_scale`, 3 boyut, 50 tekrar) |
+| PASS | 1 (bench kendi icinde 28 PASS, 0 FAIL) |
+| FAIL | 0 |
+| SKIP | 0 |
+| NOT-RUN | 73 kapi + replikasyon/pgwire canli testleri |
+
+### 11.2 R-01 duzeltmesi sonrasi (guncel)
+
+Komut: `tests/run_gates.sh build/gates11h`.
+Sonuc: **KOSAN KAPI: 74, SONUC: PASS, 0 FAIL.**
+
+| Kategori | Sayi |
+|---|---|
+| Kosulan kapi | 74 |
+| PASS | 70 |
+| SKIP | 4 |
+| FAIL | **0** |
+| NOT-RUN | 0 (kapi duzeyinde) |
+
+SKIP listesi (hicbiri PASS sayilmadi):
+- `pg_client_matrix` - gercek istemci yok,
+  gerekce `build/gates11h/pg_client_matrix/SKIP_REASON.txt`
+- `fixtures_openssl` - `VDB_CRYPTO_DLL` yok
+- `selftest_openssl` - `VDB_CRYPTO_DLL` yok
+- `tls_client` - ayni neden
+
+Ayrica `network_limits` kapisi icinde 4 kontrol SKIP
+(97 PASS / 0 FAIL / 4 SKIP).
+
+Yeni kapi: `repl_security` - **18 PASS / 0 FAIL / 0 NOTRUN**.
+
+Bu, SKILL11/11A'daki 73 kapinin uzerine R-01 kapisinin eklenmesidir.
+Onceki commit'lerin PASS sonucu da bu kosuyla bagimsiz olarak
+dogrulanmis oldu.
+
+---
+
+## 12. Cozulemeyen riskler / acik noktalar
+
+1. **Profil esitsizligi.** Olcumde VDB tam dayaniklilikta, SQLite
+   `NORMAL`. Bu yuzden motorlar arasi oranlar **iddia olarak
+   kullanilmamalidir**. Motor ici asimetri (commit vs rollback) bu
+   kisittan etkilenmez ve asil kanit odur.
+2. **Tek makine, tek dosya sistemi.** Olcumler yerel NTFS uzerinde.
+3. **Replikasyon tasimasi sifresizdir.** R-01'in kimlik dogrulama ve
+   dinleme kismi kapatildi; TLS yapilmadi. Duz TCP uzerinde trafik
+   dinlenebilir (gizlilik yok), sadece yetkisiz *okuma* engellendi.
+4. **R-14 acik.** v3 backend yolunda SQL ile TCP replikasyon baslatma
+   calismiyor (`TVTableDb.CreateBackend` `FKv := nil`). Testler cekirdek
+   yolu kullandi; SQL yolu duzeltilmedi.
+5. **pg wire ve COPY/ORDER BY bulgulari statik okumaya dayanir**; canli
+   surucu matrisi SKIP.
+
+---
+
+## 13. Ikinci tur - cekirdek motor hata avi (2 Aralik 2026)
+
+### 13.0 Kapsam, yontem ve durust sinir
+
+**Hedef:** cekirdek motor (WAL/checkpoint, sayfa/heap/btree, txn/kilit,
+backend, SQL yurutucu, parser/AST, disk indeks, changelog). pgwire, parquet,
+arrow, json, crypto/TLS, replikasyon, client, console, metrics bu turda
+kapsam disi.
+
+**Yontem:** 53 bagimsiz inceleme birimi + her bulgu icin celistirme gecisi
+(workflow `core-engine-bug-hunt`, runId `wf_mOQ7yBf1lb1FQFQt`).
+
+**Gerceklesen (durust kayit):** 53 birimden **yalniz 3'u tamamlandi**
+(`exec02`, `exec05`, `exec07`; VDbExecutor 2701-18900 arasi). 14 birim
+"Gunluk token limitiniz asildi" hatasiyla dustu, 36 birim hic baslamadi;
+kosu `workflow.stop` ile durduruldu. **Bu kosu PASS sayilmaz.** Kalan 47
+birim Bolum 13.15'te **INCELENMEDI** olarak listelenmistir.
+
+**Kanit yontemi:** Bulgular `build/s9/proof_rel.lpr` adli gecici programa
+(commit edilmez) yazilan yeniden uretimlerle **calistirilarak** dogrulandi.
+Ilk kosu (R-24 eklendikten sonra, hicbir duzeltme yokken):
+
+```
+SONUC pass=10 fail=15
+```
+
+15 FAIL satiri **11 ayri bulguya** karsilik gelir: R-15, R-16 (2 olcum),
+R-17, R-18 (2 olcum), R-19, R-20 (`R25` etiketiyle), R-21, R-22 (2 olcum:
+RLS atlama + sessiz no-op), R-23, R-24 (2 olcum: yetki atlama + satirin
+gercekten yazilmasi), R-26. Ayrica R-25 iddiasi bu kosuda **reddedildi**
+(PASS) ve yerine R-27 bulundu.
+
+Duzeltmelerden sonraki son kosu:
+
+```
+SONUC pass=25 fail=0      (RC=0)
+```
+
+25 kontrolun tamami PASS. R-15, R-16, R-17, R-18, R-19, R-20, R-21, R-22,
+R-23, R-24 ve R-26 icin her bulgunun kendi negatif kontrolu kirmizidan
+yesile dondu; R-25 (reddedilen iddia) ve pozitif kontroller de PASS kaldi.
+
+**Onemli kayit - bayat derleme yanilgisi:** Ara bir kosuda `pass=17 fail=8`
+goruldu ve R-18/R-19/R-20/R-22 duzeltmelerinin etkisiz oldugu sanildi. Ayni
+kaynak yeniden derlenip kosuldugunda `pass=23 fail=2` verdi: onceki kosu
+duzeltmelerin son hali derlenmeden alinmis bir ikili dosyaydi. Bu nedenle
+"duzeltme ise yaramadi" sonucuna varmadan once **derlemenin gercekten
+guncel oldugu** dogrulanmalidir. Bu dort bulgu icin ek kod degisikligi
+gerekmedi.
+
+Tam cikti: `build/s9/proof_rel.out`. Bu dosya build ciktisidir, commit
+edilmez. Program `TVDbBackendV3.Create` + `TVTableDb.CreateBackend` +
+`Tb.Open` + `TVSql.Create` kullanir; yani v3 backend yolu uzerinden
+calisir.
+
+**Arsiv/PITR kaniti (R-28, `VDbCore.pas`):** ayni programa `CaseArchive`
+(parametre `a`) eklendi; `TVDb.Create` + `Open` + `WALEnabled := True` +
+`SetArchiveDir` + 3 Put + `MaybeRotateWal(True)` ile uretilen segment
+`ApplyWalSegmentFile` ile ikinci bir veritabanina uygulaniyor. Kontrol:
+`R28 arsiv segment boyut=117 bayt, uygulanan=3 once=4 sonra=4` - **PASS**.
+Duzeltme oncesi ayni olcum `once=4 sonra=1` idi (uygulanan 3 kayit, yeniden
+acilista kirpildi). Toplam kontrol sayisi bu eklemeyle 27 oldu
+(`SONUC pass=27 fail=0`).
+
+**Tam kapi paketi (duzeltmelerden sonra):** `./tests/run_gates.sh
+build/gates_r1` -> **74 kosan kapi, `SONUC: PASS`, 0 FAIL, RC=0**
+(`build/s9/gates_r1.log`); 4 SKIP (`pg_client_matrix`, `fixtures_openssl`,
+`selftest_openssl`, `tls_client`) ortam geregi (gercek pg istemcisi /
+`VDB_CRYPTO_DLL` yok). Duzeltmeler regresyon yaratmadi.
+
+Etiketler:
+- **CALISTIRILARAK DOGRULANDI** - yeniden uretim calistirildi, beklenen ile
+  gercek farkli cikti.
+- **STATIK** - kod okundu, mekanizma acik; ancak yeniden uretim
+  calistirilmadi. Duzeltmeden once testle kanitlanmalidir.
+
+Bu turda motor dosyalari **degistirildi**: asagidaki bulgular icin duzeltme
+uygulandi ve her biri kanit programinda kirmizidan yesile dondu. Duzeltilen
+bulgular: R-15, R-16, R-17, R-18, R-19, R-20, R-21, R-22, R-23, R-24, R-26
+(`VDbExecutor.pas`) ve R-28 (`VDbCore.pas`). R-27 (parser) ve alt ajanlardan
+gelen PageStore/Core bulgulari (Bolum 13.18, R-29..R-52) hala **acik**.
+
+### 13.1 R-15 - QUALIFY bos kume dondurmeli iken tum satirlari donduruyor (P1)
+
+**Durum:** CALISTIRILARAK DOGRULANDI
+
+**Dosya/satir**
+- `VDbExecutor.pas:5238-5247` - QUALIFY filtresi
+- `VDbExecutor.pas:5247` - `if qn = 0 then Exit;   // hicbir satir elenmedi`
+
+**Mekanizma**
+`qn` yalnizca kosulu **saglayan** satirlarda artiriliyor:
+
+```pascal
+if keep[qn] ... then
+begin
+  keep[qn] := i;
+  Inc(qn);
+end;
+...
+if qn = 0 then Exit;   // hicbir satir elenmedi
+```
+
+Kosulu saglayan satir yoksa `qn = 0` olur ve `Exit`, `Rows` dizisini
+**hic kisaltmadan** cikar. Sonuc: filtre uygulanmamis tam kume doner.
+Yorumun kendisi ("hicbir satir elenmedi") dalin ne yaptigini yanlis
+anlatiyor: `qn = 0` "hicbir satir gecmedi" demektir, "hicbir satir
+elenmedi" degil.
+
+**Yeniden uretim**
+```sql
+CREATE TABLE q (id INTEGER PRIMARY KEY);
+INSERT INTO q VALUES (1),(2),(3);
+SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM q
+QUALIFY rn = 99;   -- beklenen: 0 satir
+```
+
+**Beklenen / gercek**
+
+| Sorgu | Beklenen | Gercek |
+|---|---|---|
+| `QUALIFY rn = 99` | 0 satir | **3 satir** |
+| `QUALIFY rn = 2` (pozitif kontrol) | 1 satir | 1 satir (PASS) |
+
+**Etki**
+Yanlis sonuc kumesi. Uygulama "en son N kayit", "ilk N" gibi QUALIFY
+filtrelerinde, filtre tutmadiginda tum tabloyu isler. Sessiz veri
+sizintisi; hata uretmez.
+
+**Oneri**
+`qn = 0` dalinda cikmadan once `SetLength(Rows, 0)` ve
+`SetLength(WinVals, 0)` yap. Pozitif kontrol testi kalici kapiya alinmali.
+
+### 13.2 R-16 - View uzerine `INSERT ... SELECT` yanlis kaynaktan okuyor (P1)
+
+**Durum:** CALISTIRILARAK DOGRULANDI
+
+**Dosya/satir**
+- `VDbExecutor.pas:18716-18718` -
+  `if Stmt.SelectSrc <> nil then Stmt.SelectSrc.FromTable := baseTable;`
+
+**Mekanizma**
+View uzerine INSERT islenirken SELECT'in `FromTable` alani **kosulsuz**
+olarak view'un base tablosuyla eziliyor. Kod, SELECT'in gercekten o view'i
+mi okudugunu denetlemiyor. `INSERT INTO v SELECT ... FROM baska_tablo`
+sorgusunda kaynak tablo base tablo olur.
+
+**Yeniden uretim**
+```sql
+CREATE TABLE b (id INTEGER PRIMARY KEY, x TEXT);
+INSERT INTO b VALUES (1,'p'),(2,'q');
+CREATE VIEW v1 AS SELECT x FROM b;
+CREATE TABLE o (x TEXT);
+INSERT INTO o VALUES ('ZZ');
+INSERT INTO v1 SELECT x FROM o;   -- kaynak o olmali
+SELECT COUNT(*) FROM b WHERE x='ZZ';   -- beklenen 1
+```
+
+**Beklenen / gercek**
+
+| Olcum | Beklenen | Gercek |
+|---|---|---|
+| `b` icinde `'ZZ'` | 1 | **0** |
+| `b` toplam satir | 3 | **4** |
+| INSERT edilen deger | `'ZZ'` | `'p','q'` (base tablodan yeniden) |
+
+**Etki**
+Veri bozulmasi: kaynak tablo yerine view'un tabanindaki satirlar
+kopyalaniyor. Ayni satirlar cogaltilir, istenen veri hic yazilmaz. Hata
+yok, uyari yok.
+
+**Oneri**
+Ezme yalnizca SELECT'in `FromTable`'i hedef view adiyla ayniysa
+(`SameText`) yapilmali; degilse dokunulmamali.
+
+### 13.3 R-17 - View uzerine acik kolon listeli INSERT reddediliyor (P1)
+
+**Durum:** CALISTIRILARAK DOGRULANDI
+
+**Dosya/satir**
+- `VDbExecutor.pas:18697-18714` - acik kolon listesinin view kolonlarina
+  eslenmesi
+- `VDbExecutor.pas:18753-18759` - `cnames`'in kosulsuz ezilmesi
+
+**Mekanizma**
+18697-18714'te yapilan dogru esleme, 18753-18759'da `cnames` tum view
+kolonlariyla tekrar eziliyor. Boylece `INSERT INTO v (x) VALUES (...)`
+ifadesi view'un **tum** kolonlarini bekleyen bir INSERT'e donusuyor ve
+deger sayisi uyusmadigi icin reddediliyor.
+
+**Yeniden uretim**
+```sql
+CREATE TABLE b2 (id INTEGER PRIMARY KEY, x TEXT);
+CREATE VIEW v2 AS SELECT id, x FROM b2;
+INSERT INTO v2 (x) VALUES ('YY');   -- gecerli SQL
+```
+
+**Beklenen / gercek**
+
+| Olcum | Beklenen | Gercek |
+|---|---|---|
+| INSERT | basarili, 1 satir | **EVDbException** |
+| Hata metni | - | `b: sutun sayisi (2) deger sayisiyla (1) esit degil` |
+| `b2` icinde `'YY'` | 1 | **0** |
+
+**Etki**
+Gecerli SQL reddediliyor. View uzerinden kismi kolon yazma pratikte
+kullanilamaz; uygulama hatayi "kullanici hatasi" sanir.
+
+**Oneri**
+Ezme yalnizca `Length(Stmt.Columns) = 0` iken uygulanmali; acik liste
+18697-18714'teki eslemeyi korumali.
+
+### 13.4 R-18 - `TryJoinAgg` hizli yolunda `HasNulls` kapisi yok (P1)
+
+**Durum:** CALISTIRILARAK DOGRULANDI
+
+**Dosya/satir**
+- `VDbExecutor.pas:17650` - `TryJoinAgg` cagrisi (HasNulls kontrolu yok)
+- `VDbExecutor.pas:11705-12391` - govde; hicbir yerde `HasNulls` yok
+- `VDbExecutor.pas:11891-11893` - "HasNulls kapisi var" yorumu, altinda
+  kosulsuz `Inc(Pl.Cnt)`
+- `VDbExecutor.pas:11916-11919` - MIN/MAX bos degeri gercek deger sayiyor
+
+**Mekanizma**
+Diger hizli yollar (`17751`, `17760`, `17771`, `17779`, `17786`, `17792`,
+`17800`, `17817`) `not td.HasNulls` ile kapili. `TryJoinAgg` kapisiz
+cagriliyor ve icinde de kapi yok. Iki taraftan biri NULL icerdiginde:
+- `COUNT(kolon)` NULL satirlari da sayiyor (kosulsuz `Inc(Pl.Cnt)`),
+- `MIN`/`MAX` bos degeri (`''`) gercek deger gibi karsilastiriyor.
+
+Kosul: join kolonlarinda indeks olmali, yoksa hizli yol devreye girmiyor.
+
+**Yeniden uretim**
+```sql
+CREATE TABLE ln (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER);
+INSERT INTO ln VALUES (1,1,10),(2,1,NULL),(3,1,30);
+CREATE TABLE rn (id INTEGER PRIMARY KEY, k INTEGER);
+INSERT INTO rn VALUES (1,1);
+CREATE INDEX ix_ln_k ON ln (k);
+CREATE INDEX ix_rn_k ON rn (k);
+SELECT COUNT(v), SUM(v), MIN(v), MAX(v)
+FROM ln INNER JOIN rn ON ln.k = rn.k;
+```
+
+**Beklenen / gercek**
+
+| Ifade | Beklenen | Gercek |
+|---|---|---|
+| `COUNT(v)` | 2 | **3** |
+| `MIN(v)` | 10 | **bos (`''`)** |
+| `SUM(v)` | 40 | 40 (PASS) |
+| `MAX(v)` | 30 | 30 (PASS) |
+
+**Etki**
+JOIN'li raporlarda `COUNT` sisiyor, `MIN` bos donuyor. Ayni sorgu
+indekssizken dogru, indeksliyken yanlis calisiyor: plana bagli sonuc
+farki. En tehlikeli tur, cunku uygulama gelistirirken dogru gorunur,
+uretimde indeks eklendiginde bozulur.
+
+**Oneri**
+`TryJoinAgg` cagrisina `if tdL.HasNulls or tdR.HasNulls then Exit;`
+kapisi; veya govde basinda ayni kontrol. Ardindan yukaridaki sorgu kalici
+kapiya alinmali.
+
+### 13.5 R-19 - Paralel DECIMAL agregasyon birlestirmesi alanlari atliyor (P1)
+
+**Durum:** CALISTIRILARAK DOGRULANDI
+
+**Dosya/satir**
+- `VDbExecutor.pas:10982-11019` - isci planlari `SumD/SumDOk/MinD/MaxD`
+  dolduruyor
+- `VDbExecutor.pas:11504-11531` - birlestirme yalniz
+  `Cnt/AvgCnt/INT(Ovf,SumI)/else SumF+SumC`
+- `VDbExecutor.pas:11601-11602` - SUM icin `VdbDecToStr(plans[j].SumD)`
+- `VDbExecutor.pas:11637`, `11646` - MIN `MinD`, MAX `MaxD`
+- `VDbExecutor.pas:11088-11089` - `VDB_PAR_AGG_MIN_ROWS = 20000`,
+  ust sinir 2000000
+
+**Mekanizma**
+Paralel agregasyon esigi asildiginda isciler DECIMAL alanlarini
+dolduruyor, ancak birlestirme dongusu DECIMAL dalini hic ele almiyor.
+Sonuc okunurken `plans[j].SumD` vb. kullanildigi icin ana planda bu
+alanlar **0** kaliyor.
+
+**Yeniden uretim**
+```sql
+CREATE TABLE d (id INTEGER PRIMARY KEY, v DECIMAL(10,2));
+-- 3000 satir '1.50'  -> esik alti (seri yol)
+-- 20000 satir '1.50' -> esik ustu (paralel yol)
+SELECT SUM(v) FROM d;
+```
+
+**Beklenen / gercek**
+
+| Satir | Beklenen | Gercek |
+|---|---|---|
+| 3000 | 4500.00 | 4500.00 (PASS) |
+| 20000 | 30000.00 | **0** |
+
+**Etki**
+Veri hacmi buyudukce DECIMAL toplamlari sifira duser. Esik 20000 oldugu
+icin kucuk test verisinde gorunmez; uretimde sessizce yanlis finansal
+sonuc uretir. Ayni hata MIN/MAX icin de gecerli.
+
+**Oneri**
+Birlestirmeye `SumDOk/SumD` ve `VdbDecCmp` ile `MinD/MaxD` ekle; ya da
+DECIMAL tiplerinde paralel yolu kapat. Iki esik alti/ustu karsilastiran
+test zorunlu.
+
+### 13.6 R-20 - Ozyinelemesiz `UNION ALL` CTE ozyinelemeli sayiliyor (P1)
+
+**Durum:** CALISTIRILARAK DOGRULANDI (kanit ciktisinda `R25` etiketiyle)
+
+**Dosya/satir**
+- `VDbExecutor.pas:4878-4882` - `CteIsRecursive`
+- `VDbExecutor.pas:5124` - `MaterializeCtes` kosulsuz `RunRecursiveCte`
+
+**Mekanizma**
+`CteIsRecursive` yalnizca `SetOp = sokUnionAll` ve `RightSelect <> nil`
+bakiyor; CTE'nin **kendine referans verip vermedigini** denetlemiyor.
+Iki dalli her `UNION ALL` CTE ozyinelemeli kabul ediliyor ve
+`RunRecursiveCte`'ye gidiyor.
+
+**Yeniden uretim**
+```sql
+WITH c AS (SELECT 1 AS n UNION ALL SELECT 2 AS n)
+SELECT n FROM c;
+```
+
+**Beklenen / gercek**
+
+| Olcum | Beklenen | Gercek |
+|---|---|---|
+| Sonuc | 2 satir (`1`,`2`) | **EVDbException** |
+| Hata | - | `ozyinelemeli CTE derinlik siniri asildi (max 100000 tur)` |
+
+**Etki**
+Siradan bir CTE calismiyor; ayrica istisnadan once 100000 tur bos
+islem yapiliyor. Kullanici girdisiyle tetiklenebilirse ucuz bir
+hizmet-disi birakma (DoS) vektoru.
+
+**Oneri**
+Gercek self-reference denetimi: `RightSelect` (yinelemeli terim) icinde
+CTE adi geciyor mu. Gecmiyorsa normal materialization yolu.
+
+### 13.7 R-21 - `FOR UPDATE` hizli yolda sessizce yok sayiliyor (P1)
+
+**Durum:** CALISTIRILARAK DOGRULANDI
+
+**Dosya/satir**
+- `VDbExecutor.pas:18463` - `LockSelectRows` yalnizca genel yolda
+- `VDbExecutor.pas:17771-17822` - hizli yollar `Exit` ediyor
+- `VDbExecutor.pas:16237-16503` - `TryStreamSelectChunk`'ta ForUpdate
+  kapisi yok
+- `VDbExecutor.pas:17325` - ForUpdate yalniz `TryVectorNarrow`'da
+- `VDbExecutor.pas:14152-14154` - islem disinda `ecTransactionState`
+
+**Mekanizma**
+`FOR UPDATE` kilidi yalnizca genel yolun sonunda aliniyor. Hizli yollar
+(stream, vector, LIMIT) sorguyu bundan once bitirip `Exit` ediyor. Bu
+yollarda ne kilit aliniyor ne de "islem disi" hatasi veriliyor.
+
+**Yeniden uretim**
+```sql
+SELECT id FROM q LIMIT 1 FOR UPDATE;   -- islem disi
+SELECT * FROM q WHERE id = 1 FOR UPDATE;
+```
+
+**Beklenen / gercek**
+
+| Sorgu | Beklenen | Gercek |
+|---|---|---|
+| `SELECT id ... LIMIT 1 FOR UPDATE` | `ecTransactionState` hatasi | **hata yok, 1 satir** (stream_select) |
+| `SELECT * ... FOR UPDATE` | ayni hata | hata var (genel yol) |
+| `SELECT * ... WHERE id=1 FOR UPDATE` | ayni hata | hata var (genel yol) |
+
+`SELECT *` ile `SELECT id` ayni ifadede farkli davraniyor; bu da hatanin
+kullaniciya "bazen calisiyor" gorunmesine yol aciyor.
+
+**Etki**
+Uygulama `FOR UPDATE` ile satiri kilitledigini sanir; kilit alinmaz.
+Es zamanli iki islem ayni satiri okuyup gunceller -> kayip guncelleme
+(lost update). Hata da verilmedigi icin fark edilmez.
+
+**Oneri**
+`ExecSelect` girisinde tek noktadan `if Stmt.ForUpdate then` kilidi
+zorunlu kil; hizli yollarin basina `if Stmt.ForUpdate then Exit;` ekle.
+Islem disi durumda hata korunmali.
+
+### 13.8 R-22 - `INSERT INTO t () VALUES ()` RLS denetimini atliyor (P1)
+
+**Durum:** CALISTIRILARAK DOGRULANDI
+
+**Dosya/satir**
+- `VDbExecutor.pas:18856-18857` - `rlsApplies := FT.RlsApplies(...)`,
+  `needRls := rlsApplies or hasInsTrig;`
+- `VDbExecutor.pas:19162-19179` - bos deger listesi dali; `RlsRequireInsert`
+  cagrisi **yok**
+- Karsilastirma: `18878`, `18997`, `19069`, `19097`, `19233`, `19259`,
+  `19623`, `19785`, `20535` - bu yollarda `RlsRequireInsert` var
+
+**Mekanizma**
+`INSERT INTO t () VALUES ()` ve `INSERT INTO t DEFAULT VALUES`, bos
+`ValuesRows[i]` olarak 19162 dalina duser. Dal BEFORE/AFTER tetikleyicisini
+cagirir, `FT.Insert(Stmt.Table, [], NewRow, @td)` ile satiri yazar, ancak
+RLS `WITH CHECK` denetimini hic yapmaz. Ayni tabloya acik kolon listesiyle
+yazildiginda denetim calisiyor.
+
+**Yeniden uretim**
+```sql
+CREATE TABLE rls_t (id INTEGER PRIMARY KEY, v INTEGER DEFAULT 0);
+ALTER TABLE rls_t ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p_rls ON rls_t FOR INSERT WITH CHECK (v > 0);
+CREATE ROLE app;
+GRANT ALL ON rls_t TO app;
+SET ROLE app;
+INSERT INTO rls_t (v) VALUES (1);     -- kontrol: kabul
+INSERT INTO rls_t (v) VALUES (0);     -- kontrol: reddedilmeli
+INSERT INTO rls_t () VALUES ();       -- politika disi: v=0
+INSERT INTO rls_t DEFAULT VALUES;     -- politika disi: v=0
+SET ROLE NONE;
+SELECT COUNT(*) FROM rls_t WHERE v = 0;   -- 0 olmali
+```
+
+**Beklenen / gercek**
+
+| Kontrol | Beklenen | Gercek |
+|---|---|---|
+| `INSERT (v) VALUES (1)` | kabul | kabul (PASS) |
+| `INSERT (v) VALUES (0)` | `ecPermissionDenied` | reddedildi (PASS) |
+| `INSERT () VALUES ()` | `ecPermissionDenied` | **hata yok, satir yazildi** |
+| `INSERT DEFAULT VALUES` | `ecPermissionDenied` | **hata yok, satir yazildi** |
+| `COUNT(*) WHERE v=0` | 0 | **2** |
+| toplam satir | 1 | **3** |
+
+**Etki**
+RLS politikasi olan tabloya, politika denetlenmeden satir yazilir. Yetkisiz
+kullanici `WITH CHECK` sinirini atlar. Diger yedi INSERT yolunda denetim
+oldugu icin hata yalnizca bu iki sozdiziminde ortaya cikar; uygulama
+"politika var, guvendeyim" diye dusunurken acik kalir.
+
+**Oneri**
+19162 dalina, `FT.Insert` cagrisindan **once** diger yollarla ayni
+`if needRls then RlsRequireInsert(Stmt.Table, cnames, NewRow);` ekle.
+`cnames` bos oldugu icin `RlsRequireInsert` tablo sirasina esleyip tum
+kolonlari bos birakir; `WITH CHECK` ifadesi varsayilan degerleri gormedigi
+icin politika `v > 0` bos degeri reddeder - istenen davranis budur.
+Kalici kapi: yukaridaki 6 satirlik senaryo.
+
+### 13.9 R-23 - `INSERT ... RETURNING` yolunda AFTER ROW tetikleyicisi yok (P2)
+
+**Durum:** DUZELTILDI (kanit: `PASS R23 ... RETURNING'siz=1 RETURNING'li=2`)
+
+**Dosya/satir**
+- `VDbExecutor.pas:19227-19252` - `hasReturning` dali (eski hali)
+- `VDbExecutor.pas:19231-19234` - yalniz BEFORE tetikleyici + RLS
+- `VDbExecutor.pas:19253-19265` - RETURNING'siz dal; 19263-19264'te AFTER var
+- `VDbExecutor.pas:19087-19088` - cok satir yolunda AFTER var
+
+**Mekanizma**
+Tek satirli INSERT'te RETURNING varsa `FT.InsertReturning` cagriliyor ve
+basari blogunda yalnizca BEFORE ROW tetikleyicisi calisiyor. AFTER ROW
+tetikleyicisi yalniz RETURNING'siz dalda cagriliyor. Ayni INSERT'in iki
+varyanti farkli yan etki uretiyor.
+
+**Yeniden uretim**
+```sql
+CREATE TABLE art (id INTEGER PRIMARY KEY, v INTEGER);
+CREATE TABLE art_seq (n INTEGER);
+INSERT INTO art_seq (n) VALUES (0);
+CREATE TRIGGER trg_art AFTER INSERT ON art FOR EACH ROW
+  UPDATE art_seq SET n = n + 1;
+INSERT INTO art (v) VALUES (5);            -- sayac 1
+INSERT INTO art (v) VALUES (6) RETURNING id;   -- sayac 2 olmali
+SELECT n FROM art_seq;
+```
+
+**Beklenen / gercek**
+
+| Adim | Beklenen | Gercek |
+|---|---|---|
+| RETURNING'siz INSERT sonrasi `n` | 1 | 1 (PASS) |
+| RETURNING'li INSERT sonrasi `n` | 2 | **1** |
+| Tablodaki satir sayisi | 2 | 2 (satir yazildi, yan etki yok) |
+
+**Etki**
+Denetim kaydi, sayac, bildirim gibi AFTER tetikleyicilerine bagli is
+mantigi, `RETURNING` kullanildiginda sessizce atlanir. Veri yazilir ama
+turetilmis durum guncellenmez: sessiz tutarsizlik.
+
+**Oneri**
+19236 basari blogunda `if hasInsTrig then FireTriggers(..., Byte(ttAfter),
+Byte(teInsert), ...)` cagrisini ekle; `outVals`/`NewRow` ile ayni satiri
+gecir. Kalici kapi: RETURNING'li ve RETURNING'siz iki INSERT'i ayni testte
+karsilastir.
+
+**Uygulanan duzeltme (bu tur)**
+`InsertReturning` basarili olduktan ve `returningRows[High(returningRows)] :=
+retRow;` satirindan sonra AFTER ROW tetikleyicisi eklendi:
+
+```pascal
+{ R-23: RETURNING'li tek satirli INSERT de AFTER INSERT ROW calistirmali;
+  RETURNING'siz dal ve cok satirli yol bunu zaten yapiyordu. }
+if hasInsTrig then
+  FireTriggers(Stmt.Table, Byte(ttAfter), Byte(teInsert), nil, NewRow,
+    cnames, Res, True);
+```
+
+Kanit: ayni senaryo artik `RETURNING'siz=1 RETURNING'li=2` veriyor.
+
+### 13.10 R-24 - `INSTEAD OF INSERT` yetki denetimini atliyor (P1)
+
+**Durum:** CALISTIRILARAK DOGRULANDI
+
+**Dosya/satir**
+- `VDbExecutor.pas:18597` - fonksiyon govdesi baslangici
+- `VDbExecutor.pas:18608-18685` - `INSTEAD OF INSERT` blogu
+- `VDbExecutor.pas:18683` - `Exit;`
+- `VDbExecutor.pas:18723` - `FT.RequirePriv(Stmt.Table, Ord(pkInsert))`
+
+**Mekanizma**
+Tek INSERT yetki denetimi 18723'te; `INSTEAD OF` dali 18683'te
+`Exit` ile fonksiyondan cikiyor ve o satira hic ulasmiyor.
+
+**Yeniden uretim**
+```sql
+CREATE TABLE io_base (id INTEGER PRIMARY KEY, v INTEGER);
+CREATE VIEW io_v AS SELECT id, v FROM io_base;
+CREATE ROLE ioapp;
+GRANT ALL ON io_base TO ioapp;            -- base VAR, view YOK
+CREATE TRIGGER trg_io INSTEAD OF INSERT ON io_v FOR EACH ROW
+  INSERT INTO io_base (id, v) VALUES (NEW.id, NEW.v);
+SET ROLE ioapp;
+INSERT INTO io_v (id, v) VALUES (1, 10);  -- yetkisiz: reddedilmeli
+SET ROLE NONE;
+SELECT COUNT(*) FROM io_base;
+```
+
+| Olcum | Beklenen | Gercek |
+|---|---|---|
+| yetkisiz INSERT | ecPermissionDenied | hata yok |
+| yetkili INSERT (pozitif kontrol) | basarili | basarili |
+| `io_base` satir sayisi | 1 | **2** |
+
+Cikti: `build/s9/proof_rel.out`
+`FAIL R24 INSTEAD OF INSERT view yetkisini denetlemeli`
+`PASS R24-pozitif yetkili rolde INSTEAD OF INSERT calisir`
+`FAIL R24b sadece yetkili INSERT yazilmali (1 satir) satir=2`
+
+**Etki**
+`INSTEAD OF INSERT` tetikleyicisi olan view'a, INSERT yetkisi olmayan
+kullanici yazabilir ve satir fiziksel olarak base tabloya duser.
+Yetki yukseltme; pozitif kontrol mekanizmanin kuruldugunu, ikinci kontrol
+ise yazmanin gercekten gerceklestigini gosterir.
+
+**Oneri**
+Yetki denetimini fonksiyon girisinde, dallanmadan once yap:
+`FT.RequirePriv(Stmt.Table, Ord(pkInsert));` satirini 18599 civarina tasi
+(veya 18608 `if` blogunun basina ekle). Kalici kapi: yetkisiz ve yetkili
+rol icin iki INSERT ve tek satir sayimi.
+
+### 13.11 R-25 - `FSeenCteNames` sizintisi iddiasi REDDEDILDI; yerine R-27
+
+**Durum:** iddia REDDEDILDI; yeni bulgu R-27 CALISTIRILARAK DOLAYLI DOGRULANDI
+
+**Onceki iddia:** `VDbExecutor.pas:270/5135/5137` alaninin sifirlanmadigi
+ve `Pos(Nm, FSeenCteNames)` alt-dize eslesmesinin CTE'yi sessizce
+materialize etmeden biraktigi.
+
+**Test (kanit)**
+```
+WITH RECURSIVE zz AS (SELECT 2 AS x) SELECT x FROM zz;   -- PASS (1 satir)
+WITH RECURSIVE ab AS (SELECT 1 AS x) SELECT x FROM ab;   -- 'ab;' eklenir
+WITH RECURSIVE b  AS (SELECT 3 AS x) SELECT x FROM b;    -- PASS (1 satir)
+```
+Ikinci ve ucuncu sorgu calisti; sizinti **yok**. Tam cikti:
+`build/s9/proof_rel.out` (`PASS R25 CTE adi sizintisi yok`).
+
+**Neden sizinti yok - gercek kok neden**
+`VDbParser.pas:5105-5115`:
+
+```pascal
+if PeekToken = 'RECURSIVE' then
+begin
+  NextToken(T);
+  W.IsRecursive := True;
+end
+else
+  W.IsRecursive := False;
+repeat
+  W := Default(TWithQuery);   // <-- 5115: IsRecursive SIFIRLANIYOR
+  ...
+```
+
+`W := Default(TWithQuery)` dongunun **icinde** ve `IsRecursive := True`
+atamasindan **sonra** calisiyor. Sonuc: `W.IsRecursive` her CTE icin
+`False` olur. Dolayisiyla `VDbExecutor.pas:5131` (`if ...IsRecursive then`)
+blogu hicbir zaman calismaz; `FSeenCteNames` hic yazilmaz. Sizinti kodu
+**olu koddur**, iddia bu yuzden gerceklesmez.
+
+### 13.11b R-27 - `WITH RECURSIVE` anahtar sozcugu yok sayiliyor (P2)
+
+**Durum:** CALISTIRILARAK DOLAYLI DOGRULANDI (kod okumasi + yukaridaki test)
+
+**Dosya/satir**
+- `VDbParser.pas:5105-5115` - `W.IsRecursive := True` sonra
+  `W := Default(TWithQuery)`
+- `VDbExecutor.pas:4878-4882` - `CteIsRecursive` yalniz
+  `SetOp = sokUnionAll and RightSelect <> nil` bakiyor
+- `VDbExecutor.pas:5124` - karar bu tahmine dayaniyor
+
+**Mekanizma**
+Parser `RECURSIVE` anahtar sozcugunu okuyor ama tasiyamiyor. Yurutucu de
+"bu CTE ozyinelemeli mi" sorusunu sozdiziminden degil, **UNION ALL iki
+dalli mi** seklinden tahmin ediyor. Bu tek kok neden iki bulgunun
+kaynagi:
+1. R-20: ozyinelemesiz `UNION ALL` CTE yanlislikla ozyinelemeli sayiliyor.
+2. Gercek ozyinelemeli CTE `RECURSIVE` yazilmadan da, yazilarak da ayni
+   sekilde calisiyor; `RECURSIVE` niyeti denetlenmiyor.
+
+**Yeniden uretim / kanit**
+Yukaridaki uc sorgu: `WITH RECURSIVE ...` ile yazilan "recursive" CTE'ler
+`IsRecursive = False` ile islendi (aksi halde `'b'` sorgusu
+`Pos('b', 'ab;')` yuzunden `Break` edip hata verirdi). Sizinti testinin
+PASS olmasi, `IsRecursive` yolunun hic calismadigini kanitlar.
+
+**Etki**
+`WITH RECURSIVE` yazmak davranisi degistirmiyor; hangi CTE'nin ozyinelemeli
+olduguna motor karar veriyor. R-20'nin duzeltmesi bu satira baglidir:
+`W.IsRecursive` dogru tasinmadan `CteIsRecursive` tahminine dokunmak
+R-20'yi tek basina kapatmaz.
+
+**Oneri**
+`W := Default(TWithQuery)` satirini donguden **once** tasi; `IsRecursive`
+degerini dongu icinde koru. Sonra `CteIsRecursive`'i
+`W.IsRecursive and <gercek self-reference>` seklinde daralt.
+
+### 13.12 R-26 - `CYCLE` satiri delta'ya geri yaziliyor, dongu kesilmiyor (P1)
+
+**Durum:** DUZELTILDI (kanit: `PASS R26 ... satir=4 sure_ms=0`)
+
+**Dosya/satir (eski hali)**
+- `VDbExecutor.pas:4893-4897` - yorum: "cycle satiri TEKRAR YAZILMAZ"
+- `VDbExecutor.pas:5012-5037` - `isCyc` fark etmeksizin
+  `deltaRows[i] := step; ... allRows[...] := step;`
+- `VDbExecutor.pas:5021-5026` - dongu tespit edilip `isCyc := True`
+  yapildiktan sonra satir yine delta'ya konuyor
+- `VDbExecutor.pas:5020` - `stepR.Rows[i][cycIx]`, `cycIx` sinir kontrolu yok
+
+**Mekanizma**
+`CYCLE` kolonu daha once gorulmusse satir `is_cycle = True` isaretleniyor,
+ancak 5034'te `deltaRows[i] := step` kosulsuz calisiyor ve 5035-5036'da
+satir `allRows`'a ekleniyor. Daha once gorulen deger tekrar delta'ya
+girdigi icin sonraki tur ayni satiri yeniden uretir: dongu kapanmaz.
+
+**Yeniden uretim**
+```sql
+CREATE TABLE cyc_edges (src INTEGER, dst INTEGER);
+INSERT INTO cyc_edges (src,dst) VALUES (1,2),(2,3),(3,1);
+WITH RECURSIVE r(n) AS (
+  SELECT 1
+  UNION ALL
+  SELECT e.dst FROM cyc_edges e INNER JOIN r ON e.src = r.n
+) CYCLE n SET is_cycle USING path
+SELECT n FROM r;
+```
+
+**Beklenen / gercek**
+
+| Olcum | Beklenen | Gercek |
+|---|---|---|
+| Sonuc | 3-4 satir, milisaniyeler | **sonuc yok** |
+| Hata | yok | `EVDbException: sorgu zaman asimi (20000 ms)` |
+| Sure | < 100 ms | **20000 ms** (test zaman asimi) |
+
+Test 20 saniyelik zaman asimina takildi; zaman asimi kaldirilirsa
+`100000 tur` sinirina kadar donup `ecLimit` verir. Her iki durumda da
+`CYCLE` kesmiyor.
+
+**Uygulanan duzeltme (bu tur)**
+`RunRecursiveCte` tur sonunda delta'yi bastan kuruyor; cycle satiri sonuca
+yaziliyor ama **delta'ya konmuyor**:
+
+```pascal
+SetLength(deltaRows, 0);
+...
+allRows[...] := step;                 // sonuca her zaman yaz
+if not isCyc then                     // R-26: cycle satiri delta'ya GIRMEZ
+begin
+  SetLength(deltaRows, Length(deltaRows) + 1);
+  deltaRows[High(deltaRows)] := step;
+end;
+```
+
+Kanit: ayni grafik artik `satir=4 sure_ms=0` veriyor (1, 2, 3 + is_cycle
+satiri), zaman asimi yok.
+
+**Etki**
+`CYCLE` ile yazilmis her dongulu grafik sorgusu zaman asimi veya
+`ecLimit` ile biter. Tek bir sorgu 20+ saniye CPU ve bellek tuketir;
+cok kullanicili sistemde ucuz hizmet-disi birakma (DoS) vektoru.
+Ozellik "calisiyor" gorunur (sozdizimi kabul edilir) ama hic sonuc
+vermez.
+
+**Oneri**
+5021-5026 dalinda `isCyc = True` ise satiri `deltaRows`'a **koyma**;
+satiri `allRows`'a ekleyip donguyu kir (yorumun tarif ettigi davranis).
+`cycIx` icin `if (cycIx < 0) or (cycIx >= Length(stepR.Rows[i]))` gibi
+sinir kontrolu ekle. Kalici kapi: yukaridaki 4 satirlik grafik.
+
+### 13.13 Bu turda degisen dosyalar
+
+**Motor kodu: `VDbExecutor.pas`** (tek dosya). Bu turda uygulanan
+duzeltmeler, hepsi kanit programinda kirmizidan yesile dondu:
+
+| Bulgu | Konum (yaklasik) | Duzeltme |
+|---|---|---|
+| R-15 | 5247 | `qn = 0` dalinda `Rows`/`WinVals` bosaltiliyor |
+| R-24 | 18624 | `INSTEAD OF` dalinda govdeden once `RequirePriv` |
+| R-21 | 17759-17826 | hizli yollara `not Stmt.ForUpdate` kapisi |
+| R-16 | `ExecInsert` | SELECT yonlendirmesi yalniz view adi eslesirse |
+| R-17 | `ExecInsert` | kolon ezme yalniz acik liste yoksa |
+| R-18 | 12012 | `TryJoinAgg`: `HasNulls` kapisi |
+| R-19 | ~11519 | DECIMAL `SumD`/`MinD`/`MaxD` birlesimi |
+| R-20 | ~4878 | `CteIsRecursive` gercek self-reference denetimi |
+| R-22 | ~19248 | bos kolon INSERT dalinda `RlsRequireInsert` |
+| R-23 | ~19344 | RETURNING dalinda AFTER INSERT ROW |
+| R-26 | ~5036-5075 | cycle satiri delta'ya konmuyor |
+
+Gecici kanit dosyalari **commit edilmez**:
+
+- `build/s9/proof_rel.lpr` (25 kontrol: R-15..R-26)
+- `build/s9/proof_rel.sh`, `build/s9/pr_build.sh`
+- `build/s9/proof_rel.out`
+- `build/s9/chk3.py`, `build/s9/ls_pas.py`, `build/s9/asc.py`
+- `build/s9/tani.sh` (R-18 tanisi)
+
+### 13.14 Kanit programinin sinirlari
+
+1. Program v3 backend yolunu (`TVDbBackendV3` + `TVTableDb.CreateBackend`)
+   kullanir. Cekirdek `TVDb.Create` yolunda bazi bulgular farkli
+   davranabilir; R-16/R-17/R-18/R-19/R-20/R-21 icin v3 yolu kanitlandi.
+2. R-18'in hizli yolu ancak join kolonlarinda indeks varsa devreye girer;
+   indekssiz ayni sorgu dogru calisir. Bu, bulgunun "plana bagli" oldugunu
+   gosterir, gecersiz kilmaz.
+3. Kapanis sirasi onemli: `FreeAndNil(Sq); FreeAndNil(Tb); Be := nil;`.
+   `Be.Free` + `Tb.Close` birlikte cagrilirsa `EAccessViolation` alinir; bu
+   testin kendi hatasidir, motor bulgusu degildir.
+4. `proof_rel` ciktisinda 13 FAIL satiri vardir; bunlar **10 ayri bulguya**
+   karsilik gelir (R-15, R-16, R-17, R-18, R-19, R-20, R-21, R-22, R-23,
+   R-26). `R16b`, `R18b`, `R22b` ayni kokun ikinci olcumudur; FAIL satiri
+   sayisi ile bulgu sayisi karistirilmamalidir.
+5. R-22 testi icin oturumda `CREATE ROLE app; GRANT ALL; SET ROLE app`
+   gerekir: gomulu (rolsuz) kullanimda `RlsApplies` fail-open degil,
+   "gomulu kullanim" sayip RLS'i tamamen atlar. Sayimlar `SET ROLE NONE`
+   sonrasinda yapilmalidir, aksi halde SELECT politikasi olmadigi icin
+   tablo bos gorunur.
+6. R-26 testi 20 saniyelik `QueryTimeoutMs` ile kosar; bulgu tam olarak
+   "dongu kesilmiyor" oldugu icin testin zaman asimina takilmasi kanittir.
+
+### 13.15 INCELENMEDI - bu turda hic bakilmayan birimler
+
+Asagidaki 47 birim **hic baslamadi** veya **token limitiyle dustu**.
+Bunlar PASS sayilmaz; hicbir iddia bu dosyalar icin yapilmamistir.
+
+| Grup | Birimler | Durum |
+|---|---|---|
+| VDbExecutor (orTA/orta bloklar) | exec01, exec03, exec04, exec06, exec08, exec09, exec10 | DUSTU / BASLAMADI |
+| VDbTable | tab01-tab06 | DUSTU / BASLAMADI |
+| VDbBackendV3 | be301, be302, be303 | BASLAMADI |
+| VDbCore (WAL/checkpoint) | core01, core02, core03 | BASLAMADI |
+| VDbPageStore | ps01, ps02, ps03 | BASLAMADI |
+| Page/heap | pe01, ph01 | BASLAMADI |
+| Write/pool | pw01, pool01 | BASLAMADI |
+| Btree | bt01, btd01 | BASLAMADI |
+| Disk indeks | didx01, idx01 | BASLAMADI |
+| Changelog | chg01 | BASLAMADI |
+| SQL yurutucu ek | sql01, sql02 | BASLAMADI |
+| Parser | par01, par02, par2_01 | BASLAMADI |
+| AST | ast01 | BASLAMADI |
+| Sync/spill | sync01, spill01 | BASLAMADI |
+| Decimal | dec01 | BASLAMADI |
+| Page/memory | page01, mm01 | BASLAMADI |
+| Skip/api/range | skip01, api01, range01 | BASLAMADI |
+| Undo | undo01 | BASLAMADI |
+| Types | types01 | BASLAMADI |
+| Page crypto | pcrypt01 | BASLAMADI |
+| Hata yollari | err01 | BASLAMADI |
+| Xprims | xprims01 | BASLAMADI |
+
+Tamamlanan uc birim yalnizca `VDbExecutor.pas` 2701-18900 arasini
+kapsar; bu dosyanin 18900 sonrasi ve diger tum cekirdek dosyalari
+incelenmemistir.
+
+### 13.16 Sirada ne var
+
+1. **Calistirmali kanit bekleyen STATIK bulgular:** R-29, R-30, R-31, R-32,
+   R-35, R-36 (VDbCore); R-40, R-41, R-43 (VDbPageStore kilit); R-47, R-49,
+   R-50, R-51, R-52 (VDbPageStore yedek/onbellek). Her biri icin `proof_rel`'e
+   kirmizi kontrol yaz, sonra duzelt, sonra tam kapi paketi.
+2. **R-27 (parser `IsRecursive` sifirlanmasi) hala acik.** R-20 duzeltmesi
+   bunu telafi ediyor ama parser yanlis kalem yazmaya devam ediyor.
+3. Duzeltilenlerin listesi: R-15..R-26, R-28, R-24, R-23, R-26, R-21 - hepsi
+   `proof_rel` ile once kirmizi, sonra yesil goruldu ve tam kapi paketi
+   (74 kosan kapi, 0 FAIL) gecti.
+4. Kalan birimler 3 eszamanli ajanla dalgalar halinde inceleniyor
+   (bkz. 13.17).
+5. R-01 commit'i hala yapilmadi (HEAD `4303490`); ayri izin bekliyor.
+
+### 13.17 Devam eden ikinci dalga (3 eszamanli sinir)
+
+Kullanici siniri: **ayni anda en fazla 3 inceleme ajani**. Durum:
+
+| Dalga | Birim | Kapsam | Durum |
+|---|---|---|---|
+| 1 | core-a | `VDbCore.pas` 1-6662 (WAL/fsync/checkpoint/kurtarma) | BULGU (R-28..R-39) |
+| 1 | ps-a | `VDbPageStore.pas` 1-3000 (kilit/handle) | BULGU (R-40..R-46) |
+| 1 | ps-b | `VDbPageStore.pas` 3001-6016 | BULGU (R-47..R-52) |
+| 2 | be3-a | `VDbBackendV3.pas` 1-3489 | KOSUYOR |
+| 2 | be3-b | `VDbBackendV3.pas` 3490-6978 | KOSUYOR |
+| 3 (planli) | tab-a/b | `VDbTable.pas` 1-8000 | BEKLIYOR |
+| 3 (planli) | exe-d | `VDbExecutor.pas` 18901-22800 | BEKLIYOR |
+
+Dalga sonuclari geldikce bu tabloya `PASS/BULGU/DUSTU` olarak islenir.
+Bir dalga bitmeden sonraki dalga baslatilmaz; boylece eszamanli ajan
+sayisi 3'u gecmez.
+
+## 13.18 Alt ajan bulgulari - VDbCore ve VDbPageStore (STATIK)
+
+Uc alt ajan `VDbCore.pas` ve `VDbPageStore.pas` dosyalarini satir satir
+okudu. Bu bolumdeki bulgularin **hicbiri icin calistirma kaniti yok**;
+hepsi **STATIK** etiketlidir. R-28 ayrica bu raporda satir satir elle
+karsilastirildi (asagida kanit satirlari veriliyor), digerleri ajan
+raporundan alinmistir. Duzeltmeden once her biri icin once kirmizi kontrol
+yazilmalidir.
+
+### 13.18.1 R-28 - `ApplySegment` BATCHEND yazmiyor: arsivden uygulanan veri yeniden acilista kirpiliyor (P0)
+
+**Durum:** DUZELTILDI - once CALISTIRILARAK DOGRULANDI, sonra duzeltildi
+(kanit: `PASS R28 ... uygulanan=3 once=4 sonra=4`; duzeltme oncesi
+`once=4 sonra=1`)
+
+**Dosya/satir**
+- `VDbCore.pas:6118-6183` - `function TVDb.ApplySegment`
+- `VDbCore.pas:6169-6174` - `BeginBatch` + `AppendRec(..., SkipWAL=True)`
+- `VDbCore.pas:6181` - `if ownBatch then CommitBatch;`
+- `VDbCore.pas:4672-4673` - `if PendingCount > 0 then AppendBatchEnd(False);`
+- `VDbCore.pas:1432-1433, 2553-2558` - `AppendRec` `FPending`'e yazmaz
+- `VDbCore.pas:5750` - `ReplayWAL` ayni tuzagi `AppendBatchEnd(False)` ile cozuyor
+
+**Mekanizma**
+`AppendRec` kaydi dogrudan dosyaya yazar; kuyrugu (`FPending`) yalniz
+`Put`/`Delete` yollarindaki `PendingAdd` doldurur. `ApplySegment` batch
+basinda `BeginBatch` cagirip kuyrugu bosaltiyor, sonra `AppendRec` ile
+yaziyor. `CommitBatch` aninda `PendingCount = 0` oldugu icin BATCHEND
+yazilmiyor. `ReplayWAL` ayni durumu 5750'de elle `AppendBatchEnd(False)`
+cagirarak cozmus; `ApplySegment` bu cagriyi yapmiyor.
+
+**Etki**
+Uygulanan kayitlar ayni oturumda gorunur, ancak kapanip acilinca
+`Recover` bunlari "BATCHEND'siz kuyruk" sayip `truncatePos :=
+committedThrough` ile dosyayi fiziksel olarak kirpar. PITR /
+`RECOVER FROM ARCHIVE` ile kurtarilan veri sessizce yok olur: **veri
+kaybi**.
+
+**En kucuk uretim (uygulanan kanit)**
+Bos bir veritabanina once normal (BATCHEND'li) tek kayit yaz, sonra
+`ApplyWalSegmentFile` ile 3 kayitlik harici segment uygula, kapat/ac.
+Duzeltme oncesi olcum: `uygulanan=3 once=4 sonra=1` - uygulanan 3 kayit
+yok oldu. Duzeltme sonrasi: `once=4 sonra=4`.
+
+**Uygulanan duzeltme**
+`VDbCore.pas:6181-6189`, `ApplySegment` sonunda:
+
+```pascal
+if ownBatch then
+begin
+  AppendBatchEnd(False);   // R-28: BATCHEND olmadan kayitlar kirpilir
+  CommitBatch;
+end;
+```
+
+**Oneri**
+`CommitBatch`'ten once `ReplayWAL`'deki gibi `AppendBatchEnd(False)` cagir
+(veya `ApplySegment` kayitlari `PendingAdd` uzerinden yazsin).
+
+### 13.18.2 R-29 - `MaybeRotateWal`: rotasyon ana dosya yazimindan once ve arsiv kalici olmadan .wal bosaltiliyor (P1)
+
+**Durum:** STATIK
+
+**Dosya/satir**
+- `VDbCore.pas:5933-5964` - `MaybeRotateWal`
+- `VDbCore.pas:5958-5964` - `CopyFileRaw` -> `RenameFile` -> `fmCreate` (kirp) -> `VDbFlushDir`
+- `VDbCore.pas:5248-5249` - rotasyon `AppendRec` ana dosyaya yazmadan once
+
+**Mekanizma ve etki**
+(a) Arsiv adi dizin fsync'i ile kalici yapilmadan `.wal` `fmCreate` ile
+kirpiliyor; arada crash olursa hem arsiv adi hem kayit kaybolur.
+(b) `WriteAheadWALCore` rotasyonu kayit ana dosyaya yazilmadan cagiriyor;
+crash halinde kayit yalniz arsiv segmentinde kalir, normal `ReplayWAL`
+onu goremez. fsync'lenmis kayit kurtarilamaz hale gelir.
+
+**Oneri**
+Once kopya + rename + `VDbFlushDir`, sonra `.wal` kirp; rotasyonu ana
+dosya yazimindan sonraya al.
+
+### 13.18.3 R-30 - Basarisiz `CommitBatch` WAL kayitlarini silmiyor: ROLLBACK edilen islem geri geliyor (P1)
+
+**Durum:** STATIK
+
+**Dosya/satir**
+- `VDbCore.pas:4663-4665` - her kayit icin `AppendRec(..., SkipWAL=False)`
+- `VDbCore.pas:4697-4720` - hata dalinda yalniz `FS.Size := savedSize`
+
+**Mekanizma ve etki**
+Ana dosya geri alinirken `.wal`'daki kayitlar birakiliyor; WAL'da islem
+siniri (commit isareti) olmadigi icin `ReplayWAL` bunlari uygular. Kullanici
+`ROLLBACK` beklerken veri geri gelir (atomiklik ihlali).
+
+**Oneri**
+Commit oncesi `.wal` boyutunu sakla, hata halinde o boyuta kirp; veya WAL'a
+batch/commit isareti ekleyip replay'in yarim batch'i atlamasini sagla.
+
+### 13.18.4 R-31 - `FinalizeInPlaceWrite` `SyncWrite=False` iken fsync'siz undo commit ediyor (P1)
+
+**Durum:** STATIK
+
+**Dosya/satir**
+- `VDbCore.pas:2490-2501` - `else FDirty := True;` -> `VDbUndoCommit` -> `VDbUndoDelete`
+
+**Mekanizma ve etki**
+Yerinde yazimda `SyncWrite=False` dalinda `VDbFlushStream(FS)` atlanip undo
+commit edilip siliniyor. Crash sonrasi ana dosyada yarim yerinde yazim
+(CRC uyusmaz) kalir, undo yok; `Recover` o noktadan sonrasini da keser.
+
+**Oneri**
+Undo commit'ten once en az `VDbFlushStream(FS)`; ya da `SyncWrite=False`
+iken in-place yolu hic kullanilmasin.
+
+### 13.18.5 R-32 - `RestoreFrom`/`Reopen` `DetectFormat` atliyor (P1)
+
+**Durum:** STATIK
+
+**Dosya/satir**
+- `VDbCore.pas:5103` - `ReplaceWith(tmp)` + `VDbFlushDir`
+- `VDbCore.pas:1262-1276` - `Reopen` yalniz `Recover` cagiriyor
+- `VDbCore.pas:1144-1207` - normal `Open` yolu `DetectFormat` ile baslik
+  CRC'si, surum ve `FDataStart` dogruluyor
+
+**Mekanizma ve etki**
+Geri yukleme sonrasi baslik hic okunmuyor; `FDataStart`/`FEncFlags` eski
+dosyadan kaliyor. Yanlis `FDataStart` ile `Recover` kayitlari okuyamaz,
+"yirtik kuyruk" sayip dosyayi kirpar: sessiz veri kaybi.
+
+**Oneri**
+`Reopen` icinde (veya `ReplaceWith` sonunda) `DetectFormat` cagir.
+
+### 13.18.6 R-33 - `FWalLSN` kalici degil, her acilista 1'den basliyor (P2)
+
+**Durum:** STATIK
+
+**Dosya/satir**
+- `VDbCore.pas:5220-5221` - `Inc(FWalLSN); h.LSN := FWalLSN;`
+- `FWalLSN` baska yerde yalniz tanim (grep: 384, 5220, 5221)
+
+**Etki**
+Yeniden baslatma sonrasi LSN'ler tekrar eder; PITR/CDC/aralik secimi ve
+"LSN artar" varsayimi gecersizlesir.
+
+**Oneri**
+`Open`/`Recover` sirasinda mevcut `.wal` ve arsivdeki en buyuk LSN'i yukle.
+
+### 13.18.7 R-34 - `.wal` ilk olusturulurken dizin girdisi fsync edilmiyor (P2)
+
+**Durum:** STATIK
+
+**Dosya/satir**
+- `VDbCore.pas:5231-5240` - `fmCreate` + `VDbFlushStream` (dizin fsync'i yok)
+
+**Etki**
+Ilk WAL kaydi fsync'li olsa da dosya adi UNIX'te crash sonrasi kaybolabilir.
+
+**Oneri**
+Yeni dosya dalinda yazim+fsync sonrasi `VDbFlushDir(ExtractFileDir(wp))`.
+
+### 13.18.8 R-35 - `CommitBatch` `ClearSavepoints` cagirmiyor (P2)
+
+**Durum:** STATIK
+
+**Dosya/satir**
+- `VDbCore.pas:4613-4760` - `CommitBatch` (cagri yok)
+- `VDbCore.pas:4762` - `AbortBatch` cagiriyor
+- `VDbCore.pas:4909-4930` - `ClearSavepoints`
+
+**Etki**
+Onceki islemden kalan `IndexSnapshot` sonraki islemde
+`RollbackToSavepoint` ile geri yuklenebilir: `FSeq` geri gider, offsetler
+bayatlar; ayrica bellek sizintisi.
+
+**Oneri**
+`CommitBatch` sonunda (basari ve hata dallarinda) `ClearSavepoints`.
+
+### 13.18.9 R-36 - `RebuildTableKeys` kilitsiz tarama listeleri serbest birakiyor (P2, guven dusuk)
+
+**Durum:** STATIK
+
+**Dosya/satir**
+- `VDbCore.pas:3626` - `ScanSnapshot` icinden `RebuildTableKeys`
+- `VDbCore.pas:3899` - `ScanRawIter` icinden
+- `ClearTableKeys` - listeleri `Free` ediyor
+
+**Etki**
+Paralel tarama listeyi dolasirken `Free` edilirse use-after-free.
+
+**Oneri**
+Yeniden kurulumu yazma kilidi altinda yap; okuyuculara kopya ver.
+
+### 13.18.10 R-37 - `RekeyWithPassword` yeni `.key`'i DB degismeden once kuruyor (P3)
+
+**Durum:** STATIK
+
+**Dosya/satir**
+- `VDbCore.pas:5421-5431` - yeni anahtar dosyasi -> `ReplaceWith` -> hata
+  halinde geri alma yok
+
+**Etki**
+`ReplaceWith` basarisiz olursa DB eski sifreyle sifreli kalir ama yeni
+`.key` yazilmis olur: DB acilamaz.
+
+**Oneri**
+Anahtar dosyasini gecici adla yaz, DB degisimi basarili olunca rename et.
+
+### 13.18.11 R-38 - `Verify` BATCHEND/commit sart kosmuyor (P3)
+
+**Durum:** STATIK
+
+**Dosya/satir**
+- `VDbCore.pas:6539-6545` - dogrulama sonu
+
+**Etki**
+Acilista kirpilacak kuyruk icin "OK" der; dogrulama yaniltir.
+
+**Oneri**
+Son batch'te BATCHEND yoksa uyari/FAIL uret.
+
+### 13.18.12 R-39 - `NowUnixMS` gercek milisaniye degil (P3)
+
+**Durum:** STATIK
+
+**Dosya/satir**
+- `VDbCore.pas:5817-5824` - `DateTimeToUnix(Now) * 1000`
+
+**Etki**
+PITR hedefi 1 saniyeye kadar kayar.
+
+**Oneri**
+`GetTickCount64` tabanli offset veya platforma ozel ms saat kullan.
+
+### 13.18.13 R-40 - `AcquireDataWrite` kilit yukseltmesi `try` disinda: busy'de kilit kaybi (P1)
+
+**Durum:** STATIK
+
+**Dosya/satir**
+- `VDbPageStore.pas:2900-2944` - `AcquireDataWrite`
+- `VDbPageStore.pas:2916-2925` - paylasimli kilit birakilir, `LockExclusive`
+  ic `try` (2926) disinda cagrilir
+- `VDbPageStore.pas:2928-2938` - temizlik yalniz `RefreshIfStaleForce`
+  istisnasini yakalar
+- `VDbBackendV3.pas:2461-2466` - cagiran istisnayi yutuyor
+
+**Mekanizma ve etki**
+`LockExclusive` busy nedeniyle istisna atarsa paylasimli kilit zaten
+birakilmis, `FReadDepth > 0` kalmis olur. Sonraki `ReleaseRead` "hala ic
+ice" sanip kilidi hic birakmaz; okumalar kilitsiz, yazmalar korumasiz
+devam eder. Ayni surecte ikinci el (backend) istisnayi yuttugu icin hata
+gorunmez.
+
+**En kucuk uretim**
+Iki surec: A yazma kilidini tutarken B `AcquireDataWrite` cagirsin
+(`FBusyMs` kisa); B'de okuma sonrasi kilit defteri bozulmus olur.
+
+**Oneri**
+`LockExclusive`'i ic `try`/`except` icine al; busy dalinda paylasimli
+kilidi geri al ve `FReadDepth` defterini tutarli birak; cagiranda istisnayi
+yutma.
+
+### 13.18.14 R-41 - `ReleaseWrite`/`ReleaseDataWrite` sabit 5000 ms bekliyor, hatayi yutuyor (P2)
+
+**Durum:** STATIK
+
+**Dosya/satir**
+- `VDbPageStore.pas:2724-2734` - `ReleaseWrite`
+- `VDbPageStore.pas:2971-2981` - `ReleaseDataWrite`
+
+**Etki**
+`FBusyMs` yok sayilir; kilit birakilamazsa istisna atilmaz, defter
+(`FLocked*`) bayat kalir: kilit sessizce kaybolur.
+
+**Oneri**
+`FBusyMs` kullan; basarisizlikta istisna at ve defteri tutarli birak.
+
+### 13.18.15 R-42 - `AcquireWrite` yukseltme kurtarma dali olu kod (P3)
+
+**Durum:** STATIK
+
+**Dosya/satir**
+- `VDbPageStore.pas:2476-2480` - `except` icinde `if FReadDepth > 0 then`
+- `VDbPageStore.pas:1871, 2037` - `ReleaseReadForUpgrade` kosulsuz
+  `FReadDepth := 0`
+
+**Etki**
+Kurtarma dali hic calismaz; yukseltme hatasinda paylasimli kilide donulmez.
+
+**Oneri**
+`ReleaseReadForUpgrade` derinligi saklayip geri yukle; ya da dali kaldir.
+
+### 13.18.16 R-43 - `FHoldDepth` sahiplik bilmiyor (P2)
+
+**Durum:** STATIK
+
+**Dosya/satir**
+- `VDbPageStore.pas:2837-2841`, `2762-2766`, `2564-2571`
+
+**Etki**
+Ayni surecte iki thread birbirinin rezervasyonunu "kendi" sayar;
+`AcquireRead` kisa yolu kilit almadan doner. Rezervasyon yalniz surecler
+arasi gecerli oldugu icin surec ici koruma yoktur.
+
+**Oneri**
+Rezervasyonu thread kimligiyle etiketle; kisa yolu yalniz sahip thread
+kullansin.
+
+### 13.18.17 R-44 - `AcquireDataWrite` `EnsureFileIdentity`/`RefreshIfStaleForce` sirasini atliyor (P2)
+
+**Durum:** STATIK
+
+**Ikinci okuma ile bagimsiz olarak dogrulandi:** `VDbPageStore.pas` 3001-6016
+araligini inceleyen ikinci gecis de ayni kusuru buldu (2026-12-02, ayri ajan,
+ayni kod yolu) - bkz. R-47 ile ayni rapor turu.
+
+**Dosya/satir**
+- `VDbPageStore.pas:2923-2925` - `LockExclusive` sonrasi dogrudan
+  `RefreshIfStaleForce` (kimlik denetimi yok)
+- Karsilastir: `AcquireWrite`/`AcquireRead`/`AcquireWriteHold` ayni yerde
+  `EnsureFileIdentity` cagiriyor
+
+**Etki**
+UNIX'te unlink edilmis inode'a yazim: sessiz veri kaybi.
+
+**Oneri**
+Diger yollarla ayni sirayi uygula.
+
+### 13.18.18 R-45 - `GenRefEnsure` kilitsiz tembel baslatma (P3)
+
+**Durum:** STATIK
+
+**Dosya/satir**
+- `VDbPageStore.pas:1066-1073` - `InitCriticalSection(GGenRefCs)` kosulsuz
+
+**Etki**
+Iki thread ayni anda cagirirsa cift init; `.gen` sayaci bozulur.
+
+**Oneri**
+Baslatmayi unit initialization'a al veya tek seferlik kilit kullan.
+
+### 13.18.19 R-46 - `LoadMeta` `>=`, `SaveMeta` `>`: esit LSN'de sayfa sayisi geri gidebilir (P3, guven dusuk)
+
+**Durum:** STATIK
+
+**Dosya/satir**
+- `VDbPageStore.pas:1640-1648` - `diskLsn >= FLSN` benimseniyor
+- `VDbPageStore.pas:1724` - `SaveMeta` yalniz `>` ise yaziyor
+
+**Etki**
+Esit LSN'de `FPageCount` eski degerle geri donebilir; `AllocPage` canli
+sayfayi yeniden tahsis edebilir.
+
+**Oneri**
+Iki tarafta ayni karsilastirma; esitlikte daha buyuk `FPageCount` kazanmali.
+
+### 13.18.20 R-47 - Artimli yedekte freelist trunk sayfasi LSN gibi okunuyor (P1)
+
+**Durum:** STATIK
+
+**Dosya/satir**
+- `VDbPageStore.pas:5524` - `if PageHdr(P)^.LSN > bm.Lsn then`
+- `VDbPageStore.pas:3525-3528` - dosyanin kendi yorumu: trunk basligi 16 bayt, girdiler 16'dan baslar; 20. bayt LSN degildir
+
+**Mekanizma**
+`GetRawPage` freelist trunk sayfalarini da dondurur. Trunk biciminde 20. bayt
+ikinci girdidir, LSN alani yoktur; karsilastirma `IsTrunkImage(P)` /
+`IsVdbPageImage(P)` korumasi olmadan yapiliyor. Trunk sayaci 0/1 iken bu bayt
+genellikle 0'dir, `0 > bm.Lsn` yanlis olur.
+
+**Etki**
+Artimli yedek yeni meta sayfasini (`FFreeTrunk`/`FFreeCount`) yazar ama eski
+trunk imajini birakir. Geri yuklemede freelist ile sayfa imajlari celisir;
+sonraki `AllocPage` canli satir tasiyan bir sayfayi tahsis edip `PageInit` ile
+sifirlayabilir - sessiz veri kaybi. Tam yedek etkilenmez.
+
+**En kucuk uretim**
+LSN=L'de taban yedek al; bir sayfayi `FreePage` ile serbest birak (trunk
+degisir); artimli yedek al; hedef imajdaki trunk tabandan gelir.
+
+**Oneri**
+`if IsTrunkImage(P) or (PageHdr(P)^.LSN > bm.Lsn) then` - trunk sayfalarini
+kosulsuz kopyala veya ayri revizyon/CRC karsilastirmasi kullan.
+
+**Guven:** yuksek
+
+### 13.18.21 R-48 - `InstallPage` `FPageCount`'u `GrowTo`'dan once yayinliyor (P2)
+
+**Durum:** STATIK
+
+**Dosya/satir**
+- `VDbPageStore.pas:5835-5843` - `if isNew then begin FPageCount := PageNo + 1;` ... `GrowTo(...)`
+- `VDbPageStore.pas:4262-4268` - `ExtendFile` dogru sirayi kullaniyor (once buyut, sonra yayinla)
+
+**Mekanizma ve etki**
+`FPageCount` ve `FStructDirty` `GrowTo` basarisiz olsa da ilerlemis kalir;
+sayfa ne buyutulmus ne yazilmistir. Kurtarma/checkpoint sirasinda gecici disk
+dolmasi sonrasi mantiksal sayfa sayisi fiziksel icerigin onune gecer; sonraki
+`Flush`/`SaveMeta` bunu diske yazar. `AViewOnly=False` yolunda tekrar
+denenecek cerceve kopyasi da yoktur.
+
+**Oneri**
+`NewCount := PageNo + 1` hesapla, sinir denetle, `GrowTo` basarili olduktan
+sonra `FPageCount := NewCount` ata; istisnada geri al.
+
+**Guven:** orta
+
+### 13.18.22 R-49 - `Close` kilidi alamasa da `.gen` dosyasini siliyor (P2)
+
+**Durum:** STATIK
+
+**Dosya/satir**
+- `VDbPageStore.pas:3302-3304` - `AcquireWrite; try Flush(True);` (try disinda)
+- `VDbPageStore.pas:3318-3342` - outer `finally` icinde kosulsuz `DeleteFile(.gen)`, ozellikle 3335-3338
+- `VDbPageStore.pas:3339-3341` - silme hatasi yutuluyor
+
+**Mekanizma ve etki**
+Silme, `AcquireWrite` veya `Flush(True)` istisna atsa da calisir; `keepExcl`
+hata sonrasi yeniden hesaplanmaz. Kodun kendi gerekcesi "tam kilit HALA
+bizdeyken" silmektir, oysa `AcquireWrite` basarisizsa `FLockedExcl` False'tur.
+POSIX'te baska surecin acik `.gen` inode'u unlink edilir; yeni oturumlar yeni
+`.gen` olusturur, nesil sayaci ikiye bolunur ve `RefreshIfStaleForce` yabanci
+commit'leri goremez - yazarlar birbirinin onayli sayfalarini ezebilir.
+
+**Oneri**
+Silmeyi yalniz `keepExcl and FLockedExcl` ve `Flush`/`TrimToLogical` basarili
+oldugunda yap; hata yolunda `keepExcl := False`.
+
+**Guven:** orta
+
+### 13.18.23 R-50 - Yedek kopyalari capraz-surec anlik goruntu kilidi tutmuyor (P2)
+
+**Durum:** STATIK
+
+**Dosya/satir**
+- `VDbPageStore.pas:5296-5340` - `CopyCommittedTo`
+- `VDbPageStore.pas:5446-5517` - `CopyCommittedIncrementalTo`
+- `VDbPageStore.pas:5692-5720` - `CopyBaseImageTo`; cagiran 5609-5611
+
+**Mekanizma ve etki**
+Uc kopya fonksiyonu da `AcquireRead` / `AcquireWriteHold` / `EnsureIoWrite`
+cagirmiyor, `FStream`/`GetRawPage` uzerinden dogrudan okuyor. `BackupTo` once
+`Checkpoint(True)` yapar ama checkpoint sonunda kilitler birakilir
+(`VDbPageEngine.pas:2156-2158`); `FEngCs` yalniz surec icidir. Kopya surerken
+baska surec commit/checkpoint yaparsa sayfalar karisik okunur ve hedef, meta
+LSN'i ile sayfa LSN'leri celisen yarim commit icerebilir; sayfa CRC'leri tek
+tek dogru oldugu icin `VERIFY` bunu yakalamayabilir.
+
+**Oneri**
+Kopya boyunca capraz-surec paylasimli okuma kilidi (veya yazma rezervasyonu)
+tut; ya da `Flush` sonrasi tam kilidi birakmadan kopyala; sonunda meta LSN'ini
+maksimum sayfa LSN'i ile karsilastir.
+
+**Guven:** orta
+
+### 13.18.24 R-51 - Paylasimli kilit geri alinamazsa `FReadDepth` pozitif kaliyor (P2)
+
+**Durum:** STATIK
+
+**Dosya/satir**
+- `VDbPageStore.pas:2127-2131` - `if (FReadDepth > 0) ... then FLockedShared := TakeSharedLock;` sonucu denetlenmiyor
+- ayni desen: `2724-2733` (`ReleaseWrite`), `2971-2980` (`ReleaseDataWrite`)
+
+**Mekanizma ve etki**
+`TakeSharedLock` basarisiz olursa `FLockedShared` False kalir ama `FReadDepth`
+pozitif kalir; sonraki `AcquireRead` (`2551-2555`) yalniz sayaci artirip cikar
+ve kilidin elde olup olmadigini denetlemez. Oturum kendini kilitli sanirken
+isletim sistemi kilidi yoktur; POSIX'te kilitsiz/torn sayfa okumaya yol acar.
+
+**Oneri**
+Kilit geri alinamazsa `FReadDepth := 0` yap ve acik "veritabani mesgul"
+hatasi ver; `FReadDepth > 0` ile `FLockedShared = False` durumu olusmamali.
+
+**Guven:** orta
+
+### 13.18.25 R-52 - `TryPrefetched` sayfa imaji dogrulamasini atliyor (P2)
+
+**Durum:** STATIK
+
+**Dosya/satir**
+- `VDbPageStore.pas:4178-4206` - `TryPrefetched`, ozellikle 4201-4204 yalniz `CheckFreshRead`
+- `VDbPageStore.pas:3544-3567` - normal yoldaki `CheckReadImage` (magic, `PageNoOf(P)=PageNo`, CRC)
+
+**Mekanizma ve etki**
+Onbellek on-okuma yolu butunluk denetimini atliyor; on-okuma iscisi ayri ve
+kilitsiz handle ile okudugu icin tam bu kontrol eksikligi torn/yanlis sayfa
+imajini onbellege sokabilir. Bozuk sayfa gecerli sayilir; tam tarama yanlis
+veya sessiz eksik satir dondurebilir. Normal yolda ayni imaj `ecCorrupt` ile
+reddedilirdi.
+
+**Oneri**
+`TryPrefetched` icinde `CheckReadImage(PageNo, P)` cagir (veya sifresiz dalda
+magic/PageNo/CRC denetle) ve ancak gecerse `Exit(True)`.
+
+**Guven:** orta

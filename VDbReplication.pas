@@ -46,7 +46,8 @@ unit VDbReplication;
 
 interface
 
-uses SysUtils, Classes, VDbCore, VDbTypes, VDbNet, VDbCrc32;
+uses SysUtils, Classes, VDbCore, VDbTypes, VDbNet, VDbCrc32,
+  VDbCryptoCore, VDbCrypt;
 
 type
   { Replikasyon rolleri }
@@ -133,6 +134,7 @@ type
     FArchiveDir: string;
     FSlotName: string;
     FSlotFile: string;
+    FListenHost: string;
     FListen: TVdbSocket;
     FClient: TVdbSocket;
     FAccepted: Integer;
@@ -143,7 +145,7 @@ type
     procedure Execute; override;
   public
     constructor Create(APort: Word; const AArchiveDir, ASlotName,
-      ASlotFile: string);
+      ASlotFile: string; const AListenHost: string = '');
     { Terminate + dinleme/istemci soketlerini uyandir (kapanislari
       thread kendisi yapar). }
     procedure Stop;
@@ -187,12 +189,29 @@ type
     property SlotName: string read FSlotName;
   end;
 
-{ Bu DB icin TCP GONDERICI baslatir. Arsiv dizini bossa False doner
-  (once ARCHIVE WAL SET gerekir). }
-function StartTcpSender(ADb: TVDb; APort: Word; const ASlotName: string;
-  out AErr: string): Boolean;
+const
+  { Replikasyon kimlik dogrulama sirrinin asgari uzunlugu (karakter).
+    Kisa sir HMAC'i zayiflatir; fail-closed olarak reddedilir. }
+  REPL_MIN_SECRET_LEN = 16;
 
-{ Bu DB'yi (standby) TCP ALICIYA devreder. Zaten aktifse False. }
+{ Slot icin paylasilan kimlik dogrulama sirrini ayarlar. Sirlar yalniz
+  bellekte tutulur (dosyaya YAZILMAZ); her iki taraf ayni sirri kendi
+  yapilandirmasindan yukler. Sir yoksa gonderici o slot icin HIC kimseyi
+  kabul etmez (fail-closed). }
+procedure SetReplicationAuthSecret(const ASlotName, ASecret: string);
+
+{ Slot icin ayarli sirri dondurur; yoksa bos dizgi. }
+function GetReplicationAuthSecret(const ASlotName: string): string;
+
+{ Bu DB icin TCP GONDERICI baslatir. Arsiv dizini bossa veya slot icin
+  kimlik dogrulama sirri ayarli degilse False doner (fail-closed).
+  AListenHost bos ise loopback'e baglanir; trust modunda (TLS yok) yalniz
+  loopback adresine baglanilabilir. }
+function StartTcpSender(ADb: TVDb; APort: Word; const ASlotName: string;
+  out AErr: string; const AListenHost: string = ''): Boolean;
+
+{ Bu DB'yi (standby) TCP ALICIYA devreder. Zaten aktifse False. Alici,
+  yerel yapilandirmadaki sirla gondericiye kimlik kanitlar. }
 function StartTcpReceiver(ADb: TVDb; const AHost: string; APort: Word;
   const ASlotName: string; out AErr: string): Boolean;
 
@@ -702,13 +721,122 @@ end;
 
 const
   NETR_MAGIC: array[0..3] of Byte = ($56, $44, $42, $52); // "VDBR"
-  NETR_PROTO = 1;
+  { Kimlik dogrulamali protokol surumu. v1 (kimlik dogrulamasiz)
+    SUREC SONUNDA KALDIRILDI: gonderici v1 istegini NETR_STATUS_BADAUTH
+    ile reddeder, boylece istemci sessiz EOF yerine acik hata alir. }
+  NETR_PROTO = 2;
+  NETR_PROTO_LEGACY = 1;   // eski, kimlik dogrulamasiz surum (reddedilir)
+  NETR_CHALLENGE_LEN = 32; // HMAC challenge uzunlugu (bayt)
   NETR_MSG_SEGMENT = 1;   // gonderici -> alici: segment verisi
   NETR_MSG_HEARTBEAT = 2; // gonderici -> alici: bosluk sinyali
   NETR_MSG_END = 3;       // gonderici -> alici: nazik kapanis
   NETR_ACK = 1;           // alici -> gonderici: segment uygulandi
   NETR_STATUS_OK = 0;
   NETR_STATUS_BADSLOT = 1;
+  NETR_STATUS_BADAUTH = 2; // kimlik dogrulama yok/basarisiz/sir ayarsiz
+
+{ ---- replikasyon kimlik dogrulama sirlari (yalniz bellek) ---- }
+
+type
+  TReplSecret = record
+    SlotName: string;
+    Secret: string;
+  end;
+
+var
+  GSecrets: array of TReplSecret;
+
+procedure SetReplicationAuthSecret(const ASlotName, ASecret: string);
+var
+  i: Integer;
+begin
+  if Trim(ASlotName) = '' then
+    raise Exception.Create('replikasyon sirri: slot adi bos olamaz');
+  if Length(ASecret) < REPL_MIN_SECRET_LEN then
+    raise Exception.CreateFmt(
+      'replikasyon sirri cok kisa: en az %d karakter gerekir',
+      [REPL_MIN_SECRET_LEN]);
+  for i := 0 to High(GSecrets) do
+    if SameText(GSecrets[i].SlotName, ASlotName) then
+    begin
+      GSecrets[i].Secret := ASecret;
+      Exit;
+    end;
+  SetLength(GSecrets, Length(GSecrets) + 1);
+  GSecrets[High(GSecrets)].SlotName := ASlotName;
+  GSecrets[High(GSecrets)].Secret := ASecret;
+end;
+
+function GetReplicationAuthSecret(const ASlotName: string): string;
+var
+  i: Integer;
+begin
+  Result := '';
+  for i := 0 to High(GSecrets) do
+    if SameText(GSecrets[i].SlotName, ASlotName) then
+      Exit(GSecrets[i].Secret);
+end;
+
+function ReplStrToBytes(const S: string): TBytes;
+var
+  i: Integer;
+begin
+  SetLength(Result, Length(S));
+  for i := 1 to Length(S) do
+    Result[i - 1] := Ord(S[i]);
+end;
+
+{ Sabit zamanli karsilastirma: uzunluk disinda hicbir bilgi sizdirmaz. }
+function ReplConstTimeEq(const A, B: TBytes): Boolean;
+var
+  i, n, d: Integer;
+begin
+  n := Length(A);
+  if Length(B) > n then n := Length(B);
+  d := 0;
+  for i := 0 to n - 1 do
+  begin
+    if (i < Length(A)) and (i < Length(B)) then
+      d := d or (A[i] xor B[i])
+    else
+      d := d or 1;
+  end;
+  Result := d = 0;
+end;
+
+{ HMAC-SHA256(secret, challenge || slotName) }
+function ReplAuthMac(const ASecret: string; const AChallenge: TBytes;
+  const ASlotName: string): TBytes;
+var
+  data, s: TBytes;
+  i, off: Integer;
+begin
+  SetLength(data, Length(AChallenge) + Length(ASlotName));
+  off := 0;
+  for i := 0 to High(AChallenge) do
+  begin
+    data[off] := AChallenge[i];
+    Inc(off);
+  end;
+  s := ReplStrToBytes(ASlotName);
+  for i := 0 to High(s) do
+  begin
+    data[off] := s[i];
+    Inc(off);
+  end;
+  Result := VDbHmacSha256(ReplStrToBytes(ASecret), data);
+end;
+
+{ Kriptografik kaynaktan challenge. Uretilemezse el sikismasi reddedilir:
+  tahmin edilebilir challenge tekrar oynatma saldirisina acik olurdu. }
+function ReplNewChallenge(out AChallenge: TBytes; out AErr: string): Boolean;
+begin
+  AErr := '';
+  SetLength(AChallenge, NETR_CHALLENGE_LEN);
+  Result := VDbCryptRandom(AChallenge, NETR_CHALLENGE_LEN);
+  if not Result then
+    AErr := 'kriptografik rastgele uretilemedi (challenge)';
+end;
 
 { Thread'lerin GLOBAL slot durumunu kullanmamasi icin: belirli bir slot
   DOSYASINDA arama/guncelleme (dosya tabanli, onbelleksiz). }
@@ -795,12 +923,13 @@ end;
 { ---- TVdbWalSenderThread ---- }
 
 constructor TVdbWalSenderThread.Create(APort: Word; const AArchiveDir,
-  ASlotName, ASlotFile: string);
+  ASlotName, ASlotFile: string; const AListenHost: string = '');
 begin
   FPort := APort;
   FArchiveDir := AArchiveDir;
   FSlotName := ASlotName;
   FSlotFile := ASlotFile;
+  FListenHost := AListenHost;
   FListen := VDB_SOCK_INVALID;
   FClient := VDB_SOCK_INVALID;
   FAccepted := 0;
@@ -839,7 +968,7 @@ function TVdbWalSenderThread.ServeClient(ASock: TVdbSocket): Boolean;
 var
   magic: array[0..3] of Byte;
   proto, crc, dataLen: Cardinal;
-  slotName, nm: string;
+  slotName, nm, secret, aerr: string;
   slot: TReplSlot;
   files: TStrArray;
   i: Integer;
@@ -848,6 +977,7 @@ var
   ack: Byte;
   fs: TFileStream;
   data: array of Byte;
+  challenge, mac, expected: TBytes;
   sentAny: Boolean;
 begin
   Result := False;
@@ -860,11 +990,6 @@ begin
     Exit;
   end;
   if not VdbRecvU32(ASock, proto) then Exit;
-  if proto <> NETR_PROTO then
-  begin
-    FLastErr := 'TCP el sikisma: desteklenmeyen protokol surumu';
-    Exit;
-  end;
   if not VdbRecvStr(ASock, slotName) then Exit;
   if not SameText(slotName, FSlotName) then
   begin
@@ -873,6 +998,50 @@ begin
     VdbSendU32(ASock, NETR_PROTO);
     VdbSendU32(ASock, NETR_STATUS_BADSLOT);
     FLastErr := 'TCP: bilinmeyen slot "' + slotName + '"';
+    Exit;
+  end;
+  { Eski (kimlik dogrulamasiz) protokol REDDEDILIR. Yanit yine de
+    gonderilir ki istemci "baglanti koptu" yerine "kimlik dogrulama yok"
+    sebebini gorsun. }
+  if proto <> NETR_PROTO then
+  begin
+    VdbSendAll(ASock, NETR_MAGIC, 4);
+    VdbSendU32(ASock, NETR_PROTO);
+    VdbSendU32(ASock, NETR_STATUS_BADAUTH);
+    FLastErr := 'TCP el sikisma: desteklenmeyen protokol surumu ' +
+      IntToStr(proto) + ' (kimlik dogrulamali protokol: ' +
+      IntToStr(NETR_PROTO) + ')';
+    Exit;
+  end;
+  { ---- kimlik dogrulama: challenge/response (HMAC-SHA256) ---- }
+  secret := GetReplicationAuthSecret(FSlotName);
+  if secret = '' then
+  begin
+    VdbSendAll(ASock, NETR_MAGIC, 4);
+    VdbSendU32(ASock, NETR_PROTO);
+    VdbSendU32(ASock, NETR_STATUS_BADAUTH);
+    FLastErr := 'TCP: slot "' + FSlotName +
+      '" icin kimlik dogrulama sirri ayarli degil (fail-closed)';
+    Exit;
+  end;
+  if not ReplNewChallenge(challenge, aerr) then
+  begin
+    VdbSendAll(ASock, NETR_MAGIC, 4);
+    VdbSendU32(ASock, NETR_PROTO);
+    VdbSendU32(ASock, NETR_STATUS_BADAUTH);
+    FLastErr := aerr;
+    Exit;
+  end;
+  if not VdbSendAll(ASock, challenge[0], Length(challenge)) then Exit;
+  SetLength(mac, Length(challenge));
+  if not VdbRecvAll(ASock, mac[0], Length(mac)) then Exit;
+  expected := ReplAuthMac(secret, challenge, FSlotName);
+  if (not ReplConstTimeEq(mac, expected)) then
+  begin
+    VdbSendAll(ASock, NETR_MAGIC, 4);
+    VdbSendU32(ASock, NETR_PROTO);
+    VdbSendU32(ASock, NETR_STATUS_BADAUTH);
+    FLastErr := 'TCP: kimlik dogrulama basarisiz (slot "' + FSlotName + '")';
     Exit;
   end;
   if not SlotFileFind(FSlotFile, FSlotName, slot) then
@@ -962,11 +1131,21 @@ end;
 procedure TVdbWalSenderThread.Execute;
 var
   client: TVdbSocket;
+  host, herr: string;
 begin
-  FListen := VdbTcpListen(FPort);
+  { Dinleme adresi: istenen bos ise GUVENLI varsayilan loopback'tir.
+    Dis arayuze acilmak ACIKCA istenmelidir; o durumda bile sirlu
+    kimlik dogrulama zorunludur (StartTcpSender fail-closed). }
+  host := VdbResolveListenHost(FListenHost, True, herr);
+  if herr <> '' then
+  begin
+    FLastErr := herr;
+    Exit;
+  end;
+  FListen := VdbTcpListen(host, FPort, 16);
   if FListen = VDB_SOCK_INVALID then
   begin
-    FLastErr := 'TCP dinleme kurulamadi (port ' + IntToStr(FPort) + ')';
+    FLastErr := 'TCP dinleme kurulamadi (' + host + ':' + IntToStr(FPort) + ')';
     Exit;
   end;
   while not Terminated do
@@ -1030,10 +1209,10 @@ var
   magic: array[0..3] of Byte;
   proto, st, crcGot, crcCalc, dataLen: Cardinal;
   msg: Byte;
-  nm, tmpPath: string;
+  nm, tmpPath, secret: string;
   segNo: UInt64;
   slot: TReplSlot;
-  data: array of Byte;
+  data, challenge, mac: TBytes;
   fs: TFileStream;
   tryN: Integer;
   ok: Boolean;
@@ -1055,12 +1234,25 @@ begin
   try
     FConnected := True;
     { ---- el sikisma: alici -> gonderici ---- }
+    secret := GetReplicationAuthSecret(FSlotName);
+    if secret = '' then
+    begin
+      FLastErr := 'replikasyon kimlik dogrulama sirri ayarli degil';
+      Exit;
+    end;
     if not VdbSendAll(FSock, NETR_MAGIC, 4) then
     begin FLastErr := 'el sikisma gonderilemedi'; Exit; end;
     if not VdbSendU32(FSock, NETR_PROTO) then
     begin FLastErr := 'el sikisma gonderilemedi'; Exit; end;
     if not VdbSendStr(FSock, FSlotName) then
     begin FLastErr := 'el sikisma gonderilemedi'; Exit; end;
+    { ---- challenge/response ---- }
+    SetLength(challenge, NETR_CHALLENGE_LEN);
+    if not VdbRecvAll(FSock, challenge[0], NETR_CHALLENGE_LEN) then
+    begin FLastErr := 'kimlik dogrulama challenge alinamadi'; Exit; end;
+    mac := ReplAuthMac(secret, challenge, FSlotName);
+    if not VdbSendAll(FSock, mac[0], Length(mac)) then
+    begin FLastErr := 'kimlik dogrulama yaniti gonderilemedi'; Exit; end;
     { ---- el sikisma yanidi ---- }
     if not VdbRecvAll(FSock, magic, 4) then
     begin FLastErr := 'el sikisma yanidi alinamadi'; Exit; end;
@@ -1073,6 +1265,8 @@ begin
     begin FLastErr := 'desteklenmeyen protokol surumu'; Exit; end;
     if not VdbRecvU32(FSock, st) then
     begin FLastErr := 'durum alinamadi'; Exit; end;
+    if st = NETR_STATUS_BADAUTH then
+    begin FLastErr := 'kimlik dogrulama reddedildi (sir/slot)'; Exit; end;
     if st <> NETR_STATUS_OK then
     begin FLastErr := 'slot reddedildi (bilinmeyen slot)'; Exit; end;
     if not SlotFileFind(FSlotFile, FSlotName, slot) then
@@ -1213,7 +1407,7 @@ begin
 end;
 
 function StartTcpSender(ADb: TVDb; APort: Word; const ASlotName: string;
-  out AErr: string): Boolean;
+  out AErr: string; const AListenHost: string = ''): Boolean;
 var
   ix: Integer;
   arch: string;
@@ -1240,6 +1434,15 @@ begin
     AErr := 'arsiv dizini ayarli degil (once ARCHIVE WAL SET gerekir)';
     Exit;
   end;
+  { Fail-closed: sir yoksa gonderici HIC baslamaz. Sessizce kimlik
+    dogrulamasiz bir dinleyici acmak, bu duzeltmenin kapatmaya calistigi
+    acigi geri getirirdi. }
+  if GetReplicationAuthSecret(ASlotName) = '' then
+  begin
+    AErr := 'replikasyon kimlik dogrulama sirri ayarli degil ' +
+      '(SetReplicationAuthSecret ile slot sirri tanimlanmali)';
+    Exit;
+  end;
   if ix < 0 then
   begin
     SetLength(GNetRepl, Length(GNetRepl) + 1);
@@ -1248,7 +1451,8 @@ begin
     GNetRepl[ix].Sender := nil;
     GNetRepl[ix].Receiver := nil;
   end;
-  snd := TVdbWalSenderThread.Create(APort, arch, ASlotName, DbSlotFile(ADb));
+  snd := TVdbWalSenderThread.Create(APort, arch, ASlotName, DbSlotFile(ADb),
+    AListenHost);
   GNetRepl[ix].Sender := snd;
   { Dinlemenin kurulmasini bekle (Execute'in ilk isi): kurulum aninda
     belli olur. Port bos degilse thread hatayla biter ve biz False

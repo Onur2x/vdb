@@ -59,10 +59,11 @@ RUN=0
 build_gate() {
   name=$1
   src=$2
+  extra=${3:-}
   out="$WORK/$name"
   mkdir -p "$out/lib"
   log="$WORK/$name.build.log"
-  if "$FPC" -MObjFPC -Scghi -O1 -g -l -vewnhibq \
+  if "$FPC" -MObjFPC -Scghi -O1 -g -l -vewnhibq $extra \
       "-Fu$(npath "$ROOT")" "-FU$(npath "$out/lib")" "-FE$(npath "$out")" \
       "$(npath "$src")" >"$log" 2>&1; then
     echo "BUILD OK   $name"
@@ -168,6 +169,13 @@ build_gate freelist        "$ROOT/tests/freelist/freelist.lpr"
 # (milisaniye) ve deterministiktir; olculen 36 satirlik sessiz kaybin
 # sayfa duzeyindeki mekanizmasini kilitler.
 build_gate stale_image_guard "$ROOT/tests/stale_image_guard/stale_image_guard.lpr"
+
+# R-01 (SKILL12 incelemesi): replikasyon TCP kimlik dogrulamasi. Kapi
+# negatif kontrol olarak yazildi: sir kanitlanmadan WAL alinamamali,
+# dinleme loopback ile sinirli olmali, dogru sirla akis calismali.
+# -dREPL_AUTH, sir protokolunu (v2 challenge/HMAC) kosan kontrolleri
+# derlemeye dahil eder; tanimsizken o kontroller NOTRUN olur.
+build_gate repl_security "$ROOT/tests/repl_security/repl_security.lpr" "-dREPL_AUTH"
 
 # SKILL10 (F17): checkpoint'in WAL tarama tabani oturum gorunumu (ViewLsn)
 # degil, ana dosyaya kalicilastirilmis checkpoint siniridir. Kapi ayni
@@ -311,6 +319,7 @@ run_gate soak           "$WORK/soak"           soak
 run_gate stale_image_guard "$WORK/stale_image_guard" stale_image_guard
 run_gate gate_idle_lock  "$WORK/gate_idle_lock"  gate_idle_lock
 run_gate checkpoint_view_consistency "$WORK/checkpoint_view_consistency" checkpoint_view_consistency
+run_gate repl_security "$WORK/repl_security" repl_security
 run_gate failed_delete_consistency "$WORK/failed_delete_consistency" failed_delete_consistency
 run_gate writer_reservation_liveness "$WORK/writer_reservation_liveness" writer_reservation_liveness
 

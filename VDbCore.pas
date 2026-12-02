@@ -6178,7 +6178,15 @@ begin
   finally
     fs.Free;
   end;
-  if ownBatch then CommitBatch;
+  if ownBatch then
+  begin
+    { R-28: AppendRec kayitlari dogrudan dosyaya yazar, FPending'e eklemez;
+      bu yuzden CommitBatch icindeki `PendingCount > 0` kosulu BATCHEND'i
+      atlar ve uygulanan kayitlar yeniden acilista "yirtik kuyruk" sayilip
+      kirpilir. ReplayWAL bu yuzden BATCHEND'i elle yazar (bkz. 5750). }
+    AppendBatchEnd(False);
+    CommitBatch;
+  end;
   Result := applied;
 end;
 
