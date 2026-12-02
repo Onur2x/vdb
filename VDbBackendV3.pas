@@ -79,6 +79,18 @@ type
     destructor Destroy; override;
     procedure Enter;
     procedure Leave;
+    { SKILL11A: TEMIZLIK girisi. Yalnizca SUREC ICI karsilikli dislama
+      saglar: OnFirstEnter/OnLastLeave CAGRILMAZ (yani veri dosyasinda
+      paylasimli kilit ALINMAZ) ve threadvar kapi yiginina kayit EKLEMEZ
+      (Leave ile uyusmazlik olusmaz). Amac: iptal/basarisiz-commit
+      temizligi yalniz BELLEK durumuna dokunur (FSets, havuz, sayaclar);
+      bunun icin baska bir SURECIN tam kilidi beklenmemelidir. Korunan tek
+      sey FCs kritik bolumudur ve FSets/OwnSet de ayni kritik bolumu
+      kullanir, bu yuzden surec ici serilestirme korunur.
+      Ayni is parcacigi kapinin NORMAL sahibiyse giris no-op olur.
+      Donus: True = FCs alindi, cikista LeaveCleanup(True) cagrilmali. }
+    function EnterCleanup: Boolean;
+    procedure LeaveCleanup(AEntered: Boolean);
     function Depth: Integer;
     function MaxDepth: Integer;
     { R3: bu kilidi TUTAN is parcacigi bu mu? FDepth paylasilan alandir
@@ -449,6 +461,14 @@ type
       { R2-C-2: C-6 istisna yolunda birincil commit hatasinin yaninda
         olusan ikincil durabilite (fsync) hatasi. Bos = sorun yok. }
       FLastCommitProblem: string;
+      { SKILL11A: basarisiz commit'in BELLEK temizligi bile yapilamadiysa
+        (or. temizlik kilidi alinamadi) yazma kumesi FSets'te kalabilir. Bu
+        durumda oturum SESSIZCE kullanilmaya devam ETMEZ: sonraki commit
+        hayalet kumeyi kalicilastirabilecegi icin butun yazmalar reddedilir
+        ve neden `FUnusableReason`da acikca tasinir. Kapatip yeniden acmak
+        temiz bir oturum verir; hayalet kume o oturumla birlikte duser. }
+      FUnusable: Boolean;
+      FUnusableReason: string;
       FLogBaseSeq: Int64;
       { v4 replikasyon: uygulama penceresinde yerel gunluge yazim kapali. }
       FLogSuspended: Boolean;
@@ -614,9 +634,14 @@ type
       { v3.24: yazma kumesi havuzu (bkz. FSetPool). }
       function AcquireSet(ASession: Cardinal): TWriteSet;
       procedure ReleaseSet(S: TWriteSet);
-      { SKILL11: iptal/temizlik yolunda kapi girisi GECICI bir kilit
-        catismasi yuzunden temizligi kacirmamali (bkz. AbortBatch). }
-      procedure EnterGateForCleanup;
+      { SKILL11A: CAGIRAN kapiyi (normal giris ya da EnterCleanup) TUTUYOR
+        olmalidir. Kume havuza alindiysa True, alinmadiysa False doner;
+        False ise cagiran kapiyi BIRAKTIKTAN SONRA S.Free etmelidir. }
+      function ReleaseSetHeld(S: TWriteSet): Boolean;
+      { SKILL11A: yazma kumesini FSets'ten dusuren TEK temizlik noktasi.
+        CAGIRAN kapiyi (normal giris ya da EnterCleanup) TUTUYOR olmalidir.
+        Donusu ReleaseSetHeld ile aynidir. }
+      function DiscardSetHeld(S: TWriteSet): Boolean;
       function GetBatchMap: TVdbKvIdxMap;
       function GetBatchOrder: TList<QWord>;
       function GetBatchTagDelta: TDictionary<Integer, Int64>;
@@ -632,7 +657,7 @@ type
       APoolPages: Integer; AReadOnly: Boolean = False;
       ABusyMs: Integer = VDB_DEF_BUSY_MS);
     { v3.2: salt-okunur oturumda yazma denemelerini acik hataya cevirir. }
-    procedure RequireWritable;
+    procedure RequireWritable(AAllowUnusable: Boolean = False);
     { Sprint C (4.2): motor POISONED ise (kurtarma basarisiz) okuma da
       yazma da reddedilir; butunluk garanti edilemez. }
     procedure EnsureEngineUsable;
@@ -1371,6 +1396,14 @@ threadvar
     yazicilar 30 s x 5 = 211 s aclik, 0 satir). Derinlik artik her
     parcacigin kendi kaydinda; FDepth yalnizca rapor icin eslenir. }
   VdbGateDepth: array[0..7] of Integer;
+  { SKILL11A: bu is parcaciginin tuttugu TEMIZLIK girisleri. Normal kapi
+    yiginindan AYRIDIR: temizlik girisinde OnFirstEnter/OnLastLeave
+    cagrilmaz ve dosya kilidi alinmaz. Ayri tutulmasinin nedeni, ayni
+    parcacigin normal kapi girisiyle temizlik girisinin birbirine
+    karismamasidir (Leave/LeaveCleanup eslesmesi bozulmasin). }
+  VdbCleanupHeld: array[0..7] of TVdbGate;
+  VdbCleanupDepth: array[0..7] of Integer;
+  VdbCleanupHeldN: Integer;
 
 constructor TVdbGate.Create;
 begin
@@ -1490,6 +1523,62 @@ begin
   end;
 end;
 
+function TVdbGate.EnterCleanup: Boolean;
+var
+  i: Integer;
+begin
+  { Once: bu parcacik kapinin NORMAL sahibi mi? O zaman FCs zaten
+    tutuluyor ve dosya kilidi de alinmis; temizlik icin ek giris gerekmez. }
+  if HeldByCurrentThread then
+    Exit(False);
+  for i := 0 to VdbCleanupHeldN - 1 do
+    if VdbCleanupHeld[i] = Self then
+    begin
+      Inc(VdbCleanupDepth[i]);
+      Exit(True);
+    end;
+  FCs.Enter;
+  if VdbCleanupHeldN > High(VdbCleanupHeld) then
+  begin
+    FCs.Leave;
+    raise EVdbBackendV3.Create(
+      'kilit hatasi: temizlik kilidi yigini doldu (>' +
+      IntToStr(High(VdbCleanupHeld) + 1) + ')');
+  end;
+  VdbCleanupHeld[VdbCleanupHeldN] := Self;
+  VdbCleanupDepth[VdbCleanupHeldN] := 1;
+  Inc(VdbCleanupHeldN);
+  Result := True;
+end;
+
+procedure TVdbGate.LeaveCleanup(AEntered: Boolean);
+var
+  i, j: Integer;
+begin
+  if not AEntered then Exit;
+  i := -1;
+  for j := 0 to VdbCleanupHeldN - 1 do
+    if VdbCleanupHeld[j] = Self then
+    begin
+      i := j;
+      Break;
+    end;
+  if i < 0 then
+    raise EVdbBackendV3.Create(
+      'kilit hatasi: sahip olunmayan temizlik kilidinden cikis');
+  Dec(VdbCleanupDepth[i]);
+  if VdbCleanupDepth[i] > 0 then Exit;
+  for j := i to VdbCleanupHeldN - 2 do
+  begin
+    VdbCleanupHeld[j] := VdbCleanupHeld[j + 1];
+    VdbCleanupDepth[j] := VdbCleanupDepth[j + 1];
+  end;
+  Dec(VdbCleanupHeldN);
+  VdbCleanupHeld[VdbCleanupHeldN] := nil;
+  VdbCleanupDepth[VdbCleanupHeldN] := 0;
+  FCs.Leave;
+end;
+
 function TVdbBackendV3.DebugLockDepth: Integer;
 begin
   Result := FEngCs.Depth;
@@ -1602,10 +1691,17 @@ begin
     FEng.EnsureUsable;
 end;
 
-procedure TVdbBackendV3.RequireWritable;
+procedure TVdbBackendV3.RequireWritable(AAllowUnusable: Boolean = False);
 begin
   { Sprint C (4.2): POISONED motor (kurtarma basarisiz) yazma kabul etmez. }
   EnsureEngineUsable;
+  { SKILL11A: temizligi tamamlanamamis oturum yazmaya devam edemez; aksi
+    halde FSets'te kalan kume sonraki commit ile kalicilasirdi. ABORT bu
+    kuraldan muaftir: amaci tam da o kumeyi atmaktir, ikinci bir temizlik
+    sansi hak eder. }
+  if FUnusable and (not AAllowUnusable) then
+    raise EVdbBackendV3.Create(
+      'oturum kullanilamaz: ' + FUnusableReason);
   if FReadOnly then
     raise EVdbBackendV3.Create(
       'salt-okunur veritabani: yazma yapilamaz (READONLY acilis)');
@@ -2091,24 +2187,44 @@ begin
   end;
 end;
 
+function TVdbBackendV3.ReleaseSetHeld(S: TWriteSet): Boolean;
+begin
+  { Buyuk partiler havuzda TUTULMAZ: konteyner kapasitesi kalici olarak
+    sisirilmis kalmasin (200k satirlik partiden sonra bellek sismesi).
+    R-yeni: buyuk OKUMA kumesi de havuzda tutulmaz; aksi halde bir
+    milyonluk okuma haritasi islem sonrasi kalici olarak siserdi. }
+  Result := (FSetPool <> nil) and (FSetPool.Count < 8) and
+    (S.Map.Capacity <= 16384) and (S.ReadGen.Capacity <= 16384);
+  if Result then
+    FSetPool.Add(S);
+end;
+
 procedure TVdbBackendV3.ReleaseSet(S: TWriteSet);
 var
   keep: Boolean;
 begin
   FEngCs.Enter;
   try
-    { Buyuk partiler havuzda TUTULMAZ: konteyner kapasitesi kalici olarak
-      sisirilmis kalmasin (200k satirlik partiden sonra bellek sismesi). }
-    { R-yeni: buyuk OKUMA kumesi de havuzda tutulmaz; aksi halde bir
-      milyonluk okuma haritasi islem sonrasi kalici olarak siserdi. }
-    keep := (FSetPool <> nil) and (FSetPool.Count < 8) and
-      (S.Map.Capacity <= 16384) and (S.ReadGen.Capacity <= 16384);
-    if keep then
-      FSetPool.Add(S);
+    keep := ReleaseSetHeld(S);
   finally
     FEngCs.Leave;
   end;
   if not keep then S.Free;
+end;
+
+function TVdbBackendV3.DiscardSetHeld(S: TWriteSet): Boolean;
+begin
+  FSets.Remove(S.Session);
+  if S.TagDelta <> nil then S.TagDelta.Clear;
+  { SKILL9 (Fix 9bs): atilan kumenin etiket deltalari sayacta kalirsa sessiz
+    sayim kaymasi olusur. Hangi girislerin bu kumeye ait oldugu guvenilir
+    bicimde ayrilamadigi icin sayac GECERSIZ kilinir; sonraki COUNT gercek
+    icerikten yeniden kurulur. Butun atma yollari bunu ister. }
+  FTagCountsValid := False;
+  FBatchSet := nil;
+  FBatchSetSid := 0;
+  if FSets.Count = 0 then FUndo.Clear;
+  Result := ReleaseSetHeld(S);
 end;
 
 function TVdbBackendV3.OwnSet: TWriteSet;
@@ -4357,6 +4473,16 @@ var
     alim istisna ile bittiyse ReleaseWriteHold cagrilmaz (baska oturumun
     rezervasyonunu dusurmemek icin). }
   holdHeld: Boolean;
+  { SKILL11A: basarisiz commit temizliginin yerel durumu. `cleanupSet`
+    FSets'ten cikarilan kume; `cleanupEntered` temizlik kilidinin BU cagrida
+    alinip alinmadigi; `cleanupKeep` havuzda tutulup tutulmadigi;
+    `cleanupDone` temizligin tamamlandigi; `cleanupErr` temizlik hatasi. }
+  cleanupSet: TWriteSet;
+  cleanupN: Integer;
+  cleanupEntered: Boolean;
+  cleanupKeep: Boolean;
+  cleanupDone: Boolean;
+  cleanupErr: string;
 {$IFDEF CPUPROF}
   p0, p1, p2, p3, p4, p5, p6, p7, p8, p9: Int64;
 {$ENDIF}
@@ -4376,6 +4502,14 @@ begin
   applied := False;
   commitOk := False;
   holdHeld := s.Reserved;
+  { SKILL11A: temizlik yerelleri MUTLAKA sifirlanir; aksi halde basarili
+    commit yolunda cop isaretci `if cleanupSet <> nil` kontrolunden gecer. }
+  cleanupSet := nil;
+  cleanupN := 0;
+  cleanupEntered := False;
+  cleanupKeep := False;
+  cleanupDone := False;
+  cleanupErr := '';
   { SKILL9 (Fix 9d/9o): rezervasyon BEGIN'de alinamadiysa (baska oturum
     acik islem tutuyordu) COMMIT aninda BLOKLAYARAK alinir. Kilit sirasi
     BeginBatch ile ayni (once rezervasyon, sonra FEngCs) -- kilitlenme yok.
@@ -4719,13 +4853,9 @@ begin
         tabandan geri alindigi icin kume tamamen ATILIR. }
       if s <> nil then
       begin
-        FSets.Remove(s.Session);
-        if s.TagDelta <> nil then s.TagDelta.Clear;
-        FBatchSet := nil;
-        FBatchSetSid := 0;
-        if FSets.Count = 0 then FUndo.Clear;
-        ReleaseSet(s);
+        cleanupSet := s;
         s := nil;
+        cleanupKeep := DiscardSetHeld(cleanupSet);
       end;
     finally
       FEngCs.Leave;
@@ -4811,27 +4941,52 @@ begin
       gate -> havuz korunur). }
     if (not commitOk) and (s <> nil) then
     begin
-      if not engcsHeld then
-        FEngCs.Enter;
+      { SKILL11A: temizlik ARTIK dosya kilidi ISTEMEZ. Once `FEngCs.Enter`
+        -> AcquireRead -> TakeSharedLock cagriliyordu; rezervasyonun kendisi
+        alinamadiginda (baska surec `.gen`i ve veri dosyasinin TAM kilidini
+        tutuyor) bu giris aninda basarisiz oluyordu (VDB_DEF_BUSY_MS = 0).
+        Sonuc: kume FSets'te kaliyor, TEMIZLIK HIC CALISMIYOR, ustelik asil
+        rezervasyon hatasi ikinci istisnayla degisiyordu. Temizlik yalniz
+        BELLEK durumuna dokunur (FSets/havuz/tag sayaci) ve ReleaseWriteHold
+        yalniz FWriteCs kullanir; dosya kilidi gereksizdir ve tam da ariza
+        kaynagiydi. `EnterCleanup` surec ici serilestirme saglar (FCs),
+        dosya kilidi almaz, threadvar kapi yiginina kayit eklemez. }
+      cleanupSet := s;
+      s := nil;
+      cleanupN := cleanupSet.Order.Count;
+      cleanupDone := False;
+      cleanupKeep := False;
+      cleanupErr := '';
+      cleanupEntered := FEngCs.EnterCleanup;
       try
-        FSets.Remove(s.Session);
-        FEng.Store.NoteEv(Format('cm:iptal n=%d', [s.Order.Count]));
-        if s.TagDelta <> nil then s.TagDelta.Clear;
-        { SKILL9 (Fix 9bs): atilan kumenin etiket deltalari sayacta kalirsa
-          sessiz sayim kaymasi olusur (olculdu: f9bq, oturum sayimi ile
-          yeniden acilis arasinda +10/-1 fark). Hangi delta girislerinin bu
-          kumeye ait oldugu guvenilir bicimde ayrilamadigi icin sayac
-          GECERSIZ kilinir; sonraki COUNT gercek icerikten yeniden kurulur. }
-        FTagCountsValid := False;
-        FBatchSet := nil;
-        FBatchSetSid := 0;
-        if FSets.Count = 0 then FUndo.Clear;
-        ReleaseSet(s);
-        s := nil;
+        try
+          { SKILL9 (Fix 9bs): atilan kumenin etiket deltalari sayacta
+            kalirsa sessiz sayim kaymasi olusur (olculdu: f9bq, oturum
+            sayimi ile yeniden acilis arasinda +10/-1 fark). Hangi delta
+            girislerinin bu kumeye ait oldugu guvenilir bicimde
+            ayrilamadigi icin sayac GECERSIZ kilinir (DiscardSetHeld
+            yapar); sonraki COUNT gercek icerikten yeniden kurulur. }
+          cleanupKeep := DiscardSetHeld(cleanupSet);
+          cleanupDone := True;
+          FEng.Store.NoteEv(Format('cm:iptal n=%d', [cleanupN]));
+        except
+          on E: Exception do
+          begin
+            { Temizlik hatasi ASIL hatayi DEGISTIRMEZ (asil istisna hala
+              disarida yukseliyor). Ama sessiz de kalmaz: neden saklanir ve
+              oturum yazmaya KAPANIR, aksi halde FSets'te kalan kume sonraki
+              commit ile kalicilasirdi. }
+            cleanupErr := E.ClassName + ': ' + E.Message;
+            FLastCommitProblem := 'temizlik hatasi: ' + cleanupErr;
+            FUnusable := True;
+            FUnusableReason := 'basarisiz commit temizligi: ' + cleanupErr;
+            FEng.Store.NoteEv('cm:temizlik-hata');
+          end;
+        end;
       finally
-        if not engcsHeld then
-          FEngCs.Leave;
+        FEngCs.LeaveCleanup(cleanupEntered);
       end;
+      { Havuzda tutulmadiysa Free en dis finally'de (kapi DISINDA) yapilir. }
     end;
     if s <> nil then s.Reserved := False;
     if holdHeld then FEng.Store.ReleaseWriteHold;
@@ -4842,6 +4997,15 @@ begin
       FEngCs.Leave;
       engcsHeld := False;
     end;
+    { SKILL11A: atilan kume havuzda tutulmadiysa burada (kapi DISINDA ve
+      butun kilitler birakildiktan sonra) serbest birakilir. Kucuk kumeler
+      havuza doner; Free gerekmez. }
+    if cleanupSet <> nil then
+    begin
+      if not cleanupKeep then
+        cleanupSet.Free;
+      cleanupSet := nil;
+    end;
     { Fix 9bm (TESHIS): uygulanmis ama tamamlanmamis commit. }
     if applied and (not commitOk) then
       FEng.Store.NoteEv('cm:FAIL-applied');
@@ -4851,46 +5015,17 @@ begin
 {$ENDIF}
 end;
 
-procedure TVdbBackendV3.EnterGateForCleanup;
-const
-  { Kapi girisi veri dosyasinda PAYLASIMLI kilit alir (FEngCs.OnFirstEnter
-    -> StoreReadEnter -> AcquireRead). Baska bir oturum o an TAM kilidi
-    tutuyorsa (commit'in kisa penceresi) alim basarisiz olur ve istisna
-    firlar. Bu istisna iptal/temizlik yolunda YUTULURSA yazma kumesi
-    yayinda kalir; sonraki ifadeler ayni kume icinde calisir, gorunumde
-    hayalet satir olusur ve ayni PK ile yeniden INSERT 'duplicate PK' alir
-    (olculdu: s11x/r3, ab:gate-bekle var / ab:gate yok, ayni yerde
-    'paylasimli kilit alinamadi'). Bu yuzden yalniz bu GECICI durumda
-    sinirli sure yeniden denenir; diger istisnalar aynen yukari cikar. }
-  WAIT_MS = 30000;
-var
-  t0: QWord;
-begin
-  t0 := GetTickCount64;
-  while True do
-  begin
-    try
-      FEngCs.Enter;
-      Exit;
-    except
-      on E: EVdbPageStore do
-      begin
-        if (Pos('paylasimli kilit alinamadi', E.Message) = 0) or
-           (GetTickCount64 - t0 >= QWord(WAIT_MS)) then
-          raise;
-        Sleep(1);
-      end;
-    end;
-  end;
-end;
-
 procedure TVdbBackendV3.AbortBatch;
 var
-  s: TWriteSet;
-  reserved: Boolean;
+  s, cleanupSet: TWriteSet;
+  reserved, cleanupEntered, cleanupKeep: Boolean;
+  cleanupErr: string;
 begin
   FEng.Store.NoteEv('ab:giris');
-  RequireWritable;
+  { SKILL11A: AbortBatch, oturum "kullanilamaz" isaretliyken de calisir;
+    amaci tam olarak o kumeyi temizlemektir. Diger butun yazma yollari
+    FUnusable iken reddedilir. }
+  RequireWritable(True);
   FEng.Store.NoteEv('ab:rw');
   s := OwnSet;
   if s = nil then
@@ -4899,37 +5034,55 @@ begin
     Exit;
   end;
   reserved := s.Reserved;
+  cleanupSet := nil;
+  cleanupKeep := False;
+  cleanupErr := '';
   try
-  EnterGateForCleanup;
-  FEng.Store.NoteEv('ab:gate');
-  try
-    LogAbort;               // yarim islem gunluge SIZMAZ
-    FEng.Store.NoteEv('ab:log');
-    FSets.Remove(s.Session);
-    FEng.Store.NoteEv(Format('ab:batch n=%d', [s.Order.Count]));
-    { v3.41 / SKILL3 12.1: iptal edilen partinin etiket deltalari ATILIR.
-      ONCEDEN burada temizlenmiyordu; deltalar bir sonraki basarili commit'te
-      sayaca eklenip `SELECT COUNT(*)`'i sisirebiliyordu. Kume serbest
-      birakilmadan ONCE, kendi delta nesnesi uzerinden temizlenir. }
-    if s.TagDelta <> nil then s.TagDelta.Clear;
-    { SKILL9 (Fix 9bs): iptal edilen kumenin deltalari sayacta kalmasin;
-      sayac gecersiz kilinip sonraki COUNT'ta gercek icerikten kurulur. }
-    FTagCountsValid := False;
-    { P-22: onbellek temizle. R2-B-2: once isaretci, sonra SID. }
-    FBatchSet := nil;
-    FBatchSetSid := 0;
-    if FSets.Count = 0 then FUndo.Clear;
-    ReleaseSet(s);
+    { SKILL11A: temizlik ONCEDEN `EnterGateForCleanup` ile veri dosyasinin
+      PAYLASIMLI kilidini almaya calisiyordu; baska surec TAM kilidi tutarken
+      bu aninda basarisiz oluyor ve cagiranin `except end`i hatayi yutunca
+      kume SESSIZCE kaliyordu (olculdu: s11x/r3). Temizlik yalniz bellek
+      durumuna dokunur; dosya kilidi gerekmez. `EnterCleanup` surec ici
+      serilestirme (FCs) saglar, dosya kilidi almaz. }
+    cleanupSet := s;
     s := nil;
-  finally
-    FEngCs.Leave;
-  end;
+    cleanupEntered := FEngCs.EnterCleanup;
+    try
+      try
+        LogAbort;             // yarim islem gunluge SIZMAZ
+        FEng.Store.NoteEv('ab:log');
+        FEng.Store.NoteEv(Format('ab:batch n=%d', [cleanupSet.Order.Count]));
+        { v3.41 / SKILL3 12.1 + SKILL9 (Fix 9bs): iptal edilen partinin etiket
+          deltalari atilir ve sayac GECERSIZ kilinir. DiscardSetHeld bunlari
+          birlikte yapar (FSets'ten cikarma, delta temizligi, batch onbellegi,
+          FUndo, havuz). }
+        cleanupKeep := DiscardSetHeld(cleanupSet);
+        cleanupSet := nil;
+      except
+        on E: Exception do
+        begin
+          { Temizlik hatasi ARTIK YUTULMAZ: neden saklanir ve oturum yazmaya
+            kapanir. Cagiran `except end` ile yutsa bile sonraki yazma denemesi
+            acik bir "oturum kullanilamaz" hatasi verir; sessiz hayalet kume
+            olusmaz. }
+          cleanupErr := E.ClassName + ': ' + E.Message;
+          FLastCommitProblem := 'iptal temizligi hatasi: ' + cleanupErr;
+          FUnusable := True;
+          FUnusableReason := 'iptal temizligi: ' + cleanupErr;
+          FEng.Store.NoteEv('ab:temizlik-hata');
+        end;
+      end;
+    finally
+      FEngCs.LeaveCleanup(cleanupEntered);
+    end;
   finally
     { SKILL9 (Fix 9o): rezervasyon yalniz BEGIN'de alinabildiyse bizde;
       alinamadiysa birakilacak bir sey yok. Ertelenmis tazeleme artik
       kullanilmadigi icin EndDeferRefresh zararsiz (sayac 0). }
     FEng.Store.EndDeferRefresh;
     if reserved then FEng.Store.ReleaseWriteHold;
+    if (cleanupSet <> nil) and (not cleanupKeep) then
+      cleanupSet.Free;
   end;
 end;
 

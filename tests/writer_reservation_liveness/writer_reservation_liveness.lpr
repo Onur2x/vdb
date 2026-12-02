@@ -26,7 +26,7 @@ program writer_reservation_liveness;
 
 uses
   {$IFDEF UNIX}cthreads,{$ENDIF}
-  SysUtils, Classes, Math,
+  SysUtils, Classes, Math, Process, SyncObjs,
   VDbBackendApi, VDbFactory, VDbBackendV3, VDbPageEngine,
   VDbTable, VDbSql;
 
@@ -514,10 +514,554 @@ begin
   end;
 end;
 
+{ ------------- SKILL11A-C: GERCEK eszamanli yazma (thread + surec) -------------
+
+  Asama A/B sirali oturumlari olcuyordu; burada iki BAGIMSIZ baglanti
+  (ayri store, ayri .gen rezervasyonu) AYNI ANDA yaziyor:
+    - iki TThread (ayni surec, ayri oturum),
+    - iki OS sureci (cocuk surec TProcess ile).
+  Ayni anahtar (UPDATE, rekabet) ve farkli anahtar (INSERT, ayrik) halleri.
+  Busy/lock reddi ile gercek hata AYRI sayilir; her deneme deftere yazilir
+  (ok + busy + gercek = deneme) ve basari Sleep suresine bagli degildir. }
+
+const
+  CHILD_WRITER = '--child-writer';
+
+type
+  TWorkerStats = record
+    Ok, Busy, Real, Attempts: Integer;
+    MaxWaitUs: Int64;
+    StartMs, FinishMs: Int64;
+    FirstMsg: string;
+    Keys: string;
+  end;
+
+  { Iki thread'in YAZMAYI bitirdikten SONRA birlikte okumasini saglayan
+    bariyer: son anahtar kumesi karsilastirmasi yarisa bagli olmaz. }
+  TEndBarrier = class
+  private
+    FCs: TCriticalSection;
+    FArrived: Integer;
+    FNeeded: Integer;
+  public
+    Ev: TEvent;
+    constructor Create(ANeeded: Integer);
+    destructor Destroy; override;
+    procedure Arrive;
+  end;
+
+  TWriteWorker = class(TThread)
+  private
+    FDb: string;
+    FTurns, FKeyBase, FBusyMs: Integer;
+    FUpdateMode: Boolean;
+    FStart: TEvent;
+    FEnd: TEndBarrier;
+    FStats: TWorkerStats;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(const ADb: string; ATurns, AKeyBase, ABusyMs: Integer;
+      AUpdateMode: Boolean; AStart: TEvent; AEnd: TEndBarrier);
+    property Stats: TWorkerStats read FStats;
+  end;
+
+constructor TEndBarrier.Create(ANeeded: Integer);
+begin
+  inherited Create;
+  FCs := TCriticalSection.Create;
+  FNeeded := ANeeded;
+  FArrived := 0;
+  Ev := TEvent.Create(nil, True, False, '');
+end;
+
+destructor TEndBarrier.Destroy;
+begin
+  Ev.Free;
+  FCs.Free;
+  inherited Destroy;
+end;
+
+procedure TEndBarrier.Arrive;
+begin
+  FCs.Enter;
+  try
+    Inc(FArrived);
+    if FArrived >= FNeeded then Ev.SetEvent;
+  finally
+    FCs.Leave;
+  end;
+end;
+
+constructor TWriteWorker.Create(const ADb: string; ATurns, AKeyBase,
+  ABusyMs: Integer; AUpdateMode: Boolean; AStart: TEvent; AEnd: TEndBarrier);
+begin
+  inherited Create(True);
+  FreeOnTerminate := False;
+  FDb := ADb;
+  FTurns := ATurns;
+  FKeyBase := AKeyBase;
+  FBusyMs := ABusyMs;
+  FUpdateMode := AUpdateMode;
+  FStart := AStart;
+  FEnd := AEnd;
+  FillChar(FStats, SizeOf(FStats), 0);
+end;
+
+procedure TWriteWorker.Execute;
+var
+  S: TSession;
+  i, id, n: Integer;
+  att: TAttempt;
+  sql: string;
+begin
+  S := nil;
+  try
+    try
+      S := TSession.Create(FDb, False, FBusyMs);
+      { Bariyer: iki thread ayni anda yazmaya baslar. }
+      FStart.WaitFor(30000);
+      FStats.StartMs := GetTickCount64;
+      for i := 1 to FTurns do
+      begin
+        if FUpdateMode then
+        begin
+          id := 1 + ((i - 1) mod 3);
+          sql := Format('UPDATE t SET v = %d WHERE id = %d', [id, id]);
+        end
+        else
+        begin
+          id := FKeyBase + (i - 1);
+          sql := Format('INSERT INTO t (id,v,s) VALUES (%d,%d,''w%d'')',
+            [id, id, FKeyBase]);
+        end;
+        n := 0;
+        while n < RETRY_CAP do
+        begin
+          Inc(n);
+          att := TryWrite(S, sql);
+          Inc(FStats.Attempts);
+          if att.Us > FStats.MaxWaitUs then FStats.MaxWaitUs := att.Us;
+          if att.Ok then
+          begin
+            Inc(FStats.Ok);
+            Break;
+          end;
+          if not att.Busy then
+          begin
+            Inc(FStats.Real);
+            if FStats.FirstMsg = '' then FStats.FirstMsg := att.Msg;
+            Break;
+          end;
+          Inc(FStats.Busy);
+        end;
+      end;
+      FStats.FinishMs := GetTickCount64;
+      { Bitis bariyeri: iki thread de yazmayi bitirdikten SONRA okur. }
+      FEnd.Arrive;
+      FEnd.Ev.WaitFor(30000);
+      FStats.Keys := S.Keys;
+    except
+      on E: Exception do
+      begin
+        Inc(FStats.Real);
+        FStats.FirstMsg := 'istisna: ' + E.ClassName + ': ' + E.Message;
+      end;
+    end;
+  finally
+    S.Free;
+  end;
+end;
+
+procedure TouchFlag(const APath: string);
+var
+  f: TextFile;
+begin
+  AssignFile(f, APath);
+  Rewrite(f);
+  WriteLn(f, '1');
+  CloseFile(f);
+end;
+
+function WaitFlag(const APath: string; ATimeoutMs: Integer): Boolean;
+var
+  t0: Int64;
+begin
+  t0 := GetTickCount64;
+  while not FileExists(APath) do
+  begin
+    if GetTickCount64 - t0 > ATimeoutMs then Exit(False);
+    Sleep(5);
+  end;
+  Result := True;
+end;
+
+{ Farkli anahtar senaryosunda beklenen kume. }
+function ExpectedDiffKeys(ATurns, ABaseA, ABaseB: Integer): string;
+var
+  i: Integer;
+begin
+  Result := '1,2,3';
+  for i := 0 to ATurns - 1 do
+    Result := Result + ',' + IntToStr(ABaseA + i);
+  for i := 0 to ATurns - 1 do
+    Result := Result + ',' + IntToStr(ABaseB + i);
+end;
+
+function Short(const A: string; AMax: Integer = 160): string;
+begin
+  if Length(A) <= AMax then
+    Result := A
+  else
+    Result := Copy(A, 1, AMax) + '...';
+end;
+
+procedure ThreadRun(const ADb: string; ATurns, ABusyMs: Integer;
+  ASameKey: Boolean; const ATag: string);
+var
+  Start: TEvent;
+  EndBar: TEndBarrier;
+  W1, W2: TWriteWorker;
+  s1, s2: TWorkerStats;
+  A, C, R: TSession;
+  exp, rep, keysA, keysRO, keysRe: string;
+  el: Int64;
+  t0: Int64;
+begin
+  MakeBase(ADb);
+  if ASameKey then exp := '1,2,3' else exp := ExpectedDiffKeys(ATurns, 1000, 2000);
+
+  Start := TEvent.Create(nil, True, False, '');
+  EndBar := TEndBarrier.Create(2);
+  W1 := TWriteWorker.Create(ADb, ATurns, 1000, ABusyMs, ASameKey, Start, EndBar);
+  W2 := TWriteWorker.Create(ADb, ATurns, 2000, ABusyMs, ASameKey, Start, EndBar);
+  t0 := GetTickCount64;
+  W1.Start;
+  W2.Start;
+  Start.SetEvent;
+  W1.WaitFor;
+  W2.WaitFor;
+  el := GetTickCount64 - t0;
+  s1 := W1.Stats;
+  s2 := W2.Stats;
+  W1.Free;
+  W2.Free;
+  Start.Free;
+  EndBar.Free;
+
+  Chk(ATag + '_A_ilerledi', s1.Ok = ATurns,
+    'threadA ok=' + IntToStr(s1.Ok) + '/' + IntToStr(ATurns));
+  Chk(ATag + '_B_ilerledi', s2.Ok = ATurns,
+    'threadB ok=' + IntToStr(s2.Ok) + '/' + IntToStr(ATurns));
+  Chk(ATag + '_gercek_hata_yok', (s1.Real = 0) and (s2.Real = 0),
+    'gercekA=' + IntToStr(s1.Real) + ' gercekB=' + IntToStr(s2.Real)
+    + ' ilk=' + Short(s1.FirstMsg + ' | ' + s2.FirstMsg));
+  Chk(ATag + '_deneme_muhasebesi',
+    (s1.Attempts = s1.Ok + s1.Busy + s1.Real)
+    and (s2.Attempts = s2.Ok + s2.Busy + s2.Real),
+    Format('A: deneme=%d ok=%d busy=%d gercek=%d; B: deneme=%d ok=%d busy=%d gercek=%d',
+      [s1.Attempts, s1.Ok, s1.Busy, s1.Real,
+       s2.Attempts, s2.Ok, s2.Busy, s2.Real]));
+  Chk(ATag + '_kilitlenme_yok', el < 120000,
+    'sure_ms=' + IntToStr(el) + ' sinir_ms=120000 thread=2');
+  { Gercek eszamanlilik kaniti: iki thread'in calisma araligi ortusuyor. }
+  Chk(ATag + '_gercek_eszamanlilik',
+    (Min(s1.FinishMs, s2.FinishMs) - Max(s1.StartMs, s2.StartMs)) > 0,
+    'ortusme_ms=' + IntToStr(Min(s1.FinishMs, s2.FinishMs)
+      - Max(s1.StartMs, s2.StartMs))
+    + ' A=[' + IntToStr(s1.StartMs) + ',' + IntToStr(s1.FinishMs) + ']'
+    + ' B=[' + IntToStr(s2.StartMs) + ',' + IntToStr(s2.FinishMs) + ']');
+
+  A := TSession.Create(ADb, False, ABusyMs);
+  try
+    keysA := A.Keys;
+    Chk(ATag + '_anahtar_kumeleri',
+      (s1.Keys = s2.Keys) and (keysA = exp) and (Length(keysA) = Length(exp)),
+      'threadA_uzunluk=' + IntToStr(Length(s1.Keys))
+      + ' threadB_uzunluk=' + IntToStr(Length(s2.Keys))
+      + ' oturum_uzunluk=' + IntToStr(Length(keysA))
+      + ' beklenen_uzunluk=' + IntToStr(Length(exp))
+      + ' A=[' + Short(s1.Keys) + ']');
+  finally
+    A.Free;
+  end;
+
+  C := TSession.Create(ADb, True, 0);
+  try
+    keysRO := C.Keys;
+  finally
+    C.Free;
+  end;
+  R := TSession.Create(ADb, False, 0);
+  try
+    keysRe := R.Keys;
+  finally
+    R.Free;
+  end;
+  Chk(ATag + '_taze_anahtar_kumesi', (keysRO = exp),
+    'taze_uzunluk=' + IntToStr(Length(keysRO)));
+  Chk(ATag + '_reopen_anahtar_kumesi', (keysRe = exp),
+    'reopen_uzunluk=' + IntToStr(Length(keysRe)));
+  Chk(ATag + '_verify', VerifyFull(ADb, rep), rep);
+  WriteLn(Format('OLCUM %s thread=2 sure_ms=%d busyA=%d busyB=%d ' +
+    'max_waitA_us=%d max_waitB_us=%d', [ATag, el, s1.Busy, s2.Busy,
+    s1.MaxWaitUs, s2.MaxWaitUs]));
+  Flush(Output);
+end;
+
+{ Cocuk surec: kendi oturumuyla yazar, sonucu keys dosyasina birakir. }
+function ChildWriter(const ADb, AStartFlag, AKeysFile, APDoneFlag: string;
+  ATurns, AKeyBase: Integer; AUpdateMode: Boolean): Integer;
+var
+  S: TSession;
+  i, id, n, okN, busyN, realN: Integer;
+  att: TAttempt;
+  sql: string;
+  f: TextFile;
+  startMs, finishMs: Int64;
+begin
+  Result := 2;
+  okN := 0; busyN := 0; realN := 0;
+  startMs := 0; finishMs := 0;
+  S := nil;
+  try
+    S := TSession.Create(ADb, False, 2000);
+    if not WaitFlag(AStartFlag, 30000) then Exit(3);
+    startMs := GetTickCount64;
+    for i := 1 to ATurns do
+    begin
+      if AUpdateMode then
+      begin
+        id := 1 + ((i - 1) mod 3);
+        sql := Format('UPDATE t SET v = %d WHERE id = %d', [AKeyBase + i, id]);
+      end
+      else
+      begin
+        id := AKeyBase + i;
+        sql := Format('INSERT INTO t (id,v,s) VALUES (%d,%d,''c%d'')',
+          [id, id, AKeyBase]);
+      end;
+      n := 0;
+      while n < RETRY_CAP do
+      begin
+        Inc(n);
+        att := TryWrite(S, sql);
+        if att.Ok then
+        begin
+          Inc(okN);
+          Break;
+        end;
+        if not att.Busy then
+        begin
+          Inc(realN);
+          WriteLn('COCUK gercek_hata: ', att.Msg);
+          Break;
+        end;
+        Inc(busyN);
+      end;
+    end;
+    finishMs := GetTickCount64;
+    { Ebeveyn de bitene kadar bekle; anahtar kumesi yarisa bagli olmasin. }
+    WaitFlag(APDoneFlag, 120000);
+    AssignFile(f, AKeysFile);
+    Rewrite(f);
+    WriteLn(f, 'ok=', okN);
+    WriteLn(f, 'busy=', busyN);
+    WriteLn(f, 'real=', realN);
+    WriteLn(f, 'start_ms=', startMs);
+    WriteLn(f, 'finish_ms=', finishMs);
+    WriteLn(f, 'keys=', S.Keys);
+    CloseFile(f);
+    Result := 0;
+  except
+    on E: Exception do
+    begin
+      WriteLn('COCUK istisna: ', E.ClassName, ': ', E.Message);
+      Result := 4;
+    end;
+  end;
+  S.Free;
+end;
+
+function ItemVal(const AList: TStringList; const AName: string): string;
+var
+  i: Integer;
+  p: string;
+begin
+  Result := '';
+  p := AName + '=';
+  for i := 0 to AList.Count - 1 do
+    if Pos(p, AList[i]) = 1 then
+      Exit(Copy(AList[i], Length(p) + 1, MaxInt));
+end;
+
+procedure ProcessRun(const ADb: string; ATurns, ABusyMs: Integer;
+  ASameKey: Boolean; const ATag: string);
+var
+  A, C, R: TSession;
+  P: TProcess;
+  i, id, n, okN, busyN, realN, rc, cOk, cBusy, cReal: Integer;
+  att: TAttempt;
+  sql, exp, rep, keysFile, startFlag, pDoneFlag, keysA, childKeys, keysRO, keysRe: string;
+  sl: TStringList;
+  t0, el: Int64;
+  pStartMs, pFinishMs, cStartMs, cFinishMs: Int64;
+begin
+  MakeBase(ADb);
+  if ASameKey then exp := '1,2,3' else exp := ExpectedDiffKeys(ATurns, 3001, 4001);
+
+  keysFile := ExtractFileDir(ADb) + PathDelim + 'cocuk.keys';
+  startFlag := ExtractFileDir(ADb) + PathDelim + 'basla.flag';
+  pDoneFlag := ExtractFileDir(ADb) + PathDelim + 'eb_son.flag';
+  if FileExists(keysFile) then SysUtils.DeleteFile(keysFile);
+  if FileExists(startFlag) then SysUtils.DeleteFile(startFlag);
+  if FileExists(pDoneFlag) then SysUtils.DeleteFile(pDoneFlag);
+
+  okN := 0; busyN := 0; realN := 0;
+  A := TSession.Create(ADb, False, ABusyMs);
+  P := TProcess.Create(nil);
+  try
+    P.Executable := ParamStr(0);
+    P.Parameters.Add(CHILD_WRITER);
+    P.Parameters.Add(ADb);
+    P.Parameters.Add(startFlag);
+    P.Parameters.Add(keysFile);
+    P.Parameters.Add(IntToStr(ATurns));
+    P.Parameters.Add('4000');
+    if ASameKey then P.Parameters.Add('u') else P.Parameters.Add('i');
+    P.Parameters.Add(pDoneFlag);
+    P.Options := [poNoConsole];
+    t0 := GetTickCount64;
+    P.Execute;
+    TouchFlag(startFlag);
+    pStartMs := GetTickCount64;
+
+    for i := 1 to ATurns do
+    begin
+      if ASameKey then
+      begin
+        id := 1 + ((i - 1) mod 3);
+        sql := Format('UPDATE t SET v = %d WHERE id = %d', [3000 + i, id]);
+      end
+      else
+      begin
+        id := 3000 + i;
+        sql := Format('INSERT INTO t (id,v,s) VALUES (%d,%d,''p%d'')',
+          [id, id, 3000 + i]);
+      end;
+      n := 0;
+      while n < RETRY_CAP do
+      begin
+        Inc(n);
+        att := TryWrite(A, sql);
+        if att.Ok then
+        begin
+          Inc(okN);
+          Break;
+        end;
+        if not att.Busy then
+        begin
+          Inc(realN);
+          if realN = 1 then WriteLn('BILGI ', ATag, ' ebeveyn gercek hata: ',
+            Short(att.Msg));
+          Break;
+        end;
+        Inc(busyN);
+      end;
+    end;
+
+    { Ebeveyn yazmayi bitirdi; cocuk simdi okuyabilir. }
+    pFinishMs := GetTickCount64;
+    TouchFlag(pDoneFlag);
+
+    while P.Running do
+    begin
+      if GetTickCount64 - t0 > 180000 then Break;
+      Sleep(5);
+    end;
+    rc := P.ExitStatus;
+    el := GetTickCount64 - t0;
+  finally
+    P.Free;
+  end;
+
+  cOk := -1; cBusy := -1; cReal := -1; childKeys := '';
+  sl := TStringList.Create;
+  try
+    if FileExists(keysFile) then
+    begin
+      sl.LoadFromFile(keysFile);
+      cOk := StrToIntDef(ItemVal(sl, 'ok'), -1);
+      cBusy := StrToIntDef(ItemVal(sl, 'busy'), -1);
+      cReal := StrToIntDef(ItemVal(sl, 'real'), -1);
+      childKeys := ItemVal(sl, 'keys');
+      cStartMs := StrToInt64Def(ItemVal(sl, 'start_ms'), 0);
+      cFinishMs := StrToInt64Def(ItemVal(sl, 'finish_ms'), 0);
+    end;
+  finally
+    sl.Free;
+  end;
+
+  Chk(ATag + '_cocuk_cikis', rc = 0, 'rc=' + IntToStr(rc));
+  Chk(ATag + '_A_ilerledi', okN = ATurns,
+    'ebeveyn ok=' + IntToStr(okN) + '/' + IntToStr(ATurns));
+  Chk(ATag + '_B_ilerledi', cOk = ATurns,
+    'cocuk ok=' + IntToStr(cOk) + '/' + IntToStr(ATurns));
+  Chk(ATag + '_gercek_hata_yok', (realN = 0) and (cReal = 0),
+    'gerecek_ebeveyn=' + IntToStr(realN) + ' gercek_cocuk=' + IntToStr(cReal));
+  Chk(ATag + '_busy_ayri_sayildi', (busyN >= 0) and (cBusy >= 0),
+    Format('busy_ebeveyn=%d busy_cocuk=%d ok_ebeveyn=%d ok_cocuk=%d',
+      [busyN, cBusy, okN, cOk]));
+  Chk(ATag + '_kilitlenme_yok', el < 180000,
+    'sure_ms=' + IntToStr(el) + ' sinir_ms=180000 surec=2');
+  Chk(ATag + '_gercek_eszamanlilik',
+    (Min(pFinishMs, cFinishMs) - Max(pStartMs, cStartMs)) > 0,
+    'ortusme_ms=' + IntToStr(Min(pFinishMs, cFinishMs)
+      - Max(pStartMs, cStartMs))
+    + ' ebeveyn=[' + IntToStr(pStartMs) + ',' + IntToStr(pFinishMs) + ']'
+    + ' cocuk=[' + IntToStr(cStartMs) + ',' + IntToStr(cFinishMs) + ']');
+
+  keysA := A.Keys;
+  Chk(ATag + '_anahtar_kumeleri',
+    (keysA = exp) and (childKeys = exp)
+    and (Length(keysA) = Length(childKeys)),
+    'oturum_uzunluk=' + IntToStr(Length(keysA))
+    + ' cocuk_uzunluk=' + IntToStr(Length(childKeys))
+    + ' beklenen_uzunluk=' + IntToStr(Length(exp)));
+  A.Free;
+
+  C := TSession.Create(ADb, True, 0);
+  try
+    keysRO := C.Keys;
+  finally
+    C.Free;
+  end;
+  R := TSession.Create(ADb, False, 0);
+  try
+    keysRe := R.Keys;
+  finally
+    R.Free;
+  end;
+  Chk(ATag + '_taze_anahtar_kumesi', keysRO = exp,
+    'taze_uzunluk=' + IntToStr(Length(keysRO)));
+  Chk(ATag + '_reopen_anahtar_kumesi', keysRe = exp,
+    'reopen_uzunluk=' + IntToStr(Length(keysRe)));
+  Chk(ATag + '_verify', VerifyFull(ADb, rep), rep);
+  WriteLn(Format('OLCUM %s surec=2 sure_ms=%d busy_ebeveyn=%d busy_cocuk=%d',
+    [ATag, el, busyN, cBusy]));
+  Flush(Output);
+end;
+
 begin
   GPass := 0;
   GFail := 0;
   GDir := IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)) + 'tmp');
+
+  { Cocuk surec modu: ebeveynin baslattigi eszamanli yazar. }
+  if (ParamCount >= 6) and (ParamStr(1) = CHILD_WRITER) then
+    Halt(ChildWriter(ParamStr(2), ParamStr(3), ParamStr(4), ParamStr(8),
+      StrToIntDef(ParamStr(5), 0), StrToIntDef(ParamStr(6), 0),
+      (ParamCount >= 7) and (ParamStr(7) = 'u')));
 
   WriteLn('== beklemesiz rezervasyon yarisi (ABusyMs=0)');
   ContentionRun(DbOf('nb'), LOOP_N, 0, 'nb');
@@ -530,6 +1074,18 @@ begin
 
   WriteLn('== yazar acikken salt-okunur ilerleme');
   ReaderRun(DbOf('ro'));
+
+  WriteLn('== eszamanli thread, AYNI anahtar (UPDATE, busy=2000)');
+  ThreadRun(DbOf('thr_same'), 200, 2000, True, 'thr_same');
+
+  WriteLn('== eszamanli thread, FARKLI anahtar (INSERT, busy=2000)');
+  ThreadRun(DbOf('thr_diff'), 200, 2000, False, 'thr_diff');
+
+  WriteLn('== eszamanli surec, AYNI anahtar (UPDATE, busy=2000)');
+  ProcessRun(DbOf('prc_same'), 150, 2000, True, 'prc_same');
+
+  WriteLn('== eszamanli surec, FARKLI anahtar (INSERT, busy=2000)');
+  ProcessRun(DbOf('prc_diff'), 150, 2000, False, 'prc_diff');
 
   WriteLn('SONUC writer_reservation_liveness PASS=', GPass, ' FAIL=', GFail);
   Flush(Output);

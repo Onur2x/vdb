@@ -22,7 +22,7 @@ program failed_delete_consistency;
 
 uses
   {$IFDEF UNIX}cthreads,{$ENDIF}
-  SysUtils, Classes,
+  SysUtils, Classes, Process,
   VDbBackendApi, VDbFactory, VDbBackendV3, VDbPageEngine,
   VDbTable, VDbSql;
 
@@ -626,7 +626,335 @@ begin
   end;
 end;
 
+{ ------------------------------------------------------------------ }
+{ SKILL11A-B: IKI SURECLI TEMIZLIK CEKISMESI                        }
+{ ------------------------------------------------------------------ }
+{ Tek surecte uretilemez: yazar rezervasyonu store (surec) duzeyinde
+  tutulur; ayni surecteki ikinci oturum rezervasyonu "bizde" gorur.
+  Bu yuzden cocuk SUREC rezervasyonu ve TAM dosya kilidini tutar,
+  ebeveyn SUREC ise rezervasyonu alamadigi icin COMMIT aninda duser.
+
+  Bariyer dosyalari (rastgele Sleep ile basari URETILMEZ; her adim once
+  dosya isareti yazar, sonra digerini bekler):
+    r1_hold.flag : cocuk rezervasyonu aldi
+    r2_batch.flag: ebeveyn yazma kumesini acti
+    r3_excl.flag : cocuk veri dosyasinda TAM kilidi aldi
+    r4_done.flag : ebeveyn commit/abort denemesini bitirdi }
+
+const
+  CHILD_MODE = '--child-lock';
+
+var
+  GChildExe: string;
+
+function FlagPath(const ADir, AName: string): string;
 begin
+  Result := IncludeTrailingPathDelimiter(ADir) + AName;
+end;
+
+procedure TouchFlag(const APath: string);
+var
+  f: System.Text;
+begin
+  AssignFile(f, APath);
+  Rewrite(f);
+  CloseFile(f);
+end;
+
+function WaitFlag(const APath: string; ATimeoutMs: Integer): Boolean;
+var
+  t0: QWord;
+begin
+  t0 := GetTickCount64;
+  while not FileExists(APath) do
+  begin
+    if GetTickCount64 - t0 > QWord(ATimeoutMs) then Exit(False);
+    Sleep(5);
+  end;
+  Result := True;
+end;
+
+{ Cocuk surec: rezervasyon (hold) -> ebeveyn kumesi hazir -> TAM kilit. }
+function RunChild(const ADir, ADb: string): Integer;
+var
+  S: TSession;
+begin
+  Result := 10;
+  S := TSession.Create(ADb, False);
+  try
+    if not S.Be.Engine.Store.TryAcquireWriteHold then Exit(11);
+    TouchFlag(FlagPath(ADir, 'r1_hold.flag'));
+    if not WaitFlag(FlagPath(ADir, 'r2_batch.flag'), 60000) then Exit(12);
+    { FHoldDepth > 0 -> rezervasyon ATLANIR, yalniz TAM dosya kilidi alinir.
+      Testin cekirdegi budur: ebeveynin temizligi bu kilide takilmamali. }
+    S.Be.Engine.Store.AcquireWrite;
+    TouchFlag(FlagPath(ADir, 'r3_excl.flag'));
+    if not WaitFlag(FlagPath(ADir, 'r4_done.flag'), 60000) then
+    begin
+      S.Be.Engine.Store.ReleaseWrite;
+      Exit(13);
+    end;
+    S.Be.Engine.Store.ReleaseWrite;
+    S.Be.Engine.Store.ReleaseWriteHold;
+    Result := 0;
+  finally
+    S.Free;
+  end;
+end;
+
+procedure SpawnChild(const ADir, ADb: string; out AP: TProcess);
+begin
+  AP := TProcess.Create(nil);
+  AP.Executable := GChildExe;
+  AP.Parameters.Add(CHILD_MODE);
+  AP.Parameters.Add(ADb);
+  AP.Parameters.Add(ADir);
+  AP.Options := [poUsePipes, poStderrToOutput, poNoConsole];
+  AP.Execute;
+end;
+
+function WaitChildExit(AP: TProcess; out AOut: string): Integer;
+var
+  buf: array[0..4095] of AnsiChar;
+  n: LongInt;
+begin
+  AOut := '';
+  repeat
+    n := AP.Output.Read(buf, SizeOf(buf));
+    if n > 0 then AOut := AOut + Copy(buf, 1, n);
+  until n <= 0;
+  AP.WaitOnExit;
+  Result := AP.ExitStatus;
+  AP.Free;
+end;
+
+type
+  TKeySets = record
+    Oturum, Taze, Reopen: string;
+  end;
+
+function KeySetsOf(const ADb: string; A: TSession): TKeySets;
+var
+  R, W: TSession;
+begin
+  Result.Oturum := A.Keys;
+  R := TSession.Create(ADb, True);
+  try
+    Result.Taze := R.Keys;
+  finally
+    R.Free;
+  end;
+  W := TSession.Create(ADb, False);
+  try
+    Result.Reopen := W.Keys;
+  finally
+    W.Free;
+  end;
+end;
+
+{ A: rezervasyonu alamayan commit -> temizlik TAM kilit altinda calisir. }
+procedure ScenarioProcCommit(const ADb: string);
+var
+  A: TSession;
+  P: TProcess;
+  dir, msg, cout, rep: string;
+  childRc: Integer;
+  t0: QWord;
+  cleanMs: QWord;
+  excSeen, ok, ver: Boolean;
+  phys: Integer;
+  ks: TKeySets;
+begin
+  dir := ExtractFileDir(ADb);
+  WipeDir(dir);
+  MakeBase(ADb);                       { t: id=11 }
+  A := TSession.Create(ADb, False);
+  try
+    SpawnChild(dir, ADb, P);
+    Chk('mp_cocuk_rezervasyon', WaitFlag(FlagPath(dir, 'r1_hold.flag'), 30000),
+      'cocuk surec rezervasyonu aldi');
+
+    { Rezervasyon cocukta: BeginBatch iyimser moda duser, yazim bellekte
+      birikir; COMMIT aninda rezervasyon istenir ve aninda duser. }
+    A.Tb.BeginBatch;
+    A.Tb.Delete('t', '11');
+    { Cocuk tam kilidi almadan commit denenirse temizlik kilide takilmaz;
+      bariyer bunu garantiler (rastgele Sleep yok). }
+    TouchFlag(FlagPath(dir, 'r2_batch.flag'));
+    Chk('mp_cocuk_tam_kilit', WaitFlag(FlagPath(dir, 'r3_excl.flag'), 30000),
+      'cocuk surec veri dosyasinda tam kilidi aldi');
+
+    excSeen := False;
+    msg := '';
+    t0 := GetTickCount64;
+    try
+      A.Tb.CommitBatch;
+    except
+      on E: Exception do
+      begin
+        excSeen := True;
+        msg := E.ClassName + ': ' + E.Message;
+      end;
+    end;
+    cleanMs := GetTickCount64 - t0;
+
+    { Cocuk serbest birakilir: sonraki tum okumalar (taze RO, VERIFY, SQL
+      sorgulari) dosya kilidi ister ve cocuk tam kilidi tutarken bunlar
+      "mesgul" verirdi; bu test kilit cekismesini degil TEMIZLIGI olcer. }
+    TouchFlag(FlagPath(dir, 'r4_done.flag'));
+    childRc := WaitChildExit(P, cout);
+    Chk('mp_cocuk_cikis', childRc = 0,
+      'rc=' + IntToStr(childRc) + ' ' + Trim(cout));
+
+    Chk('mp_hata_uretim', excSeen, msg);
+    Chk('mp_hata_rezervasyon', Pos('rezervasyonu alinamadi', msg) > 0,
+      'asil hata rezervasyon: ' + msg);
+    { Cekirdek kontrol: temizlik istisnasi asil hatayi DEGISTIRMEMELI. }
+    Chk('mp_hata_paylasimli_degil', Pos('paylasimli kilit', msg) = 0,
+      'paylasimli kilit hatasi sizmadi: ' + msg);
+    { Temizlik BASARILI oldugu icin sorun metnine temizlik hatasi yazilmaz;
+      ayrica yazma kumesi gercekten atildi (asagidaki hayalet kontrolu). }
+    Chk('mp_temizlik_hatasi_yok',
+      Pos('temizlik', LowerCase(A.Be.GetLastCommitProblem)) = 0,
+      'sorun=' + Trim(A.Be.GetLastCommitProblem));
+    Chk('mp_temizlik_siniri', cleanMs < 3000,
+      'commit+temizlik_ms=' + IntToStr(cleanMs));
+    { Hayalet satir: kume FSets'te kalmadi, gorunumde ve diskte yok. }
+    Chk('mp_hayalet_yok',
+      (A.IntQ('SELECT COUNT(*) FROM t WHERE id = 900') = 0)
+      and (A.IntQ('SELECT v FROM t WHERE id = 11') = 11),
+      'id=900 count=' + IntToStr(A.IntQ('SELECT COUNT(*) FROM t WHERE id = 900'))
+      + ' v(11)=' + IntToStr(A.IntQ('SELECT v FROM t WHERE id = 11')));
+    Chk('mp_yanlis_rezervasyon_birakilmadi',
+      not A.Be.Engine.Store.WriteHeld, 'hold bizde degil');
+
+    { Ayni PK yeniden eklenebilmeli (duplicate PK hayaleti yok). }
+    ok := True;
+    msg := '';
+    try
+      A.Tb.BeginBatch;
+      A.Sq.Exec('INSERT INTO t (id,v,s) VALUES (900,900,''mp2'')');
+      A.Tb.CommitBatch;
+    except
+      on E: Exception do
+      begin
+        ok := False;
+        msg := E.ClassName + ': ' + E.Message;
+      end;
+    end;
+    Chk('mp_ayni_pk_yeniden', ok and A.HasKey(900), 'msg=' + msg);
+
+    ks := KeySetsOf(ADb, A);
+    Chk('mp_anahtar_kumeleri',
+      (ks.Oturum = '11,900') and (ks.Taze = ks.Oturum) and (ks.Reopen = ks.Oturum),
+      'A=[' + ks.Oturum + '] taze=[' + ks.Taze + '] reopen=[' + ks.Reopen + ']');
+
+    ver := VerifyFull(ADb, rep, phys);
+    Chk('mp_verify', ver and (phys = 3), 'fiziksel=' + IntToStr(phys) + ' | ' + rep);
+  finally
+    A.Free;
+  end;
+end;
+
+{ Ayni duzenek AbortBatch icin: temizlik 30 sn'lik yeniden denemeye
+  DUSMEMELI (dosya kilidi temizlige hic girmemeli). }
+procedure ScenarioProcAbort(const ADb: string);
+var
+  A: TSession;
+  P: TProcess;
+  dir, msg, cout, rep: string;
+  bMsg, dMsg, aMsg: string;
+  childRc: Integer;
+  t0: QWord;
+  ms: QWord;
+  ok, ver: Boolean;
+  phys: Integer;
+  ks: TKeySets;
+begin
+  dir := ExtractFileDir(ADb);
+  WipeDir(dir);
+  MakeBase(ADb);
+  A := TSession.Create(ADb, False);
+  try
+    SpawnChild(dir, ADb, P);
+    Chk('mpab_cocuk_rezervasyon', WaitFlag(FlagPath(dir, 'r1_hold.flag'), 30000),
+      'cocuk surec rezervasyonu aldi');
+
+    { Oturum acma yolu da paylasimli kilit ister; bu yuzden islem cocuk
+      TAM kilidi almadan ONCE acilir. Ardindan cocuk kilidi alir ve
+      AbortBatch tam kilidi tutan bir surec varken kosulur. }
+    bMsg := '';
+    dMsg := '';
+    aMsg := '';
+    try A.Tb.BeginBatch
+    except on E: Exception do bMsg := E.ClassName + ': ' + E.Message; end;
+    try A.Tb.Delete('t', '11')
+    except on E: Exception do dMsg := E.ClassName + ': ' + E.Message; end;
+
+    TouchFlag(FlagPath(dir, 'r2_batch.flag'));
+    Chk('mpab_cocuk_tam_kilit', WaitFlag(FlagPath(dir, 'r3_excl.flag'), 30000),
+      'cocuk surec tam kilidi aldi');
+
+    { AbortBatch'in temizligi de dosya kilidine girmemeli: cocuk tam
+      kilidi tutarken 30 sn'lik yeniden denemeye DUSMEMELI. }
+    t0 := GetTickCount64;
+    try A.Tb.AbortBatch
+    except on E: Exception do aMsg := E.ClassName + ': ' + E.Message; end;
+    ms := GetTickCount64 - t0;
+
+    Chk('mpab_begin_hata_yok', bMsg = '', 'begin=' + bMsg);
+    Chk('mpab_delete_hata_yok', dMsg = '', 'delete=' + dMsg);
+    Chk('mpab_hata_yok', aMsg = '', 'istisna=' + aMsg);
+    Chk('mpab_hizli', ms < 3000, 'abort_ms=' + IntToStr(ms));
+    Chk('mpab_yanlis_rezervasyon_birakilmadi',
+      not A.Be.Engine.Store.WriteHeld, 'hold bizde degil');
+
+    { Okumalar cocuk serbest birakildiktan SONRA: taze RO/VERIFY dosya
+      kilidi ister ve cocuk tam kilidi tutarken "mesgul" verirdi. }
+    TouchFlag(FlagPath(dir, 'r4_done.flag'));
+    childRc := WaitChildExit(P, cout);
+    Chk('mpab_cocuk_cikis', childRc = 0,
+      'rc=' + IntToStr(childRc) + ' ' + Trim(cout));
+
+    Chk('mpab_hayalet_yok',
+      (A.IntQ('SELECT COUNT(*) FROM t WHERE id = 901') = 0)
+      and (A.IntQ('SELECT v FROM t WHERE id = 11') = 11),
+      'id=901 count=' + IntToStr(A.IntQ('SELECT COUNT(*) FROM t WHERE id = 901'))
+      + ' v(11)=' + IntToStr(A.IntQ('SELECT v FROM t WHERE id = 11')));
+
+    ok := True;
+    msg := '';
+    try
+      A.Tb.BeginBatch;
+      A.Sq.Exec('INSERT INTO t (id,v,s) VALUES (901,901,''ab2'')');
+      A.Tb.CommitBatch;
+    except
+      on E: Exception do
+      begin
+        ok := False;
+        msg := E.ClassName + ': ' + E.Message;
+      end;
+    end;
+    Chk('mpab_ayni_pk_yeniden', ok and A.HasKey(901), 'msg=' + msg);
+
+    ks := KeySetsOf(ADb, A);
+    Chk('mpab_anahtar_kumeleri',
+      (ks.Oturum = '11,901') and (ks.Taze = ks.Oturum) and (ks.Reopen = ks.Oturum),
+      'A=[' + ks.Oturum + '] taze=[' + ks.Taze + '] reopen=[' + ks.Reopen + ']');
+
+    ver := VerifyFull(ADb, rep, phys);
+    Chk('mpab_verify', ver and (phys = 3), 'fiziksel=' + IntToStr(phys) + ' | ' + rep);
+  finally
+    A.Free;
+  end;
+end;
+
+begin
+  GChildExe := ExpandFileName(ParamStr(0));
+  { Cocuk mod: ebeveynin baslattigi yardimci surec. }
+  if (ParamCount >= 3) and (ParamStr(1) = CHILD_MODE) then
+    Halt(RunChild(ParamStr(3), ParamStr(2)));
+
   GPass := 0;
   GFail := 0;
   GDir := IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)) + 'tmp');
@@ -648,6 +976,12 @@ begin
 
   WriteLn('== 1000 dongu deterministik');
   LoopScenarios(DbOf('dongu'));
+
+  WriteLn('== iki surecli temizlik cekismesi (commit)');
+  ScenarioProcCommit(DbOf('mpc'));
+
+  WriteLn('== iki surecli temizlik cekismesi (abort)');
+  ScenarioProcAbort(DbOf('mpa'));
 
   WriteLn('SONUC failed_delete_consistency PASS=', GPass, ' FAIL=', GFail);
   Flush(Output);

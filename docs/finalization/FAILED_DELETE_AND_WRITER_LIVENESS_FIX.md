@@ -10,7 +10,13 @@ canlilik kirmizisi test yapilandirmasi hizalandirilarak giderildi; motor
 degismedi (kapi 2 + Stage B + 900 s). 900 s soak yesil (7 PASS / 0 FAIL),
 7200 s soak yesil (7 PASS / 0 FAIL, bolum 8.6). Dort kapi ortam bagimli
 olarak SKIP, `network_limits` icinde 4 kontrol SKIP; hicbiri PASS sayilmaz.
-Bilinen acik kusur yok; cozulmeyen riskler bolum 11.
+Bu raporun kapsadigi kusur sinifi kapalidir. Ancak SKILL12 incelemesi
+`CommitBatch`'in basarisiz commit temizlik yolunda KALAN bir bosluk
+buldu (rezervasyon alinamadigi durumda temizlik `FEngCs.Enter` ile
+dosya kilidi istiyordu). O bosluk SKILL11A'da kapatildi ve iki surecli
+deterministik testle kanitlandi; ayrintilar
+`docs/finalization/COMMIT_CLEANUP_LOCK_AND_CONCURRENCY_FIX.md`
+raporundadir. Cozulmeyen riskler icin bolum 11.
 
 ---
 
