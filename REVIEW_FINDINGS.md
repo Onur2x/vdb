@@ -97,6 +97,10 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-50 | P2 | Yedek kopyalari capraz-surec anlik goruntu kilidi tutmuyor: karisik sayfa imaji | STATIK |
 | R-51 | P2 | `EndIoWrite`/`ReleaseWrite` paylasimli kilidi geri alamazsa `FReadDepth` pozitif kaliyor | STATIK |
 | R-52 | P2 | `TryPrefetched` `CheckReadImage`'i atliyor: bozuk/torn sayfa onbellege giriyor | STATIK |
+| R-53 | P0 | Ölü süreçten kalan replikasyon kilidi kalıcı kesinti (kilit devralınmıyor) | DÜZELTİLDİ, kırmızı→yeşil |
+| R-54 | P1 | `CollectGroupFiles` her PUMP'ta tüm taşıma dizinini yeniden tarıyor: O(N²) verim düşüşü | DÜZELTİLDİ, kırmızı→yeşil |
+| R-55 | P1 | ChangeLog `SeqRange`/`ExtractGroups` her çağrıda tüm segmentleri çözüyor: ikinci O(N²) | DÜZELTİLDİ, kırmızı→yeşil |
+| R-56 | P1 | R-55 segment dizini süreç genelinde kilitsiz paylaşılıyor (eşzamanlı PUMP) | DÜZELTİLDİ, 82/82 |
 
 ---
 
@@ -1851,3 +1855,194 @@ reddedilirdi.
 magic/PageNo/CRC denetle) ve ancak gecerse `Exit(True)`.
 
 **Guven:** orta
+
+---
+
+## 14. SKILL13 - V3 mantiksal replikasyon veri guvenligi sertlestirmesi
+
+SKILL10/11/11A duzeltmeleri korunarak V3 replikasyonu (V2 `VDbReplication.pas`
+kapsam disi) sertlestirildi. R-53/R-54/R-55 bu bolumde; degisikliklerin tamami
+`VDbReplV3.pas`, `VDbBackendV3.pas`, `VDbChangeLog.pas` ve `tests/run_gates.sh`
+icinde, testler `tests/repl_v3/` altinda.
+
+### 14.1 R-53 - Olu surecten kalan replikasyon kilidi kalici kesinti (P0) - DUZELTILDI
+
+**Durum:** DUZELTILDI (kirmizi -> yesil kanitli)
+
+**Dosya/satir**
+- `VDbReplV3.pas:222` - `ReplHostName` (Win `GetComputerNameW` / UNIX `fpUname`)
+- `VDbReplV3.pas:246` - `ReplPidAlive` (Win `OpenProcess`+`GetExitCodeProcess`;
+  `ERROR_ACCESS_DENIED` -> canli; UNIX `/proc/<pid>` `fpStat`)
+- `VDbReplV3.pas:288` - `ReplTryBreakStaleLock` (owner `<pid> <ms> <host>`)
+- `VDbReplV3.pas` - `ReplLockAcquire` zaman asiminda en fazla bir kez devralma
+
+**Mekanizma ve etki**
+Kilit `CreateDir` ile alinan bir dizin + `owner.txt` idi. Surec kilitliyken
+cokerse (cokme testi, guc kesintisi, kill -9) dizin diskte kaliyor ve ayni slot
+bir daha asla kilitlenemiyordu: replikasyon kalici olarak duruyor, tek care elle
+dizin silmek. Bu bir kullanilabilirlik/veri tazeligi hatasi: standby sonsuza
+kadar geride kaliyor, RPO sinirsiz buyuyor.
+
+Devralma yalniz su kosullarda yapilir: owner dosyasi okunabilir, host AYNI
+makine, pid OLU (ve kendi pid'imiz degil). Farkli host, canli pid veya okunamaz
+owner -> dosyaya DOKUNULMAZ (bolunmus beyin korumasi). Devralma, benzersiz
+`<kilit>.stale.<pid>.<ms>` adina atomik `RenameFile` ile yapilir; yaris
+kaybeden surec kilidi alamaz. Kilit suresi (5000 ms) degismedi; devralma
+zaman asimi sonrasi tek seferliktir (`broken` bayragi).
+
+**Kanit**
+- Devralma gecici olarak kapatildiginda: `FAIL e7_olu_kilit_devralindi`,
+  `SONUC: 81 PASS, 1 FAIL` (`build\s9\rv3_red.out`).
+- Acikken: `SONUC: 82 PASS, 0 FAIL` (`build\s9\rv3b.out`).
+- `e8_canli_kilit_bozulmadi` PASS (canli pid'li kilit devralinmiyor).
+
+**Test:** `tests/repl_v3/repl_v3.lpr` e7, e8.
+
+**Guven:** yuksek (kirmizi->yesil)
+
+### 14.2 R-54 - `CollectGroupFiles` her PUMP'ta tum dizini tariyor: O(N^2) (P1) - DUZELTILDI
+
+**Durum:** DUZELTILDI (olcumle kanitli)
+
+**Dosya/satir**
+- `VDbReplV3.pas:1181-1217` - yeni `CollectGroupFiles(ADir, AAfter, AMax,
+  out AFirst, AGapAt)`: sinirli ileri probe, dizin taramasi/onbellek YOK
+- `VDbReplV3.pas:677-680` - `GroupFileName` kanonik `g-<seq:020d>.vrgp`
+- `VDbReplV3.pas:1248`, `1264-1294`, `1357-1362` - `ApplyOnce` uyarlamasi ve
+  bosluk hatasi
+
+**Mekanizma ve etki**
+Eski `CollectGroupFiles` her cagrida `g-*.vrgp` icin tum dizini `FindFirst`
+ile tarayip sirali `TStringList`'e dolduruyordu. `ApplyOnce` her PUMP'ta bir kez
+cagrildigi icin, tasima dizini buyudukce toplam is O(N^2) oluyordu. Olculen:
+900 s soak'ta verim 23 satir/s -> ~3 satir/s (dogrusal dusus), ayni veri
+miktarina ulasmak giderek uzuyor.
+
+Dosya adlari kanonik oldugu icin bir sonraki dosya dogrudan `FileExists` ile
+yoklanabilir: yol artik HER ZAMAN O(AMax) (AMax = `VDBREPL_BATCH` = 256),
+dizin taramasi ve onbellek yok. `AAfter+1 .. AAfter+AMax` araliginda ilk eksik
+seq `stopped` yapar; ondan SONRAKI ilk var olan dosya `laterSeq` olarak
+kaydedilir ve `AGapAt := AAfter + Result.Count + 1` ile bosluk bildirilir.
+Yayinci (ShipOnce) gruplari SIRAYLA yazar; AMax penceresi disindaki dosya
+onceki partide yakalanir, dolayisiyla bu sinirli probe bosluk teshisi icin
+yeterlidir.
+
+**Onemli:** Ilk surumde tam tarama sonucu dizin damgasi (mtime+boyut) ile
+onbelleklenmisti. Linux (WSL, `/mnt/d`, DrvFs/9p) uzerinde dizin mtime'i dosya
+ekleme/silmede GUNCELLENMIYOR: b4'te silinen dosyayla yazilan onbellek b7'de
+bayat kaldi ve sahte `sirada bosluk: 22 bekleniyor, ilk mevcut 5` uretti
+(`b7_bosluk_onarildi`/`b8_tekrar_yok_sayildi` FAIL). Bu yuzden onbellek ve
+dizin taramasi tamamen kaldirildi; platformdan bagimsiz dogru davranis.
+
+Bosluk semantigi DEGISMEDI: kesintisiz onek uygulanir, `last_seq` kaydedilir,
+ardindan `gapAt <> 0` ise `sirada bosluk: <gapAt> bekleniyor (kesintisiz onek
+uygulandi)` hatasi verilir; hic onek yoksa `sirada bosluk: <gapAt> bekleniyor,
+ilk mevcut <first>` bildirilir - ATLAMA YOK (b5 `last_seq = gap-1`, b6 satir yok).
+
+**Kanit**
+- Windows ve Linux 82/82 kapi PASS (b4/b5/b6, b7/b8, b10 dahil).
+- Linux'ta onbellekli surum b7/b8 FAIL verdi; onbellek kaldirildiktan sonra
+  82 PASS (`build/wv3/run.log`).
+- `duration 300`: duzeltme oncesi 3220 satir / 10,7 satir/s -> sonrasi
+  11961 satir / 39,9 satir/s (`build\s9\stress_idx300.out`).
+
+**Test:** `tests/repl_v3/repl_v3.lpr` b4-b10; `repl_v3_stress.lpr duration`.
+
+**Guven:** yuksek
+
+### 14.3 R-55 - ChangeLog `SeqRange`/`ExtractGroups` her cagrida tum segmentleri cozuyor (P1) - DUZELTILDI
+
+**Durum:** DUZELTILDI (olcumle kanitli)
+
+**Dosya/satir**
+- `VDbChangeLog.pas:1708` - `TVdbLogSegIdx` (segment basina kayit dizini)
+- `VDbChangeLog.pas:1765` - `LogSegIdxEnsure` (yalniz buyuyen kuyrugu tarar)
+- `VDbChangeLog.pas:1897` - `LogSegIdxFirstAfter` (ikili arama)
+- `VDbChangeLog.pas:2028-2047` - `TVdbLogReader.SeqRange`
+- `VDbChangeLog.pas:2049-2110` - `TVdbLogReader.ExtractGroups`
+
+**Mekanizma ve etki**
+R-54 giderildikten sonra verim hala dusuyordu (300 s'de 10,7 satir/s, dilimler
+1274 -> 376). Profil, maliyetin SHIP tarafinda oldugunu gosterdi: PUMP basina
+`SeqRange` + `ExtractGroups` cagriliyor ve her ikisi de tum gunluk segmentlerini
+bastan sona okuyup her kaydin cercevesini/CRC/HMAC'ini dogruluyordu. Yani ikinci
+bir O(N^2). 12 saatlik soak'ta bu, gunluk buyudukce replikasyonun kendini
+frenlemesi demek.
+
+Artik her segment icin (Seq, Pos, IsPoint) dizini tutulur; dosya yalniz
+BUYUDUGUNDE kuyruk taranir ve her yeni kayit `ReadOneRecordRaw` ile ayni
+cerceve/CRC/HMAC dogrulamasindan gecer (guvenlik gevsetilmedi). Dosya kuculurse
+veya ayni boyutta damgasi degisirse onbellek sifirlanir. `ExtractGroups`
+segment basligini okuduktan sonra `Idx.LastSeq <= FromSeq` ise segmenti atlar,
+`LogSegIdxFirstAfter` ile konuma atlar ve konumdaki kaydin seq'ini `expectSeq`
+ile KARSILASTIRIR; uyusmazsa guvenli tam taramaya duser (sessiz yanlis konum
+riski yok). `SeqRange` artik O(segment sayisi).
+
+**Kanit**
+- 82/82 kapi PASS.
+- `duration 300` (`build\s9\stress_idx300.out`): 11961 satir, 39,9 satir/s,
+  dilimler 2306/2234/2740/2545/2136 - DUZ egri.
+- `duration 180` (`build\s9\stress_idx180.out`): 8996 satir, 50,0 satir/s.
+
+**Test:** `tests/repl_v3/repl_v3.lpr` (ChangeLog okuma yollari A-G);
+`repl_v3_stress.lpr duration` verim egrisi.
+
+**Guven:** yuksek
+
+### 14.4 R-56 - Segment dizini surec genelinde kilitsiz paylasiliyor (P1) - DUZELTILDI
+
+**Durum:** DUZELTILDI (derleme + 82/82 kapi)
+
+**Dosya/satir**
+- `VDbChangeLog.pas:1723-1728` - `GSegIdx` + yeni `GSegIdxGate: TCriticalSection`
+- `VDbChangeLog.pas:2045-2057` - `SeqRange`: dizin okumasi kilit altinda
+- `VDbChangeLog.pas:2095-2120` - `ExtractGroups`: `LogSegIdxEnsure`/`FirstAfter` kilit altinda
+- `VDbChangeLog.pas:2535-2552` - `initialization`/`finalization` (kilit ve kayitlar serbest)
+
+**Mekanizma ve etki**
+R-55'in getirdigi dizin `GSegIdx: TList<TVdbLogSegIdx>` surec genelinde TEK
+listedir ve anahtar `Path`'tir; kilidi yoktu. Ayni surecte iki is parcacigi
+(ornegin iki ayri DB'nin PUMP'u ya da ayni DB'de es zamanli SHIP/APPLY)
+`SeqRange`/`ExtractGroups` cagirdiginda `TList.Add` ve `Recs` dizisinin
+`SetLength` ile yeniden boyutlandirilmasi yarisabilir; sonuc bellek bozulmasi
+veya yanlis konumdur. Durabilite/atomiklik gevsetilmedi; yalniz bellek ici
+dizin erisimi serilestirildi.
+
+**Kanit**
+- Derleme: 2552 satir (yalniz bilinen warning/note).
+- `build\s9\repl_v3.exe > build\s9\rv3_h.out` -> `SONUC: 82 PASS, 0 FAIL, 0 NOTRUN`
+  (d2 iki thread'li PUMP ve d11 iki surecli PUMP dahil).
+
+**Test:** `tests/repl_v3/repl_v3.lpr` bolum D (d2 es zamanli PUMP), A-G genel.
+
+**Guven:** orta-yuksek (kilit kapsami SeqRange/ExtractGroups ile sinirli; dizine
+baska giris yolu yok)
+
+### 14.5 Linux'ta onceden var olan kapi sonuclari (bu degisikliklerin regresyonu DEGIL)
+
+**Durum:** KANITLANDI - HEAD kaynagiyla A/B karsilastirmasi
+
+Linux tam kapi paketi (`build\s9\gates_linux.log`) `KOSAN KAPI: 74`,
+`SONUC: FAIL` verdi. Basarisiz 3 kapi HEAD kaynagiyla da ayni sekilde
+basarisiz oldugu icin bunlar bu calismanin regresyonu degildir:
+
+| Kapi | HEAD (baseline) kosulari | Mevcut kosu |
+|------|--------------------------|-------------|
+| `gate_idle_lock` | 5/5 FAIL (6/8, 11/3, 11/3, 4/10, 8/6 PASS/FAIL) | 5/5 FAIL (11/3, 11/3, 4/10, 11/3, 11/3) |
+| `writer_reservation_liveness` | 2/5 FAIL (`PASS=57 FAIL=3`) | 1/5 FAIL (`PASS=57 FAIL=3`) |
+| `failed_delete_consistency` | `PASS=52 FAIL=4` | `PASS=52 FAIL=4` |
+| `checkpoint_view_consistency` | 5/5 rc=217 (`EInOutError: Error setting stream size`) | 5/5 rc=217 (ayni) |
+
+`gate_idle_lock` hatalarinin imzasi ayni: `EReadError: Stream read error`
+bir worker thread'inin commit'inde; `IL1/IL2/IL5` bundan turetilen sayim
+farklari. `IL3` (bosta OS kilidi kalinti) her iki kaynakta da kalici.
+`checkpoint_view_consistency` beser kosuda da rc=217 (`EInOutError: Error
+setting stream size`) verdi; `VDbEngine.pas` bu calismada degismedi.
+A/B ozeti: her uc kapida da HEAD ve mevcut kaynak ayni davranis (bkz.
+`build\s9\ab_out.txt`).
+`tests/repl_security/repl_security.lpr` Linux'ta derlenmiyor (`Can't find unit
+WinSock`, satir 34) - dosya HEAD'de commit'li ve bu calismada degismedi, yani
+onceden var olan bir platform sinirlamasi.
+
+**Guven:** yuksek (ayni test, ayni donanim, tek fark kaynak surumu)
+

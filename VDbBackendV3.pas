@@ -31,7 +31,7 @@ interface
 uses
   SysUtils, Classes, SyncObjs, Generics.Collections,
   VDbBackendApi, VDbPage, VDbPageStore, VDbPageHeap, VDbPageWal, VDbPageEngine,
-  VDbIdxFile, VDbSync, VDbCrypt, VDbChangeLog, VDbErr;
+  VDbIdxFile, VDbSync, VDbCrypt, VDbChangeLog, VDbErr, VDbReplV3;
 
 const
   { Bu boyuttan buyuk WAL'de commit sonrasi checkpoint yapilir. Cok kucuk
@@ -212,7 +212,7 @@ type
   end;
 
   TVdbBackendV3 = class(TInterfacedObject, IVDbBackend,
-    IVDbStoreRefreshNotify)
+    IVDbStoreRefreshNotify, IVdbReplHost)
   private
     type
       TBatchRec = record
@@ -498,6 +498,13 @@ type
         (SQLite synchronous=NORMAL davranisi; surec cokmesinde guvenli, isletim
         sistemi cokmesinde son commit'ler kaybolabilir). }
       FDurableOnFlush: Boolean;
+      { SKILL13: replikasyon rolu ZORUNLU yazma politikasidir. Standby iken
+        kullanici yazimlari reddedilir; yalnizca replikasyon uygulayicisi
+        (FReplApplying=True) yazabilir. FReplEpoch monoton artan devirdir
+        (fencing): eski devirdeki birincil yazamaz. }
+      FReplRole: TVdbReplRole;
+      FReplEpoch: QWord;
+      FReplApplying: Boolean;
       { Sprint 3.12: parti anahtarlarinin GELIS SIRASI. TDictionary
         dolasimi rastgele oldugu icin ApplyBatch sayfalara sicramali
         yaziyordu (olculen: 200k toplu yazim 8,0 us/satir; sirali
@@ -658,6 +665,8 @@ type
       ABusyMs: Integer = VDB_DEF_BUSY_MS);
     { v3.2: salt-okunur oturumda yazma denemelerini acik hataya cevirir. }
     procedure RequireWritable(AAllowUnusable: Boolean = False);
+    { SKILL13: <db>.repl\mode dosyasindan kalici replikasyon rolunu yukler. }
+    procedure LoadReplPolicy;
     { Sprint C (4.2): motor POISONED ise (kurtarma basarisiz) okuma da
       yazma da reddedilir; butunluk garanti edilemez. }
     procedure EnsureEngineUsable;
@@ -791,6 +800,12 @@ type
     { SKILL9 (Fix 2b): IVDbStoreRefreshNotify uygulamasi. Yalnizca kayit
       tutulur; geri cagrim motorun tam tazeleme sonunda ateslenir. }
     procedure SetFullRefreshHandler(AProc: TVdbFullRefreshProc; AUser: Pointer);
+    { SKILL13: IVdbReplHost uygulamasi (IVdbBackend'e metot eklenmez). }
+    function ReplLogKey: TBytes;
+    procedure ReplEnsureDurableLog;
+    procedure ReplSetApply(AValue: Boolean);
+    procedure ReplSetRole(ARole: TVdbReplRole; AEpoch: QWord);
+    procedure ReplGetRole(out ARole: TVdbReplRole; out AEpoch: QWord);
     property IsReadOnly: Boolean read FReadOnly;
     property BusyMs: Integer read FBusyMs;
     { v3.63 (SKILL5 7.1): bakim kilidi bekleme suresi (ms, varsayilan 3000).
@@ -826,6 +841,13 @@ type
       Acmadan once veritabani KAPALI olmali (acilista okunur). }
     property ChangeLogEnabled: Boolean
       read FChangeLogEnabled write FChangeLogEnabled;
+    { SKILL13: degisim gunlugunu ACIK veritabani uzerinde, ilk yazimdan
+      ONCE acar. Once ayarlanip sonra acilamayan `ChangeLogEnabled`
+      ozelliginin aksine bu yol GERCEKTEN calisir: taban imaji mevcut
+      commit'li durumdan alinir. ADurable=True iken her grup fsync edilir
+      (replikasyon icin ZORUNLU). Basarisizlikta acik istisna firlatilir:
+      sessizce duz metne donulmez. }
+    procedure EnableChangeLog(const ADurable: Boolean = True);
     { P-58c: tek surecli erisim modu. True iken dosya kilidi syscall'lari
       atlanir (LockReserve + LockExclusive + UnlockGen + UnlockStream).
       Uygulama tek surec oldugunu BILIYORSA acar. Varsayilan False. }
@@ -1168,6 +1190,12 @@ begin
   FDurableChangeLog := False;
   FLogProblem := '';
   FLogBaseSeq := 0;
+  { SKILL13: kalici replikasyon rolu (mode dosyasi) acilista geri yuklenir;
+    boylece standby yazma yasagi yeniden acilista da gecerlidir. }
+  FReplRole := vrrNone;
+  FReplEpoch := 0;
+  FReplApplying := False;
+  LoadReplPolicy;
   { v3.32 TEK DOSYA: degisim gunlugu (PITR/replikasyon altyapisi) artik
     OPT-IN. Varsayilan kapali oldugu icin `<db>.gen` dosyasi ve `<db>.log/`
     dizini olusmaz; dizinde yalniz `.odb` kalir. Kapaliyken PITR/replikasyon
@@ -1261,7 +1289,7 @@ begin
   FLog := TVdbChangeLog.Create;
   FLog.SyncGroups := FDurableChangeLog;
   try
-    FLog.Open(FPath, True);
+    FLog.Open(FPath, True, FKey);
   except
     on E: Exception do
     begin
@@ -1278,7 +1306,7 @@ begin
     Exit;
   end;
   FLogProblem := '';
-  rd := TVdbLogReader.Create(FPath);
+  rd := TVdbLogReader.Create(FPath, FKey);
   try
     bases := rd.ListBases;
     if Length(bases) = 0 then
@@ -1300,6 +1328,26 @@ begin
   finally
     rd.Free;
   end;
+end;
+
+procedure TVdbBackendV3.EnableChangeLog(const ADurable: Boolean);
+begin
+  if FReadOnly then
+    raise EVdbBackendV3.Create('salt-okunur veritabani: degisim gunlugu acilamaz');
+  if FLog <> nil then
+  begin
+    if ADurable then
+    begin
+      FDurableChangeLog := True;
+      FLog.SyncGroups := True;
+    end;
+    Exit;
+  end;
+  FChangeLogEnabled := True;
+  FDurableChangeLog := ADurable;
+  OpenChangeLog;
+  if (FLog = nil) or (not FLog.Enabled) then
+    raise EVdbBackendV3.Create('degisim gunlugu acilamadi: ' + FLogProblem);
 end;
 
 procedure TVdbBackendV3.LogPut(AKey: QWord; const AOld: TBytes; ANew: PByte; ANewLen: Integer);
@@ -1691,9 +1739,22 @@ begin
     FEng.EnsureUsable;
 end;
 
-procedure TVdbBackendV3.RequireWritable(AAllowUnusable: Boolean = False);
+procedure TVdbBackendV3.LoadReplPolicy;
+var
+  role: TVdbReplRole;
+  ep: QWord;
 begin
-  { Sprint C (4.2): POISONED motor (kurtarma basarisiz) yazma kabul etmez. }
+  FReplRole := vrrNone;
+  FReplEpoch := 0;
+  if VdbReplReadPolicy(FPath, role, ep) then
+  begin
+    FReplRole := role;
+    FReplEpoch := ep;
+  end;
+end;
+
+procedure TVdbBackendV3.RequireWritable(AAllowUnusable: Boolean = False);
+begin  { Sprint C (4.2): POISONED motor (kurtarma basarisiz) yazma kabul etmez. }
   EnsureEngineUsable;
   { SKILL11A: temizligi tamamlanamamis oturum yazmaya devam edemez; aksi
     halde FSets'te kalan kume sonraki commit ile kalicilasirdi. ABORT bu
@@ -1705,6 +1766,12 @@ begin
   if FReadOnly then
     raise EVdbBackendV3.Create(
       'salt-okunur veritabani: yazma yapilamaz (READONLY acilis)');
+  { SKILL13: standby rolu BILGI degil, ZORUNLU yazma politikasidir. Yalnizca
+    replikasyon uygulayicisi (FReplApplying) yazabilir; kullanici DML/DDL
+    reddedilir. STOP REPLICATION rolu temizler. }
+  if (FReplRole = vrrStandby) and (not FReplApplying) then
+    raise EVdbBackendV3.Create(
+      'replikasyon standby: yazma yapilamaz');
 end;
 
 destructor TVdbBackendV3.Destroy;
@@ -2571,7 +2638,7 @@ begin
   cut := VdbLogNowMs - Int64(FLogPruneDays) * Int64(86400000);
   hadOld := False;
   oldest := 0;
-  rd := TVdbLogReader.Create(FPath);
+  rd := TVdbLogReader.Create(FPath, FKey);
   try
     hadOld := rd.OldestGroupTsMs(oldest);
   finally
@@ -2581,7 +2648,7 @@ begin
   { Suresi dolmus bir ONEK var: once onu KAPSAYAN yeni taban imaji alinir,
     sonra onek silinir. Taban olmadan silmek PITR'i kirardi. }
   EnsureLogBase(0, 'budama tabani');
-  if VdbLogPruneAt(FPath, cut, FLogPruneBases, pr, err) then
+  if VdbLogPruneAt(FPath, cut, FLogPruneBases, pr, err, FKey) then
     FLogPruneErr := ''
   else
     FLogPruneErr := err;
@@ -6536,7 +6603,7 @@ begin
   BaseCount := 0;
   Result := False;
   if not LogSupported then Exit;
-  rd := TVdbLogReader.Create(FPath);
+  rd := TVdbLogReader.Create(FPath, FKey);
   try
     bases := rd.ListBases;
     BaseCount := Length(bases);
@@ -6591,7 +6658,7 @@ begin
     raise EVdbBackendV3.Create('PITR: ' + LogStatus);
   if DestPath = '' then
     raise EVdbBackendV3.Create('PITR: hedef yol bos');
-  rd := TVdbLogReader.Create(FPath);
+  rd := TVdbLogReader.Create(FPath, FKey);
   try
     bases := rd.ListBases;
     if Length(bases) = 0 then
@@ -6781,7 +6848,7 @@ begin
   Result := 0;
   if not LogSupported then
     raise EVdbBackendV3.Create('ARCHIVE WAL: ' + LogStatus);
-  rd := TVdbLogReader.Create(FPath);
+  rd := TVdbLogReader.Create(FPath, FKey);
   try
     srcDir := rd.Dir;
     if not DirectoryExists(srcDir) then
@@ -6907,7 +6974,7 @@ begin
     if cut > 0 then
     begin
       oldest := 0;
-      rd := TVdbLogReader.Create(FPath);
+      rd := TVdbLogReader.Create(FPath, FKey);
       try
         if rd.OldestGroupTsMs(oldest) and (oldest < cut) then
           needBase := True;
@@ -6916,7 +6983,7 @@ begin
       end;
     end;
     if needBase then EnsureLogBase(0, 'budama tabani');
-    Result := VdbLogPruneAt(FPath, cut, FLogPruneBases, pr, AErr);
+    Result := VdbLogPruneAt(FPath, cut, FLogPruneBases, pr, AErr, FKey);
     ADroppedSegments := pr.DroppedSegments;
     ADroppedBaseFiles := pr.DroppedBaseFiles;
     ABytesFreed := pr.BytesFreed;
@@ -6973,6 +7040,43 @@ begin
     Exit;
   end;
   Result := True;
+end;
+
+{ ------------------------------------------------- SKILL13 replikasyon host }
+
+function TVdbBackendV3.ReplLogKey: TBytes;
+begin
+  SetLength(Result, Length(FKey));
+  if Length(FKey) > 0 then
+    Move(FKey[0], Result[0], Length(FKey));
+end;
+
+procedure TVdbBackendV3.ReplEnsureDurableLog;
+begin
+  { Replikasyon acikken degisim gunlugu DAYANIKLI olmak ZORUNDA: birincil
+    commit'i standby'a ulasmadan kaybolmamali. }
+  FDurableChangeLog := True;
+  FDurableOnFlush := True;
+  if FLog <> nil then
+    FLog.SyncGroups := True;
+end;
+
+procedure TVdbBackendV3.ReplSetApply(AValue: Boolean);
+begin
+  FReplApplying := AValue;
+end;
+
+procedure TVdbBackendV3.ReplSetRole(ARole: TVdbReplRole; AEpoch: QWord);
+begin
+  FReplRole := ARole;
+  FReplEpoch := AEpoch;
+end;
+
+procedure TVdbBackendV3.ReplGetRole(out ARole: TVdbReplRole;
+  out AEpoch: QWord);
+begin
+  ARole := FReplRole;
+  AEpoch := FReplEpoch;
 end;
 
 end.

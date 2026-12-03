@@ -198,6 +198,34 @@ R-15..R-28 duzeltmeleri de ayni commit kapsamina girecek.
 
 ---
 
+## Asama H - SKILL13: V3 replikasyon veri guvenligi sertlestirmesi
+
+**Durum: TAMAM (gelistirme + dogrulama tamamlandi).** V2 `VDbReplication.pas` kapsam disi; SKILL10/11/11A
+duzeltmeleri korundu; mevcut ozellikler yeniden yazilmadi.
+
+| Is | Durum |
+|---|---|
+| ChangeLog kimlik dogrulamali sifreleme (AES-256-CTR + HMAC-SHA256, encrypt-then-MAC) | TAMAM (`VDbChangeLog.pas`) |
+| Tasima dosyasi v2 (nonce + sifreli metin + HMAC, KeyId/epoch; HMAC CRC'den once) | TAMAM |
+| Atomik dosya degistirme (Win `MoveFileExW`, POSIX `fpRename` + fsync + dizin flush) | TAMAM |
+| OS surec duzeyinde kilit + olu surec devralma (R-53) | TAMAM, kirmizi->yesil |
+| Epoch fencing; v1 (sifresiz) tasimada epoch yazilmamasi hatasi | TAMAM |
+| Standby yazma reddi (`replikasyon standby: yazma yapilamaz`) | TAMAM |
+| `IVdbReplHost` ozel arayuzu (`IVdbBackend` degismedi) | TAMAM |
+| R-54: `CollectGroupFiles` O(N^2) | TAMAM, olcumle kanitli (sinirli ileri probe; dizin onbellegi Linux DrvFs'te yanlis oldugu icin kaldirildi) |
+| R-55: ChangeLog segment kayit dizini O(N^2) | TAMAM, olcumle kanitli |
+| R-56: Segment dizini kilitsiz paylasim (eszamanli PUMP) | TAMAM, TCriticalSection + 82/82 |
+| `tests/repl_v3/repl_v3.lpr` - 82 kapi (A-G) | Windows 82 PASS, Linux 82 PASS, 0 FAIL, 0 NOTRUN |
+| Windows tam kapi paketi (`tests/run_gates.sh`) | 75 kapi, PASS, RC=0 |
+| `tests/repl_v3/repl_v3_stress.lpr` - loops/conc/duration | loops 1000, conc 20, duration PASS |
+| `tests/run_gates.sh` repl_v3 entegrasyonu | TAMAM |
+| 7200 s soak (SKILL13 §11 zorunlu) | PASS her iki platformda: Windows 396857 satir/55,1 satir/s, Linux ext4 351846 satir/48,9 satir/s, 2 saat duz egri |
+
+**Cikis kriteri:** 0 FAIL tam kapi kosusu (Windows + Linux), soak sonucu,
+§12 teslim raporu ve commit.
+
+---
+
 ## Asama bagimlilik grafigi
 
 ```

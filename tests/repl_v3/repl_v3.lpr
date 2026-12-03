@@ -1,0 +1,1505 @@
+program repl_v3;
+{ SKILL13 KAPISI - V3 MANTIKSAL REPLIKASYON VERI BUTUNLUGU.
+
+  Gruplar:
+    A temel replikasyon (taban + 1000+ grup, anahtar/deger esitligi)
+    B sira/bosluk/tekrar/eski devir
+    C bozulma/saldiri (kesik, DataLen, tur, fazla bayt, taban yolu)
+    D es zamanlilik (2 is parcacigi, 2 OS sureci, START/STOP, PUMP/DROP)
+    E cokme/kurtarma (slot konumu geri alinmis gibi)
+    F standby yazma yasagi (SQL INSERT/UPDATE/DELETE/DDL/COPY)
+    G sifreleme (degisim gunlugu + tasima, canary, yanlis anahtar, bit flip)
+
+  Her kontrol ayri PASS/FAIL verir. SKIP/NOTRUN PASS sayilmaz.
+  Beklemeler sinirlidir ve yarisi "cozmek" icin degil, kilit/try vermek
+  icindir; basari bekleme suresine bagli degildir. }
+
+{$mode delphi}{$H+}
+{$IFDEF UNIX}{$DEFINE USE_CTHREADS}{$ENDIF}
+
+uses
+  {$IFDEF UNIX}cthreads, BaseUnix,{$ENDIF}
+  {$IFDEF WINDOWS}Windows,{$ENDIF}
+  SysUtils, Classes, Process,
+  VDbBackendApi, VDbBackendV3, VDbReplV3, VDbChangeLog, VDbCrc32,
+  VDbCryptoCore, VDbTable, VDbSql;
+
+const
+  SLOT = 's1';
+  CANARY = 'CANARY-PLAINTEXT-MUST-NOT-APPEAR-1234567890';
+
+var
+  GPass, GFail, GNotRun: Integer;
+  GRoot: string;
+  GKey: TBytes;
+  GSq: TVSql;
+  GTb: TVTableDb;
+
+procedure Chk(const AName: string; AOk: Boolean; const ADetail: string);
+begin
+  if AOk then
+  begin
+    Inc(GPass);
+    WriteLn('PASS ', AName, ' - ', ADetail);
+  end
+  else
+  begin
+    Inc(GFail);
+    WriteLn('FAIL ', AName, ' - ', ADetail);
+  end;
+  Flush(Output);
+end;
+
+procedure NotRun(const AName, AWhy: string);
+begin
+  Inc(GNotRun);
+  WriteLn('NOTRUN ', AName, ' - ', AWhy);
+  Flush(Output);
+end;
+
+procedure WipeDir(const ADir: string);
+var
+  sr: TSearchRec;
+  d: string;
+begin
+  if not DirectoryExists(ADir) then Exit;
+  d := IncludeTrailingPathDelimiter(ADir);
+  if FindFirst(d + '*', faAnyFile, sr) = 0 then
+  begin
+    repeat
+      if (sr.Name <> '.') and (sr.Name <> '..') then
+      begin
+        if (sr.Attr and faDirectory) <> 0 then
+          WipeDir(d + sr.Name)
+        else
+          SysUtils.DeleteFile(d + sr.Name);
+      end;
+    until FindNext(sr) <> 0;
+    FindClose(sr);
+  end;
+  RemoveDir(ADir);
+end;
+
+function BytesOf(const S: string): TBytes;
+begin
+  SetLength(Result, Length(S));
+  if Length(S) > 0 then
+    Move(S[1], Result[0], Length(S));
+end;
+
+function StrOf(const B: TBytes): string;
+begin
+  SetLength(Result, Length(B));
+  if Length(B) > 0 then
+    Move(B[0], Result[1], Length(B));
+end;
+
+function ReadWhole(const APath: string): TBytes;
+var
+  f: TFileStream;
+begin
+  Result := nil;
+  f := TFileStream.Create(APath, fmOpenRead or fmShareDenyNone);
+  try
+    SetLength(Result, f.Size);
+    if f.Size > 0 then
+      f.ReadBuffer(Result[0], f.Size);
+  finally
+    f.Free;
+  end;
+end;
+
+procedure WriteWhole(const APath: string; const AData: TBytes);
+var
+  f: TFileStream;
+begin
+  ForceDirectories(ExtractFileDir(APath));
+  f := TFileStream.Create(APath, fmCreate);
+  try
+    if Length(AData) > 0 then
+      f.WriteBuffer(AData[0], Length(AData));
+  finally
+    f.Free;
+  end;
+end;
+
+function HostNameOf: string;
+{$IFDEF WINDOWS}
+var
+  buf: array[0..MAX_COMPUTERNAME_LENGTH + 1] of Char;
+  n: DWORD;
+begin
+  n := SizeOf(buf);
+  Result := '';
+  if Windows.GetComputerName(PChar(@buf[0]), n) then
+    Result := string(AnsiString(PAnsiChar(@buf[0])));
+end;
+{$ELSE}
+var
+  u: utsname;
+begin
+  Result := '';
+  FillChar(u, SizeOf(u), 0);
+  if fpUname(u) = 0 then
+    Result := string(AnsiString(PAnsiChar(@u.nodename[0])));
+end;
+{$ENDIF}
+
+{ Kilit dizinini, sahibi APid olan (olu ya da canli) bir surec birakmis
+  gibi kur. Bicim: "<pid> <ms> <makine adi>". }
+procedure WriteStaleLock(const ALockDir: string; APid: LongWord);
+begin
+  ForceDirectories(ALockDir);
+  WriteWhole(IncludeTrailingPathDelimiter(ALockDir) + 'owner.txt',
+    BytesOf(IntToStr(APid) + ' 1 ' + HostNameOf + LineEnding));
+end;
+
+procedure PutU32(var B: TBytes; P: Integer; V: LongWord);
+begin
+  B[P] := Byte(V and $FF);
+  B[P + 1] := Byte((V shr 8) and $FF);
+  B[P + 2] := Byte((V shr 16) and $FF);
+  B[P + 3] := Byte((V shr 24) and $FF);
+end;
+
+function GetU32(const B: TBytes; P: Integer): LongWord;
+begin
+  Result := LongWord(B[P]) or (LongWord(B[P + 1]) shl 8) or
+    (LongWord(B[P + 2]) shl 16) or (LongWord(B[P + 3]) shl 24);
+end;
+
+procedure PutI64(var B: TBytes; P: Integer; V: Int64);
+var
+  q: QWord;
+  i: Integer;
+begin
+  q := QWord(V);
+  for i := 0 to 7 do
+    B[P + i] := Byte((q shr (8 * i)) and $FF);
+end;
+
+function GetI64(const B: TBytes; P: Integer): Int64;
+var
+  q: QWord;
+  i: Integer;
+begin
+  q := 0;
+  for i := 0 to 7 do
+    q := q or (QWord(B[P + i]) shl (8 * i));
+  Result := Int64(q);
+end;
+
+{ Durum dosyasini (slot) oku: last_seq / epoch / role. }
+function SlotFileOf(ABe: IVdbBackend; const AName: string): string;
+begin
+  Result := IncludeTrailingPathDelimiter(VdbReplSlotDir(ABe.FilePath)) +
+    AName + '.slot';
+end;
+
+function SlotValue(const APath, AKey: string): string;
+var
+  L: TStringList;
+begin
+  Result := '';
+  if not FileExists(APath) then Exit;
+  L := TStringList.Create;
+  try
+    L.LoadFromFile(APath);
+    Result := L.Values[AKey];
+  finally
+    L.Free;
+  end;
+end;
+
+procedure SlotSet(const APath, AKey, AValue: string);
+var
+  L: TStringList;
+begin
+  L := TStringList.Create;
+  try
+    L.LoadFromFile(APath);
+    L.Values[AKey] := AValue;
+    L.SaveToFile(APath);
+  finally
+    L.Free;
+  end;
+end;
+
+function TransportDir(const APath, AName: string): string;
+begin
+  Result := IncludeTrailingPathDelimiter(APath) + AName;
+end;
+
+function GroupPath(const ADir: string; ASeq: Int64): string;
+begin
+  Result := IncludeTrailingPathDelimiter(ADir) + 'g-' +
+    Format('%.20d', [ASeq]) + '.vrgp';
+end;
+
+{ Tasima dosyalarini sirala (adi = seq). }
+function ListGroups(const ADir: string): TStringList;
+var
+  sr: TSearchRec;
+begin
+  Result := TStringList.Create;
+  Result.Sorted := True;
+  if not DirectoryExists(ADir) then Exit;
+  if FindFirst(IncludeTrailingPathDelimiter(ADir) + 'g-*.vrgp',
+    faAnyFile, sr) = 0 then
+  begin
+    repeat
+      if (sr.Attr and faDirectory) = 0 then
+        Result.Add(sr.Name);
+    until FindNext(sr) <> 0;
+    FindClose(sr);
+  end;
+end;
+
+function SeqOfName(const AName: string): Int64;
+begin
+  Result := StrToInt64Def(Copy(AName, 3, Length(AName) - 7), -1);
+end;
+
+{ Tek v1 tasima dosyasi uret (baslik CRC'si dahil). }
+procedure CraftV1(const APath: string; ASeq: Int64; AKind, AFlags,
+  AGen: LongWord; const AData: TBytes; const ABaseName: string;
+  AEpoch: QWord);
+var
+  h, all: TBytes;
+  nb, dl: Integer;
+  crc: LongWord;
+begin
+  dl := Length(AData);
+  nb := Length(ABaseName);
+  SetLength(h, VDBREPL_HDR);
+  FillChar(h[0], VDBREPL_HDR, 0);
+  PutU32(h, 0, VDBREPL_MAGIC);
+  PutU32(h, 4, VDBREPL_VER);
+  PutI64(h, 8, ASeq);
+  PutI64(h, 16, 1000);
+  PutU32(h, 24, AKind);
+  PutU32(h, 28, AFlags);
+  PutU32(h, 32, AGen);
+  PutU32(h, 36, LongWord(dl));
+  if dl > 0 then
+    crc := VDbCrc32OfBytes(AData, dl)
+  else
+    crc := 0;
+  PutU32(h, 40, crc);
+  PutU32(h, 44, LongWord(nb));
+  PutI64(h, 52, Int64(AEpoch));
+  crc := VDbCrc32OfBytes(h, 48);
+  PutU32(h, 48, crc);
+  SetLength(all, VDBREPL_HDR + dl + nb);
+  Move(h[0], all[0], VDBREPL_HDR);
+  if dl > 0 then Move(AData[0], all[VDBREPL_HDR], dl);
+  if nb > 0 then Move(ABaseName[1], all[VDBREPL_HDR + dl], nb);
+  WriteWhole(APath, all);
+end;
+
+procedure FixHeaderCrc(var AData: TBytes);
+begin
+  PutU32(AData, 48, VDbCrc32OfBytes(AData, 48));
+end;
+
+function BytesContains(const AHay, ANeedle: TBytes): Boolean;
+var
+  i, j: Integer;
+begin
+  Result := False;
+  if Length(ANeedle) = 0 then Exit;
+  for i := 0 to Length(AHay) - Length(ANeedle) do
+  begin
+    j := 0;
+    while (j < Length(ANeedle)) and (AHay[i + j] = ANeedle[j]) do Inc(j);
+    if j = Length(ANeedle) then Exit(True);
+  end;
+end;
+
+function DirContainsBytes(const ADir: string; const ANeedle: TBytes;
+  out AHit: string): Boolean;
+var
+  sr: TSearchRec;
+  d: string;
+begin
+  Result := False;
+  AHit := '';
+  if not DirectoryExists(ADir) then Exit;
+  d := IncludeTrailingPathDelimiter(ADir);
+  if FindFirst(d + '*', faAnyFile, sr) = 0 then
+  begin
+    repeat
+      if (sr.Name = '.') or (sr.Name = '..') then Continue;
+      if (sr.Attr and faDirectory) <> 0 then
+      begin
+        if DirContainsBytes(d + sr.Name, ANeedle, AHit) then
+        begin
+          Result := True;
+          Exit;
+        end;
+      end
+      else if (sr.Size > 0) and BytesContains(ReadWhole(d + sr.Name), ANeedle) then
+      begin
+        AHit := d + sr.Name;
+        Result := True;
+        Exit;
+      end;
+    until FindNext(sr) <> 0;
+    FindClose(sr);
+  end;
+end;
+
+function OpenPlain(const APath: string; ABusy: Integer): TVdbBackendV3;
+begin
+  Result := TVdbBackendV3.Create(APath, True, 512, ABusy);
+end;
+
+function OpenEnc(const APath: string; ABusy: Integer): TVdbBackendV3;
+begin
+  Result := TVdbBackendV3.CreateWithKey(APath, GKey, True, 512, ABusy);
+end;
+
+function OpenRetry(const APath: string; AEnc: Boolean; ABusy: Integer): TVdbBackendV3;
+var
+  i: Integer;
+begin
+  Result := nil;
+  for i := 1 to 200 do
+  begin
+    try
+      if AEnc then
+        Result := OpenEnc(APath, ABusy)
+      else
+        Result := OpenPlain(APath, ABusy);
+      Exit;
+    except
+      on E: Exception do
+      begin
+        Result := nil;
+        if i = 200 then raise;
+        Sleep(50);
+      end;
+    end;
+  end;
+end;
+
+{ PUMP dongusu: hata yok ve is yok olana kadar. }
+function PumpAll(ABe: IVdbBackend; AMax: Integer; out ATotal: Int64;
+  out ABaseInstalled: Boolean; out AErr: string): Boolean;
+var
+  i, idle: Integer;
+  n: Int64;
+  bi: Boolean;
+  msg: string;
+begin
+  ATotal := 0;
+  ABaseInstalled := False;
+  AErr := '';
+  idle := 0;
+  Result := False;
+  for i := 1 to AMax do
+  begin
+    if not VdbReplPump(ABe, n, bi, msg) then
+    begin
+      AErr := msg;
+      Exit;
+    end;
+    if bi then ABaseInstalled := True;
+    Inc(ATotal, n);
+    if n = 0 then
+    begin
+      Inc(idle);
+      if idle >= 2 then
+      begin
+        Result := True;
+        Exit;
+      end;
+    end
+    else
+      idle := 0;
+  end;
+  AErr := 'PUMP dongusu ust siniri asildi (is bitmedi)';
+end;
+
+{ --- A: temel replikasyon ------------------------------------------------ }
+
+procedure RunA;
+var
+  dir, pdb, sdb, ship, msg, err, v: string;
+  bp, bs: IVdbBackend;
+  ok, baseInst: Boolean;
+  i, cnt: Integer;
+  total: Int64;
+  keysP, keysS: TQWordArray;
+  valsP, valsS: TValArray;
+  rep: string;
+  same: Boolean;
+  tmp: TBytes;
+begin
+  dir := GRoot + 'a';
+  WipeDir(dir);
+  ForceDirectories(dir);
+  pdb := dir + PathDelim + 'p.odb';
+  sdb := dir + PathDelim + 's.odb';
+  ship := dir + PathDelim + 'ship';
+  bp := nil;
+  bs := nil;
+  try
+    bp := OpenPlain(pdb, 0);
+    (bp as TVdbBackendV3).EnableChangeLog(True);
+    Chk('a0_changelog_acik', bp.ReplSupported, bp.LogStatus);
+    { Her Put ayri bir commit: her biri kendi ChangeLog grubunu uretir
+      (bir grup = bir commit; seq grup basina 1 artar). }
+    for i := 1 to 1200 do
+    begin
+      bp.Put(1000 + i, BytesOf(Format('v%d', [i])));
+      bp.Flush;
+    end;
+    ok := VdbReplStart(bp, True, SLOT, ship, msg);
+    Chk('a1_primary_start', ok, msg);
+    if not ok then Exit;
+    ok := PumpAll(bp, 30, total, baseInst, err);
+    Chk('a2_primary_ship', ok and (total >= 1201),
+      Format('shipped=%d err=%s', [total, err]));
+    if not ok then Exit;
+
+    bs := OpenPlain(sdb, 0);
+    (bs as TVdbBackendV3).EnableChangeLog(True);
+    ok := VdbReplStart(bs, False, SLOT, ship, msg);
+    Chk('a3_standby_start', ok, msg);
+    if not ok then Exit;
+    ok := PumpAll(bs, 40, total, baseInst, err);
+    Chk('a4_standby_apply', ok, Format('applied=%d err=%s', [total, err]));
+    Chk('a5_taban_kuruldu', baseInst, 'taban imaji RESTORE edildi');
+    if not ok then Exit;
+
+    bp.ScanAll(keysP, valsP);
+    bs.ScanAll(keysS, valsS);
+    same := Length(keysP) = Length(keysS);
+    if same then
+      for i := 0 to High(keysP) do
+        if (keysP[i] <> keysS[i]) or (StrOf(valsP[i]) <> StrOf(valsS[i])) then
+        begin
+          same := False;
+          Break;
+        end;
+    Chk('a6_anahtar_deger_esit', same,
+      Format('primary=%d standby=%d', [Length(keysP), Length(keysS)]));
+    v := '';
+    if bs.Get(1000 + 777, tmp) then
+      v := 'ok';
+    Chk('a7_ornek_satir', v = 'ok', 'anahtar 1777 standby''de');
+
+    Chk('a8_primary_verify', bp.Verify(rep), rep);
+    Chk('a9_standby_verify', bs.Verify(rep), rep);
+  finally
+    bs := nil;
+    bp := nil;
+  end;
+
+  { Reopen: kume ve deger ayni kalmali. }
+  bp := nil;
+  bs := nil;
+  try
+    bp := OpenPlain(pdb, 0);
+    bs := OpenPlain(sdb, 0);
+    cnt := bp.Count;
+    ok := (cnt = 1200) and (bs.Count = 1200);
+    Chk('a10_reopen_sayim', ok,
+      Format('primary=%d standby=%d', [bp.Count, bs.Count]));
+    keysP := nil; valsP := nil; keysS := nil; valsS := nil;
+    bp.ScanAll(keysP, valsP);
+    bs.ScanAll(keysS, valsS);
+    same := Length(keysP) = Length(keysS);
+    if same then
+      for i := 0 to High(keysP) do
+        if (keysP[i] <> keysS[i]) or (StrOf(valsP[i]) <> StrOf(valsS[i])) then
+        begin
+          same := False;
+          Break;
+        end;
+    Chk('a11_reopen_esit', same, 'reopen sonrasi kumeler esit');
+  finally
+    bs := nil;
+    bp := nil;
+  end;
+end;
+
+{ --- B: sira / bosluk / tekrar / devir ----------------------------------- }
+
+procedure RunB;
+var
+  dir, pdb, sdb, ship, msg, err, slotPath, saved, v: string;
+  bp, bs: IVdbBackend;
+  ok, baseInst: Boolean;
+  i, cnt: Integer;
+  total: Int64;
+  files: TStringList;
+  data: TBytes;
+  tmp: TBytes;
+  seqGap, lastSeq: Int64;
+begin
+  dir := GRoot + 'b';
+  WipeDir(dir);
+  ForceDirectories(dir);
+  pdb := dir + PathDelim + 'p.odb';
+  sdb := dir + PathDelim + 's.odb';
+  ship := dir + PathDelim + 'ship';
+  bp := nil;
+  bs := nil;
+  files := nil;
+  try
+    bp := OpenPlain(pdb, 0);
+    (bp as TVdbBackendV3).EnableChangeLog(True);
+    for i := 1 to 20 do
+    begin
+      bp.Put(2000 + i, BytesOf(Format('b%d', [i])));
+      bp.Flush;
+    end;
+    ok := VdbReplStart(bp, True, SLOT, ship, msg);
+    Chk('b1_primary_start', ok, msg);
+    if not ok then Exit;
+    ok := PumpAll(bp, 20, total, baseInst, err);
+    Chk('b2_ship', ok and (total >= 21), Format('%d err=%s', [total, err]));
+    if not ok then Exit;
+
+    bs := OpenPlain(sdb, 0);
+    (bs as TVdbBackendV3).EnableChangeLog(True);
+    ok := VdbReplStart(bs, False, SLOT, ship, msg);
+    Chk('b3_standby_start', ok, msg);
+    if not ok then Exit;
+
+    files := ListGroups(TransportDir(ship, SLOT));
+    { Dosya 0 = taban (seq 1), 1.. = veri. Ortadan bir dosyayi al. }
+    if files.Count < 8 then
+    begin
+      Chk('b4_bosluk_hazirlik', False, Format('tasima dosyasi=%d', [files.Count]));
+      Exit;
+    end;
+    seqGap := SeqOfName(files[4]);
+    saved := dir + PathDelim + 'saved.vrgp';
+    data := ReadWhole(IncludeTrailingPathDelimiter(TransportDir(ship, SLOT)) + files[4]);
+    WriteWhole(saved, data);
+    SysUtils.DeleteFile(IncludeTrailingPathDelimiter(TransportDir(ship, SLOT)) + files[4]);
+
+    ok := VdbReplPump(bs, total, baseInst, err);
+    Chk('b4_bosluk_reddedildi', (not ok) and (Pos('sirada bosluk', err) > 0),
+      Format('ok=%s err=%s', [BoolToStr(ok, True), err]));
+    slotPath := SlotFileOf(bs, SLOT);
+    lastSeq := StrToInt64Def(SlotValue(slotPath, 'last_seq'), -1);
+    Chk('b5_boslukta_atlama_yok', lastSeq = seqGap - 1,
+      Format('last_seq=%d beklenen=%d', [lastSeq, seqGap - 1]));
+    v := '';
+    if bs.Get(2000 + 20, tmp) then v := 'var';
+    Chk('b6_bosluk_sonrasi_uygulanmadi', v = '',
+      'bosluktan sonraki satir standby''de yok');
+
+    WriteWhole(IncludeTrailingPathDelimiter(TransportDir(ship, SLOT)) + files[4],
+      ReadWhole(saved));
+    ok := PumpAll(bs, 10, total, baseInst, err);
+    Chk('b7_bosluk_onarildi', ok and (bs.Count = 20),
+      Format('ok=%s cnt=%d err=%s', [BoolToStr(ok, True), bs.Count, err]));
+
+    ok := VdbReplPump(bs, total, baseInst, err);
+    Chk('b8_tekrar_yok_sayildi', ok and (total = 0),
+      Format('ok=%s count=%d msg=%s', [BoolToStr(ok, True), total, err]));
+
+    { Eski devir: v1 dosyada epoch alani 0'dir; slot devri 1 olmus olmali. }
+    slotPath := SlotFileOf(bs, SLOT);
+    lastSeq := StrToInt64Def(SlotValue(slotPath, 'last_seq'), -1);
+    CraftV1(GroupPath(TransportDir(ship, SLOT), lastSeq + 1), lastSeq + 1,
+      0, 0, 0, BytesOf('x'), '', 0);
+    ok := VdbReplPump(bs, total, baseInst, err);
+    Chk('b9_eski_devir_reddedildi', (not ok) and (Pos('eski replikasyon devri', err) > 0),
+      Format('ok=%s err=%s', [BoolToStr(ok, True), err]));
+    SysUtils.DeleteFile(GroupPath(TransportDir(ship, SLOT), lastSeq + 1));
+
+    { Gelecek seq: LastSeq+2 (LastSeq+1 yok) -> bosluk. }
+    CraftV1(GroupPath(TransportDir(ship, SLOT), lastSeq + 2), lastSeq + 2,
+      0, 0, 0, BytesOf('x'), '', 1);
+    ok := VdbReplPump(bs, total, baseInst, err);
+    Chk('b10_gelecek_seq_bosluk', (not ok) and (Pos('sirada bosluk', err) > 0),
+      Format('ok=%s err=%s', [BoolToStr(ok, True), err]));
+    SysUtils.DeleteFile(GroupPath(TransportDir(ship, SLOT), lastSeq + 2));
+
+    cnt := bs.Count;
+    Chk('b11_son_durum', cnt = 20, Format('standby satir=%d', [cnt]));
+  finally
+    files.Free;
+    bs := nil;
+    bp := nil;
+  end;
+end;
+
+{ --- C: bozulma / saldiri ------------------------------------------------- }
+
+procedure RunC;
+var
+  dir, pdb, sdb, ship, msg, err, slotPath, tdir: string;
+  bp, bs: IVdbBackend;
+  ok, baseInst: Boolean;
+  total: Int64;
+  data, bad: TBytes;
+  files: TStringList;
+  realFile: string;
+  k: Integer;
+begin
+  dir := GRoot + 'c';
+  WipeDir(dir);
+  ForceDirectories(dir);
+  pdb := dir + PathDelim + 'p.odb';
+  sdb := dir + PathDelim + 's.odb';
+  ship := dir + PathDelim + 'ship';
+  bp := nil;
+  bs := nil;
+  files := nil;
+  try
+    bp := OpenPlain(pdb, 0);
+    (bp as TVdbBackendV3).EnableChangeLog(True);
+    bp.Put(3001, BytesOf('c-deger'));
+    bp.Flush;
+    ok := VdbReplStart(bp, True, SLOT, ship, msg);
+    Chk('c1_hazirlik_primary', ok, msg);
+    if not ok then Exit;
+    ok := PumpAll(bp, 10, total, baseInst, err);
+    if not ok then
+    begin
+      Chk('c2_hazirlik_ship', False, err);
+      Exit;
+    end;
+    files := ListGroups(TransportDir(ship, SLOT));
+    if files.Count < 2 then
+    begin
+      Chk('c2_hazirlik_ship', False, 'veri grubu yok');
+      Exit;
+    end;
+    realFile := dir + PathDelim + 'real.vrgp';
+    data := ReadWhole(IncludeTrailingPathDelimiter(TransportDir(ship, SLOT)) + files[1]);
+    WriteWhole(realFile, data);
+    { Tasima dizinini bosalt: kontrol dosyalarini kendimiz yazacagiz. }
+    for k := files.Count - 1 downto 0 do
+      SysUtils.DeleteFile(IncludeTrailingPathDelimiter(TransportDir(ship, SLOT)) + files[k]);
+    tdir := TransportDir(ship, SLOT);
+    ForceDirectories(tdir);
+
+    bs := OpenPlain(sdb, 0);
+    (bs as TVdbBackendV3).EnableChangeLog(True);
+    ok := VdbReplStart(bs, False, SLOT, ship, msg);
+    Chk('c3_hazirlik_standby', ok, msg);
+    if not ok then Exit;
+    slotPath := SlotFileOf(bs, SLOT);
+
+    { c5 once: LastSeq=0 gerekir (taban adi yolu). }
+    CraftV1(GroupPath(tdir, 1), 1, 1, 0, 1, nil, '..\..\evil.odb', 1);
+    ok := VdbReplPump(bs, total, baseInst, err);
+    Chk('c5_taban_yolu_reddedildi', (not ok) and
+      (Pos('guvensiz taban adi', err) > 0) and
+      (not FileExists(dir + PathDelim + 'evil.odb')) and
+      (not FileExists(ExtractFileDir(ExtractFileDir(dir)) + PathDelim + 'evil.odb')),
+      Format('ok=%s err=%s evil=%s', [BoolToStr(ok, True), err,
+        BoolToStr(FileExists(dir + PathDelim + 'evil.odb'), True)]));
+    SysUtils.DeleteFile(GroupPath(tdir, 1));
+
+    { c6: kesik dosya }
+    bad := Copy(ReadWhole(realFile), 0, 50);
+    WriteWhole(GroupPath(tdir, 1), bad);
+    ok := VdbReplPump(bs, total, baseInst, err);
+    Chk('c6_kesik_reddedildi', (not ok) and (Pos('cok kisa', err) > 0),
+      Format('err=%s', [err]));
+    SysUtils.DeleteFile(GroupPath(tdir, 1));
+
+    { c7: DataLen=High(LongWord), baslik CRC gecerli }
+    bad := Copy(ReadWhole(realFile), 0, Length(ReadWhole(realFile)));
+    PutI64(bad, 8, 1);
+    PutU32(bad, 36, High(LongWord));
+    FixHeaderCrc(bad);
+    WriteWhole(GroupPath(tdir, 1), bad);
+    ok := VdbReplPump(bs, total, baseInst, err);
+    Chk('c7_dev_govde_reddedildi', (not ok) and
+      (Pos('gecersiz govde uzunlugu', err) > 0),
+      Format('err=%s', [err]));
+    SysUtils.DeleteFile(GroupPath(tdir, 1));
+
+    { c8: bilinmeyen tur }
+    bad := Copy(ReadWhole(realFile), 0, Length(ReadWhole(realFile)));
+    PutI64(bad, 8, 1);
+    PutU32(bad, 24, 7);
+    FixHeaderCrc(bad);
+    WriteWhole(GroupPath(tdir, 1), bad);
+    ok := VdbReplPump(bs, total, baseInst, err);
+    Chk('c8_bilinmeyen_tur_reddedildi', (not ok) and
+      (Pos('bilinmeyen tur', err) > 0),
+      Format('err=%s', [err]));
+    SysUtils.DeleteFile(GroupPath(tdir, 1));
+
+    { c9: sona fazladan bayt }
+    bad := ReadWhole(realFile);
+    SetLength(bad, Length(bad) + 1);
+    bad[High(bad)] := $AA;
+    PutI64(bad, 8, 1);
+    FixHeaderCrc(bad);
+    WriteWhole(GroupPath(tdir, 1), bad);
+    ok := VdbReplPump(bs, total, baseInst, err);
+    Chk('c9_fazla_bayt_reddedildi', (not ok) and
+      (Pos('boyutu tutmuyor', err) > 0),
+      Format('err=%s', [err]));
+    SysUtils.DeleteFile(GroupPath(tdir, 1));
+
+    { c10: baslik CRC bozuk }
+    bad := Copy(ReadWhole(realFile), 0, Length(ReadWhole(realFile)));
+    PutI64(bad, 8, 1);
+    bad[48] := bad[48] xor $FF;
+    WriteWhole(GroupPath(tdir, 1), bad);
+    ok := VdbReplPump(bs, total, baseInst, err);
+    Chk('c10_baslik_crc_reddedildi', (not ok) and
+      (Pos('baslik crc', err) > 0),
+      Format('err=%s', [err]));
+    SysUtils.DeleteFile(GroupPath(tdir, 1));
+
+    Chk('c11_standby_etkilenmedi', bs.Count = 0,
+      Format('standby satir=%d (0 bekleniyor)', [bs.Count]));
+  finally
+    files.Free;
+    bs := nil;
+    bp := nil;
+  end;
+end;
+
+{ --- D: es zamanlilik ----------------------------------------------------- }
+
+type
+  TPumpThread = class(TThread)
+  public
+    Be: IVdbBackend;
+    Ok: Boolean;
+    Count: Int64;
+    Busy: Integer;
+    Msg: string;
+    Pumps: Integer;
+    procedure Execute; override;
+  end;
+
+procedure TPumpThread.Execute;
+var
+  i: Integer;
+  n: Int64;
+  bi: Boolean;
+  m: string;
+begin
+  Ok := True;
+  Count := 0;
+  Busy := 0;
+  Msg := '';
+  for i := 1 to Pumps do
+  begin
+    try
+      if not VdbReplPump(Be, n, bi, m) then
+      begin
+        { Kilit bekleme suresi SINIRLIDIR (5000 ms). Yavas dosya
+          sisteminde (or. 9p/WSL, yogun yedek birikimi) kardes PUMP
+          kilidi bu sure icinde alamaz ve "kilidi zaman asimi" doner.
+          Bu bir yaris/corruption degil, kilit sozlesmesinin acik
+          sonucudur: veri butunlugu d3'te tam olarak denetlenir.
+          Yalnizca BU mesaj mesru sayilir; baska hata testi dusurur. }
+        if Pos('kilidi zaman asimi', m) > 0 then
+        begin
+          Inc(Busy);
+          Continue;
+        end;
+        Ok := False;
+        Msg := m;
+        Exit;
+      end;
+      Inc(Count, n);
+      if n = 0 then Break;
+    except
+      on E: Exception do
+      begin
+        Ok := False;
+        Msg := E.ClassName + ': ' + E.Message;
+        Exit;
+      end;
+    end;
+  end;
+end;
+
+type
+  TStartStopThread = class(TThread)
+  public
+    Be: IVdbBackend;
+    DoStart: Boolean;
+    Ok: Boolean;
+    Msg: string;
+    procedure Execute; override;
+  end;
+
+procedure TStartStopThread.Execute;
+var
+  m: string;
+  b: Boolean;
+begin
+  try
+    if DoStart then
+      b := VdbReplStart(Be, True, 'race', GRoot + 'd' + PathDelim + 'ship', m)
+    else
+      b := VdbReplStop(Be, m);
+    Ok := b;
+    Msg := m;
+  except
+    on E: Exception do
+    begin
+      Ok := False;
+      Msg := E.ClassName + ': ' + E.Message;
+    end;
+  end;
+end;
+
+procedure RunD;
+var
+  dir, pdb, ship, msg: string;
+  bp: IVdbBackend;
+  i, cnt: Integer;
+  ok, baseInst: Boolean;
+  total: Int64;
+  err, slotPath: string;
+  t1, t2: TPumpThread;
+  ts1, ts2: TStartStopThread;
+  arr: TVdbReplSlotArray;
+  child1, child2: TProcess;
+  files: TStringList;
+begin
+  dir := GRoot + 'd';
+  WipeDir(dir);
+  ForceDirectories(dir);
+  pdb := dir + PathDelim + 'p.odb';
+  ship := dir + PathDelim + 'ship';
+  bp := nil;
+
+  { d1/d2: iki is parcacigi ayni slotu PUMP eder. }
+  try
+    bp := OpenPlain(pdb, 0);
+    (bp as TVdbBackendV3).EnableChangeLog(True);
+    for i := 1 to 600 do
+    begin
+      bp.Put(4000 + i, BytesOf(Format('d%d', [i])));
+      bp.Flush;
+    end;
+    ok := VdbReplStart(bp, True, SLOT, ship, msg);
+    Chk('d1_primary_start', ok, msg);
+    if not ok then Exit;
+    t1 := TPumpThread.Create(True);
+    t2 := TPumpThread.Create(True);
+    try
+      t1.Be := bp;
+      t1.Pumps := 30;
+      t2.Be := bp;
+      t2.Pumps := 30;
+      t1.Start;
+      t2.Start;
+      t1.WaitFor;
+      t2.WaitFor;
+      Chk('d2_iki_thread_pump', t1.Ok and t2.Ok,
+        Format('t1=%s[%s busy=%d] t2=%s[%s busy=%d]',
+          [BoolToStr(t1.Ok, True), t1.Msg, t1.Busy,
+           BoolToStr(t2.Ok, True), t2.Msg, t2.Busy]));
+    finally
+      t1.Free;
+      t2.Free;
+    end;
+    slotPath := SlotFileOf(bp, SLOT);
+    cnt := StrToIntDef(SlotValue(slotPath, 'last_seq'), -1);
+    { Iki is parcacigi da 30 kez PUMP etti: tum gruplar TAM BIR KEZ
+      tasinmali; slot.last_seq tasima dosyalariyla birebir tutmali. }
+    files := ListGroups(TransportDir(ship, SLOT));
+    try
+      ok := (cnt = files.Count) and (cnt >= 601);
+      if ok then
+        for i := 0 to files.Count - 1 do
+          if SeqOfName(files[i]) <> i + 1 then ok := False;
+      Chk('d3_slot_tut-arli', ok,
+        Format('last_seq=%d dosya=%d (>=601, bosluksuz)', [cnt, files.Count]));
+    finally
+      files.Free;
+    end;
+    arr := VdbReplList(bp);
+    ok := (Length(arr) = 1) and (arr[0].Role = vrrPrimary);
+    Chk('d4_tek_etkin_slot', ok, Format('slot=%d', [Length(arr)]));
+    ok := VdbReplStop(bp, msg);
+    Chk('d5_stop', ok, msg);
+    ok := VdbReplDrop(bp, SLOT, msg);
+    Chk('d6_drop', ok, msg);
+  finally
+    bp := nil;
+  end;
+
+  { d7/d8: iki is parcacigi START (farkli slot) - yalniz biri etkin. }
+  try
+    bp := OpenPlain(pdb, 0);
+    (bp as TVdbBackendV3).EnableChangeLog(True);
+    ts1 := TStartStopThread.Create(True);
+    ts2 := TStartStopThread.Create(True);
+    try
+      ts1.Be := bp;
+      ts1.DoStart := True;
+      ts2.Be := bp;
+      ts2.DoStart := True;
+      ts1.Start;
+      ts2.Start;
+      ts1.WaitFor;
+      ts2.WaitFor;
+    finally
+      ts1.Free;
+      ts2.Free;
+    end;
+    { Ayni ad 'race' iki kez denenir: ikisi de basarili olabilir (ayni
+      slot); onemli olan tek etkin slot ve bozuk dosya olmamasi. }
+    arr := VdbReplList(bp);
+    cnt := 0;
+    for i := 0 to High(arr) do
+      if arr[i].Role <> vrrNone then Inc(cnt);
+    Chk('d7_start_yaris_tek_rol', cnt = 1, Format('etkin=%d', [cnt]));
+    ok := VdbReplStop(bp, msg);
+    Chk('d8_yaris_sonrasi_stop', ok, msg);
+    ok := VdbReplDrop(bp, 'race', msg);
+    Chk('d9_yaris_slot_drop', ok, msg);
+  finally
+    bp := nil;
+  end;
+
+  { d10: iki OS sureci PUMP. Ana surec DB'yi kapatir. }
+  WipeDir(dir);
+  ForceDirectories(dir);
+  try
+    bp := OpenPlain(pdb, 0);
+    (bp as TVdbBackendV3).EnableChangeLog(True);
+    for i := 1 to 400 do
+    begin
+      bp.Put(5000 + i, BytesOf(Format('e%d', [i])));
+      bp.Flush;
+    end;
+    ok := VdbReplStart(bp, True, SLOT, ship, msg);
+    Chk('d10_surec_hazirlik', ok, msg);
+  finally
+    bp := nil;
+  end;
+  if not ok then Exit;
+
+  child1 := TProcess.Create(nil);
+  child2 := TProcess.Create(nil);
+  try
+    child1.Executable := ParamStr(0);
+    child1.Parameters.Add('child-pump');
+    child1.Parameters.Add(pdb);
+    child1.Parameters.Add('20');
+    child2.Executable := ParamStr(0);
+    child2.Parameters.Add('child-pump');
+    child2.Parameters.Add(pdb);
+    child2.Parameters.Add('20');
+    child1.Options := [];
+    child2.Options := [];
+    child1.Execute;
+    child2.Execute;
+    while child1.Running or child2.Running do
+      Sleep(20);
+    Chk('d11_iki_surec_pump',
+      (child1.ExitStatus = 0) and (child2.ExitStatus = 0),
+      Format('exit1=%d exit2=%d', [child1.ExitStatus, child2.ExitStatus]));
+  finally
+    child1.Free;
+    child2.Free;
+  end;
+
+  bp := nil;
+  try
+    bp := OpenPlain(pdb, 0);
+    slotPath := SlotFileOf(bp, SLOT);
+    cnt := StrToIntDef(SlotValue(slotPath, 'last_seq'), -1);
+    files := ListGroups(TransportDir(ship, SLOT));
+    try
+      ok := (cnt = files.Count) and (cnt >= 401);
+      if ok then
+        for i := 0 to files.Count - 1 do
+          if SeqOfName(files[i]) <> i + 1 then ok := False;
+      Chk('d12_surec_sonrasi_slot', ok,
+        Format('last_seq=%d dosya=%d (>=401, bosluksuz)', [cnt, files.Count]));
+    finally
+      files.Free;
+    end;
+    (bp as TVdbBackendV3).EnableChangeLog(True);
+    Chk('d13_surec_sonrasi_log', bp.ReplSupported, bp.LogStatus);
+  finally
+    bp := nil;
+  end;
+end;
+
+{ --- E: cokme / kurtarma -------------------------------------------------- }
+
+procedure RunE;
+var
+  dir, pdb, sdb, ship, msg, err, slotPath, lockDir: string;
+  bp, bs: IVdbBackend;
+  ok, baseInst, same: Boolean;
+  total: Int64;
+  i: Integer;
+  keysP, keysS: TQWordArray;
+  valsP, valsS: TValArray;
+  rep: string;
+begin
+  dir := GRoot + 'e';
+  WipeDir(dir);
+  ForceDirectories(dir);
+  pdb := dir + PathDelim + 'p.odb';
+  sdb := dir + PathDelim + 's.odb';
+  ship := dir + PathDelim + 'ship';
+  bp := nil;
+  bs := nil;
+  try
+    bp := OpenPlain(pdb, 0);
+    (bp as TVdbBackendV3).EnableChangeLog(True);
+    for i := 1 to 10 do
+      bp.Put(6000 + i, BytesOf(Format('f%d', [i])));
+    bp.Flush;
+    ok := VdbReplStart(bp, True, SLOT, ship, msg);
+    if not ok then
+    begin
+      Chk('e1_hazirlik', False, msg);
+      Exit;
+    end;
+    ok := PumpAll(bp, 10, total, baseInst, err);
+    bp := nil;
+
+    bs := OpenPlain(sdb, 0);
+    (bs as TVdbBackendV3).EnableChangeLog(True);
+    ok := VdbReplStart(bs, False, SLOT, ship, msg);
+    if not ok then
+    begin
+      Chk('e1_hazirlik', False, msg);
+      Exit;
+    end;
+    ok := PumpAll(bs, 10, total, baseInst, err);
+    Chk('e1_tam_uygulama', ok and (bs.Count = 10),
+      Format('cnt=%d err=%s', [bs.Count, err]));
+
+    { "Grup uygulandi ama slot kaydedilmedi" benzetimi: konumu geri al. }
+    slotPath := SlotFileOf(bs, SLOT);
+    SlotSet(slotPath, 'last_seq', '5');
+    ok := PumpAll(bs, 10, total, baseInst, err);
+    Chk('e2_konum_geri_alindi', ok, Format('err=%s', [err]));
+    Chk('e3_idempotent_sayim', bs.Count = 10,
+      Format('cnt=%d (10 bekleniyor)', [bs.Count]));
+
+    { "Taban kuruldu ama slot kaydedilmedi": last_seq=0 -> tekrar taban. }
+    SlotSet(slotPath, 'last_seq', '0');
+    SlotSet(slotPath, 'applied', '0');
+    ok := PumpAll(bs, 10, total, baseInst, err);
+    Chk('e4_taban_tekrar', ok and (bs.Count = 10),
+      Format('cnt=%d err=%s', [bs.Count, err]));
+
+    Chk('e5_verify', bs.Verify(rep), rep);
+    bs.ScanAll(keysS, valsS);
+    bp := OpenPlain(pdb, 0);
+    bp.ScanAll(keysP, valsP);
+    same := Length(keysP) = Length(keysS);
+    if same then
+      for i := 0 to High(keysP) do
+        if (keysP[i] <> keysS[i]) or (StrOf(valsP[i]) <> StrOf(valsS[i])) then
+        begin
+          same := False;
+          Break;
+        end;
+    Chk('e6_reopen_esit', same, 'kurtarma sonrasi kumeler esit');
+
+    { e7: OLU surecden kalan kilit dizini kalici kilit olmamali. Sahip
+      dosyasi olu bir pid + bu makinenin adi ile yazilir; PUMP kilidi
+      devralmali ve isini yapmali. }
+    lockDir := SlotFileOf(bs, SLOT) + '.lock';
+    WriteStaleLock(lockDir, 999999);
+    ok := PumpAll(bs, 10, total, baseInst, err);
+    Chk('e7_olu_kilit_devralindi', ok, Format('err=%s', [err]));
+
+    { e8: CANLI sahip (bu surec) kilidi ASLA bozulmamali; bos bekleme
+      yerine acik "kilidi zaman asimi" hatasi verilmeli. }
+    WriteStaleLock(lockDir, LongWord(GetProcessID));
+    ok := VdbReplPump(bs, total, baseInst, err);
+    Chk('e8_canli_kilit_bozulmadi',
+      (not ok) and (Pos('kilidi zaman asimi', err) > 0),
+      Format('ok=%s err=%s', [BoolToStr(ok, True), err]));
+    SysUtils.DeleteFile(IncludeTrailingPathDelimiter(lockDir) + 'owner.txt');
+    RemoveDir(lockDir);
+  finally
+    bs := nil;
+    bp := nil;
+  end;
+end;
+
+{ --- F: standby yazma yasagi --------------------------------------------- }
+
+function SqlFail(const ASql: string; out AMsg: string): Boolean;
+var
+  r: TSqlResult;
+begin
+  Result := False;
+  AMsg := '';
+  try
+    r := GSq.Exec(ASql);
+    AMsg := 'SQL basarili oldu (yazma kabul edildi)';
+  except
+    on E: Exception do
+    begin
+      AMsg := E.ClassName + ': ' + E.Message;
+      Result := True;
+    end;
+  end;
+end;
+
+procedure RunF;
+var
+  dir, db, msg, m, rep: string;
+  be: IVdbBackend;
+  i: Integer;
+  ok, rejected: Boolean;
+  r: TSqlResult;
+begin
+  dir := GRoot + 'f';
+  WipeDir(dir);
+  ForceDirectories(dir);
+  db := dir + PathDelim + 'f.odb';
+  be := nil;
+  GTb := nil;
+  GSq := nil;
+  try
+    be := OpenPlain(db, 0);
+    (be as TVdbBackendV3).EnableChangeLog(True);
+    GTb := TVTableDb.CreateBackend(be);
+    GTb.Open(dir);
+    GSq := TVSql.Create(GTb);
+    GSq.Exec('CREATE TABLE t (id INT PRIMARY KEY, v INT)');
+    GSq.Exec('INSERT INTO t (id, v) VALUES (1, 10)');
+
+    ok := VdbReplStart(be, False, SLOT, dir + PathDelim + 'ship', msg);
+    Chk('f1_standby_start', ok, msg);
+    if not ok then Exit;
+
+    rejected := True;
+    for i := 1 to 5 do
+    begin
+      case i of
+        1: m := 'INSERT INTO t (id, v) VALUES (2, 20)';
+        2: m := 'UPDATE t SET v = 99 WHERE id = 1';
+        3: m := 'DELETE FROM t WHERE id = 1';
+        4: m := 'CREATE TABLE t2 (id INT PRIMARY KEY)';
+        5: m := 'DROP TABLE t';
+      end;
+      if not SqlFail(m, rep) then
+      begin
+        rejected := False;
+        Chk('f2_yazma_' + IntToStr(i) + '_reddedildi', False, rep);
+      end
+      else
+        Chk('f2_yazma_' + IntToStr(i) + '_reddedildi',
+          Pos('standby', rep) > 0, rep);
+    end;
+    { COPY FROM (desteklenmiyorsa yine de basarili OLMAMALI). }
+    if not SqlFail('COPY t FROM ''yok.csv''', rep) then
+      Chk('f3_copy_reddedildi', False, rep)
+    else
+      Chk('f3_copy_reddedildi', True, rep);
+
+    r := GSq.Exec('SELECT COUNT(*) FROM t');
+    ok := (Length(r.Rows) > 0) and (Trim(r.Rows[0][0]) = '1');
+    Chk('f4_okuma_calisiyor', ok,
+      Format('satir=%s', [r.Rows[0][0]]));
+
+    FreeAndNil(GSq);
+    FreeAndNil(GTb);
+    be := nil;
+
+    { Rol politikasi reopen sonrasi da gecerli olmali. }
+    be := OpenPlain(db, 0);
+    GTb := TVTableDb.CreateBackend(be);
+    GTb.Open(dir);
+    GSq := TVSql.Create(GTb);
+    if not SqlFail('INSERT INTO t (id, v) VALUES (3, 30)', rep) then
+      Chk('f5_reopen_yasak', False, rep)
+    else
+      Chk('f5_reopen_yasak', Pos('standby', rep) > 0, rep);
+
+    ok := VdbReplStop(be, msg);
+    Chk('f6_stop', ok, msg);
+    if ok then
+    begin
+      if SqlFail('INSERT INTO t (id, v) VALUES (3, 30)', rep) then
+        Chk('f7_stop_sonrasi_yazma', False, rep)
+      else
+        Chk('f7_stop_sonrasi_yazma', True, 'yazma yeniden kabul edildi');
+    end
+    else
+      Chk('f7_stop_sonrasi_yazma', False, msg);
+  finally
+    FreeAndNil(GSq);
+    FreeAndNil(GTb);
+    be := nil;
+  end;
+end;
+
+{ --- G: sifreleme --------------------------------------------------------- }
+
+procedure RunG;
+var
+  dir, pdb, sdb, wdb, ship, msg, err, slotPath, hit: string;
+  bp, bs, bw: IVdbBackend;
+  ok, baseInst, same: Boolean;
+  total: Int64;
+  i: Integer;
+  keysP, keysS: TQWordArray;
+  valsP, valsS: TValArray;
+  rep: string;
+  files: TStringList;
+  fpath: string;
+  data: TBytes;
+  need: TBytes;
+  seg: string;
+  cnt: Integer;
+  orig: TBytes;
+  key2: TBytes;
+begin
+  dir := GRoot + 'g';
+  WipeDir(dir);
+  ForceDirectories(dir);
+  pdb := dir + PathDelim + 'p.odb';
+  sdb := dir + PathDelim + 's.odb';
+  wdb := dir + PathDelim + 'w.odb';
+  ship := dir + PathDelim + 'ship';
+  bp := nil;
+  bs := nil;
+  bw := nil;
+  files := nil;
+  need := BytesOf(CANARY);
+  try
+    bp := OpenEnc(pdb, 0);
+    (bp as TVdbBackendV3).EnableChangeLog(True);
+    bp.Put(7001, BytesOf(CANARY));
+    for i := 2 to 10 do
+      bp.Put(7000 + i, BytesOf(Format('g%d', [i])));
+    bp.Flush;
+    seg := VdbLogDirOf(pdb);
+    { Degisim gunlugu segmentlerinde canary duz metin OLMAMALI. }
+    ok := DirContainsBytes(seg, need, hit);
+    Chk('g1_changelog_canary_yok', not ok, 'hit=' + hit);
+
+    ok := VdbReplStart(bp, True, SLOT, ship, msg);
+    Chk('g2_primary_start', ok, msg);
+    if not ok then Exit;
+    ok := PumpAll(bp, 10, total, baseInst, err);
+    Chk('g3_ship', ok, Format('shipped=%d err=%s', [total, err]));
+    if not ok then Exit;
+    ok := DirContainsBytes(TransportDir(ship, SLOT), need, hit);
+    Chk('g4_tasima_canary_yok', not ok, 'hit=' + hit);
+
+    { Tasima dosyalari v2 (sifreli) olmali. }
+    files.Free;
+    files := ListGroups(TransportDir(ship, SLOT));
+    ok := files.Count > 0;
+    if ok then
+    begin
+      data := ReadWhole(IncludeTrailingPathDelimiter(TransportDir(ship, SLOT)) + files[0]);
+      ok := (Length(data) >= 64) and (GetU32(data, 4) = VDBREPL_VER_ENC);
+    end;
+    Chk('g5_tasima_v2', ok, Format('dosya=%d', [files.Count]));
+
+    bs := OpenEnc(sdb, 0);
+    (bs as TVdbBackendV3).EnableChangeLog(True);
+    ok := VdbReplStart(bs, False, SLOT, ship, msg);
+    Chk('g6_standby_start', ok, msg);
+    if not ok then Exit;
+    ok := PumpAll(bs, 10, total, baseInst, err);
+    Chk('g7_apply', ok and (bs.Count = 10),
+      Format('cnt=%d err=%s', [bs.Count, err]));
+    if not bs.Get(7001, data) then
+      Chk('g8_canary_degeri', False, 'anahtar yok')
+    else
+      Chk('g8_canary_degeri', StrOf(data) = CANARY, StrOf(data));
+
+    ok := DirContainsBytes(VdbLogDirOf(sdb), need, hit);
+    Chk('g9_standby_log_canary_yok', not ok, 'hit=' + hit);
+
+    { Bit flip: yeni bir grup tasi, sifreli metni boz. }
+    bp.Put(7011, BytesOf('bitflip-degeri'));
+    bp.Flush;
+    ok := PumpAll(bp, 10, total, baseInst, err);
+    Chk('g10_yeni_grup', ok, err);
+    if not ok then Exit;
+    files.Free;
+    files := ListGroups(TransportDir(ship, SLOT));
+    if files.Count = 0 then
+    begin
+      Chk('g11_bitflip_reddedildi', False, 'dosya yok');
+      Exit;
+    end;
+    fpath := IncludeTrailingPathDelimiter(TransportDir(ship, SLOT)) + files[files.Count - 1];
+    data := ReadWhole(fpath);
+    if Length(data) < 64 + 16 + 2 then
+    begin
+      Chk('g11_bitflip_reddedildi', False, 'dosya kisa');
+      Exit;
+    end;
+    orig := Copy(data, 0, Length(data));
+    data[64 + 16 + 1] := data[64 + 16 + 1] xor $01;
+    WriteWhole(fpath, data);
+    cnt := bs.Count;
+    ok := VdbReplPump(bs, total, baseInst, err);
+    Chk('g11_bitflip_reddedildi', (not ok) and
+      (Pos('kimlik dogrulama', err) > 0),
+      Format('ok=%s err=%s', [BoolToStr(ok, True), err]));
+    Chk('g12_bitflip_sonrasi_veri', bs.Count = cnt,
+      Format('cnt=%d (once %d)', [bs.Count, cnt]));
+
+    { Bozulan dosya onarilinca kalan grup uygulanmali (veri kaybi yok). }
+    WriteWhole(fpath, orig);
+    ok := VdbReplPump(bs, total, baseInst, err);
+    Chk('g12b_onarim_uygulandi', ok and (bs.Count = 11),
+      Format('ok=%s cnt=%d err=%s', [BoolToStr(ok, True), bs.Count, err]));
+
+    { Yanlis anahtar: farkli anahtarli standby ayni tasimayi okuyamaz. }
+    SetLength(key2, 32);
+    for i := 0 to 31 do
+      key2[i] := Byte(($A0 + i) and $FF);
+    bw := TVdbBackendV3.CreateWithKey(wdb, key2, True, 512, 0);
+    (bw as TVdbBackendV3).EnableChangeLog(True);
+    ok := VdbReplStart(bw, False, SLOT, ship, msg);
+    Chk('g13_yanlis_anahtar_start', ok, msg);
+    if ok then
+    begin
+      ok := VdbReplPump(bw, total, baseInst, err);
+      Chk('g14_yanlis_anahtar_reddedildi', (not ok) and
+        ((Pos('kimlik dogrulama', err) > 0) or (Pos('anahtar', err) > 0)),
+        Format('err=%s', [err]));
+    end
+    else
+      Chk('g14_yanlis_anahtar_reddedildi', False, msg);
+
+    { Reopen: deger korunmali. }
+    bs := nil;
+    bs := OpenEnc(sdb, 0);
+    ok := bs.Get(7001, data);
+    Chk('g15_reopen_canary', ok and (StrOf(data) = CANARY),
+      Format('ok=%s', [BoolToStr(ok, True)]));
+    same := bs.Verify(rep);
+    Chk('g16_standby_verify', same, rep);
+
+    bp.ScanAll(keysP, valsP);
+    bs.ScanAll(keysS, valsS);
+    same := Length(keysP) = Length(keysS);
+    if same then
+      for i := 0 to High(keysP) do
+        if (keysP[i] <> keysS[i]) or (StrOf(valsP[i]) <> StrOf(valsS[i])) then
+        begin
+          same := False;
+          Break;
+        end;
+    Chk('g17_sifreli_esitlik', same,
+      Format('primary=%d standby=%d', [Length(keysP), Length(keysS)]));
+  finally
+    files.Free;
+    bw := nil;
+    bs := nil;
+    bp := nil;
+  end;
+end;
+
+{ --- cocuk surec modlari -------------------------------------------------- }
+
+procedure ChildPump;
+var
+  be: IVdbBackend;
+  pumps, i: Integer;
+  n: Int64;
+  bi: Boolean;
+  msg: string;
+begin
+  pumps := StrToIntDef(ParamStr(3), 5);
+  be := OpenRetry(ParamStr(2), False, 10000);
+  try
+    (be as TVdbBackendV3).EnableChangeLog(True);
+    for i := 1 to pumps do
+    begin
+      if not VdbReplPump(be, n, bi, msg) then
+      begin
+        WriteLn('CHILD PUMP FAIL: ', msg);
+        Halt(2);
+      end;
+      if n = 0 then Break;
+    end;
+  finally
+    be := nil;
+  end;
+  Halt(0);
+end;
+
+procedure ChildStart;
+var
+  be: IVdbBackend;
+  ok: Boolean;
+  msg: string;
+  f: TStringList;
+  res: string;
+begin
+  be := OpenRetry(ParamStr(2), False, 10000);
+  try
+    (be as TVdbBackendV3).EnableChangeLog(True);
+    ok := VdbReplStart(be, True, ParamStr(3), ParamStr(4), msg);
+    if ok then res := 'OK ' + msg else res := 'FAIL ' + msg;
+    f := TStringList.Create;
+    try
+      f.Text := res;
+      f.SaveToFile(ParamStr(5));
+    finally
+      f.Free;
+    end;
+    Halt(0);
+  finally
+    be := nil;
+  end;
+end;
+
+var
+  i: Integer;
+begin
+  { Cocuk surec modlari: GRoot'u SILMEZ, test kokunu temizlemez. }
+  if ParamStr(1) = 'child-pump' then
+    ChildPump;
+  if ParamStr(1) = 'child-start' then
+    ChildStart;
+
+  GPass := 0;
+  GFail := 0;
+  GNotRun := 0;
+  GRoot := IncludeTrailingPathDelimiter(GetCurrentDir) + 'build' +
+    PathDelim + 'repl_v3' + PathDelim;
+  WipeDir(GRoot);
+  ForceDirectories(GRoot);
+  SetLength(GKey, 32);
+  for i := 0 to 31 do
+    GKey[i] := Byte((i * 7 + 11) and $FF);
+
+  WriteLn('BILGI SKILL13 repl_v3 kapisi basliyor');
+
+  WriteLn('BILGI grup A: temel replikasyon');
+  RunA;
+  WriteLn('BILGI grup B: sira/bosluk/devir');
+  RunB;
+  WriteLn('BILGI grup C: bozulma/saldiri');
+  RunC;
+  WriteLn('BILGI grup D: es zamanlilik');
+  RunD;
+  WriteLn('BILGI grup E: cokme/kurtarma');
+  RunE;
+  WriteLn('BILGI grup F: standby yazma yasagi');
+  RunF;
+  WriteLn('BILGI grup G: sifreleme');
+  RunG;
+
+  WriteLn('SONUC: ', GPass, ' PASS, ', GFail, ' FAIL, ', GNotRun, ' NOTRUN');
+  if GFail > 0 then
+    Halt(1);
+end.

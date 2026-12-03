@@ -28,6 +28,12 @@ case "$WORK" in
   *) WORK="$ROOT/$WORK" ;;
 esac
 FPC=${FPC:-fpc}
+# SKILL13 §8: kullanicinin OpenSSL DLL'i, betik onu temizlemeden ONCE
+# saklanir. Asagida `unset VDB_CRYPTO_DLL` yapiliyor (yerlesik kripto
+# kapilari kullanici ortamindan etkilenmesin); OpenSSL asamasi bu saklanan
+# degeri geri koyar. Aksi halde `-n "${VDB_CRYPTO_DLL:-}"` HER ZAMAN bos
+# olur ve OpenSSL kapilari sessizce SKIP edilirdi.
+VDB_USER_CRYPTO_DLL=${VDB_CRYPTO_DLL:-}
 
 EXE=""
 NATIVE_PATH=0
@@ -238,6 +244,13 @@ build_gate disk_index_scale "$ROOT/tests/disk_index_scale/dixscale.lpr"
 build_gate spill_core "$ROOT/tests/spill_core/spill_core.lpr"
 build_gate stream_spill "$ROOT/tests/stream_spill/stream_spill.lpr"
 
+# SKILL13: V3 mantiksal replikasyon veri guvenligi. ChangeLog kimlik
+# dogrulamali sifreleme (AES-256-CTR + HMAC-SHA256), tasima v2 nonce+HMAC,
+# epoch fencing, OS surec kilidi, atomik slot/taban degistirme, standby
+# yazma yasagi ve cokme/kurtarma. Gruplar A-G; negatif kapilar (bosluk,
+# eski devir, bozuk CRC, bit-flip, yanlis anahtar) veri kabul etmemelidir.
+build_gate repl_v3 "$ROOT/tests/repl_v3/repl_v3.lpr"
+
 # SKILL14: kesin DECIMAL/NUMERIC. Cekirdek kutuphane kendi kendini dogrular;
 # decimal_numeric motorun tam yolunu (tip, aritmetik, karsilastirma, kumeleme,
 # kalicilik, Arrow/Parquet gidis-donus) kapsar.
@@ -336,6 +349,9 @@ run_gate disk_index_scale "$WORK/disk_index_scale" dixscale 200000
 run_gate spill_core "$WORK/spill_core" spill_core
 run_gate stream_spill "$WORK/stream_spill" stream_spill
 
+# SKILL13: replikasyon guvenlik kapisi (A-G, ~80 kontrol; cocuk surecler).
+run_gate repl_v3 "$WORK/repl_v3" repl_v3
+
 # SKILL14: kesin DECIMAL. decimal_core saf kutuphane testidir (hizli);
 # decimal_numeric motorun SQL, kalicilik ve Arrow/Parquet DECIMAL yolunu
 # uctan uca surer.
@@ -371,10 +387,10 @@ run_gate bench_sqlite   "$WORK/bench_sqlite"   bench_sqlite \
 run_gate selftest_builtin "$WORK/crypto_selftest" selftest_runner builtin
 
 # OpenSSL opt-in kapilari: yalniz kutuphane gercekten varsa kosar.
-if [ -n "${VDB_CRYPTO_DLL:-}" ]; then
-  VDB_CRYPTO_PROVIDER=openssl VDB_CRYPTO_DLL="$VDB_CRYPTO_DLL" \
+if [ -n "${VDB_USER_CRYPTO_DLL:-}" ]; then
+  VDB_CRYPTO_PROVIDER=openssl VDB_CRYPTO_DLL="$VDB_USER_CRYPTO_DLL" \
     run_gate fixtures_openssl "$FI" gen_fixtures verify
-  VDB_CRYPTO_PROVIDER=openssl VDB_CRYPTO_DLL="$VDB_CRYPTO_DLL" \
+  VDB_CRYPTO_PROVIDER=openssl VDB_CRYPTO_DLL="$VDB_USER_CRYPTO_DLL" \
     run_gate selftest_openssl "$WORK/crypto_selftest" selftest_runner openssl
 else
   skip_gate fixtures_openssl "VDB_CRYPTO_DLL yok"
