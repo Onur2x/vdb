@@ -73,7 +73,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | ID | Onem | Bulgu | Durum |
 |---|---|---|---|
 | R-28 | **P0** | `ApplySegment` BATCHEND yazmiyor: arsivden/PITR ile uygulanan kayitlar yeniden acilista kirpiliyor | **DUZELTILDI** (once CALISTIRILARAK DOGRULANDI) |
-| R-29 | P1 | `MaybeRotateWal` rotasyonu ana dosya yazimindan once, arsiv kalici olmadan `.wal` kirpiliyor | STATIK |
+| R-29 | P1 | `MaybeRotateWal` rotasyonu ana dosya yazimindan once, arsiv kalici olmadan `.wal` kirpiliyor | DUZELTILDI |
 | R-30 | P1 | Basarisiz `CommitBatch` WAL kayitlarini silmiyor: geri alinan islem `ReplayWAL` ile geri geliyor | STATIK |
 | R-31 | P1 | `FinalizeInPlaceWrite` `SyncWrite=False` iken fsync'siz undo commit ediyor | STATIK |
 | R-32 | P1 | `RestoreFrom`/`Reopen` `DetectFormat` atliyor; baslik/CRC/`FDataStart` dogrulanmiyor | STATIK |
@@ -1356,7 +1356,7 @@ incelenmemistir.
 
 ### 13.16 Sirada ne var
 
-1. **Calistirmali kanit bekleyen STATIK bulgular:** R-29, R-30, R-31, R-32,
+1. **Calistirmali kanit bekleyen STATIK bulgular:** R-30, R-31, R-32,
    R-35, R-36 (VDbCore); R-40, R-41, R-43 (VDbPageStore kilit); R-47, R-49,
    R-50, R-51, R-52 (VDbPageStore yedek/onbellek). Her biri icin `proof_rel`'e
    kirmizi kontrol yaz, sonra duzelt, sonra tam kapi paketi.
@@ -1449,9 +1449,9 @@ end;
 
 ### 13.18.2 R-29 - `MaybeRotateWal`: rotasyon ana dosya yazimindan once ve arsiv kalici olmadan .wal bosaltiliyor (P1)
 
-**Durum:** STATIK
+**Durum:** DUZELTILDI (kirmizi -> yesil kanitli)
 
-**Dosya/satir**
+**Dosya/satir (bulgu anindaki hal)**
 - `VDbCore.pas:5933-5964` - `MaybeRotateWal`
 - `VDbCore.pas:5958-5964` - `CopyFileRaw` -> `RenameFile` -> `fmCreate` (kirp) -> `VDbFlushDir`
 - `VDbCore.pas:5248-5249` - rotasyon `AppendRec` ana dosyaya yazmadan once
@@ -1463,9 +1463,54 @@ kirpiliyor; arada crash olursa hem arsiv adi hem kayit kaybolur.
 crash halinde kayit yalniz arsiv segmentinde kalir, normal `ReplayWAL`
 onu goremez. fsync'lenmis kayit kurtarilamaz hale gelir.
 
-**Oneri**
-Once kopya + rename + `VDbFlushDir`, sonra `.wal` kirp; rotasyonu ana
-dosya yazimindan sonraya al.
+**Duzeltme**
+- `VDbCore.pas:445,1760-1769` - yeni `RotateWalAfterCommit`: yalniz
+  `FWALEnabled` ve `FArchiveDir <> ''` iken `MaybeRotateWal(False)` cagirir.
+  Adi ve yorumu, buraya yalniz ana dosya fsync edildikten sonra gelindigini
+  belgeler.
+- `VDbCore.pas:1752-1757` - `AppendBatchEnd(DoFlush=True)`:
+  `VDbFlushStream(FS)` sonrasinda `RotateWalAfterCommit`.
+- `VDbCore.pas:2524-2528` - `FinalizeInPlaceWrite`: yalniz `FSyncWrite=True`
+  ise `RotateWalAfterCommit`; `SyncWrite=False` iken ana dosya kalici
+  olmadigindan `.wal` kirpilmaz.
+- `VDbCore.pas:4711-4718` - `CommitBatch` group commit: gercek
+  `VDbFlushStream(FS)` sonrasinda `RotateWalAfterCommit`.
+- `VDbCore.pas:5271-5275` - `WriteAheadWALCore` icindeki
+  `MaybeRotateWal(False)` kaldirildi. Bu fonksiyon ana dosyaya yazimdan
+  ONCE calisir; public WAL-only `WriteAheadWAL` artik aktif `.wal`i kirpmaz.
+- `VDbCore.pas:5987-5993` - `MaybeRotateWal` yeni sira: kopya -> rename ->
+  `VDbFlushDir(FArchiveDir)`; fsync basarisizsa `.wal` KIRPILMADAN cikilir.
+  Ancak bundan sonra `fmCreate` ile yeni bos segment acilir.
+
+**Davranis ozeti**
+- Non-batch `Put`/`Delete` fsync yolu: `AppendBatchEnd(True)` -> ana fsync ->
+  rotasyon. Group commit ertelenirse rotasyon yok.
+- Yerinde yazim: yalniz `FSyncWrite=True` ise rotasyon.
+- `CommitBatch` non-inplace: yalniz gercek fsync sonrasi rotasyon.
+- `ReplayWAL`/`Recover` (`SkipWAL=True`) rotasyon tetiklemez.
+- `VdbFlushDirForceFail=True` iken rename sonrasi durulur; `.wal` korunur
+  (veri kaybi yok; tekrar denemede segment duplike olabilir).
+
+**Yeniden uretim / kanit**
+Test `tests/wal_crash/kv_wal_matrix.lpr` icine K9 eklendi:
+`K9_WalArchiveOrder` (`TWalProbe` ile `VDbFlushDir` aninda `.wal` boyutunu
+olcer; fsync hatasi senaryosu) ve `K9_WalOnlyDoesNotRotate` (public
+`WriteAheadWAL` rotasyon yapmamali).
+
+| Kosum | Sonuc |
+|---|---|
+| Eski `HEAD` agaci (`git archive`, K9'lu test) - `build/s9/kv_wal_red.out` | **43 PASS, 7 FAIL**: `k9a/wal-not-truncated-before-fsync` (boyut=0), `k9b/wal-kept-on-fsync-fail` (boyut=0), `k9c/no-rotate` (segment=2), `k9c/wal-records` (0), `k9c/wal-size` (0), `k9c/value1`, `k9c/value2` |
+| Yeni kod Windows - `build/s9/kv_wal_green.out` | **50 PASS, 0 FAIL** |
+| Yeni kod Linux (fpc 3.2.2, taze `/tmp/vdb_r29`) - `build/s9/linux_r29.out` | **50 PASS, 0 FAIL** |
+| Windows hedefli 10 kapi (`kv_wal`, `wal_crash`, `wal_recovery`, `backup_restore`, `crash_points`, `multi_writer`, `wal_limit`, `repl_security`, `repl_v3`, `disk_index_crash`) | **10/10 PASS** |
+
+**Kalan sinir (kapsam disi)**
+- `MaybeRotateWal(True)` (BACKUP zorlamasi) fsync sirasini duzeltmeyi
+  kullanir; ancak arsiv segmenti olusup fsync basarisiz olursa ayni segment
+  numarasi tekrar denenebilir (R-16'dan kalan davranis).
+- Public WAL-only `WriteAheadWAL` artik hic rotasyon yapmadigi icin, yalniz
+  bu yolu kullanan istemcide arsiv buyumesi `MaybeRotateWal`/BACKUP cagrisina
+  baglidir.
 
 ### 13.18.3 R-30 - Basarisiz `CommitBatch` WAL kayitlarini silmiyor: ROLLBACK edilen islem geri geliyor (P1)
 

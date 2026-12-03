@@ -439,6 +439,10 @@ FPath: string;
     procedure SetWALEnabled(AValue: Boolean);
     procedure AppendBatchEnd(DoFlush: Boolean);
     procedure AppendBatchEndTo(S: TStream; ASeq: QWord);
+    { R-29: .wal arsivleme noktasi. YALNIZCA ana dosya fsync edildikten
+      sonra cagrilir; aksi halde crash'te kayit yalniz arsiv segmentinde
+      kalip normal ReplayWAL tarafindan gorulemezdi. }
+    procedure RotateWalAfterCommit;
     { H11: olu PUT bolgelerini ve FREESPACE kayitlarini tarayip serbest
       listeyi/blok haritasini kurar. }
     procedure RebuildFreeSpans;
@@ -1746,7 +1750,22 @@ begin
   AppendBlockFooter;
   FDirty := True;
   if DoFlush then
+  begin
     VDbFlushStream(FS);
+    { R-29: ana dosya artik kalici; .wal arsivlenip kirpilabilir. }
+    RotateWalAfterCommit;
+  end;
+end;
+
+procedure TVDb.RotateWalAfterCommit;
+begin
+  { R-29: Buraya YALNIZCA ana dosya fsync edildikten sonra gelinir.
+    Otomatik WAL kapaliysa arsivleme yapilmaz: .wal'da henuz replay
+    edilmemis kayitlar kalmis olabilir ve bunlari aktif gunlukten
+    dusurmek veri kaybi olur. }
+  if not FWALEnabled then Exit;
+  if FArchiveDir = '' then Exit;
+  MaybeRotateWal(False);
 end;
 
 procedure TVDb.AppendBatchEndTo(S: TStream; ASeq: QWord);
@@ -2502,6 +2521,11 @@ begin
   FUsedInPlace := False;
   FUndoMarkerWritten := False;
   FlushDeadQueue;
+  { R-29: yalniz ana dosya GERCEKTEN fsync edildiyse (FSyncWrite) .wal
+    arsivlenir. FSyncWrite=False ise ana dosya kalici degildir; .wal'i
+    kirpmak crash halinde kaydi kaybederdi. }
+  if FSyncWrite then
+    RotateWalAfterCommit;
 end;
 
 function TVDb.FindPending(Key: QWord; out Op: TPendOp): Boolean;
@@ -4690,6 +4714,8 @@ begin
             VDbFlushStream(FS);
             FDirty := False;
             FSyncWriteLast := GetTickCount64;
+            { R-29: ana dosya fsync edildi; .wal arsivlenip kirpilabilir. }
+            RotateWalAfterCommit;
           end;
           FlushDeadQueue;
         end;
@@ -5242,11 +5268,11 @@ begin
   finally
     fs.Free;
   end;
-  { R-16: segment limiti asildiysa KAYIT YAZILDIKTAN SONRA arsivle.
-    (Onceki arsivleme kaydi bozmazdi; ama yine de yazim oncesi
-    yapmak, limit dolu dosyaya yeni kayit eklemeyi riske atardi.) }
-  if FArchiveDir <> '' then
-    MaybeRotateWal(False);
+  { R-29: Burada arsivleme YAPILMAZ. Burasi ana dosyaya yazimdan
+    ONCEdir; .wal'i burada kirpmak, crash halinde kaydin yalniz arsiv
+    segmentinde kalmasina ve normal ReplayWAL'in onu gorememesine yol
+    aciyordu. Arsivleme, ana dosya fsync edildikten sonra
+    AppendBatchEnd/FinalizeInPlaceWrite/CommitBatch icinden yapilir. }
 end;
 
 procedure TVDb.SetWALEnabled(AValue: Boolean);
@@ -5958,10 +5984,13 @@ begin
   if not CopyFileRaw(src, dst + '.tmp') then Exit;
   if FileExists(dst) then DeleteFile(dst);
   if not RenameFile(dst + '.tmp', dst) then Exit;
+  { R-29: arsiv segmentinin DIZIN KAYDI, aktif .wal kirpilmadan ONCE
+    kalici olmali. Eskiden once .wal kirpiliyor, sonra VDbFlushDir
+    cagriliyordu; arada crash olursa kayit ne aktif .wal'da ne de
+    kalici arsivde kalirdi. }
+  if not VDbFlushDir(FArchiveDir) then Exit;
   fs := TFileStream.Create(src, fmCreate);  // yeni bos segment
   fs.Free;
-  { Segmentin kalici olmasini sagla }
-  VDbFlushDir(FArchiveDir);
   Result := seg;
 end;
 

@@ -24,7 +24,7 @@ program kv_wal_matrix;
 
 uses
   {$IFDEF UNIX}cthreads,{$ENDIF}
-  SysUtils, Classes, VDbCore;
+  SysUtils, Classes, VDbCore, VDbSync;
 
 const
   { TVDbWalHead packed: Magic(4) Key(8) Flags(1) ValLen(4) Crc(4)
@@ -155,6 +155,50 @@ begin
     AValue := StrOf(v)
   else
     AValue := '';
+end;
+
+{ ------------------------------ K9 yardimcilari --------------------------- }
+
+type
+  { VDbFlushDir kancasi: arsiv dizini fsync edilirken aktif .wal'in
+    boyutunu okur. R-29'un sarti, arsiv segmenti kalici olmadan .wal'in
+    KIRPILMAMASIDIR; eski kodda kanca aninda .wal coktan 0'di. }
+  TWalProbe = class
+  public
+    WatchDir: string;
+    WalPath: string;
+    Seen: Boolean;
+    SeenDir: string;
+    WalSizeAtFlush: Int64;
+    procedure FlushDir(const ADir: string);
+  end;
+
+procedure TWalProbe.FlushDir(const ADir: string);
+begin
+  if SameText(ExcludeTrailingPathDelimiter(ADir),
+              ExcludeTrailingPathDelimiter(WatchDir)) then
+  begin
+    Seen := True;
+    SeenDir := ADir;
+    WalSizeAtFlush := FileSizeOf(WalPath);
+  end;
+end;
+
+procedure ClearArchive(const ADir: string);
+var
+  sr: TSearchRec;
+begin
+  if not DirectoryExists(ADir) then Exit;
+  if FindFirst(IncludeTrailingPathDelimiter(ADir) + '*', faAnyFile, sr) = 0 then
+  try
+    repeat
+      if (sr.Name <> '.') and (sr.Name <> '..') then
+        DeleteFile(IncludeTrailingPathDelimiter(ADir) + sr.Name);
+    until FindNext(sr) <> 0;
+  finally
+    FindClose(sr);
+  end;
+  RemoveDir(ADir);
 end;
 
 { --------------------------------- K1 ------------------------------------- }
@@ -353,6 +397,100 @@ begin
   end;
 end;
 
+{ --------------------------------- K9 ------------------------------------- }
+
+{ R-29: arsiv segmenti kalici olduktan SONRA .wal kirpilir. Kanca, arsiv
+  dizini fsync edilirken .wal'in henuz kirpilmamis oldugunu olcer; eski
+  sirada (kirp -> fsync) bu deger 0 cikiyordu. Ayrica fsync basarisiz
+  oldugunda .wal'in korunmasi ve WAL-only yazimlarin arsivlenmemesi
+  (replay icin aktif gunlukte kalmasi) dogrulanir. }
+procedure K9_WalArchiveOrder;
+var
+  dir, arch, wp, v: string;
+  Db: TVDb;
+  Probe: TWalProbe;
+  n: Integer;
+begin
+  dir := FreshDir('k9');
+  arch := IncludeTrailingPathDelimiter(dir + 'archive');
+  ClearArchive(arch);
+  Db := TVDb.Create;
+  Probe := TWalProbe.Create;
+  try
+    Db.Open(dir);
+    Db.SetArchiveDir(arch);
+    Db.SetWalSegmentMax(1);
+    Db.WALEnabled := True;
+    wp := Db.WalPath;
+    Probe.WatchDir := arch;
+    Probe.WalPath := wp;
+    VdbFlushDirHook := Probe.FlushDir;
+
+    Db.Put(1, BytesOf('alpha'));
+    Chk('k9a/archive-fsync-seen', Probe.Seen,
+      'arsiv dizini fsync cagrilmadi');
+    Chk('k9a/wal-not-truncated-before-fsync', Probe.WalSizeAtFlush > 0,
+      'arsiv fsync aninda .wal boyutu=' + IntToStr(Probe.WalSizeAtFlush));
+    Chk('k9a/wal-truncated-after', FileExists(wp) and (FileSizeOf(wp) = 0),
+      'boyut=' + IntToStr(FileSizeOf(wp)));
+    Chk('k9a/one-segment', Length(Db.ListWalArchive) = 1,
+      'segment=' + IntToStr(Length(Db.ListWalArchive)));
+    Chk('k9a/value', HasKey(Db, 1, v) and (v = 'alpha'), 'v=''' + v + '''');
+
+    { Arsiv dizini fsync'i basarisiz olursa .wal KIRPILMAMALI. }
+    VdbFlushDirForceFail := True;
+    Db.Put(2, BytesOf('beta'));
+    Chk('k9b/value-before-rotate', HasKey(Db, 2, v) and (v = 'beta'),
+      'v=''' + v + '''');
+    Chk('k9b/wal-kept-on-fsync-fail', FileSizeOf(wp) > 0,
+      'boyut=' + IntToStr(FileSizeOf(wp)));
+    Chk('k9b/segment-created', Length(Db.ListWalArchive) = 2,
+      'segment=' + IntToStr(Length(Db.ListWalArchive)));
+    VdbFlushDirForceFail := False;
+    n := Db.MaybeRotateWal(True);
+    Chk('k9b/forced-rotate', (n > 0) and (FileSizeOf(wp) = 0),
+      'seg=' + IntToStr(n) + ' boyut=' + IntToStr(FileSizeOf(wp)));
+  finally
+    VdbFlushDirHook := nil;
+    VdbFlushDirForceFail := False;
+    Probe.Free;
+    Db.Free;
+  end;
+end;
+
+{ Public WriteAheadWAL ana dosyaya yazmaz; .wal'i arsivlemek kaydi normal
+  ReplayWAL'in goremeyecegi yere tasimak olurdu. }
+procedure K9_WalOnlyDoesNotRotate;
+var
+  dir, arch, wp, v: string;
+  Db: TVDb;
+begin
+  dir := FreshDir('k9c');
+  arch := IncludeTrailingPathDelimiter(dir + 'archive');
+  ClearArchive(arch);
+  Db := TVDb.Create;
+  try
+    Db.Open(dir);
+    Db.SetArchiveDir(arch);
+    Db.SetWalSegmentMax(1);
+    wp := Db.WalPath;
+    Chk('k9c/write1', Db.WriteAheadWAL(1, BytesOf('one')), 'yazma basarisiz');
+    Chk('k9c/write2', Db.WriteAheadWAL(2, BytesOf('two')), 'yazma basarisiz');
+    Chk('k9c/no-rotate', Length(Db.ListWalArchive) = 0,
+      'arsiv segmenti=' + IntToStr(Length(Db.ListWalArchive)));
+    Chk('k9c/wal-records', Db.WalRecordCount = 2,
+      'kayit=' + IntToStr(Db.WalRecordCount));
+    Chk('k9c/wal-size', FileSizeOf(wp) = 2 * (KV_HDR + 3),
+      'boyut=' + IntToStr(FileSizeOf(wp)));
+    Chk('k9c/replay', Db.ReplayWAL, 'ReplayWAL False');
+    Chk('k9c/value1', HasKey(Db, 1, v) and (v = 'one'), 'v=''' + v + '''');
+    Chk('k9c/value2', HasKey(Db, 2, v) and (v = 'two'), 'v=''' + v + '''');
+    Chk('k9c/wal-removed', not FileExists(wp), '.wal silinmedi');
+  finally
+    Db.Free;
+  end;
+end;
+
 { --------------------------------- main ----------------------------------- }
 
 begin
@@ -367,6 +505,8 @@ begin
     K5_BadMagic;
     K6_DelWithValueRejected;
     K7_OversizedValueRejected;
+    K9_WalArchiveOrder;
+    K9_WalOnlyDoesNotRotate;
   except
     on E: Exception do
     begin
