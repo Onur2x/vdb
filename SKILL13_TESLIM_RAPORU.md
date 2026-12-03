@@ -2,7 +2,7 @@
 
 Tarih: 2026-12-03
 Kapsam: `VDB_V3_PRODUCTION_HARDENING_SKILL13.md`
-Durum: ana gelistirme ve Windows dogrulamasi TAMAM; kapi paketi / Linux / uzun soak sonuclari bu dosyanin ilgili bolumlerinde isaretlenmistir.
+Durum: TAMAM. Windows ve Linux'ta `repl_v3` 82 PASS; Windows tam kapi paketi 75 kapi PASS (RC=0); 7200 s soak her iki platformda PASS. Linux kapi paketindeki 4 onceden var FAIL ve `repl_security` derleme sinirlamasi §3.3'te kanitlanmistir.
 
 ---
 
@@ -14,7 +14,7 @@ Durum: ana gelistirme ve Windows dogrulamasi TAMAM; kapi paketi / Linux / uzun s
 | `VDbReplV3.pas` | degisti | +1160 | Tasima v2, atomik yazma, kilit + olu kilit devralma (R-53), `CollectGroupFiles` O(N) (R-54) |
 | `VDbBackendV3.pas` | degisti | +130 | `EnableChangeLog`, `IVdbReplHost`, standby yazma reddi, replikasyon politikasi |
 | `tests/run_gates.sh` | degisti | +22 | `repl_v3` kapi entegrasyonu (build + run), OpenSSL ortam duzeltmesi |
-| `tests/repl_v3/repl_v3.lpr` | YENI | 1505 | 82 kapi (A-G) |
+| `tests/repl_v3/repl_v3.lpr` | YENI | 1809 | 82 kapi (A-G) |
 | `tests/repl_v3/repl_v3_stress.lpr` | YENI | 550 | loops / conc / duration olcum kosucusu |
 | `REVIEW_FINDINGS.md` | degisti | +200 | R-53/R-54/R-55/R-56 + bolum 14 (SKILL13), Linux A/B kaniti (14.5) |
 | `IMPLEMENTATION_PLAN.md` | degisti | +27 | Asama H |
@@ -186,3 +186,12 @@ DrvFs/9p dosya sistemi; yerel ext4 olcumu Windows ile uyumlu.
 - 7200 s soak (SKILL13 §11) HER IKI platformda PASS: Windows 396857 satir / 55,1 satir/s, Linux ext4 351846 satir / 48,9 satir/s; iki kosuda da 60 s dilimleri sabit ve `dur_verify` temiz.
 - Linux tam kapi paketinde 4 kapi (gate_idle_lock, checkpoint_view_consistency, failed_delete_consistency, writer_reservation_liveness) ve `repl_security` derlemesi ONCEDEN VAR nedenlerle FAIL/MISSING; HEAD A/B ile kanitlandi (degisen birimlerden kaynaklanmiyor). Ayrinti §3.3.
 - R-27 (`VDbParser.pas:5105-5115`) ve R-29...R-52 statik bulgulari bu gorev kapsami disinda, ayri is olarak duruyor.
+
+---
+
+## 7. Commit
+
+- Kod + test + dokuman commit'i: `0215be3` (onceki HEAD `62cf96c`), 9 dosya, +4313 / -275.
+- Dahil: `VDbReplV3.pas`, `VDbBackendV3.pas`, `VDbChangeLog.pas`, `tests/run_gates.sh`, `tests/repl_v3/repl_v3.lpr`, `tests/repl_v3/repl_v3_stress.lpr`, `REVIEW_FINDINGS.md`, `IMPLEMENTATION_PLAN.md`, `SKILL13_TESLIM_RAPORU.md`.
+- `build/`, `VDB_V3_*.md`, `ONERILER_VE_HIZLANDIRMA2.md`, `VDB_KOD_INCELEME_VE_AI_GELISTIRME_SKILL.md` ve `mtakip - Kopya/` commit edilmedi.
+- `IVdbBackend` arayuzu degismedi; V2 `VDbReplication.pas` kapsam disi birakildi.
