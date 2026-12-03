@@ -261,6 +261,12 @@ begin
     Chk('SM26 tekli eksi Int64 min uzerinde sessiz sarmaz', ok, msg);
 
     { --- 8.4 recursive CTE sinirlari --- }
+    { R-27: RECURSIVE anahtar kelimesi olmadan kendine basvuran CTE SQL
+      standardina gore gecersizdir; sessizce ozyinelemeye girmemeli. }
+    ok := RejectedWith('WITH r(n) AS (SELECT 1 UNION ALL ' +
+      'SELECT n+1 FROM r WHERE n < 10) SELECT COUNT(*) FROM r',
+      ecSyntaxError, msg);
+    Chk('SM27 RECURSIVE olmadan self-ref CTE reddedilir', ok, msg);
     Chk('SM21 ozyinelemeli CTE 100 satir',
       Scalar('WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL ' +
              'SELECT n+1 FROM r WHERE n < 100) SELECT COUNT(*) FROM r') = '100');

@@ -4902,7 +4902,14 @@ begin
     okumasidir. Eskiden yalniz "UNION ALL + ikinci SELECT var" kosuluna
     bakiliyordu; bu yuzden yinelemesiz bir UNION ALL CTE ozyinelemeli
     sanilip 100000 tura kadar bos doniyordu (DoS). }
-  Result := SelRefsName(W.Select.RightSelect, W.Name);
+  if not SelRefsName(W.Select.RightSelect, W.Name) then Exit;
+  { R-27: SQL standardinda kendine basvuran CTE yalniz WITH RECURSIVE ile
+    gecerlidir. Parser bu bayragi artik her CTE'ye tasiyor; bayrak yoksa
+    sessizce ozyinelemeye girmek yerine acik sozdizimi hatasi verilir. }
+  if not W.IsRecursive then
+    raise EVDbException.CreateFmt(ecSyntaxError,
+      'CTE kendine basvuruyor ancak WITH RECURSIVE belirtilmemis: %s', [W.Name]);
+  Result := True;
 end;
 
 procedure TVSqlExecutor.RunRecursiveCte(Stmt: TSqlSelectStmt; Idx: Integer);

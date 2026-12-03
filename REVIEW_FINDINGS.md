@@ -66,7 +66,7 @@ yeniden uretildi; `STATIK` = yalniz kod okundu, calistirilmadi.
 | R-24 | P1 | `INSTEAD OF INSERT` view tetikleyicisi INSERT yetki denetimini atliyor | DUZELTILDI |
 | R-25 | - | `FSeenCteNames` sizintisi iddiasi | **REDDEDILDI** (test: sizinti yok; kod yolu olu) |
 | R-26 | P1 | `CYCLE` satiri delta'ya geri yaziliyor: dongu kesilmiyor, zaman asimina kadar donuyor | DUZELTILDI |
-| R-27 | P2 | `WITH RECURSIVE` anahtar sozcugu yok sayiliyor (parser `W`'yi sifirliyor) | **CALISTIRILARAK DOLAYLI DOGRULANDI**, acik |
+| R-27 | P2 | `WITH RECURSIVE` anahtar sozcugu yok sayiliyor (parser `W`'yi sifirliyor) | DUZELTILDI |
 
 Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 
@@ -1138,40 +1138,64 @@ blogu hicbir zaman calismaz; `FSeenCteNames` hic yazilmaz. Sizinti kodu
 
 ### 13.11b R-27 - `WITH RECURSIVE` anahtar sozcugu yok sayiliyor (P2)
 
-**Durum:** CALISTIRILARAK DOLAYLI DOGRULANDI (kod okumasi + yukaridaki test)
+**Durum:** DUZELTILDI (kanit: `build\s9\sm_red.out` -> `build\s9\sm_green.out`)
 
-**Dosya/satir**
+**Dosya/satir (eski hali)**
 - `VDbParser.pas:5105-5115` - `W.IsRecursive := True` sonra
-  `W := Default(TWithQuery)`
+  `W := Default(TWithQuery)` (bayrak her CTE'de sifirlaniyordu)
 - `VDbExecutor.pas:4878-4882` - `CteIsRecursive` yalniz
-  `SetOp = sokUnionAll and RightSelect <> nil` bakiyor
-- `VDbExecutor.pas:5124` - karar bu tahmine dayaniyor
+  `SetOp = sokUnionAll and RightSelect <> nil` bakiyordu
+- `VDbExecutor.pas:5124` - karar bu tahmine dayaniyordu
 
 **Mekanizma**
-Parser `RECURSIVE` anahtar sozcugunu okuyor ama tasiyamiyor. Yurutucu de
+Parser `RECURSIVE` anahtar sozcugunu okuyor ama tasiyamiyordu. Yurutucu de
 "bu CTE ozyinelemeli mi" sorusunu sozdiziminden degil, **UNION ALL iki
-dalli mi** seklinden tahmin ediyor. Bu tek kok neden iki bulgunun
-kaynagi:
-1. R-20: ozyinelemesiz `UNION ALL` CTE yanlislikla ozyinelemeli sayiliyor.
+dalli mi** seklinden tahmin ediyordu. Bu tek kok neden iki bulgunun
+kaynagiydi:
+1. R-20: ozyinelemesiz `UNION ALL` CTE yanlislikla ozyinelemeli sayiliyordu.
 2. Gercek ozyinelemeli CTE `RECURSIVE` yazilmadan da, yazilarak da ayni
-   sekilde calisiyor; `RECURSIVE` niyeti denetlenmiyor.
+   sekilde calisiyordu; `RECURSIVE` niyeti denetlenmiyordu.
+
+**Duzeltme**
+- `VDbParser.pas` `ParseWith`: `Recursive: Boolean` yerel degiskeni eklendi;
+  `RECURSIVE` bir kez okunup tum CTE listesi icin saklaniyor ve dongu
+  icinde `W.IsRecursive := Recursive` ile her CTE'ye tasiniyor. Anahtar
+  kelime listeye aittir, tek CTE'ye degil.
+- `VDbExecutor.pas` `CteIsRecursive`: R-20'nin gercek self-reference
+  denetimi (`SelRefsName`) korunuyor; ardindan bayrak yoksa **acik
+  `ecSyntaxError`** veriliyor:
+  `CTE kendine basvuruyor ancak WITH RECURSIVE belirtilmemis: <ad>`.
+  Sessiz ozyineleme yok.
+- `VDbAst.pas` `TWithQuery` yorumu guncellendi (RECURSIVE artik tasiniyor).
+- `CteIsRecursive` False donerse mevcut `IsRecursive`/`maxIter=10` geri
+  besleme yolu eskisi gibi calisir (davranis degismedi).
 
 **Yeniden uretim / kanit**
-Yukaridaki uc sorgu: `WITH RECURSIVE ...` ile yazilan "recursive" CTE'ler
-`IsRecursive = False` ile islendi (aksi halde `'b'` sorgusu
-`Pos('b', 'ab;')` yuzunden `Break` edip hata verirdi). Sizinti testinin
-PASS olmasi, `IsRecursive` yolunun hic calismadigini kanitlar.
+- Kirmizi (`build\s9\sm_red.out`, duzeltme oncesi):
+  `FAIL SM27 RECURSIVE olmadan self-ref CTE reddedilir hata yok (kabul
+  edildi), satir=1`; `SONUC: 54 PASS, 1 FAIL`.
+- Yesil (`build\s9\sm_green.out`, duzeltme sonrasi):
+  `PASS SM27 ... ecSyntaxError: CTE kendine basvuruyor ancak WITH
+  RECURSIVE belirtilmemis: r`; SM21/SM22/SM23 PASS;
+  `SONUC: 55 PASS, 0 FAIL`.
+- Windows kapilari: `sql_memory` 55 PASS; etkilenen kapilar PASS
+  (`sql_matrix` 61, `sql_fuzz` 5, `sql_features` 32, `sql_scale` 34,
+  `stream_spill` 31, `repl_v3` 82). Tam suite: FAIL yok, iki SKIP
+  (`pg_client_matrix` gercek istemci yok, `tls_client` libssl yok).
+- Linux (Ubuntu 22.04, fpc 3.2.2, taze derleme, cikti Linux yerel):
+  `sql_memory` 55 PASS, `repl_v3` 82 PASS, `sql_stubs`/`sql_matrix`/
+  `sql_fuzz`/`sql_features`/`sql_scale`/`stream_spill` PASS.
 
 **Etki**
-`WITH RECURSIVE` yazmak davranisi degistirmiyor; hangi CTE'nin ozyinelemeli
-olduguna motor karar veriyor. R-20'nin duzeltmesi bu satira baglidir:
-`W.IsRecursive` dogru tasinmadan `CteIsRecursive` tahminine dokunmak
-R-20'yi tek basina kapatmaz.
+`WITH RECURSIVE` yazmak artik davranisi belirliyor: kendine basvuran CTE
+`RECURSIVE` olmadan reddedilir (SQL standardi). R-20'nin duzeltmesiyle
+birlikte hem yanlis pozitif (yinelemesiz UNION ALL) hem yanlis negatif
+(bayraksiz ozyineleme) kapatildi.
 
-**Oneri**
-`W := Default(TWithQuery)` satirini donguden **once** tasi; `IsRecursive`
-degerini dongu icinde koru. Sonra `CteIsRecursive`'i
-`W.IsRecursive and <gercek self-reference>` seklinde daralt.
+**Kalan sinir (kapsam disi)**
+`SelRefsName` yalniz `FromTable` / `Join.Table` / `MoreJoins` /
+`RightSelect` icinde CTE adini arar; alt sorgu (subquery) icindeki
+self-reference tespit edilmez. Bu R-27 kapsaminda degistirilmedi.
 
 ### 13.12 R-26 - `CYCLE` satiri delta'ya geri yaziliyor, dongu kesilmiyor (P1)
 
@@ -1336,8 +1360,9 @@ incelenmemistir.
    R-35, R-36 (VDbCore); R-40, R-41, R-43 (VDbPageStore kilit); R-47, R-49,
    R-50, R-51, R-52 (VDbPageStore yedek/onbellek). Her biri icin `proof_rel`'e
    kirmizi kontrol yaz, sonra duzelt, sonra tam kapi paketi.
-2. **R-27 (parser `IsRecursive` sifirlanmasi) hala acik.** R-20 duzeltmesi
-   bunu telafi ediyor ama parser yanlis kalem yazmaya devam ediyor.
+2. **R-27 (parser `IsRecursive` sifirlanmasi) DUZELTILDI.** Parser bayragi
+   artik tum CTE listesine tasiyor; `RECURSIVE` olmadan kendine basvuran
+   CTE `ecSyntaxError` ile reddediliyor (SM27). Kanit: `13.11b`.
 3. Duzeltilenlerin listesi: R-15..R-26, R-28, R-24, R-23, R-26, R-21 - hepsi
    `proof_rel` ile once kirmizi, sonra yesil goruldu ve tam kapi paketi
    (74 kosan kapi, 0 FAIL) gecti.

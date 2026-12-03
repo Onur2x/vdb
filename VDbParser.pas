@@ -5092,6 +5092,7 @@ function TVDbParser.ParseWith: TSqlStmtNode;
 var
   T: string;
   W: TWithQuery;
+  Recursive: Boolean;
   Main: TSqlStmtNode;
   Holder: TSqlSelectStmt;  // 4.5: holder for WITH + SELECT/INSERT/UPDATE/DELETE
   i: Integer;
@@ -5105,14 +5106,19 @@ begin
     if PeekToken = 'RECURSIVE' then
     begin
       NextToken(T);
-      W.IsRecursive := True;
+      Recursive := True;
     end
     else
-      W.IsRecursive := False;
+      Recursive := False;
     repeat
       { Her CTE icin W'yi sifirla: aksi halde ColAliases/Materialize/CYCLE
         alanlari onceki CTE'den (veya stack copunden) sizar. }
       W := Default(TWithQuery);
+      { R-27: RECURSIVE, anahtar kelime olarak TUM CTE listesi icin
+        gecerlidir. Eskiden bayrak burada sifirlaniyordu (Default) cunku
+        donguden once W.IsRecursive'e yaziliyordu; artik ayri degiskende
+        tutulup her CTE'ye tasiniyor. }
+      W.IsRecursive := Recursive;
       ExpectToken(T);
       W.Name := VDbNorm(T);
       W.Select := nil;
