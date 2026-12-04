@@ -89,8 +89,8 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-42 | P3 | `AcquireWrite` yukseltme kurtarma dali olu kod | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-43 | P2 | `FHoldDepth` sahiplik bilmiyor (thread'ler birbirinin rezervasyonunu sayiyor) | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-44 | P2 | `AcquireDataWrite` `EnsureFileIdentity`/`RefreshIfStaleForce` sirasini atliyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
-| R-45 | P3 | `GenRefEnsure` kilitsiz tembel baslatma (cift init) | STATIK |
-| R-46 | P3 | `LoadMeta` `>=`, `SaveMeta` `>`: esit LSN'de sayfa sayisi geri gidebilir | STATIK, guven dusuk |
+| R-45 | P3 | `GenRefEnsure` kilitsiz tembel baslatma (cift init) | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
+| R-46 | P3 | `LoadMeta` `>=`, `SaveMeta` `>`: esit LSN'de sayfa sayisi geri gidebilir | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-47 | P1 | Artimli yedekte freelist trunk sayfasi LSN gibi okunuyor: degismis trunk kopyalanmiyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-48 | P2 | `InstallPage` `FPageCount`'u `GrowTo`'dan once yayinliyor: hata halinde yazilmamis sayfa sayilir | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-49 | P2 | `Close` kilidi alamasa da `.gen` dosyasini siliyor: nesil sayaci ikiye bolunuyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
@@ -1358,7 +1358,7 @@ incelenmemistir.
 
 1. **Calistirmali kanit bekleyen STATIK bulgu KALMADI.** Bu turdaki tum
    bulgular once kirmizi kontrolle dogrulanip sonra duzeltildi.
-   (R-27, R-29, R-30, R-31, R-32, R-33, R-34, R-35, R-36, R-37, R-38, R-39, R-40, R-41, R-42, R-43, R-44, R-47, R-48, R-49, R-50, R-51 ve R-52 bu turda DUZELTILDI; kanitlari ilgili bolumlerde. R-36 ek olarak Linux konumsal okuma yarisi pread ile kapatildi, bkz. 13.18.9 "Ek (R-36b)".)
+   (R-27, R-29, R-30, R-31, R-32, R-33, R-34, R-35, R-36, R-37, R-38, R-39, R-40, R-41, R-42, R-43, R-44, R-45, R-46, R-47, R-48, R-49, R-50, R-51 ve R-52 bu turda DUZELTILDI; kanitlari ilgili bolumlerde. R-36 ek olarak Linux konumsal okuma yarisi pread ile kapatildi, bkz. 13.18.9 "Ek (R-36b)".)
 2. **R-27 (parser `IsRecursive` sifirlanmasi) DUZELTILDI.** Parser bayragi
    artik tum CTE listesine tasiyor; `RECURSIVE` olmadan kendine basvuran
    CTE `ecSyntaxError` ile reddediliyor (SM27). Kanit: `13.11b`.
@@ -2520,31 +2520,110 @@ derlenip kosuldu, ardindan duzeltilmis dosya geri konup yesil teyit edildi.
 
 ### 13.18.18 R-45 - `GenRefEnsure` kilitsiz tembel baslatma (P3)
 
-**Durum:** STATIK
+**Durum:** DUZELTILDI (once CALISTIRILARAK DOGRULANDI)
 
 **Dosya/satir**
-- `VDbPageStore.pas:1066-1073` - `InitCriticalSection(GGenRefCs)` kosulsuz
+- `VDbPageStore.pas:1104-1119` - eski `GenRefEnsure` icinde kosulsuz
+  `InitCriticalSection(GGenRefCs)` + `GGenRefInit := True`
+- `VDbPageStore.pas:6350-6366` - unit `initialization`/`finalization`
+  (artik `GGenRefCs` de burada kurulur/yikilir)
+- `VDbPageStore.pas:1041-1044` - yeni teshis erisimcisi
+  `function VdbDebugGenRefReady: Boolean;` (yalniz kapi icin)
 
-**Etki**
-Iki thread ayni anda cagirirsa cift init; `.gen` sayaci bozulur.
+**Mekanizma ve etki (duzeltme oncesi)**
+`GenRefAdd`/`GenRefRelease` ilk cagrida `GenRefEnsure` uzerinden
+`InitCriticalSection` yapiyordu. Iki thread ayni anda ilk cagriyi yaparsa
+kritik bolum IKI KEZ baslatilabilir; `.gen` paylasim defteri (acik depo
+sayaci) bozulur ve `.gen` yanlislikla silinebilir/kalabilir. Yarisin
+kendisi zor uretilir; yarisi MUMKUN KILAN durum (tembel kurulum) olculdu.
 
-**Oneri**
-Baslatmayi unit initialization'a al veya tek seferlik kilit kullan.
+**Duzeltme**
+Kurulum unit `initialization` bloguna tasindi:
+`InitCriticalSection(GGenRefCs); GGenRefInit := True;`; `finalization` da
+`GGenRefInit := False; DoneCriticalSection(GGenRefCs);`. `GenRefEnsure`
+govdesi bosaltildi (cagrilar duruyor, no-op). Boylece kilit, unit yuklenirken
+tek thread altinda kurulur; yaris penceresi kalmaz.
+
+**Test**
+`tests/genref_init/genref_init.lpr` (2 kontrol). Hicbir depo ACILMADAN,
+program basinda `VdbDebugGenRefReady` sorgulanir: R451 kilit hazir
+(False donerse tembel kurulum hala var demektir), R452 ikinci sorguda da
+kalici.
+
+**Kanit tablosu**
+
+| Kosum | Sonuc |
+|---|---|
+| Duzeltme oncesi (HEAD `2a1327b` + yalniz teshis erisimcisi), Windows | R451/R452 **FAIL** (ready=False), 0P/2F |
+| Duzeltme oncesi, Linux (fpc 3.2.2) | R451/R452 **FAIL**, 0P/2F |
+| Duzeltilmis, Windows (Delphi modu, fpc 3.2.4) | **2 PASS, 0 FAIL** |
+| Duzeltilmis, Linux (ObjFPC, fpc 3.2.2) | **2 PASS, 0 FAIL**, RC=0 |
+
+Loglar: `build/s9/gri/run_green.log`, `build/s9/gri_red/run_red.log`,
+`build/s9/r4546_linux_green.log`, `build/s9/r4546_linux_red.log`.
+
+**Kalan sinir**
+- Kapi yarisi taklit etmez (deterministik degil); yarisi mumkun kilan
+  tembel kurulumun ORTADAN KALKTIGINI olcer.
+
+**Guven:** yuksek
 
 ### 13.18.19 R-46 - `LoadMeta` `>=`, `SaveMeta` `>`: esit LSN'de sayfa sayisi geri gidebilir (P3, guven dusuk)
 
-**Durum:** STATIK
+**Durum:** DUZELTILDI (once CALISTIRILARAK DOGRULANDI)
 
 **Dosya/satir**
-- `VDbPageStore.pas:1640-1648` - `diskLsn >= FLSN` benimseniyor
-- `VDbPageStore.pas:1724` - `SaveMeta` yalniz `>` ise yaziyor
+- `VDbPageStore.pas:1699-1707` - `LoadMeta`: eski `diskLsn >= FLSN`
+- `VDbPageStore.pas:1792-1800` - `SaveMeta`: eski `diskLsn > FLSN`
+- Her iki yerde yeni kural:
+  `(diskLsn > FLSN) or ((diskLsn = FLSN) and (diskPages > FPageCount))`
 
-**Etki**
-Esit LSN'de `FPageCount` eski degerle geri donebilir; `AllocPage` canli
-sayfayi yeniden tahsis edebilir.
+**Mekanizma ve etki (duzeltme oncesi)**
+Ayni LSN ile iki farkli sayfa sayisi iceren meta basligi olusabilir (bir
+oturumun meta yazimi ile digerinin gorunumu). `LoadMeta` esitlikte diskteki
+degeri kosulsuz benimsedigi icin DAHA KUCUK sayfa sayisi bellekte sayaci
+geri dusuruyordu; `SaveMeta` esitlikte bellek kazandigi icin diskte DAHA
+BUYUK sayfa sayisi varken bellekten kucuk deger diske yaziliyordu. Iki yonde
+de `FPageCount` geri gidince `AllocPage` canli sayfalari yeniden tahsis eder
+ve satirlari ezer (sessiz veri kaybi).
 
-**Oneri**
-Iki tarafta ayni karsilastirma; esitlikte daha buyuk `FPageCount` kazanmali.
+**Duzeltme**
+Iki tarafta ayni monoton kural: meta bir butun olarak benimsenir; esitlikte
+yalniz sayfa sayisi BUYUK olan kazanir. Boylece LSN de sayfa sayisi da asla
+geri gitmez.
+
+**Test**
+`tests/meta_adopt/meta_adopt.lpr` (12 kontrol, iki yon). Test, depoyu acik
+tutar ve `EndIoWrite` ile yalniz dosya kilidini birakir; disk basligini
+baska handle ile AYNI LSN'de yamalar (CRC yeniden hesaplanir, dosya gerekli
+boya uzatilir). Faz 1 (SaveMeta): bellek P0, disk P0+3; `Flush` sonrasi
+diskteki buyuk deger korunmali (duzeltme oncesi bellekten P0 yaziliyordu).
+Faz 2 (LoadMeta): depo acik ve bellekteki FLSN diskle ayni; disk P0-2'ye
+yamalanip `.gen` sayaci ilerletilir, `AcquireRead` tazelemeyi tetikler;
+sayfa sayaci geri gitmemeli.
+
+**Kanit tablosu**
+
+| Kosum | Sonuc |
+|---|---|
+| Duzeltme oncesi (HEAD `2a1327b`), Windows | **8 PASS, 4 FAIL** (R465, R466, R468, R472) |
+| Duzeltme oncesi, Linux (fpc 3.2.2) | **8 PASS, 4 FAIL** (ayni dort kontrol) |
+| Duzeltilmis, Windows (Delphi modu, fpc 3.2.4) | **12 PASS, 0 FAIL** |
+| Duzeltilmis, Linux (ObjFPC, fpc 3.2.2) | **12 PASS, 0 FAIL**, RC=0 |
+| Hedefli kapilar (`build/s9/r4546_gates.sh`, 11 kapi) | read_depth_restore 23P, prefetch_integrity 17P, install_page_count 7P, genref_init 2P, meta_adopt 12P, lock_release_fail 30P, read_scope_upgrade 38P, read_hold_owner 11P, gate_idle_lock 14P, datawrite_identity 6P, checkpoint_view_consistency 34P; **SONUC: PASS** |
+| Genis regresyon (`build/s9/r4546_reg.sh`, 8 kapi) | single_file 35P, maint_lock 19P, backup_restore 31P, incremental_trunk 10P, close_gen_delete 9P, copy_read_lock 26P, failed_delete_consistency 56P, repl_v3 82P; **SONUC: PASS** |
+
+Loglar: `build/s9/ma/run_green5.log`, `build/s9/ma_red/run_red.log`,
+`build/s9/r4546_linux_green.log`, `build/s9/r4546_linux_red.log`,
+`build/s9/r4546_gates.log`, `build/s9/r4546_reg.log`.
+
+**Kalan sinir**
+- Kapi, "ayni LSN + farkli sayfa sayisi" durumunu dogrudan kurar; gercek
+  yarisin zamanlamasi taklit edilmez.
+- `LoadMeta` yolu `.gen` sayaci ilerletilerek tetiklenir; bu, baska bir
+  oturumun commit ettigi durumun gercek tetikleyicisidir.
+
+**Guven:** yuksek (iki platformda her iki yonde red -> green)
 
 ### 13.18.20 R-47 - Artimli yedekte freelist trunk sayfasi LSN gibi okunuyor (P1)
 

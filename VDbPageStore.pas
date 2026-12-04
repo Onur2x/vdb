@@ -1038,6 +1038,11 @@ var
     bu sayac o yolun gercekten olustugunu gosterir. }
   VdbStatMetaOnlyCommit: Int64 = 0;
 
+{ R-45 (teshis): `.gen` paylasim defterinin kilidi unit acilirken mi
+  kuruldu? Deterministtik kapi bunu program basinda (hicbir depo
+  acilmadan) sorar; tembel kurulumda False doner. }
+function VdbDebugGenRefReady: Boolean;
+
 implementation
 
 { ------------------------------------------------------------------ yardimci }
@@ -1109,11 +1114,19 @@ var
 
 procedure GenRefEnsure;
 begin
-  if not GGenRefInit then
-  begin
-    InitCriticalSection(GGenRefCs);
-    GGenRefInit := True;
-  end;
+  { R-45: KILIT ARTIK UNIT ACILIRKEN KURULUR (bkz. initialization).
+    Eskiden burada tembel kurulum vardi: `if not GGenRefInit then
+    InitCriticalSection`. Iki thread ayni anda ilk kez GenRefAdd cagirirsa
+    ikisi de `GGenRefInit = False` gorup InitCriticalSection'i IKI KEZ
+    cagirabiliyordu; ikinci init paylasim defterinin ic durumunu sifirlar,
+    kritik bolge bozulur ve `.gen` sayaci/anahtarlari yarisli guncellenir
+    (sessiz veri kaybi riski). Unit initialization tek thread'de ve
+    kullanimdan once calistigi icin yaris tanim geregi yoktur. }
+end;
+
+function VdbDebugGenRefReady: Boolean;
+begin
+  Result := GGenRefInit;
 end;
 
 function GenRefCanon(const APath: string): string;
@@ -1683,8 +1696,13 @@ begin
   Move(buf[16], diskTrunk, SizeOf(diskTrunk));
   Move(buf[20], diskFree, SizeOf(diskFree));
   Move(buf[24], diskLsn, SizeOf(diskLsn));
-  if diskLsn >= FLSN then
+  if (diskLsn > FLSN) or
+     ((diskLsn = FLSN) and (diskPages > FPageCount)) then
   begin
+    { R-46: esitlikte SAYFA SAYISI BUYUK OLAN kazanir. Eskiden `>=` idi:
+      ayni LSN ile diskte daha KUCUK bir sayfa sayisi yazilmis olsa (baska
+      oturumun eski SaveMeta'si ya da kesilmis yazim) FPageCount geri
+      duser, AllocPage canli sayfayi yeniden tahsis eder ve satirlari ezerdi. }
     FPageCount := diskPages;
     FFreeTrunk := diskTrunk;
     FFreeCount := diskFree;
@@ -1766,8 +1784,13 @@ begin
       diskPages := PLongWord(@hdr[12])^;
       { SKILL9: meta BIR BUTUN olarak benimsenir. Diskin LSN'i ilerideyse
         onun sayfa sayisi ve o sayfa sayisina ait freelist basi birlikte
-        alinir; aksi halde sayfa numaralari ile zincir uyusmaz. }
-      if diskLsn > FLSN then
+        alinir; aksi halde sayfa numaralari ile zincir uyusmaz.
+        R-46: ESITLIKTE de sayfa sayisi buyuk olan kazanir; aksi halde
+        diskte ayni LSN ile daha ileri bir sayfa sayisi varken bellekten
+        daha kucuk deger yazilir ve canli sayfalar mantiksal olarak
+        kirpilirdi (bkz. LoadMeta'daki ayni kural). }
+      if (diskLsn > FLSN) or
+         ((diskLsn = FLSN) and (diskPages > FPageCount)) then
       begin
         FLSN := diskLsn;
         FPageCount := diskPages;
@@ -6232,9 +6255,15 @@ initialization
   { SKILL9 (Fix 9aq): canli depo kayit defteri (teshis). }
   InitCriticalSection(GStgCs);
   GStgCsInit := True;
+  { R-45: `.gen` paylasim defterinin kilidi de burada, tek thread'de
+    kurulur; tembel (yarisli) kurulum kaldirildi (bkz. GenRefEnsure). }
+  InitCriticalSection(GGenRefCs);
+  GGenRefInit := True;
 
 finalization
   GStgCsInit := False;
   DoneCriticalSection(GStgCs);
+  GGenRefInit := False;
+  DoneCriticalSection(GGenRefCs);
 
 end.

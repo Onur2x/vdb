@@ -239,6 +239,15 @@ build_gate prefetch_integrity "$ROOT/tests/prefetch_integrity/prefetch_integrity
 # aksi halde basarisiz buyume FPageCount'u kirlitip depoyu kapatilamaz birakir.
 build_gate install_page_count "$ROOT/tests/install_page_count/install_page_count.lpr"
 
+# R-45: `.gen` paylasim defterinin kilidi tembel (kosulsuz InitCriticalSection)
+# kuruluyordu; iki thread ayni anda cagirirsa cift init olabilirdi. Kapi, kilit
+# durumunu hicbir depo acilmadan program basinda olcer.
+build_gate genref_init "$ROOT/tests/genref_init/genref_init.lpr"
+# R-46: ayni LSN'de meta basligi hem okuma (LoadMeta) hem yazma (SaveMeta)
+# yonunde sayfa sayisini geri dusurebiliyordu (canli sayfa yeniden tahsisi).
+# Kapi iki yonu de deterministik olarak olcer.
+build_gate meta_adopt "$ROOT/tests/meta_adopt/meta_adopt.lpr"
+
 # R-43: FHoldDepth sahiplik bilmiyordu; rezervasyonu tutan thread disindaki
 # thread'ler de "kilit gerekmez" kisa yolundan gecip paylasimli kilidi
 # almiyordu. Kapi, ayri thread rezervasyon tutarken ana thread'in okuma
@@ -389,6 +398,8 @@ run_gate prefetch_integrity "$WORK/prefetch_integrity" prefetch_integrity "$WORK
 # (MSYS: Permission denied). Ikili ayni; kopya guvenli adla kosulur.
 cp -f "$WORK/install_page_count/install_page_count.exe" "$WORK/install_page_count/pc_guard.exe"
 run_gate install_page_count "$WORK/install_page_count" pc_guard "$WORK/run_install_page_count"
+run_gate genref_init "$WORK/genref_init" genref_init
+run_gate meta_adopt "$WORK/meta_adopt" meta_adopt "$WORK/run_meta_adopt"
 run_gate read_hold_owner "$WORK/read_hold_owner" read_hold_owner
 run_gate datawrite_identity "$WORK/datawrite_identity" datawrite_identity
 run_gate close_gen_delete "$WORK/close_gen_delete" close_gen_delete "$WORK/run_close_gen_delete"
