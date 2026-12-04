@@ -6133,10 +6133,17 @@ end;
 // kurtarma olur.
 
 function TVDb.NowUnixMS: QWord;
+{ R-39: GERCEK milisaniye. Onceki hal `DateTimeToUnix(Now) * 1000` idi;
+  bu saniye cozunurlugu veriyordu ve ayni saniyedeki tum WAL kayitlari ayni
+  damgayi tasiyordu. PITR hedefi (`AStopStamp`) bu yuzden 1 saniyeye kadar
+  kayiyordu. TDateTime'in kendi ms hassasiyetinden okunur; `Now` tek kez
+  cagrilir ki saniye ve ms bilesenleri ayni andan gelsin. }
 var
+  t: TDateTime;
   a: Int64;
 begin
-  a := DateTimeToUnix(Now) * 1000;
+  t := Now;
+  a := Int64(DateTimeToUnix(t)) * 1000 + MilliSecondOfTheSecond(t);
   if a < 0 then a := 0;
   Result := QWord(a);
 end;

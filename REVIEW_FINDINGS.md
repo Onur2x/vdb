@@ -83,7 +83,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-36 | P2 | `RebuildTableKeys` kilitsiz tarama listelerini serbest birakiyor (use-after-free) | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-37 | P3 | `RekeyWithPassword` yeni `.key`'i DB degismeden once kuruyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-38 | P3 | `Verify` BATCHEND/commit sart kosmuyor, kirpilacak kuyruga "OK" diyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
-| R-39 | P3 | `NowUnixMS` gercek ms degil (1 s kayma) | STATIK |
+| R-39 | P3 | `NowUnixMS` gercek ms degil (1 s kayma) | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-40 | P1 | `AcquireDataWrite` kilit yukseltmesi `try` disinda: busy'de kilit sessizce kayboluyor | STATIK |
 | R-41 | P2 | `ReleaseWrite`/`ReleaseDataWrite` sabit 5000 ms, hatayi yutuyor | STATIK |
 | R-42 | P3 | `AcquireWrite` yukseltme kurtarma dali olu kod | STATIK |
@@ -1356,11 +1356,11 @@ incelenmemistir.
 
 ### 13.16 Sirada ne var
 
-1. **Calistirmali kanit bekleyen STATIK bulgular:** R-39 (VDbCore);
-   R-40, R-41, R-43 (VDbPageStore kilit); R-47, R-49,
+1. **Calistirmali kanit bekleyen STATIK bulgular:** R-40, R-41, R-43
+   (VDbPageStore kilit); R-47, R-49,
    R-50, R-51, R-52 (VDbPageStore yedek/onbellek). Her biri icin `proof_rel`'e
    kirmizi kontrol yaz, sonra duzelt, sonra tam kapi paketi.
-   (R-27, R-29, R-30, R-31, R-32, R-33, R-34, R-35, R-36, R-37 ve R-38 bu turda DUZELTILDI; kanitlari ilgili bolumlerde. R-36 ek olarak Linux konumsal okuma yarisi pread ile kapatildi, bkz. 13.18.9 "Ek (R-36b)".)
+   (R-27, R-29, R-30, R-31, R-32, R-33, R-34, R-35, R-36, R-37, R-38 ve R-39 bu turda DUZELTILDI; kanitlari ilgili bolumlerde. R-36 ek olarak Linux konumsal okuma yarisi pread ile kapatildi, bkz. 13.18.9 "Ek (R-36b)".)
 2. **R-27 (parser `IsRecursive` sifirlanmasi) DUZELTILDI.** Parser bayragi
    artik tum CTE listesine tasiyor; `RECURSIVE` olmadan kendine basvuran
    CTE `ecSyntaxError` ile reddediliyor (SM27). Kanit: `13.11b`.
@@ -2086,16 +2086,56 @@ derlenemez; bu yuzden kirmizi kanit, eski API ile ayni senaryoyu kuran
 
 ### 13.18.12 R-39 - `NowUnixMS` gercek milisaniye degil (P3)
 
-**Durum:** STATIK
+**Durum:** DUZELTILDI (once CALISTIRILARAK DOGRULANDI)
 
-**Dosya/satir**
-- `VDbCore.pas:5817-5824` - `DateTimeToUnix(Now) * 1000`
+**Ilk bulgu**
+- `VDbCore.pas:5817-5824` (eski) - `a := DateTimeToUnix(Now) * 1000;`
+  saniye cozunurlugu veriyordu; ayni saniyedeki tum WAL kayitlari ayni
+  `WalStamp` degerini tasiyordu.
+- PITR hedefi (`AStopStamp`, `ApplySegment`) bu yuzden 1 saniyeye kadar
+  kayiyordu; CDC/zaman araligi secimi de ayni cozunurluge takiliyordu.
 
-**Etki**
-PITR hedefi 1 saniyeye kadar kayar.
+**Duzeltme**
+- `VDbCore.pas:6135-6149` - `TVDb.NowUnixMS` artik
+  `Int64(DateTimeToUnix(t)) * 1000 + MilliSecondOfTheSecond(t)` dondurur;
+  `t := Now` tek kez okunur, saniye ve ms bilesenleri ayni andan gelir
+  (R-39 yorumu 6136-6140). Negatif deger 0'a kenetlenir. `DateUtils`
+  zaten interface `uses` listesinde.
+- Denenen ve geri alinan yol: Windows `GetSystemTimeAsFileTime` +
+  implementation `uses`'a `Windows` birimi; `Windows` birimi SyncObjs'in
+  `TCriticalSection` tanimiyla cakisti (`identifier idents no member
+  "Create"`). Bu yol tamamen kaldirildi, uses listesi degismedi.
+- Kayit bicimi DEGISMEDI: `WalStamp` zaten QWord ms alani ve CRC'ye dahil;
+  yalnizca uretilen degerin cozunurlugu arttı. Eski `.wal` dosyalari
+  okunmaya devam eder.
 
-**Oneri**
-`GetTickCount64` tabanli offset veya platforma ozel ms saat kullan.
+**Test**
+- `tests/wal_crash/kv_wal_matrix.lpr:51` `OFF_STAMP = 29` (KV_HDR = 37).
+- `:802-838` `WalStampsOf` - `.wal` dosyasindaki gecerli kayitlarin
+  `WalStamp` degerlerini toplar (magic + uzunluk siniri).
+- `:839-880` `K18_WalStampMillisecond` - `WALEnabled := True` ile uc kayit
+  yazar, aralarinda `Sleep(25)`; `k18/wal-records` en az 3 kayit ister;
+  `k18/ms-resolution` ardisik damga farklarinin 3..900 ms araliginda
+  olmasini ister (saniye cozunurlugunde fark 0 cikar).
+- `:1487` main'de K17 sonrasi cagrilir.
+
+**Kanit**
+
+| Kosum | Sonuc |
+|---|---|
+| Eski HEAD `49ea3ff` (yalniz yeni test) | 108 PASS / 1 FAIL: `k18/ms-resolution - delta1=0 delta2=0 damgalar=[1796367589000,1796367589000,1796367589000]` |
+| Yeni Windows | 109 PASS / 0 FAIL, `RESULT: PASS` |
+| Linux fpc 3.2.2 | 109 PASS / 0 FAIL, `RESULT: PASS`, RC=0 |
+| Windows hedefli 10 kapi | 10/10 PASS (`wal_recovery` 27/0, `backup_restore` 31/0, `crash_points` 36/0, `multi_writer` 12/0, `wal_limit` 19/0, `repl_security` 18/0, `repl_v3` 82/0, `disk_index_crash` 56/0) |
+
+**Kalan sinir (kapsam disi)**
+- Damga duvar saatinden gelir; sistem saati geri sicrarsa monotonik
+  olmayabilir (LSN monotonikligi R-33 ile ayri guvence altinda).
+- Hassasiyet platformun `Now` cozunurlugune baglidir (FPC Windows'ta ~ms,
+  bazi sistemlerde daha kaba); test 3 ms alt siniriyla bu farki tolere eder.
+- `NowUnixMS` her cagride bir sistem saati okumasi yapar; R-39 oncesi de
+  ayni maliyet vardi, ek maliyet yok.
+
 
 ### 13.18.13 R-40 - `AcquireDataWrite` kilit yukseltmesi `try` disinda: busy'de kilit kaybi (P1)
 

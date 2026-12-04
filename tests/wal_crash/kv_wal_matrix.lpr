@@ -26,6 +26,7 @@ program kv_wal_matrix;
    K15 paralel taramalar tablo anahtar dizinini yarista bozmamali (R-36)
    K16 basarisiz REKEY .key dosyasini eski anahtara dondurmeli
    K17 Verify commit edilmemis kuyrugu OK saymamali (R-38)
+   K18 WAL damgasi gercek milisaniye olmali (R-39)
 
   Cikis kodu = FAIL sayisi. }
 
@@ -47,6 +48,7 @@ const
   K15_SCAN_THREADS = 3;
   K15_SCANS_PER_THREAD = 60;
   OFF_LSN = 21;
+  OFF_STAMP = 29;
 
 var
   GPass, GFail: Integer;
@@ -797,6 +799,87 @@ begin
   end;
 end;
 
+function WalStampsOf(const AFile: string): TQWordArray;
+{ R-39 test yardimcisi: gecerli kayitlarin WalStamp degerleri (sirayla). }
+var
+  fs: TFileStream;
+  hdr: array[0..KV_HDR - 1] of Byte;
+  sz, pos: Int64;
+  magic: LongWord;
+  valLen: LongWord;
+  stamp: QWord;
+  n: Integer;
+begin
+  Result := nil;
+  if not FileExists(AFile) then Exit;
+  fs := TFileStream.Create(AFile, fmOpenRead or fmShareDenyNone);
+  try
+    sz := fs.Size;
+    pos := 0;
+    n := 0;
+    while pos + KV_HDR <= sz do
+    begin
+      fs.Position := pos;
+      fs.ReadBuffer(hdr, KV_HDR);
+      Move(hdr[OFF_MAGIC], magic, SizeOf(magic));
+      if magic <> $57414C52 then Break;   // 'WALR'
+      Move(hdr[OFF_VALLEN], valLen, SizeOf(valLen));
+      if pos + KV_HDR + Int64(valLen) > sz then Break;
+      Move(hdr[OFF_STAMP], stamp, SizeOf(stamp));
+      SetLength(Result, n + 1);
+      Result[n] := stamp;
+      Inc(n);
+      pos := pos + KV_HDR + Int64(valLen);
+    end;
+  finally
+    fs.Free;
+  end;
+end;
+
+procedure K18_WalStampMillisecond;
+{ R-39: WalStamp gercek milisaniye olmali. Eski kod saniye cozunurlugu
+  veriyordu; 20-25 ms arayla yazilan kayitlar ayni damgayi (delta=0) ya da
+  tam 1000 ms (delta=1000) tasiyordu. Yeni kodda delta ~25 ms olmali. }
+var
+  dir, dbPath, wp: string;
+  Db: TVDb;
+  st: TQWordArray;
+  n: Integer;
+  d1, d2: QWord;
+begin
+  dir := FreshDir('k18');
+  dbPath := IncludeTrailingPathDelimiter(dir) + 'veritabani.odb';
+  wp := ChangeFileExt(dbPath, '.wal');
+  if FileExists(wp) then DeleteFile(wp);
+  Db := TVDb.Create;
+  try
+    Db.Open(dir);
+    Db.WALEnabled := True;
+    Db.Put(1, BytesOf('a'));
+    Sleep(25);
+    Db.Put(2, BytesOf('b'));
+    Sleep(25);
+    Db.Put(3, BytesOf('c'));
+    st := WalStampsOf(wp);
+    n := Length(st);
+    Chk('k18/wal-records', n >= 3, 'WAL kayit sayisi=' + IntToStr(n));
+    if n >= 3 then
+    begin
+      d1 := st[n - 2] - st[n - 3];
+      d2 := st[n - 1] - st[n - 2];
+      Chk('k18/ms-resolution',
+        (d1 > 3) and (d1 < 900) and (d2 > 3) and (d2 < 900),
+        Format('delta1=%d delta2=%d damgalar=[%d,%d,%d]',
+          [d1, d2, st[n - 3], st[n - 2], st[n - 1]]));
+    end
+    else
+      Chk('k18/ms-resolution', False,
+        'uc kayit yok, damga olculemedi');
+  finally
+    Db.Free;
+  end;
+end;
+
 procedure K12_LsnContinuesAfterRestart;
 var
   dir, dbPath, wp, arch: string;
@@ -1401,6 +1484,7 @@ begin
     K15_TableKeysRaceSafe;
     K16_RekeyRestoresKeyOnFailure;
     K17_VerifyReportsUncommittedTail;
+    K18_WalStampMillisecond;
   except
     on E: Exception do
     begin
