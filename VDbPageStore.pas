@@ -2920,7 +2920,21 @@ begin
       FLocked := False;
     end;
     Trace('dataw:ex');
-    LockExclusive;
+    { R-40: LockExclusive mesgulde istisna atarsa paylasimli kilit yukarida
+      birakilmis, FReadDepth ise hala okuyucu sahipligini gosteriyor olurdu;
+      sonraki ReleaseRead derinlik>0 sanip kilidi hic birakmaz ve okumalar
+      kilitsiz kalirdi. Kurtarma dalinda paylasimli kilidi geri al, boylece
+      defter ile OS durumu ayrismasin; istisnayi yukari tasi. }
+    try
+      LockExclusive;
+    except
+      if FReadDepth > 0 then
+      begin
+        FLockedShared := TakeSharedLock;
+        FLocked := FLockedShared;
+      end;
+      raise;
+    end;
     FLockedExcl := True;
     FLocked := True;
     try

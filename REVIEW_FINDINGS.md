@@ -84,7 +84,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-37 | P3 | `RekeyWithPassword` yeni `.key`'i DB degismeden once kuruyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-38 | P3 | `Verify` BATCHEND/commit sart kosmuyor, kirpilacak kuyruga "OK" diyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-39 | P3 | `NowUnixMS` gercek ms degil (1 s kayma) | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
-| R-40 | P1 | `AcquireDataWrite` kilit yukseltmesi `try` disinda: busy'de kilit sessizce kayboluyor | STATIK |
+| R-40 | P1 | `AcquireDataWrite` kilit yukseltmesi `try` disinda: busy'de kilit sessizce kayboluyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-41 | P2 | `ReleaseWrite`/`ReleaseDataWrite` sabit 5000 ms, hatayi yutuyor | STATIK |
 | R-42 | P3 | `AcquireWrite` yukseltme kurtarma dali olu kod | STATIK |
 | R-43 | P2 | `FHoldDepth` sahiplik bilmiyor (thread'ler birbirinin rezervasyonunu sayiyor) | STATIK |
@@ -1356,11 +1356,11 @@ incelenmemistir.
 
 ### 13.16 Sirada ne var
 
-1. **Calistirmali kanit bekleyen STATIK bulgular:** R-40, R-41, R-43
+1. **Calistirmali kanit bekleyen STATIK bulgular:** R-41, R-43
    (VDbPageStore kilit); R-47, R-49,
    R-50, R-51, R-52 (VDbPageStore yedek/onbellek). Her biri icin `proof_rel`'e
    kirmizi kontrol yaz, sonra duzelt, sonra tam kapi paketi.
-   (R-27, R-29, R-30, R-31, R-32, R-33, R-34, R-35, R-36, R-37, R-38 ve R-39 bu turda DUZELTILDI; kanitlari ilgili bolumlerde. R-36 ek olarak Linux konumsal okuma yarisi pread ile kapatildi, bkz. 13.18.9 "Ek (R-36b)".)
+   (R-27, R-29, R-30, R-31, R-32, R-33, R-34, R-35, R-36, R-37, R-38, R-39 ve R-40 bu turda DUZELTILDI; kanitlari ilgili bolumlerde. R-36 ek olarak Linux konumsal okuma yarisi pread ile kapatildi, bkz. 13.18.9 "Ek (R-36b)".)
 2. **R-27 (parser `IsRecursive` sifirlanmasi) DUZELTILDI.** Parser bayragi
    artik tum CTE listesine tasiyor; `RECURSIVE` olmadan kendine basvuran
    CTE `ecSyntaxError` ile reddediliyor (SM27). Kanit: `13.11b`.
@@ -2139,15 +2139,16 @@ derlenemez; bu yuzden kirmizi kanit, eski API ile ayni senaryoyu kuran
 
 ### 13.18.13 R-40 - `AcquireDataWrite` kilit yukseltmesi `try` disinda: busy'de kilit kaybi (P1)
 
-**Durum:** STATIK
+**Durum:** DUZELTILDI (once CALISTIRILARAK DOGRULANDI)
 
-**Dosya/satir**
-- `VDbPageStore.pas:2900-2944` - `AcquireDataWrite`
-- `VDbPageStore.pas:2916-2925` - paylasimli kilit birakilir, `LockExclusive`
-  ic `try` (2926) disinda cagrilir
-- `VDbPageStore.pas:2928-2938` - temizlik yalniz `RefreshIfStaleForce`
-  istisnasini yakalar
-- `VDbBackendV3.pas:2461-2466` - cagiran istisnayi yutuyor
+**Ilk bulgu**
+- `VDbPageStore.pas:2900-2944` (eski) - `AcquireDataWrite`
+- `VDbPageStore.pas:2916-2925` (eski) - paylasimli kilit birakilir,
+  `LockExclusive` ic `try` disinda cagrilir
+- `VDbPageStore.pas:2928-2938` (eski) - temizlik yalniz
+  `RefreshIfStaleForce` istisnasini yakalar
+- `VDbBackendV3.pas:2461-2466` - arka plan checkpoint cagiran istisnayi
+  bilincli yutuyor (erteleme)
 
 **Mekanizma ve etki**
 `LockExclusive` busy nedeniyle istisna atarsa paylasimli kilit zaten
@@ -2156,14 +2157,54 @@ ice" sanip kilidi hic birakmaz; okumalar kilitsiz, yazmalar korumasiz
 devam eder. Ayni surecte ikinci el (backend) istisnayi yuttugu icin hata
 gorunmez.
 
-**En kucuk uretim**
-Iki surec: A yazma kilidini tutarken B `AcquireDataWrite` cagirsin
-(`FBusyMs` kisa); B'de okuma sonrasi kilit defteri bozulmus olur.
+**Duzeltme**
+- `VDbPageStore.pas:2922-2937` - `LockExclusive` artik ic `try`/`except`
+  icinde. Busy dalinda `FReadDepth > 0` ise `TakeSharedLock` ile
+  paylasimli kilit geri alinir ve `FLockedShared`/`FLocked` defteri
+  hizalanir; istisna `raise` ile yukari tasinir.
+- Mevcut kod tabani deseni birebir izlendi (`AcquireWrite`
+  2467-2482, `RefreshUnderExclusive` 1996-2023, `EndIoWrite`
+  2127-2131): kosulsuz `if FReadDepth > 0 then ... TakeSharedLock`.
+  Yeni bir `hadShared` bayragi eklenmedi; fail-closed dal R-41'in konusu.
+- Cagiranlar degistirilmedi: arka plan checkpoint
+  (`VDbBackendV3.pas:2499-2562`) ve kapanis checkpoint
+  (`VDbPageEngine.pas:1099-1134`) busy'de islemi bilincli erteler.
+  Store duzeyinde defter tutarli kaldigi icin bu yutma artik kilitsiz
+  okumaya yol acmaz; veri WAL'de kalir.
 
-**Oneri**
-`LockExclusive`'i ic `try`/`except` icine al; busy dalinda paylasimli
-kilidi geri al ve `FReadDepth` defterini tutarli birak; cagiranda istisnayi
-yutma.
+**Test**
+- Yeni kapi: `tests/lock_upgrade_fail/lock_upgrade_fail.lpr` (LU0-LU11).
+- `:145-193` yaris yok, deterministik: B `AcquireRead` ile paylasimli
+  kilidi tutar; ayni dosyaya ikinci handle (C) paylasimli kilit alir
+  (paylasimli+paylasimli uyumlu), boylece B'nin tam kilit istegi kesin
+  bloklanir. `B.AcquireDataWrite` 200 ms `BusyTimeoutMs` ile cagrilir.
+- `:197-199` **LU6** kurtarma sonrasi taze handle tam kilidi ALAMAMALI:
+  asil kirmizi->yesil ayrimi. `:201-203` LU7 taze handle paylasimli
+  kilidi alabilmeli (sizan tam kilit yok). `:205-211` LU8 (Windows)
+  defter kaniti. `:214-227` `ReleaseRead` sonrasi LU9/LU10.
+- Linux'ta `VDbLockHeld`/`LockBookProbe` flock'u gormedigi icin defter
+  kaniti Windows'a kosullu; OS probe (LU6) platformdan bagimsiz.
+
+**Kanit**
+
+| Kosum | Sonuc |
+|---|---|
+| Eski HEAD `67954bc` (yalniz yeni test) | 10 PASS / 2 FAIL: `LU6 ... alindi=True`, `LU8 ... defter=False` |
+| Yeni Windows | 12 PASS / 0 FAIL (`LU4` mesaji `gecen=203 ms`) |
+| Linux fpc 3.2.2 | 10 PASS / 0 FAIL, RC=0 (LU8/LU10 Windows-only) |
+| Windows ObjFPC (run_gates bayraklari) | 12 PASS / 0 FAIL |
+| Windows hedefli 10 kapi | 10/10 PASS (`KOSAN KAPI: 10`, `SONUC: PASS`) |
+
+Kapi `tests/run_gates.sh`'e kaydedildi (`build_gate lock_upgrade_fail`,
+`run_gate lock_upgrade_fail`).
+
+**Kalan sinir (kapsam disi)**
+- Ayni korumasiz `LockExclusive` deseni `EnsureIoWrite`
+  (`VDbPageStore.pas:2092-2112`) ve `RefreshUnderExclusive`
+  (`1991-2026`) icinde de var; R-40 yalniz `AcquireDataWrite` yolunu
+  kapatir.
+- `TakeSharedLock` basarisiz olursa (paylasimli kilit geri alinamazsa)
+  yine de sessiz kalir; bu R-41'in fail-closed kapsamidir.
 
 ### 13.18.14 R-41 - `ReleaseWrite`/`ReleaseDataWrite` sabit 5000 ms bekliyor, hatayi yutuyor (P2)
 
