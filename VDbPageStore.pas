@@ -386,6 +386,9 @@ type
         commit'i diger surecler FARK ETMEZ. }
       FSigLSN: LongWord;
       FOnRefreshed: TNotifyEvent;
+      { Test/teshis (R-41): tam kilit birakildiktan sonra, paylasimli kilit
+        geri alinmadan once cagrilir (bkz. OnAfterWriteUnlock). }
+      FOnAfterWriteUnlock: TNotifyEvent;
       { C-3: bayat okuma uzerine tazeleme cagrisi surerken tekrar bayat
         okuma olusursa sonsuz donguye girmemek icin. }
       FStaleRetry: Boolean;
@@ -664,6 +667,12 @@ type
     { v3.16: meta imzasi degistiginde (baska surec commit etti) cagrilir.
       Motor WAL gorunumunu tazelemek icin baglar. }
     property OnRefreshed: TNotifyEvent read FOnRefreshed write FOnRefreshed;
+    { Test/teshis (R-41): ReleaseWrite/ReleaseDataWrite tam kilidi biraktiktan
+      HEMEN sonra, paylasimli kilit geri alinmadan ONCE cagrilir. Yalniz
+      "paylasimli kilit geri alinamadi" fail-closed yolunu deterministik
+      sinamak icindir; uretimde atanmaz. }
+    property OnAfterWriteUnlock: TNotifyEvent
+      read FOnAfterWriteUnlock write FOnAfterWriteUnlock;
 
     { v3.18: bu oturumun EN SON gordugu `<db>.gen` degeri. Yalnizca bellek
       okumasidir (diskte yoklama yapmaz). Baska bir surec commit ettiginde
@@ -2674,8 +2683,6 @@ begin
 end;
 
 procedure TVDbPageStore.ReleaseWrite;
-var
-  t0: QWord;
 begin
   if FStream = nil then Exit;
   EnterCriticalSection(FWriteCs);
@@ -2723,14 +2730,23 @@ begin
       kilit modelinde (FReadDepth = 0) tam kilit tamamen birakilir. }
     if FReadDepth > 0 then
     begin
-      FLockedShared := VDbLockStream(FStream, True);
-      t0 := GetTickCount64;
-      while (not FLockedShared) and (GetTickCount64 - t0 < 5000) do
-      begin
-        Sleep(1);
-        FLockedShared := VDbLockStream(FStream, True);
-      end;
+      { R-41: geri alma SABIT 5000 ms yerine oturumun FBusyMs butcesiyle
+        denenir; basarisizlik artik YUTULMAZ. Eskiden kilit alinamazsa
+        istisna atilmiyor, FLockedShared/FLocked bayat kaliyor ve oturum
+        kilitsiz okumaya devam ediyordu (kilit sessizce kayboluyordu).
+        Defter "kilit yok" olarak tutarli birakilir: FLocked* False kalir;
+        FReadDepth kapanmamis OKUMA KAPSAMINI gosterir (kilit sahipligi
+        degil; bkz. AcquireRead'in FHoldDepth yolu). }
+      if Assigned(FOnAfterWriteUnlock) then FOnAfterWriteUnlock(Self);
+      FLockedShared := TakeSharedLock;
       FLocked := FLockedShared;
+      if not FLockedShared then
+      begin
+        NoteL('rw:sh-yok');
+        raise EVdbPageStore.Create(Format(
+          'veritabani mesgul: paylasimli kilit %d ms icinde geri alinamadi ' +
+          '(baska bir surec tam kilitli): %s', [FBusyMs, FPath]));
+      end;
     end;
     NoteL('rw:bitti');
   finally
@@ -2958,8 +2974,6 @@ begin
 end;
 
 procedure TVDbPageStore.ReleaseDataWrite;
-var
-  t0: QWord;
 begin
   if FStream = nil then Exit;
   EnterCriticalSection(FWriteCs);
@@ -2984,14 +2998,19 @@ begin
     FLocked := False;
     if FReadDepth > 0 then
     begin
-      FLockedShared := VDbLockStream(FStream, True);
-      t0 := GetTickCount64;
-      while (not FLockedShared) and (GetTickCount64 - t0 < 5000) do
-      begin
-        Sleep(1);
-        FLockedShared := VDbLockStream(FStream, True);
-      end;
+      { R-41: bkz. ReleaseWrite. Sabit 5000 ms yerine FBusyMs; geri
+        alinamazsa kilit defteri "kilit yok" kalir ve fail-closed istisna
+        atilir (eskiden hata yutuluyor, kilit sessizce kayboluyordu). }
+      if Assigned(FOnAfterWriteUnlock) then FOnAfterWriteUnlock(Self);
+      FLockedShared := TakeSharedLock;
       FLocked := FLockedShared;
+      if not FLockedShared then
+      begin
+        NoteL('rdw:sh-yok');
+        raise EVdbPageStore.Create(Format(
+          'veritabani mesgul: paylasimli kilit %d ms icinde geri alinamadi ' +
+          '(baska bir surec tam kilitli): %s', [FBusyMs, FPath]));
+      end;
     end;
     NoteL('rdw:bitti');
   finally

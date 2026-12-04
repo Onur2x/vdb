@@ -215,6 +215,12 @@ build_gate gate_idle_lock "$ROOT/tests/gate_idle_lock/gate_idle_lock.lpr"
 # yukseltmeyi deterministik olarak bloklar; hata sonrasi taze handle'in
 # TAM kilit alamamasini (ve ReleaseRead sonrasi alabilmesini) olcer.
 build_gate lock_upgrade_fail "$ROOT/tests/lock_upgrade_fail/lock_upgrade_fail.lpr"
+
+# R-41: ReleaseWrite/ReleaseDataWrite paylasimli kilidi geri alirken sabit
+# 5000 ms bekleyip hatayi yutuyordu. Kapi, tam kilidi kapanla alip FBusyMs=200
+# ile geri alma denemesini deterministik olarak basarisiz kilar; istisna,
+# FBusyMs siniri, defter tutarliligi ve sizan kilit olmamasi olculur.
+build_gate lock_release_fail "$ROOT/tests/lock_release_fail/lock_release_fail.lpr"
 build_gate limits          "$ROOT/tests/limits/limits_gate.lpr"
 build_gate sql_memory      "$ROOT/tests/sql_memory/sql_memory.lpr"
 build_gate cache_pressure  "$ROOT/tests/cache_pressure/cache_pressure.lpr"
@@ -338,6 +344,7 @@ run_gate soak           "$WORK/soak"           soak
 run_gate stale_image_guard "$WORK/stale_image_guard" stale_image_guard
 run_gate gate_idle_lock  "$WORK/gate_idle_lock"  gate_idle_lock
 run_gate lock_upgrade_fail "$WORK/lock_upgrade_fail" lock_upgrade_fail
+run_gate lock_release_fail "$WORK/lock_release_fail" lock_release_fail
 run_gate checkpoint_view_consistency "$WORK/checkpoint_view_consistency" checkpoint_view_consistency
 run_gate repl_security "$WORK/repl_security" repl_security
 run_gate failed_delete_consistency "$WORK/failed_delete_consistency" failed_delete_consistency

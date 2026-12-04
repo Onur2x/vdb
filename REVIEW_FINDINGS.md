@@ -85,7 +85,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-38 | P3 | `Verify` BATCHEND/commit sart kosmuyor, kirpilacak kuyruga "OK" diyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-39 | P3 | `NowUnixMS` gercek ms degil (1 s kayma) | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-40 | P1 | `AcquireDataWrite` kilit yukseltmesi `try` disinda: busy'de kilit sessizce kayboluyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
-| R-41 | P2 | `ReleaseWrite`/`ReleaseDataWrite` sabit 5000 ms, hatayi yutuyor | STATIK |
+| R-41 | P2 | `ReleaseWrite`/`ReleaseDataWrite` sabit 5000 ms, hatayi yutuyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-42 | P3 | `AcquireWrite` yukseltme kurtarma dali olu kod | STATIK |
 | R-43 | P2 | `FHoldDepth` sahiplik bilmiyor (thread'ler birbirinin rezervasyonunu sayiyor) | STATIK |
 | R-44 | P2 | `AcquireDataWrite` `EnsureFileIdentity`/`RefreshIfStaleForce` sirasini atliyor | STATIK |
@@ -1356,11 +1356,11 @@ incelenmemistir.
 
 ### 13.16 Sirada ne var
 
-1. **Calistirmali kanit bekleyen STATIK bulgular:** R-41, R-43
+1. **Calistirmali kanit bekleyen STATIK bulgular:** R-43
    (VDbPageStore kilit); R-47, R-49,
    R-50, R-51, R-52 (VDbPageStore yedek/onbellek). Her biri icin `proof_rel`'e
    kirmizi kontrol yaz, sonra duzelt, sonra tam kapi paketi.
-   (R-27, R-29, R-30, R-31, R-32, R-33, R-34, R-35, R-36, R-37, R-38, R-39 ve R-40 bu turda DUZELTILDI; kanitlari ilgili bolumlerde. R-36 ek olarak Linux konumsal okuma yarisi pread ile kapatildi, bkz. 13.18.9 "Ek (R-36b)".)
+   (R-27, R-29, R-30, R-31, R-32, R-33, R-34, R-35, R-36, R-37, R-38, R-39, R-40 ve R-41 bu turda DUZELTILDI; kanitlari ilgili bolumlerde. R-36 ek olarak Linux konumsal okuma yarisi pread ile kapatildi, bkz. 13.18.9 "Ek (R-36b)".)
 2. **R-27 (parser `IsRecursive` sifirlanmasi) DUZELTILDI.** Parser bayragi
    artik tum CTE listesine tasiyor; `RECURSIVE` olmadan kendine basvuran
    CTE `ecSyntaxError` ile reddediliyor (SM27). Kanit: `13.11b`.
@@ -2208,18 +2208,77 @@ Kapi `tests/run_gates.sh`'e kaydedildi (`build_gate lock_upgrade_fail`,
 
 ### 13.18.14 R-41 - `ReleaseWrite`/`ReleaseDataWrite` sabit 5000 ms bekliyor, hatayi yutuyor (P2)
 
-**Durum:** STATIK
+**Durum:** DUZELTILDI (once CALISTIRILARAK DOGRULANDI)
 
-**Dosya/satir**
-- `VDbPageStore.pas:2724-2734` - `ReleaseWrite`
-- `VDbPageStore.pas:2971-2981` - `ReleaseDataWrite`
+**Ilk bulgu**
+- `VDbPageStore.pas:2724-2734` (eski) - `ReleaseWrite` paylasimli
+  kilidi geri alma blogu
+- `VDbPageStore.pas:2971-2981` (eski) - `ReleaseDataWrite` ayni blok
+- `VDbPageStore.pas:1785-1800` - `TakeSharedLock` basarisizlikta `False`
+  doner, istisna atmaz
 
-**Etki**
-`FBusyMs` yok sayilir; kilit birakilamazsa istisna atilmaz, defter
-(`FLocked*`) bayat kalir: kilit sessizce kaybolur.
+**Mekanizma ve etki**
+Tam kilit birakildiktan sonra paylasimli kilidi geri alma denemesi
+sabit 5000 ms donguyle yapiliyor, oturumun `FBusyMs` butcesi yok
+sayiliyordu. `VDbLockStream` basarisiz olursa donus degeri kontrol
+edilmiyordu: istisna atilmiyor, `FLockedShared`/`FLocked` bayat
+(`True`) kaliyor, oturum gercekte kilit yokken kilitli sanip kilitsiz
+okumaya devam ediyordu. Kilit sessizce kayboluyordu; yavas baglanti
+kuran bir yazar butceyi 5 s'ye cikarip gecikmeyi de buyutuyordu.
 
-**Oneri**
-`FBusyMs` kullan; basarisizlikta istisna at ve defteri tutarli birak.
+**Duzeltme**
+- `VDbPageStore.pas:2731-2751` - `ReleaseWrite`: sabit dongu kaldirildi;
+  geri alma `TakeSharedLock` ile `FBusyMs` butcesinde denenir. Basarisizsa
+  `NoteL('rw:sh-yok')` + `EVdbPageStore` fail-closed istisnasi atilir
+  (`veritabani mesgul: paylasimli kilit %d ms icinde geri alinamadi`).
+- `VDbPageStore.pas:2999-3015` - `ReleaseDataWrite`: ayni desen
+  (`rdw:sh-yok`).
+- Defter tutarliligi: basarisizlikta `FLockedShared`/`FLocked` `False`
+  kalir (kilit gercekten yok); `FReadDepth` kapanmamis OKUMA KAPSAMINI
+  gosterir, kilit sahipligini degil (bkz. `AcquireRead`'in `FHoldDepth`
+  yolu). Boylece `ReleaseRead` derinligi dogru kapatir ve kilit
+  iddiasinda bulunmaz.
+- Test kancasi: `FOnAfterWriteUnlock` (`VDbPageStore.pas:390-391`) ve
+  `OnAfterWriteUnlock` property (`674-675`). Tam kilit birakildiktan
+  hemen sonra, paylasimli kilit geri alinmadan once cagrilir; yalniz
+  fail-closed yolunu deterministik sinamak icindir, uretimde atanmaz.
+
+**Test**
+- Yeni kapi: `tests/lock_release_fail/lock_release_fail.lpr` (LD0-LD13,
+  LW0-LW13; ayni senaryo `AcquireDataWrite` ve `AcquireWrite` icin).
+- `:132` `RunScenario`: `OpenEx(..., 200)` → `AcquireWriteHold` →
+  `AcquireRead` → yazma penceresi → `:202-204` taze handle tam kilidi
+  ALAMAZ (gercek EX kaniti).
+- `:207-235` kanca tam kilidi alir; `ReleaseWrite`/`ReleaseDataWrite`
+  cagrisi `FBusyMs=200` ile bloklanir. Kontroller: P4 istisna atti,
+  P5 gecen < 3000 ms (eski 5000), P6 kanca gercekten blokladi, P7 mesaj
+  "geri alinamadi", P8 `rd=1` korundu, P9 defter kilit iddia etmiyor,
+  P10 sizan kilit yok, P11-P13 temizlik.
+
+**Kanit**
+
+| Kosum | Sonuc |
+|---|---|
+| Eski davranis (iki release blogu gecici geri alindi, kanca korundu) | 24 PASS / 8 FAIL: `LD4/LW4 gecen=5000 ms mesaj=[]`, `LD5/LW5`, `LD7/LW7` |
+| Yeni Windows | 30 PASS / 0 FAIL (`LD4 gecen=219 ms`, `LW4 gecen=203 ms`) |
+| Linux fpc 3.2.2 | 30 PASS / 0 FAIL, RC=0 |
+| Windows ObjFPC (run_gates bayraklari) | 30 PASS / 0 FAIL |
+| Windows hedefli 10 kapi | 10/10 PASS (`KOSAN KAPI: 10`, `SONUC: PASS`) |
+
+Kirmizi kanit `git archive` yerine ayni agacta iki release blogunun eski
+haline dondurulmesiyle alindi: kanca eski agacta bulunmadigi icin eski
+agac gercek hatayi sinayamazdi; senaryo ve kontroller degismedi.
+
+Kapi `tests/run_gates.sh`'e kaydedildi (`build_gate lock_release_fail`,
+`run_gate lock_release_fail`).
+
+**Kalan sinir (kapsam disi)**
+- Fail-closed istisnadan sonra oturum icin "poison" bayragi yok; cagiran
+  istisnayi oturum icin fatal kabul etmelidir. `CommitBatch`
+  (`VDbBackendV3.pas`) istisnayi yukari tasir; arka plan/kapanis
+  checkpoint yollari bunu bilincli erteler.
+- R-42 ayni kilit yollarinda `FReadDepth`'i kosulsuz sifirlayarak
+  defter modelini ayrica bozar; R-41 bunu duzeltmez.
 
 ### 13.18.15 R-42 - `AcquireWrite` yukseltme kurtarma dali olu kod (P3)
 
