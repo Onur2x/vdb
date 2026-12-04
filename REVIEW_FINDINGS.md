@@ -81,7 +81,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-34 | P2 | `.wal` ilk olusturulurken dizin girdisi fsync edilmiyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-35 | P2 | `CommitBatch` `ClearSavepoints` cagirmiyor: bayat snapshot sonraki isleme sizabilir | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-36 | P2 | `RebuildTableKeys` kilitsiz tarama listelerini serbest birakiyor (use-after-free) | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
-| R-37 | P3 | `RekeyWithPassword` yeni `.key`'i DB degismeden once kuruyor | STATIK |
+| R-37 | P3 | `RekeyWithPassword` yeni `.key`'i DB degismeden once kuruyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-38 | P3 | `Verify` BATCHEND/commit sart kosmuyor, kirpilacak kuyruga "OK" diyor | STATIK |
 | R-39 | P3 | `NowUnixMS` gercek ms degil (1 s kayma) | STATIK |
 | R-40 | P1 | `AcquireDataWrite` kilit yukseltmesi `try` disinda: busy'de kilit sessizce kayboluyor | STATIK |
@@ -1356,11 +1356,11 @@ incelenmemistir.
 
 ### 13.16 Sirada ne var
 
-1. **Calistirmali kanit bekleyen STATIK bulgular:** R-37, R-38, R-39 (VDbCore);
+1. **Calistirmali kanit bekleyen STATIK bulgular:** R-38, R-39 (VDbCore);
    R-40, R-41, R-43 (VDbPageStore kilit); R-47, R-49,
    R-50, R-51, R-52 (VDbPageStore yedek/onbellek). Her biri icin `proof_rel`'e
    kirmizi kontrol yaz, sonra duzelt, sonra tam kapi paketi.
-   (R-27, R-29, R-30, R-31, R-32, R-33, R-34, R-35 ve R-36 bu turda DUZELTILDI; kanitlari ilgili bolumlerde.)
+   (R-27, R-29, R-30, R-31, R-32, R-33, R-34, R-35, R-36 ve R-37 bu turda DUZELTILDI; kanitlari ilgili bolumlerde. R-36 ek olarak Linux konumsal okuma yarisi pread ile kapatildi, bkz. 13.18.9 "Ek (R-36b)".)
 2. **R-27 (parser `IsRecursive` sifirlanmasi) DUZELTILDI.** Parser bayragi
    artik tum CTE listesine tasiyor; `RECURSIVE` olmadan kendine basvuran
    CTE `ecSyntaxError` ile reddediliyor (SM27). Kanit: `13.11b`.
@@ -1918,20 +1918,94 @@ listeyi "gecerli" gosteriyordu.
   basina ek maliyet (dogruluk icin kabul edildi).
 - Gercek guc kesintisi simule edilmez.
 
+**Ek (R-36b) - Linux'ta konumsal okuma yarisi**
+
+R-36 commit'inden sonra K15 Linux'ta FLAKY cikti: `k15/counts` 135/180,
+`k15/bad-count` degerleri 0 / 64 / 1097. Enstrumantasyon, anahtar listesi
+kopyalarinin DOGRU oldugunu gosterdi (`hasMain`/`hasUnlab` True, sozluk dolu);
+kayiplar P-13 dosya okuma fazinda oluyordu.
+
+Kok neden: `VDbPosRead` tasinabilir (UNIX) dali `FileSeek(H, Offset) +
+FileRead(H, ...)` kullaniyordu; ikisi de dosyanin PAYLASILAN konum belirtecini
+tasinir. Ayni handle uzerinde paralel iki tarama seek/read'i ic ice gecirince
+kayitlar yanlis ofsetten okunuyor, `h.Magic`/`h.Key` uyusmuyor ve kayit
+SESSIZCE atlaniyordu (bolum 3911-3916'daki "sessiz atla" kurali). Windows'ta
+OVERLAPPED offset kullanildigi icin yaris yoktu; bu yuzden K15 Windows'ta
+yesildi.
+
+Duzeltme:
+- `VDbCore.pas:3075-3092` - UNIX `VDbPosRead` artik POSIX `FpPRead`
+  (= pread): konum belirtecini KULLANMAZ, paralel okumalar guvenli; hata
+  halinde -1 donup cagiranin eski yoluna birakiyor. `implementation uses`
+  satirina `{$IFDEF UNIX}BaseUnix{$ENDIF}` eklendi (`VDbCore.pas:873-874`).
+
+Kanit (ayni test dosyasi, yalniz `VDbCore.pas` farki):
+| Kosum | Sonuc |
+|---|---|
+| Linux, pread oncesi (3 kosu) | 101/1 FAIL (`k15/counts` 135/180), 102/0 PASS, 101/1 FAIL (`k15/counts` 16/180; gelen 0/64/1097) |
+| Linux, pread sonrasi (3 ardisik kosu) | 102/0 PASS, RESULT: PASS, RC=0 (her biri) |
+| Windows, pread sonrasi | 102/0 PASS, RESULT: PASS |
+| Windows hedefli 10 kapi | 10/10 PASS |
+
+Kalan sinir: mmap okuma yolu (`mmap`/`CheckReadImage`) bu duzeltmenin
+disinda; K15 onu kullanmiyor.
+
 ### 13.18.10 R-37 - `RekeyWithPassword` yeni `.key`'i DB degismeden once kuruyor (P3)
 
-**Durum:** STATIK
+**Durum:** DUZELTILDI (once CALISTIRILARAK DOGRULANDI)
 
-**Dosya/satir**
-- `VDbCore.pas:5421-5431` - yeni anahtar dosyasi -> `ReplaceWith` -> hata
-  halinde geri alma yok
+**Dosya/satir (ilk bulgu)**
+- `VDbCore.pas:5596-5700` - `RekeyWithPassword` tmp DB'yi yaziyor, `.key`
+  dosyasini kosulsuz yeni anahtarla kuruyor, sonra `ReplaceWith(tmpPath)`
+  cagiriyordu. Hata halinde `.key` geri alinmiyordu.
 
 **Etki**
 `ReplaceWith` basarisiz olursa DB eski sifreyle sifreli kalir ama yeni
-`.key` yazilmis olur: DB acilamaz.
+`.key` yazilmis olur: DB bir daha acilamaz (veri erisilemez). Ayrica
+`.odb.tmp` ve eski `.key` yedegi diskte kalirdi.
 
-**Oneri**
-Anahtar dosyasini gecici adla yaz, DB degisimi basarili olunca rename et.
+**Duzeltme**
+- `VDbCore.pas:5696-5711` - `.key` degisimi korumali: once mevcut `KeyPath`
+  `KeyPath + '.bak'`e tasiniyor (basarisizsa `ecIOError`), sonra
+  `keyTmp -> KeyPath` rename ediliyor (basarisizsa `.bak` geri konup
+  `ecIOError`).
+- `VDbCore.pas:5712-5734` - `try` icinde `.key` dizini `VDbFlushDir` ile
+  fsync edilip `ReplaceWith(tmpPath)` cagriliyor; `except` dalinda
+  `.odb.tmp` siliniyor, yeni `.key` silinip `.bak` geri adlandiriliyor
+  (silme/adlandirma basarisizsa orijinal hata mesajini de iceren
+  `ecIOError`), sonra orijinal istisna yeniden atiliyor.
+- `VDbCore.pas:5735-5737` - basarili yolda `.key.bak` siliniyor (eski
+  parola diskte kalmaz).
+- `VDbCore.pas:873-874` - (R-36b ile ayni commit) `implementation uses`:
+  `{$IFDEF UNIX}BaseUnix{$ENDIF}`.
+
+**Test**
+- `tests/wal_crash/kv_wal_matrix.lpr:1118-1216` - `K16_RekeyRestoresKeyOnFailure`.
+  Deterministik hata: `ForceDirectories(dbPath + '.bak')` (`.bak` adini DIZIN
+  yapar; `ReplaceWith` icindeki `RenameFile(FPath, bakPath)` kesin basarisiz).
+  Kontroller: `k16/keyfile` (1137), `k16/encrypted` (1139), `k16/load-key`
+  (1153), `k16/failed-rekey-raised` (1165), `k16/key-restored` (1167),
+  `k16/no-stale-key-bak` (1168), `k16/no-temp-key` (1170),
+  `k16/no-temp-db` (1171), `k16/db-intact` (1172), `k16/old-password-works`
+  (1181), `k16/new-password-rejected` (1183), `k16/rekey-load` (1195),
+  `k16/rekey-ok` (1197), `k16/old-password-gone` (1199),
+  `k16/rekey-value` (1201), `k16/reopen-new-key` (1210).
+- Main'de `K15_TableKeysRaceSafe` sonrasi cagriliyor.
+
+**Kanit**
+
+| Kosum | Sonuc |
+|---|---|
+| Eski HEAD `548a28b` (yalniz yeni test) | 93 PASS / 6 FAIL: `k16/no-stale-key-bak` (eski `.key` yedegi kaldi), `k16/no-temp-db` (`.odb.tmp` kaldi), `k16/old-password-works` (eski parola `.key`'i acmadi), `k16/new-password-rejected` (yeni parola acti), `k16/rekey-load` (eski parola yuklenemedi), ardindan `EVDbException: VDb: once anahtar yukle` |
+| Yeni Windows | 102 PASS / 0 FAIL, RESULT: PASS |
+| Linux fpc 3.2.2 (3 ardisik kosu) | 102 PASS / 0 FAIL, RESULT: PASS, RC=0 (her biri) |
+| Windows hedefli 10 kapi | 10/10 PASS (`kv_wal` dahil) |
+
+**Kalan sinir (kapsam disi)**
+- REKEY `.key` + DB degisimi iki ayri adimdir; ikisi arasinda guc kesintisi
+  olursa `.key.bak` ile elle kurtarma gerekir (otomatik kurtarma yok).
+- Sifreli kolon anahtari (`<db>.colkey`) REKEY kapsaminda degil (mevcut
+  davranis korunuyor).
 
 ### 13.18.11 R-38 - `Verify` BATCHEND/commit sart kosmuyor (P3)
 

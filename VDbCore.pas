@@ -870,7 +870,8 @@ function VDbGetTxnSession: Cardinal;
 implementation
 
 uses
-  VDbCrc32, VDbSync, VDbCrypt, VDbUndo;
+  VDbCrc32, VDbSync, VDbCrypt, VDbUndo
+  {$IFDEF UNIX}, BaseUnix{$ENDIF};
 
 threadvar
   GVdbTxnSession: Cardinal;
@@ -3059,19 +3060,19 @@ begin
 end;
 {$ELSE}
 function VDbPosRead(H: THandle; Offset: Int64; var Buf; Count: Integer): Integer;
-// Tasinabilir yol (Linux/macOS/BSD): System.FileSeek + FileRead. Bunlar
-// FPC'nin KENDI THandleStream'inin kullandigi ilkellerdir (Classes),
-// yani ayni ilkel uzerinde calisir; TFileStream'in Position+Read+Read
-// zincirinden (3 syscall) daha az is yapar. Windows'ta OVERLAPPED yolu
-// (1 syscall) secilir. Basarisizsa -1 -> cagiran ESKI yola duser.
+// Tasinabilir yol (Linux/macOS/BSD): POSIX pread. FileSeek+FileRead dosyanin
+// PAYLASILAN konum belirtecini kullanir; ayni handle uzerinde paralel iki
+// tarama seek/read'i ic ice gecirir ve kayitlar yanlis ofsetten okunur
+// (magic/anahtar uyusmaz -> kayit SESSIZCE atlanir; K15 Linux'ta 0/64/1097
+// satir dondu). pread konumu degistirmez: paralel okumalar guvenli.
+// Basarisizsa -1 -> cagiran ESKI yola duser.
 var
-  n: Integer;
+  n: ssize_t;
 begin
   if Count <= 0 then Exit(0);
-  if FileSeek(H, Offset, 0) < 0 then Exit(-1);
-  n := FileRead(H, Buf, Count);
+  n := FpPRead(cint(H), @Buf, Count, Offset);
   if n < 0 then Exit(-1);
-  Result := n;
+  Result := Integer(n);
 end;
 {$ENDIF}
 
@@ -5598,6 +5599,7 @@ procedure TVDb.RekeyWithPassword(const NewPassword: string);
 // Atomik: tmp.odb + ReplaceWith (Compact ile ayni desen), .key.tmp -> .key.
 var
   tmpPath, keyTmp: string;
+  keyBak: string;
   ts: TFileStream;
   pair: TPair<QWord, TDbLoc>;
   loc: TDbLoc;
@@ -5691,17 +5693,49 @@ begin
       ts.Free;
     end;
 
-    // Once .key.tmp hedef .key'e; basarisizsa eski .key korunur
+    // R-37: .key degisimi DB degisiminden hemen once yapilir ve DB
+    // degisimi (ReplaceWith) basarisiz olursa .key ESKI haline dondurulur.
+    // ONCEDEN .key kosulsuz kuruluyordu: ReplaceWith hata verse DB eski
+    // anahtarla sifreli kalirken .key yeni anahtari tasiyor, boylece DB
+    // bir daha acilamiyordu.
+    keyBak := KeyPath + '.bak';
+    if FileExists(keyBak) then DeleteFile(keyBak);
     if FileExists(KeyPath) then
-      RenameFile(KeyPath, KeyPath + '.bak');
+      if not RenameFile(KeyPath, keyBak) then
+        raise EVDbException.Create(ecIOError,
+          'VDb: REKEY eski .key yedeklenemedi: ' + KeyPath);
     if not RenameFile(keyTmp, KeyPath) then
     begin
-      if FileExists(KeyPath + '.bak') then
-        RenameFile(KeyPath + '.bak', KeyPath);
+      if FileExists(keyBak) then RenameFile(keyBak, KeyPath);
       raise EVDbException.Create(ecIOError, 'VDb: .key rename basarisiz');
     end;
+    try
+      if not VDbFlushDir(ExtractFileDir(KeyPath)) then
+        raise EVDbException.Create(ecIOError,
+          'VDb: REKEY .key dizini fsync edilemedi');
+      ReplaceWith(tmpPath);
+    except
+      on E: Exception do
+      begin
+        // DB degisimi tamamlanmadi -> .key eski anahtara donmeli.
+        if FileExists(tmpPath) then DeleteFile(tmpPath);
+        if FileExists(KeyPath) then
+          if not DeleteFile(KeyPath) then
+            raise EVDbException.CreateFmt(ecIOError,
+              'VDb: REKEY geri alma basarisiz (.key silinemedi): %s (orijinal hata: %s)',
+              [KeyPath, E.Message]);
+        if FileExists(keyBak) then
+          if not RenameFile(keyBak, KeyPath) then
+            raise EVDbException.CreateFmt(ecIOError,
+              'VDb: REKEY geri alma basarisiz (.key geri konamadi): %s (orijinal hata: %s)',
+              [KeyPath, E.Message]);
+        raise;
+      end;
+    end;
+    // Basarili: eski anahtar dosyasi artik gerekmiyor (eski parolanin
+    // diskte kalmasi REKEY'in amacini bosa cikarirdi).
+    if FileExists(keyBak) then DeleteFile(keyBak);
 
-    ReplaceWith(tmpPath);
     FDataStart := VDB_HDR_SIZE;
     FDeadBytes := 0;
 

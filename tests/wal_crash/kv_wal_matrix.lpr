@@ -24,6 +24,7 @@ program kv_wal_matrix;
    K13 yeni .wal dosyasinin dizin girdisi de fsync edilmeli
    K14 CommitBatch eski savepoint'leri temizlemeli
    K15 paralel taramalar tablo anahtar dizinini yarista bozmamali (R-36)
+   K16 basarisiz REKEY .key dosyasini eski anahtara dondurmeli
 
   Cikis kodu = FAIL sayisi. }
 
@@ -1110,8 +1111,111 @@ begin
   end;
 end;
 
-{ --------------------------------- main ----------------------------------- }
+{ R-37: REKEY, .key dosyasini DB degisiminden ONCE kuruyordu. ReplaceWith
+  basarisiz olursa DB eski anahtarla sifreli kalirken .key yeni anahtari
+  tasiyordu -> DB acilamaz. Test, ReplaceWith'i deterministik olarak
+  bozar (.bak adini dizin yapar) ve .key'in eski anahtara dondugunu olcer. }
+procedure K16_RekeyRestoresKeyOnFailure;
+var
+  dir, dbPath, keyPath, keyTmp, v, msg: string;
+  Db, Db2: TVDb;
+  raised: Boolean;
+begin
+  dir := FreshDir('k16');
+  dbPath := IncludeTrailingPathDelimiter(dir) + 'veritabani.odb';
+  keyPath := ChangeFileExt(dbPath, '.key');
+  keyTmp := ChangeFileExt(dbPath, '.rekey.key');
+  if FileExists(keyPath) then DeleteFile(keyPath);
+  if FileExists(keyPath + '.bak') then DeleteFile(keyPath + '.bak');
+  if FileExists(keyTmp) then DeleteFile(keyTmp);
+  if DirectoryExists(dbPath + '.bak') then RemoveDir(dbPath + '.bak');
 
+  Db := TVDb.Create;
+  try
+    Db.Open(dir);
+    Db.WALEnabled := False;
+    Chk('k16/keyfile', Db.CreateKeyFile(keyPath, 'eskisifre1'), '.key olusmadi');
+    Db.Put(1, BytesOf('gizli'));
+    Chk('k16/encrypted', Db.HasEncryptedRecords, 'kayit sifrelenmedi');
+  finally
+    Db.Free;
+  end;
+
+  { ReplaceWith'in ilk adimi RenameFile(FPath, bakPath); .bak bir DIZIN
+    ise bu adim kesin basarisiz olur (FileExists dizinde False doner,
+    DeleteFile atlanir). }
+  ForceDirectories(dbPath + '.bak');
+
+  Db := TVDb.Create;
+  try
+    Db.Open(dir);
+    Db.WALEnabled := False;
+    Chk('k16/load-key', Db.OpenKeyFile(keyPath, 'eskisifre1'), 'eski parola .key acmadi');
+    raised := False;
+    msg := '';
+    try
+      Db.RekeyWithPassword('yenisifre2');
+    except
+      on E: Exception do
+      begin
+        raised := True;
+        msg := E.Message;
+      end;
+    end;
+    Chk('k16/failed-rekey-raised', raised,
+      'REKEY hata vermedi (beklenen: ReplaceWith basarisiz)');
+    Chk('k16/key-restored', FileExists(keyPath), '.key dosyasi yok');
+    Chk('k16/no-stale-key-bak', not FileExists(keyPath + '.bak'),
+      'eski .key yedegi diskte kaldi');
+    Chk('k16/no-temp-key', not FileExists(keyTmp), '.rekey.key kaldi');
+    Chk('k16/no-temp-db', not FileExists(dbPath + '.tmp'), '.odb.tmp kaldi');
+    Chk('k16/db-intact', HasKey(Db, 1, v) and (v = 'gizli'),
+      'DB eski anahtarla okunamadi: ' + msg);
+  finally
+    Db.Free;
+  end;
+
+  Db2 := TVDb.Create;
+  try
+    Db2.Open(dir);
+    Chk('k16/old-password-works', Db2.OpenKeyFile(keyPath, 'eskisifre1'),
+      'eski parola .key dosyasini acmadi');
+    Chk('k16/new-password-rejected', not Db2.OpenKeyFile(keyPath, 'yenisifre2'),
+      'yeni parola .key dosyasini acti');
+  finally
+    Db2.Free;
+  end;
+
+  { Pozitif yol: engel kaldirilinca REKEY basarili olmali. }
+  RemoveDir(dbPath + '.bak');
+  Db := TVDb.Create;
+  try
+    Db.Open(dir);
+    Db.WALEnabled := False;
+    Chk('k16/rekey-load', Db.OpenKeyFile(keyPath, 'eskisifre1'), 'eski parola yuklenemedi');
+    Db.RekeyWithPassword('yenisifre2');
+    Chk('k16/rekey-ok', Db.OpenKeyFile(keyPath, 'yenisifre2'),
+      'yeni parola .key dosyasini acmadi');
+    Chk('k16/old-password-gone', not FileExists(keyPath + '.bak'),
+      'eski .key diskte kaldi');
+    Chk('k16/rekey-value', HasKey(Db, 1, v) and (v = 'gizli'),
+      'REKEY sonrasi veri okunamadi');
+  finally
+    Db.Free;
+  end;
+
+  Db2 := TVDb.Create;
+  try
+    Db2.Open(dir);
+    Chk('k16/reopen-new-key', Db2.OpenKeyFile(keyPath, 'yenisifre2')
+      and HasKey(Db2, 1, v) and (v = 'gizli'),
+      'yeniden acilista yeni anahtarla veri okunamadi');
+  finally
+    Db2.Free;
+  end;
+end;
+
+{ --------------------------------- main ----------------------------------- }
 begin
   GPass := 0;
   GFail := 0;
@@ -1132,6 +1236,7 @@ begin
     K13_NewWalDirDurable;
     K14_CommitClearsSavepoints;
     K15_TableKeysRaceSafe;
+    K16_RekeyRestoresKeyOnFailure;
   except
     on E: Exception do
     begin
