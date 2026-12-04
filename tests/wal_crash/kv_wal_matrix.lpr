@@ -25,6 +25,7 @@ program kv_wal_matrix;
    K14 CommitBatch eski savepoint'leri temizlemeli
    K15 paralel taramalar tablo anahtar dizinini yarista bozmamali (R-36)
    K16 basarisiz REKEY .key dosyasini eski anahtara dondurmeli
+   K17 Verify commit edilmemis kuyrugu OK saymamali (R-38)
 
   Cikis kodu = FAIL sayisi. }
 
@@ -32,7 +33,7 @@ program kv_wal_matrix;
 
 uses
   {$IFDEF UNIX}cthreads,{$ENDIF}
-  SysUtils, Classes, SyncObjs, VDbCore, VDbSync, VDbBackendApi;
+  SysUtils, Classes, SyncObjs, VDbCore, VDbSync, VDbBackendApi, VDbCrc32;
 
 const
   { TVDbWalHead packed: Magic(4) Key(8) Flags(1) ValLen(4) Crc(4)
@@ -1215,6 +1216,168 @@ begin
   end;
 end;
 
+{ R-38: Verify, commit edilmemis kuyrugu "OK" sayiyordu. K17 dosyayi
+  (a) oldugu gibi ve (b) son BATCHEND'i silinmis + blok footer'i tasinmis
+  halde VerifyPath ile dogrular: (b) icin "COMMIT YOK" beklenir. }
+type
+  TK17Rec = record
+    Off: Int64;
+    ValLen: LongWord;
+    Flags: Byte;
+  end;
+  TK17Recs = array of TK17Rec;
+
+const
+  K17_HDR = 29;   // TVDbRecHead: Magic4 Crc4 Seq8 Key8 ValLen4 Flags1
+  K17_OFF_VALLEN = 24;
+  K17_OFF_FLAGS = 28;
+
+function K17Parse(const AFile: string; out Recs: TK17Recs): Boolean;
+var
+  b: TBytes;
+  S: TFileStream;
+  pos, next: Int64;
+  magic: LongWord;
+  n: Integer;
+begin
+  Result := False;
+  Recs := nil;
+  S := TFileStream.Create(AFile, fmOpenRead or fmShareDenyNone);
+  try
+    SetLength(b, S.Size);
+    if Length(b) > 0 then S.ReadBuffer(b[0], Length(b));
+  finally
+    S.Free;
+  end;
+  if Length(b) < VDB_HDR_SIZE then Exit;
+  pos := VDB_HDR_SIZE;
+  n := 0;
+  while pos + K17_HDR <= Length(b) do
+  begin
+    Move(b[pos], magic, 4);
+    if magic <> VDB_MAGIC then Break;
+    SetLength(Recs, n + 1);
+    Recs[n].Off := pos;
+    Move(b[pos + K17_OFF_VALLEN], Recs[n].ValLen, 4);
+    Recs[n].Flags := b[pos + K17_OFF_FLAGS];
+    next := pos + K17_HDR + Int64(Recs[n].ValLen);
+    if next > Length(b) then Exit;
+    Inc(n);
+    pos := next;
+  end;
+  Result := n > 0;
+end;
+
+{ Kaynak dosyanin son BATCHEND'ini atar, yerine o batch'in kayitlarini
+  kapsayan bir blok footer'i koyar. Sonuc: dosya BATCHEND iceren ama
+  commit edilmemis kuyrukla biten bir dosyadir (crash ara durumu). }
+function K17MakeUncommitted(const ASrc, ADst: string; out BlockStart: Int64;
+  out TailBytes: Int64): Boolean;
+var
+  recs: TK17Recs;
+  b, outb: TBytes;
+  S, fs: TFileStream;
+  beIdx: Integer;
+  crc: LongWord;
+  mw: LongWord;
+  footerOff: Int64;
+begin
+  Result := False;
+  BlockStart := 0;
+  TailBytes := 0;
+  if not K17Parse(ASrc, recs) then Exit;
+  { Beklenen kuyruk: ... PUT PUT BATCHEND BLOCKCRC }
+  if Length(recs) < 4 then Exit;
+  footerOff := recs[High(recs)].Off;
+  if recs[High(recs)].Flags <> VDB_FLAG_BLOCKCRC then Exit;
+  beIdx := High(recs) - 1;
+  if recs[beIdx].Flags <> VDB_FLAG_BATCHEND then Exit;
+
+  S := TFileStream.Create(ASrc, fmOpenRead or fmShareDenyNone);
+  try
+    SetLength(b, S.Size);
+    if Length(b) > 0 then S.ReadBuffer(b[0], Length(b));
+  finally
+    S.Free;
+  end;
+  { Footer'in Key alani blok baslangicidir (AppendBlockFooter). }
+  Move(b[footerOff + 16], BlockStart, 8);
+  if (BlockStart < VDB_HDR_SIZE) or (BlockStart >= recs[beIdx].Off) then Exit;
+  TailBytes := recs[beIdx].Off - BlockStart;
+
+  SetLength(outb, recs[beIdx].Off + K17_HDR);
+  Move(b[0], outb[0], recs[beIdx].Off);
+  crc := VDbCrc32Init;
+  crc := VDbCrc32Update(crc, outb[BlockStart], Integer(TailBytes));
+  crc := VDbCrc32Final(crc);
+  { footer: Magic, Crc=blok CRC, Seq=0, Key=blok basi, ValLen=0, BLOCKCRC }
+  mw := VDB_MAGIC;
+  Move(mw, outb[recs[beIdx].Off], 4);
+  Move(crc, outb[recs[beIdx].Off + 4], 4);
+  FillChar(outb[recs[beIdx].Off + 8], 8 + 8 + 4, 0);
+  Move(QWord(BlockStart), outb[recs[beIdx].Off + 16], 8);
+  outb[recs[beIdx].Off + K17_OFF_FLAGS] := VDB_FLAG_BLOCKCRC;
+  if FileExists(ADst) then DeleteFile(ADst);
+  fs := TFileStream.Create(ADst, fmCreate);
+  try
+    fs.WriteBuffer(outb[0], Length(outb));
+  finally
+    fs.Free;
+  end;
+  Result := True;
+end;
+
+procedure K17_VerifyReportsUncommittedTail;
+var
+  dir, dbPath, broken, rep: string;
+  Db: TVDb;
+  blockStart, tailBytes: Int64;
+begin
+  dir := FreshDir('k17');
+  dbPath := IncludeTrailingPathDelimiter(dir) + 'veritabani.odb';
+  broken := IncludeTrailingPathDelimiter(dir) + 'uncommitted.odb';
+  Db := TVDb.Create;
+  try
+    Db.Open(dir);
+    Db.WALEnabled := False;
+    Db.SyncWrite := False;
+    Db.Put(1, BytesOf('a'));
+    Db.BeginBatch;
+    try
+      Db.Put(2, BytesOf('b'));
+      Db.Put(3, BytesOf('c'));
+      Db.CommitBatch;
+    finally
+      if Db.InBatch then Db.AbortBatch;
+    end;
+    Chk('k17/setup', Db.Count = 3, 'kurulum satir sayisi=' + IntToStr(Db.Count));
+  finally
+    Db.Free;
+  end;
+
+  { Temiz dosya: VerifyPath "OK" demeli. }
+  Db := TVDb.Create;
+  try
+    Chk('k17/clean-ok', Db.VerifyPath(dbPath, rep) and (Copy(rep, 1, 2) = 'OK'),
+      'temiz dosya raporu=' + rep);
+    Chk('k17/missing', (not Db.VerifyPath(broken + '.yok', rep)) and
+      (Pos('dosya yok', rep) > 0), 'eksik dosya raporu=' + rep);
+  finally
+    Db.Free;
+  end;
+
+  Chk('k17/craft', K17MakeUncommitted(dbPath, broken, blockStart, tailBytes),
+    'commit edilmemis kuyruk kurgulanamadi');
+  Db := TVDb.Create;
+  try
+    Chk('k17/uncommitted-detected',
+      (not Db.VerifyPath(broken, rep)) and (Copy(rep, 1, 10) = 'COMMIT YOK'),
+      'commit edilmemis kuyruk raporu=' + rep);
+  finally
+    Db.Free;
+  end;
+end;
+
 { --------------------------------- main ----------------------------------- }
 begin
   GPass := 0;
@@ -1237,6 +1400,7 @@ begin
     K14_CommitClearsSavepoints;
     K15_TableKeysRaceSafe;
     K16_RekeyRestoresKeyOnFailure;
+    K17_VerifyReportsUncommittedTail;
   except
     on E: Exception do
     begin

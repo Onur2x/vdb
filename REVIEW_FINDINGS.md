@@ -82,7 +82,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-35 | P2 | `CommitBatch` `ClearSavepoints` cagirmiyor: bayat snapshot sonraki isleme sizabilir | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-36 | P2 | `RebuildTableKeys` kilitsiz tarama listelerini serbest birakiyor (use-after-free) | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-37 | P3 | `RekeyWithPassword` yeni `.key`'i DB degismeden once kuruyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
-| R-38 | P3 | `Verify` BATCHEND/commit sart kosmuyor, kirpilacak kuyruga "OK" diyor | STATIK |
+| R-38 | P3 | `Verify` BATCHEND/commit sart kosmuyor, kirpilacak kuyruga "OK" diyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-39 | P3 | `NowUnixMS` gercek ms degil (1 s kayma) | STATIK |
 | R-40 | P1 | `AcquireDataWrite` kilit yukseltmesi `try` disinda: busy'de kilit sessizce kayboluyor | STATIK |
 | R-41 | P2 | `ReleaseWrite`/`ReleaseDataWrite` sabit 5000 ms, hatayi yutuyor | STATIK |
@@ -1356,11 +1356,11 @@ incelenmemistir.
 
 ### 13.16 Sirada ne var
 
-1. **Calistirmali kanit bekleyen STATIK bulgular:** R-38, R-39 (VDbCore);
+1. **Calistirmali kanit bekleyen STATIK bulgular:** R-39 (VDbCore);
    R-40, R-41, R-43 (VDbPageStore kilit); R-47, R-49,
    R-50, R-51, R-52 (VDbPageStore yedek/onbellek). Her biri icin `proof_rel`'e
    kirmizi kontrol yaz, sonra duzelt, sonra tam kapi paketi.
-   (R-27, R-29, R-30, R-31, R-32, R-33, R-34, R-35, R-36 ve R-37 bu turda DUZELTILDI; kanitlari ilgili bolumlerde. R-36 ek olarak Linux konumsal okuma yarisi pread ile kapatildi, bkz. 13.18.9 "Ek (R-36b)".)
+   (R-27, R-29, R-30, R-31, R-32, R-33, R-34, R-35, R-36, R-37 ve R-38 bu turda DUZELTILDI; kanitlari ilgili bolumlerde. R-36 ek olarak Linux konumsal okuma yarisi pread ile kapatildi, bkz. 13.18.9 "Ek (R-36b)".)
 2. **R-27 (parser `IsRecursive` sifirlanmasi) DUZELTILDI.** Parser bayragi
    artik tum CTE listesine tasiyor; `RECURSIVE` olmadan kendine basvuran
    CTE `ecSyntaxError` ile reddediliyor (SM27). Kanit: `13.11b`.
@@ -2009,16 +2009,80 @@ disinda; K15 onu kullanmiyor.
 
 ### 13.18.11 R-38 - `Verify` BATCHEND/commit sart kosmuyor (P3)
 
-**Durum:** STATIK
+**Durum:** DUZELTILDI (once CALISTIRILARAK DOGRULANDI)
 
-**Dosya/satir**
-- `VDbCore.pas:6539-6545` - dogrulama sonu
+**Ilk bulgu (dosya/satir)**
+- `VDbCore.pas:6708-6882` (R-38 oncesi) - `TVDb.Verify`: tum kayitlari
+  (magic/CRC/uzunluk/seq/blog CRC) dogruluyor, ancak "son BATCHEND'den
+  sonra commit edilmemis kayit var mi" sorusunu HIC sormuyordu.
+- `VDbCore.pas:2050-2222` - `Recover` ise tam bu soruyu soruyor:
+  `sawBatchEnd`/`committed`/`committedThrough` ile kuyrugu kesiyor.
 
-**Etki**
-Acilista kirpilacak kuyruk icin "OK" der; dogrulama yaniltir.
+**Etki (olculdu, tahmin degil)**
+`Verify` yalniz ACIK veritabaninda cagrilabiliyordu ve `Open` her zaman
+`Recover` cagirdigi icin, commit edilmemis kuyruk Verify'a hic ulasmiyordu:
+`Open` kuyrugu sessizce kirpiyor, hemen ardindan `Verify` "OK" diyordu.
+Yani yarim commit sonrasi veri kaybi ne hata ne uyari uretiyordu; ayrica
+kapali bir dosya (yedek/arsiv kopyasi) icin "acmadan dogrula" yolu yoktu.
 
-**Oneri**
-Son batch'te BATCHEND yoksa uyari/FAIL uret.
+**Duzeltme**
+- `VDbCore.pas:6716` - `TVDb.VerifyStream(S: TFileStream; out Report)`:
+  dogrulama cekirdegi ayristirildi (kilit/CheckOpen yok), boylece acik
+  dosya uzerinde de kapali dosya uzerinde de ayni mantik kosuyor.
+- `VDbCore.pas:6800-6872` - Recover ile ayni kapsam takibi: blok
+  footer'inda `if committed then committedThrough := next`; BATCHEND'de
+  `committed := True; sawBatchEnd := True; committedThrough := next`;
+  diger her kayitta `committed := False`.
+- `VDbCore.pas:6903-6912` - rapor uretmeden ONCE (blok footer kontrolunden
+  de once):
+  ```pascal
+  if sawBatchEnd and (committedThrough < fsize) then
+  begin
+    Report := Format('COMMIT YOK: %d byte commit edilmemis kuyruk ' +
+      '(acilista kirpilacak; son commit @%d)', [fsize - committedThrough,
+      committedThrough]);
+    Exit;   // Result False
+  end;
+  ```
+- `VDbCore.pas:6917` - `TVDb.Verify` artik yalniz `CheckOpen` + kilit +
+  `VerifyStream(FS, Report)`.
+- `VDbCore.pas:6929` - yeni public `TVDb.VerifyPath(const APath; out
+  Report)`: dosyayi `fmOpenRead or fmShareDenyNone` ile acar, `Recover`
+  CALISTIRMAZ ve dosyayi KIRPMAZ; yedek/arsiv kopyasi acilmadan
+  dogrulanabiliyor. Dosya yoksa `BOZUK: dosya yok: ...`, acilamazsa
+  `BOZUK: dosya acilamadi: ...`.
+
+**Test** (`tests/wal_crash/kv_wal_matrix.lpr`)
+- `:1235` `K17Parse` - ham dosyayi kayit kayit ayristirir
+  (`K17_HDR = 29`, ValLen @24, Flags @28).
+- `:1274` `K17MakeUncommitted` - gercek DB dosyasindan, son BATCHEND'i
+  atip yerine ayni blogun yeni footer'ini yazan bozuk kopya uretir
+  (footer CRC'si `VDbCrc32*` ile yeniden hesaplanir).
+- `:1330` `K17_VerifyReportsUncommittedTail` - `k17/setup`,
+  `k17/clean-ok` (temiz dosya `OK`), `k17/missing` (olmayan dosya),
+  `k17/craft`, `k17/uncommitted-detected` (`COMMIT YOK` + False).
+- `:1403` main'de K16'dan sonra cagrilir.
+
+**Kanit**
+
+| Kosum | Sonuc |
+|---|---|
+| Eski HEAD `bf5eadd` (yalniz yeni API'siz probe) | `probe38`: `verify=TRUE count=1 report=OK kayit=2 ...` -> commit edilmemis 2 kayit sessizce kirpildi, Verify "OK" dedi |
+| Yeni Windows | 107 PASS / 0 FAIL (`k17/*` bes kontrol PASS) |
+| Linux fpc 3.2.2 | 107 PASS / 0 FAIL, RC=0 |
+| Windows hedefli 10 kapi | 10/10 PASS (`KOSAN KAPI: 10`, `SONUC: PASS`) |
+
+Kirmizi kanit notu: eski agacta `VerifyPath` bulunmadigi icin yeni test
+derlenemez; bu yuzden kirmizi kanit, eski API ile ayni senaryoyu kuran
+`build\r38_old\probe38.lpr` ile alinmistir (cikti yukarida).
+
+**Kalan sinir**
+- `Verify` hala yalniz acik DB'de anlamli; kapali dosya icin `VerifyPath`
+  kullanilmali (API ayrimi belgelendi).
+- Yarim commit tespiti BATCHEND varligina dayanir; ileride WAL'da commit
+  isareti eklenirse ayni kapsam mantigi oraya da tasinmali.
+- `VerifyPath` dosyayi kopyalamaz; dogrulama sirasinda baska bir surec
+  yazarsa sonuc o anki imaja aittir.
 
 ### 13.18.12 R-39 - `NowUnixMS` gercek milisaniye degil (P3)
 

@@ -492,6 +492,10 @@ FPath: string;
     function CopyTableKeyList(TableId: Integer;
       out Keys: TQWordArray): Boolean;
     procedure SetRowTagFunc(AValue: TVDbRowTagFunc);
+    { R-38: Verify'in cekirdegi; verilen akis uzerinde calisir (kilit ve
+      CheckOpen cagirana aittir). Verify acik FS'i, VerifyPath kapali
+      dosyayi verir. }
+    function VerifyStream(S: TFileStream; out Report: string): Boolean;
     function FindPending(Key: QWord; out Op: TPendOp): Boolean;
     procedure PendingAdd(const Op: TPendOp);
     procedure PendingRemove(const Idx: Integer);
@@ -667,6 +671,10 @@ private
     function AutoCompact(out OldBytes, NewBytes: Int64;
       MaxDeadRatio: Double = 0.3; MinBytes: Int64 = 65536): Boolean;
     function Verify(out Report: string): Boolean;
+    { R-38: kapali bir dosyayi (yedek/kopya) AÇMADAN ve KIRPMADAN dogrular.
+      Verify'dan farkli olarak Recover calismaz; bu yuzden commit edilmemis
+      kuyruk dosyada duruyorsa rapor bunu acikca soyler. }
+    function VerifyPath(const APath: string; out Report: string): Boolean;
     function GetIsOpen: Boolean;
     { H12 (2026-10-18): sinirli blok onbellegi denetimi. BlockCount=0 kapatir.
       Varsayilan: ReadCacheDefaultBlocks (bkz. implementation). }
@@ -6705,7 +6713,7 @@ begin
   end;
 end;
 
-function TVDb.Verify(out Report: string): Boolean;
+function TVDb.VerifyStream(S: TFileStream; out Report: string): Boolean;
 // Salt-okunur butunluk denetimi: baslik + tum kayitlarin CRC + seq
 // surekliligi. Dosyayi degistirmez (truncate yok).
 //
@@ -6726,6 +6734,12 @@ var
   nBlock: Integer;
   sawBlock: Boolean;
   hasInPlace: Boolean;
+  { R-38: Recover ile AYNI commit kapsami takibi. Kuyruk commit edilmemis
+    kayitlarla (veya yarim batch'in blok footer'iyla) bitiyorsa Verify
+    "OK" DEMEMELI: acilista Recover o kuyrugu kirpar. }
+  sawBatchEnd: Boolean;
+  committed: Boolean;
+  committedThrough: Int64;
 
   procedure Bad(const Fmt: string; const Args: array of const);
   begin
@@ -6742,12 +6756,12 @@ var
     if (AStart < VDB_HDR_SIZE) or (ALen < 0) or (AStart + ALen > fsize) then Exit;
     SetLength(b, 65536);
     ACrc := VDbCrc32Init;
-    FS.Position := AStart;
+    S.Position := AStart;
     rem := ALen;
     while rem > 0 do
     begin
       if rem > Int64(Length(b)) then got := Length(b) else got := Integer(rem);
-      if FS.Read(b[0], got) <> got then Exit;
+      if S.Read(b[0], got) <> got then Exit;
       ACrc := VDbCrc32Update(ACrc, b[0], got);
       Dec(rem, got);
     end;
@@ -6758,10 +6772,8 @@ var
 begin
   Result := False;
   Report := '';
-  FLock.Enter;
-  try
-    CheckOpen;
-    fsize := FS.Size;
+  if S = nil then Exit;
+    fsize := S.Size;
     // ONCEDEN dosyanin TAMAMI bellege aliniyordu:
     //   SetLength(buf, fsize); FS.ReadBuffer(buf[0], fsize);
     // 500 MB dosyada OutOfMemoryError; Verify GUI'de HER ACILISTA
@@ -6769,8 +6781,8 @@ begin
     // SIMDI sabit boyutlu tamponla kayit kayit okunur (ScanAll ile ayni).
     if fsize < VDB_HDR_SIZE then begin Report := 'BOZUK: dosya basliktan kisa'; Exit; end;
     SetLength(buf, 65536);
-    FS.Position := 0;
-    FS.ReadBuffer(buf[0], VDB_HDR_SIZE);
+    S.Position := 0;
+    S.ReadBuffer(buf[0], VDB_HDR_SIZE);
     Move(buf[0], fh, SizeOf(fh));
     if fh.Magic <> VDB_FILE_MAGIC then begin Report := 'BOZUK: VODB imzasi yok'; Exit; end;
     if (fh.Ver <> VDB_FILE_VER) and (fh.Ver <> VDB_FILE_VER_V3) then
@@ -6783,10 +6795,13 @@ begin
     blockStart := pos;
     nBlock := 0;
     sawBlock := False;
+    sawBatchEnd := False;
+    committed := True;
+    committedThrough := VDB_HDR_SIZE;
     while pos + Int64(SizeOf(h)) <= fsize do
     begin
-      FS.Position := pos;
-      if FS.Read(h, SizeOf(h)) <> SizeOf(h) then
+      S.Position := pos;
+      if S.Read(h, SizeOf(h)) <> SizeOf(h) then
       begin Bad('okunamadi', []); Exit; end;
       if h.Magic <> VDB_MAGIC then begin Bad('kayit imzasi yok', []); Exit; end;
       if h.ValLen > VDB_MAX_VALUE then begin Bad('asiri vallen=%d', [h.ValLen]); Exit; end;
@@ -6812,6 +6827,8 @@ begin
         begin Bad('blok CRC tutmadi (baslangic=%d)', [Int64(h.Key)]); Exit; end;
         Inc(nBlock);
         sawBlock := True;
+        { R-38: footer yalnizca commit edilmis bolgeyi kapatir. }
+        if committed then committedThrough := next;
         blockCrc := VDbCrc32Init;
         blockStart := next;
         pos := next;
@@ -6822,7 +6839,7 @@ begin
       begin
         if Length(buf) < Integer(h.ValLen) then
           SetLength(buf, h.ValLen);
-        if FS.Read(buf[0], h.ValLen) <> Integer(h.ValLen) then
+        if S.Read(buf[0], h.ValLen) <> Integer(h.ValLen) then
         begin Bad('deger okunamadi', []); Exit; end;
         pv := @buf[0];
         blockCrc := VDbCrc32Update(blockCrc, buf[0], Integer(h.ValLen));
@@ -6857,9 +6874,17 @@ begin
       // BATCHEND -> "put=798"). Artik ucuncu sayac ayri.
       // 2026-10-05 Adim 16: sifreli kayit sayaci.
       if h.Flags = VDB_FLAG_BATCHEND then
-        Inc(nEnd)
+      begin
+        Inc(nEnd);
+        { R-38: BATCHEND = commit isareti (Recover ile ayni kural). }
+        committed := True;
+        sawBatchEnd := True;
+        committedThrough := next;
+      end
       else
       begin
+        { R-38: commit edilmemis kayit: kuyruk commit'li degil. }
+        committed := False;
         case h.Flags and not VDB_FLAG_ENCRYPTED of
           VDB_FLAG_PUT: Inc(nPut);
           VDB_FLAG_DEL: Inc(nDel);
@@ -6871,13 +6896,64 @@ begin
       pos := next;
     end;
     if pos <> fsize then begin Bad('artik %d byte', [fsize - pos]); Exit; end;
+    { R-38: commit kapsami. Dosya BATCHEND iceriyor ama kuyrugu commit
+      edilmemis kayitlarla (ya da yarim batch'in blok footer'iyla)
+      bitiyorsa acilista Recover bu kuyrugu KIRPAR. "OK" demek sessiz veri
+      kaybini gizlerdi; bunu ayri ve acik bir raporla bildir. }
+    if sawBatchEnd and (committedThrough < fsize) then
+    begin
+      Report := Format('COMMIT YOK: %d byte commit edilmemis kuyruk ' +
+        '(acilista kirpilacak; son commit @%d)', [fsize - committedThrough,
+        committedThrough]);
+      Exit;
+    end;
     if sawBlock and (blockCrc <> VDbCrc32Init) then
     begin Bad('blok footer yok (baslangic=%d)', [blockStart]); Exit; end;
     Report := Format('OK kayit=%d put=%d del=%d batchend=%d sifreli=%d canli=%d olu=%d boyut=%d blok=%d',
       [n, nPut, nDel, nEnd, nEnc, FIndex.Count, FDeadBytes, fsize, nBlock]);
     Result := True;
+end;
+
+function TVDb.Verify(out Report: string): Boolean;
+begin
+  Report := '';
+  FLock.Enter;
+  try
+    CheckOpen;
+    Result := VerifyStream(FS, Report);
   finally
     FLock.Leave;
+  end;
+end;
+
+function TVDb.VerifyPath(const APath: string; out Report: string): Boolean;
+{ R-38: kapali (veya yedek) bir dosyayi ACMADAN dogrular: Recover
+  calismaz, dosya degismez. Verify'in commit kapsami kontrolu burada da
+  gecerlidir; bu yuzden commit edilmemis kuyruk "COMMIT YOK" olarak
+  raporlanir. }
+var
+  S: TFileStream;
+begin
+  Result := False;
+  Report := '';
+  if not FileExists(APath) then
+  begin
+    Report := 'BOZUK: dosya yok: ' + APath;
+    Exit;
+  end;
+  try
+    S := TFileStream.Create(APath, fmOpenRead or fmShareDenyNone);
+  except
+    on E: Exception do
+    begin
+      Report := 'BOZUK: dosya acilamadi: ' + E.Message;
+      Exit;
+    end;
+  end;
+  try
+    Result := VerifyStream(S, Report);
+  finally
+    S.Free;
   end;
 end;
 
