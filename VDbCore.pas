@@ -382,6 +382,11 @@ FPath: string;
     { R-16 (2026-10-12): bir sonraki WAL kaydinin LSN'i. Segment
       rotasyonu ve PITR bu sayacla calisir. }
     FWalLSN: QWord;
+    { R-30: aktif .wal dosyasinin nesil sayaci. Her basarili segment
+      rotasyonunda artar. Basarisiz CommitBatch geri alinirken .wal'i
+      yalnizca ayni nesil icinde kirpabiliriz; rotasyon olduysa onceki
+      kayitlar arsive tasinmistir ve aktif dosya onlari tasimaz. }
+    FWalGen: QWord;
     { R-16: WAL arsiv dizini. Bos ise arsivleme KAPALI.
       Segmentler <dir>/<dbadi>_NNNNNNNN.wal olarak yazilir. }
     FArchiveDir: string;
@@ -443,6 +448,9 @@ FPath: string;
       sonra cagrilir; aksi halde crash'te kayit yalniz arsiv segmentinde
       kalip normal ReplayWAL tarafindan gorulemezdi. }
     procedure RotateWalAfterCommit;
+    { R-30: basarisiz CommitBatch'in .wal'a yazdigi kayitlari keser.
+      ASize commit oncesi boy, AGeneration commit oncesi segment nesli. }
+    procedure RollbackWalAfterFailedCommit(ASize: Int64; AGeneration: QWord);
     { H11: olu PUT bolgelerini ve FREESPACE kayitlarini tarayip serbest
       listeyi/blok haritasini kurar. }
     procedure RebuildFreeSpans;
@@ -1766,6 +1774,32 @@ begin
   if not FWALEnabled then Exit;
   if FArchiveDir = '' then Exit;
   MaybeRotateWal(False);
+end;
+
+procedure TVDb.RollbackWalAfterFailedCommit(ASize: Int64;
+  AGeneration: QWord);
+var
+  fs: TFileStream;
+begin
+  { R-30: CommitBatch kayitlari ana dosyaya yazmadan ONCE .wal'a ekler.
+    Batch geri alininca ana dosya savedSize'a kirpilir; .wal'daki ayni
+    kayitlar da kesilmezse ReplayWAL, ROLLBACK edilmis islemi yeniden
+    uygular (atomiklik ihlali). Yalnizca ayni segment neslinde kirp:
+    rotasyon olduysa onceki kayitlar arsivdedir. }
+  if FWalGen <> AGeneration then Exit;
+  if not FileExists(WalPath) then Exit;
+  fs := TFileStream.Create(WalPath, fmOpenReadWrite);
+  try
+    if fs.Size > ASize then
+    begin
+      fs.Size := ASize;
+      { Kirpma kalici olmali: aksi halde crash'te eski uzunluk geri
+        gelebilir ve geri alinan kayitlar yeniden canlanir. }
+      VDbFlushStream(fs);
+    end;
+  finally
+    fs.Free;
+  end;
 end;
 
 procedure TVDb.AppendBatchEndTo(S: TStream; ASeq: QWord);
@@ -4639,6 +4673,11 @@ var
   i: Integer;
   op: TPendOp;
   savedSize: Int64;
+  { R-30: commit oncesi .wal boyu ve segment nesli. Basarisiz commit'te
+    .wal'a yazilmis kayitlar bu boya kadar kesilir. }
+  savedWalSize: Int64;
+  savedWalGen: QWord;
+  walErr: string;
   restored: Integer;
   { H25: yalnizca BASARILI commit sonrasi otomatik sikistirma denenir. }
   committed: Boolean;
@@ -4658,6 +4697,9 @@ begin
     if Assigned(FBeforeCommit) then
       FBeforeCommit();
     savedSize := FS.Size;
+    { R-30: .wal'in commit oncesi sinirini ve segment neslini sakla. }
+    savedWalSize := CurrentWalSize;
+    savedWalGen := FWalGen;
     FUndoStartSize := savedSize;
     FUndoMarkerWritten := False;
     try
@@ -4739,10 +4781,24 @@ begin
             ClearReadCache;
           except
           end;
+          { R-30: ana dosya geri alindi; simdi .wal'daki commit
+            kayitlarini da kes. Aksi halde ReplayWAL, ROLLBACK edilmis
+            islemi yeniden uygular. Hata sessizce yutulmaz: asagida
+            orijinal hatayla birlikte raporlanir. }
+          try
+            RollbackWalAfterFailedCommit(savedWalSize, savedWalGen);
+          except
+            on E2: Exception do
+              walErr := E2.Message;
+          end;
           try
             Recover;
           except
           end;
+          if walErr <> '' then
+            raise EVDbException.CreateFmt(ecIOError,
+              'VDb: geri alma sonrasi WAL temizlenemedi: %s (orijinal hata: %s)',
+              [walErr, E.Message]);
           raise;
         end;
       end;
@@ -5702,7 +5758,10 @@ begin
         'VDb: batch icinde WAL replay yapilamaz');
     applied := 0;
     ownBatch := False;
-    fs := TFileStream.Create(wp, fmOpenRead);
+    { R-30: ReplayWAL bu tutamaci acik tutarken CommitBatch cagirir;
+      CommitBatch da .wal boyunu olcmek icin ikinci bir tutamac acar.
+      Paylasima acik okuma, ayni dosyanin yeniden acilmasini engellemez. }
+    fs := TFileStream.Create(wp, fmOpenRead or fmShareDenyNone);
     try
       walSize := fs.Size;
       pos := 0;
@@ -5991,6 +6050,9 @@ begin
   if not VDbFlushDir(FArchiveDir) then Exit;
   fs := TFileStream.Create(src, fmCreate);  // yeni bos segment
   fs.Free;
+  { R-30: aktif .wal artik yeni bir segment; eski nesle ait bir
+    CommitBatch geri almasi bu dosyayi kirpmamali. }
+  Inc(FWalGen);
   Result := seg;
 end;
 

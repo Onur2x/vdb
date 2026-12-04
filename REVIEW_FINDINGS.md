@@ -74,7 +74,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 |---|---|---|---|
 | R-28 | **P0** | `ApplySegment` BATCHEND yazmiyor: arsivden/PITR ile uygulanan kayitlar yeniden acilista kirpiliyor | **DUZELTILDI** (once CALISTIRILARAK DOGRULANDI) |
 | R-29 | P1 | `MaybeRotateWal` rotasyonu ana dosya yazimindan once, arsiv kalici olmadan `.wal` kirpiliyor | DUZELTILDI |
-| R-30 | P1 | Basarisiz `CommitBatch` WAL kayitlarini silmiyor: geri alinan islem `ReplayWAL` ile geri geliyor | STATIK |
+| R-30 | P1 | Basarisiz `CommitBatch` WAL kayitlarini silmiyor: geri alinan islem `ReplayWAL` ile geri geliyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-31 | P1 | `FinalizeInPlaceWrite` `SyncWrite=False` iken fsync'siz undo commit ediyor | STATIK |
 | R-32 | P1 | `RestoreFrom`/`Reopen` `DetectFormat` atliyor; baslik/CRC/`FDataStart` dogrulanmiyor | STATIK |
 | R-33 | P2 | `FWalLSN` kalici degil, her acilista 1'den basliyor | STATIK |
@@ -1356,10 +1356,11 @@ incelenmemistir.
 
 ### 13.16 Sirada ne var
 
-1. **Calistirmali kanit bekleyen STATIK bulgular:** R-30, R-31, R-32,
+1. **Calistirmali kanit bekleyen STATIK bulgular:** R-31, R-32,
    R-35, R-36 (VDbCore); R-40, R-41, R-43 (VDbPageStore kilit); R-47, R-49,
    R-50, R-51, R-52 (VDbPageStore yedek/onbellek). Her biri icin `proof_rel`'e
    kirmizi kontrol yaz, sonra duzelt, sonra tam kapi paketi.
+   (R-27, R-29 ve R-30 bu turda DUZELTILDI; kanitlari ilgili bolumlerde.)
 2. **R-27 (parser `IsRecursive` sifirlanmasi) DUZELTILDI.** Parser bayragi
    artik tum CTE listesine tasiyor; `RECURSIVE` olmadan kendine basvuran
    CTE `ecSyntaxError` ile reddediliyor (SM27). Kanit: `13.11b`.
@@ -1514,20 +1515,58 @@ olcer; fsync hatasi senaryosu) ve `K9_WalOnlyDoesNotRotate` (public
 
 ### 13.18.3 R-30 - Basarisiz `CommitBatch` WAL kayitlarini silmiyor: ROLLBACK edilen islem geri geliyor (P1)
 
-**Durum:** STATIK
+**Durum:** DUZELTILDI (once CALISTIRILARAK DOGRULANDI)
 
-**Dosya/satir**
+**Dosya/satir (ilk bulgu)**
 - `VDbCore.pas:4663-4665` - her kayit icin `AppendRec(..., SkipWAL=False)`
 - `VDbCore.pas:4697-4720` - hata dalinda yalniz `FS.Size := savedSize`
 
 **Mekanizma ve etki**
-Ana dosya geri alinirken `.wal`'daki kayitlar birakiliyor; WAL'da islem
-siniri (commit isareti) olmadigi icin `ReplayWAL` bunlari uygular. Kullanici
-`ROLLBACK` beklerken veri geri gelir (atomiklik ihlali).
+Ana dosya geri alinirken `.wal`'daki kayitlar birakiliyordu; WAL'da islem
+siniri (commit isareti) olmadigi icin `ReplayWAL` bunlari uyguluyordu.
+Kullanici `ROLLBACK` beklerken veri geri geliyordu (atomiklik ihlali).
 
-**Oneri**
-Commit oncesi `.wal` boyutunu sakla, hata halinde o boyuta kirp; veya WAL'a
-batch/commit isareti ekleyip replay'in yarim batch'i atlamasini sagla.
+**Duzeltme**
+- `VDbCore.pas:389` - yeni `FWalGen: QWord` alani: aktif `.wal` segment
+  nesli. Rotasyonda artar; geri alma yalniz ayni nesilde kirpar.
+- `VDbCore.pas:453,1779-1803` - yeni `RollbackWalAfterFailedCommit(ASize,
+  AGeneration)`: `FWalGen <> AGeneration` ise veya `.wal` yoksa cikar;
+  `fs.Size := ASize` + `VDbFlushStream(fs)`. Kirpma fsync'li, yani crash'te
+  eski uzunluk geri gelip kayitlari canlandiramaz.
+- `VDbCore.pas:4699-4702` - `CommitBatch` fsync'ten ONCE
+  `savedWalSize := CurrentWalSize; savedWalGen := FWalGen;` saklar.
+- `VDbCore.pas:4784-4802` - hata dalinda ana dosya `savedSize`a alindiktan
+  sonra `RollbackWalAfterFailedCommit` cagrilir. Kirpma hatasi sessiz
+  yutulmaz: `ecIOError` ile orijinal hatayi da iceren mesaj firlatilir
+  (`VDb: geri alma sonrasi WAL temizlenemedi: ...`).
+- `VDbCore.pas:6055` - `MaybeRotateWal` basarili `fmCreate` sonrasi
+  `Inc(FWalGen)`.
+- `VDbCore.pas:6010` - `ReplayWAL` `.wal` okuma tutamaci
+  `fmOpenRead or fmShareDenyNone`: Windows'ta `ReplayWAL` acikken
+  `CurrentWalSize` ikinci tutamak acinca olusan paylasim ihlali giderildi.
+
+**Yeniden uretim / kanit**
+Test `tests/wal_crash/kv_wal_matrix.lpr` icine K10 eklendi:
+`K10_FailedCommitWal`. `.undo` yolu dizin yapilarak commit'in deterministik
+basarisiz olmasi saglanir; kontroller `setup-base`, `setup-big`, `setup-del`,
+`setup-wal`, `commit-failed`, `wal-truncated`, `rolled-back`,
+`rolled-back-2`, `replay`, `no-resurrect-1/2`, `baseline-kept`.
+
+| Kosum | Sonuc |
+|---|---|
+| Eski `HEAD` agaci (`git archive`, K10'lu test) - `build/s9/kv_wal_r30_red.out` | **60 PASS, 2 FAIL**: `k10/wal-truncated` (boyut=4251, beklenen 4211), `k10/no-resurrect-1` (ROLLBACK edilen anahtar replay ile geri geldi) |
+| Yeni kod Windows - `build/s9/kv_wal_r30_green.out` | **62 PASS, 0 FAIL, RESULT: PASS** |
+| Yeni kod Linux (fpc 3.2.2, taze `/tmp/vdb_r30`) - `build/s9/linux_r30.out` | **62 PASS, 0 FAIL, RESULT: PASS, RC=0** |
+| Windows hedefli 10 kapi (`kv_wal`, `wal_crash`, `wal_recovery`, `backup_restore`, `crash_points`, `multi_writer`, `wal_limit`, `repl_security`, `repl_v3`, `disk_index_crash`) | **10/10 PASS** |
+
+**Kalan sinir (kapsam disi)**
+- Kirpma yalniz ayni segment neslinde uygulanir; commit sirasinda rotasyon
+  olmussa (bu yol `RotateWalAfterCommit`'i ancak basarili fsync sonrasi
+  cagirir) eski kayitlar zaten arsivdedir ve bu fonksiyon onlara dokunmaz.
+- WAL'da hala islem siniri (BATCHEND/COMMIT isareti) yoktur; bu duzeltme
+  basarisiz batch'in kayitlarini boyut keserek temizler. Ileride WAL
+  formatina commit isareti eklenirse bu kirpma yedek yol olarak kalabilir.
+
 
 ### 13.18.4 R-31 - `FinalizeInPlaceWrite` `SyncWrite=False` iken fsync'siz undo commit ediyor (P1)
 

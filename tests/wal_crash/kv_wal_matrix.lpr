@@ -17,6 +17,8 @@ program kv_wal_matrix;
    K6  DEL kaydi deger tasiyamaz (reddedilir, .wal'da iz birakmaz)
    K7  VDB_MAX_VALUE ustu deger reddedilir
    K8  replay sonrasi kalicilik: yeniden acilista veri yerinde
+   K9  WAL arsivleme sirasi / WAL-only yazimlarin arsivlenmemesi
+   K10 basarisiz CommitBatch .wal'a yazdigi kayitlari geri almali
 
   Cikis kodu = FAIL sayisi. }
 
@@ -491,6 +493,83 @@ begin
   end;
 end;
 
+{ R-30: basarisiz CommitBatch ana dosyayi geri alirken .wal'a yazdigi
+  kayitlari da kesmeli; aksi halde ReplayWAL ROLLBACK edilmis islemi
+  yeniden uygular. Yerinde yazim yolunda undo isareti yazimini, .undo
+  yolunu DIZIN yaparak deterministik olarak basarisiz kil. }
+procedure K10_FailedCommitWal;
+var
+  dir, wp, undoPath, v: string;
+  Db: TVDb;
+  big: TBytes;
+  preSize: Int64;
+  failed: Boolean;
+begin
+  dir := FreshDir('k10');
+  undoPath := IncludeTrailingPathDelimiter(dir) + 'veritabani.odb.undo';
+  if FileExists(undoPath) then DeleteFile(undoPath);
+  Db := TVDb.Create;
+  try
+    Db.Open(dir);
+    Db.WALEnabled := True;
+    wp := Db.WalPath;
+
+    { WAL'de replay edilebilir taban kayitlar birak; arsiv yok. }
+    Db.Put(100, BytesOf('base'));
+    Chk('k10/setup-base', HasKey(Db, 100, v), 'Put(100) basarisiz');
+
+    { Yerinde yazimin kullanacagi olu bolgeyi olustur: buyuk deger yaz,
+      sonra sil. Commit basarili olunca olu bolge serbest listeye girer. }
+    SetLength(big, 4096);
+    FillChar(big[0], Length(big), Ord('x'));
+    Db.Put(7, big);
+    Chk('k10/setup-big', HasKey(Db, 7, v), 'Put(7) basarisiz');
+    Chk('k10/setup-del', Db.Delete(7), 'Delete(7) basarisiz');
+    preSize := FileSizeOf(wp);
+    Chk('k10/setup-wal', preSize > 0,
+      'commit oncesi .wal boyutu=' + IntToStr(preSize));
+
+    { In-place batch'in undo isareti yazimi basarisiz olsun. }
+    CreateDir(undoPath);
+    failed := False;
+    Db.BeginBatch;
+    try
+      Db.Put(1, BytesOf('one'));
+      Db.Put(2, BytesOf('two'));
+      try
+        Db.CommitBatch;
+      except
+        failed := True;
+      end;
+    finally
+      if Db.InBatch then Db.AbortBatch;
+    end;
+    Chk('k10/commit-failed', failed, 'CommitBatch hata vermedi');
+    Chk('k10/wal-truncated', FileSizeOf(wp) = preSize,
+      'boyut=' + IntToStr(FileSizeOf(wp)) + ' beklenen=' + IntToStr(preSize));
+    Chk('k10/rolled-back', not HasKey(Db, 1, v), 'anahtar 1 hala okunuyor');
+    Chk('k10/rolled-back-2', not HasKey(Db, 2, v), 'anahtar 2 hala okunuyor');
+  finally
+    Db.Free;
+  end;
+
+  { .undo dizinini kaldir; yeniden acip replay et. }
+  if DirectoryExists(undoPath) then RemoveDir(undoPath);
+  Db := TVDb.Create;
+  try
+    Db.Open(dir);
+    Chk('k10/replay', Db.ReplayWAL, 'ReplayWAL False');
+    Chk('k10/no-resurrect-1', not HasKey(Db, 1, v),
+      'ROLLBACK edilen anahtar 1 replay ile geri geldi');
+    Chk('k10/no-resurrect-2', not HasKey(Db, 2, v),
+      'ROLLBACK edilen anahtar 2 replay ile geri geldi');
+    Chk('k10/baseline-kept', HasKey(Db, 100, v) and (v = 'base'),
+      'v=''' + v + '''');
+  finally
+    Db.Free;
+  end;
+end;
+
 { --------------------------------- main ----------------------------------- }
 
 begin
@@ -507,6 +586,7 @@ begin
     K7_OversizedValueRejected;
     K9_WalArchiveOrder;
     K9_WalOnlyDoesNotRotate;
+    K10_FailedCommitWal;
   except
     on E: Exception do
     begin
