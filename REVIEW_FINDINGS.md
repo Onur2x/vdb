@@ -101,6 +101,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-54 | P1 | `CollectGroupFiles` her PUMP'ta tüm taşıma dizinini yeniden tarıyor: O(N²) verim düşüşü | DÜZELTİLDİ, kırmızı→yeşil |
 | R-55 | P1 | ChangeLog `SeqRange`/`ExtractGroups` her çağrıda tüm segmentleri çözüyor: ikinci O(N²) | DÜZELTİLDİ, kırmızı→yeşil |
 | R-56 | P1 | R-55 segment dizini süreç genelinde kilitsiz paylaşılıyor (eşzamanlı PUMP) | DÜZELTİLDİ, 82/82 |
+| R-57 | P1 | `STOP REPLICATION` bir standby'yi sessizce yazılabilir yapıyordu (split-brain) | DÜZELTİLDİ (kırmızı→yeşil, iki platform) |
 
 ---
 
@@ -3273,4 +3274,119 @@ WinSock`, satir 34) - dosya HEAD'de commit'li ve bu calismada degismedi, yani
 onceden var olan bir platform sinirlamasi.
 
 **Guven:** yuksek (ayni test, ayni donanim, tek fark kaynak surumu)
+
+### 14.6 R-57 - `STOP REPLICATION` standby'yi sessizce yazilabilir yapiyordu (P1) - DUZELTILDI
+
+**Durum:** DUZELTILDI (once CALISTIRILARAK DOGRULANDI, iki platform)
+
+**Dosya/satir**
+- `VDbReplV3.pas` - `TVdbReplSlotInfo` (`Running` alani), `LoadSlot`,
+  `SaveSlot`, `ActiveSlot`, `VdbReplStart`, `VdbReplStop`,
+  `VdbReplPromote`, `VdbReplStatus`
+- `VDbBackendV3.pas:1766-1774` - `RequireWritable` (degismedi; rol
+  `vrrStandby` iken yazmayi reddediyor)
+
+**Mekanizma ve etki (duzeltme oncesi)**
+`VdbReplStop`, slot rolunu kosulsuz `vrrNone` yapiyor, kalici rol
+dosyasini (`mode`) de `vrrNone` yaziyordu. Standby'de bu, backend'in
+`RequireWritable` kapisini ACIYORDU: durdurulan ikincil dugum ayni veri
+tabaninda yazmaya basliyor, birincil de yazmaya devam ediyorsa iki dugum
+ayni anda ilerliyordu (split-brain; sessiz veri kaybi ve geri
+birlestirilemeyen dallanma). Yeniden acilis da `vrrNone` okudugu icin
+salt-okunur sozlesme kalici olarak kayboluyordu.
+
+**Duzeltme**
+Rol ile "kosuyor" ayridir:
+- Slota `Running: Boolean` eklendi; slot dosyasina `running=0/1` yazilir.
+  Eski slot dosyalarinda anahtar yoktur; yuklemede `Role <> vrrNone` ise
+  `True` varsayilir (uyumluluk).
+- `ActiveSlot` artik `(Role <> vrrNone) and Running` ister; STOP edilmis
+  slot PUMP/STOP tarafindan "etkin" sayilmaz.
+- `VdbReplStop`: standby'de slot rolu `vrrStandby` KORUNUR, `Running=False`
+  yapilir ve kalici rol dosyasi da `vrrStandby` yazilir; backend'e
+  `ReplSetRole(vrrStandby, epoch)` bildirilir. Boylece durdurulan standby
+  salt-okunur kalir (hem ayni oturumda hem yeniden acilista). Primary'de
+  rol `vrrNone` olur (yazma zaten serbestti).
+- `VdbReplPromote`: STOP edilmis standby de terfi ettirilebilir. Etkin
+  slot yoksa "rol atanmis TEK slot" aranir; birden fazla rol atanmissa
+  terfi REDDEDILIR (belirsizlik). Terfi `Running=True` + `vrrPrimary`.
+- `VdbReplStart`: "baska etkin slot var" denetimi artik `Running` ister;
+  durdurulmus bir slot yeni START'i bloke etmez.
+- `VdbReplStatus`: STOP edilmis tek rollu slotu `Running=False` ile
+  raporlar (operasyonel gorunurluk).
+
+**Test**
+`tests/repl_v3/repl_v3.lpr` bolum F genisletildi:
+- `f7_stop_sonrasi_yazma_reddedildi` - STOP sonrasi INSERT `standby`
+  hatasiyla reddedilir,
+- `f7b_stop_reopen_yasak` - kapat/yeniden ac sonrasi da reddedilir
+  (rol dosyasi kalici),
+- `f8_promote` - acik terfi basarili,
+- `f9_promote_sonrasi_yazma` - terfi sonrasi yazma kabul edilir.
+Eski beklenti (`f7_stop_sonrasi_yazma`: "yazma yeniden kabul edildi")
+sozlesme geregi SIKILASTIRILDI; test gevsetilmedi.
+
+**Kanit tablosu**
+
+| Kosum | Sonuc |
+|---|---|
+| Duzeltme oncesi (HEAD `91422ab`), Windows | **81 PASS, 4 FAIL** (f7, f7b, f8, f9) |
+| Duzeltme oncesi, Linux (fpc 3.2.2) | **81 PASS, 4 FAIL** (ayni dort kontrol) |
+| Duzeltilmis, Windows (Delphi modu, fpc 3.2.4) | **85 PASS, 0 FAIL, 0 NOTRUN** |
+| Duzeltilmis, Linux (ObjFPC, fpc 3.2.2) | **85 PASS, 0 FAIL, 0 NOTRUN** |
+| Hedefli kapilar (`build/s9/r4546_gates.sh`, 11 kapi) | **SONUC: PASS** |
+| Genis regresyon (`build/s9/r4546_reg.sh`, 8 kapi) | **SONUC: PASS** (repl_v3 85P) |
+
+Loglar: `build/s9/repl/run_green.log`, `build/s9/repl_red/run_red.log`,
+`build/s9/rpl03_linux_green.log`, `build/s9/rpl03_linux_red.log`,
+`build/s9/rpl03_gates.log`, `build/s9/rpl03_reg.log`.
+
+**Kalan sinir**
+- Durdurulmus bir standby "rol atanmis" sayilir; ayni DB'de farkli adla
+  yeni START, o slot DROP edilene kadar reddedilir. Bu bilincli tek-rol
+  garantisidir; operasyonel olarak `STOP` + `DROP` gerekir.
+- STOP, bir standby'yi "duraklatilmis standby" olarak birakir; otomatik
+  terfi yoktur (acik `PROMOTE` sart). Bu, Task3-6'nin istedigi sozlesmedir.
+
+**Guven:** yuksek (iki platformda kirmizi -> yesil)
+
+### 14.7 SKILL18 belgesinin guncel koda karsi dogrulanmasi
+
+**Durum:** DOGRULANDI (statik belge, HEAD `91422ab`)
+
+`VDB_SKILL18_REPLICATION_HARDENING.md` (depo kokunde, commit disi) eski
+bir HEAD'e (`dfe2fb2`) dayanan STATIK bir incelemedir. 12 bulgunun 11'i
+guncel kaynakta ZATEN kapalidir; 1'i (RPL-03'un STOP maddesi) bu turda
+kapatildi (R-57). Bulgu -> kanit yolu:
+
+| RPL | Durum | Guncel kaynakta kanit |
+|---|---|---|
+| RPL-01 ChangeLog sifreleme | KAPALI | `VDbChangeLog.pas` AES-256-CTR + HMAC-SHA256, amac-ayrik KDF, KeyId; `repl_v3` G grubu (canary, yanlis anahtar, bit flip) |
+| RPL-02 grup dosyasi kimlik dogrulama | KAPALI | `WriteGroupFile`/`ReadGroupFile` `VDBREPL_VER_ENC`: nonce+MAC (once MAC, sonra coz), fail-closed; `repl_v3` G |
+| RPL-03 standby salt-okunur | KAPALI (STOP boslugu R-57) | `RequireWritable`, `ReplSetApply`, `LoadReplPolicy`; `repl_v3` F (f1-f9) |
+| RPL-04 slot/surec kilidi | KAPALI | `ReplLockAcquire` + bayat kilit devralma; CREATE/START/STOP/PROMOTE/DROP/PUMP kilitli; `repl_v3` D/E |
+| RPL-05 slot atomik yazim | KAPALI | `ReplTempName` + `VDbFlushStream` + `ReplReplaceFile` + `VDbFlushDir`; hata halinde yalniz temp silinir |
+| RPL-06 PUMP SaveSlot sonucu | KAPALI | `VdbReplPump`: `if not SaveSlot(...) then Exit(False)` |
+| RPL-07 grup/kopya atomik | KAPALI | `WriteGroupFile`, `CopyFileAtomic` ayni temp+fsync+replace deseni |
+| RPL-08 parser sinirlari | KAPALI | magic/surum/CRC/kind/flags/uzunluk/tam boyut/nonce/tag/DataCrc; `repl_v3` C |
+| RPL-09 path traversal | KAPALI | `SafeBaseName` tek bilesen (ayrac, `..`, `:`, kontrol karakteri reddi) + `ReadGroupFile`/`ApplyOnce` zorunlu; `repl_v3` C5 |
+| RPL-10 replikasyonda ChangeLog durabilitesi | KAPALI | `ReplEnsureDurableLog` (START ve PROMOTE) |
+| RPL-11 `run_gates.sh` OpenSSL env | KAPALI | `VDB_USER_CRYPTO_DLL` saklanir; kapilar gercekten kosar ya da SKIP |
+| RPL-12 V3 replikasyon kapisi | KAPALI | `tests/repl_v3/repl_v3.lpr` (85 kontrol) + `run_gates.sh` kaydi |
+
+**Kalan gercek sinirlar (dokumante edilmis, kapatilmadi)**
+- Grup dosyasi basligi DB/slot KIMLIGINE bagli degil; yalniz devir (epoch)
+  ve (sifreli modda) DB anahtarindan turetilen MAC vardir. Ayni anahtari
+  paylasan iki farkli DB'nin gruplari teorik olarak birbirine uygulanabilir;
+  bunu kapatmak baslik formatinda surum artisi gerektirir. Oncelik: dusuk
+  (anahtar paylasimi zaten operator hatasi; epoch ayni slotta fencing yapar).
+- `SafeBaseName` tek dosya adi oldugu icin dizin disina cikis yapisal
+  olarak imkansizdir; ancak tasima dizinindeki bir reparse/symlink noktasi
+  ayrica denetlenmez. Tasima dizinine yazabilen bir saldirgan grup
+  dosyasini da degistirebileceginden (MAC bunu yakalar) bu, mevcut tehdit
+  modelinde ek bir yetki vermez.
+- SKILL18 Task10'un istedigi operasyonel dokumantasyon ayri bir belge
+  olarak yazilmadi; sozlesme bu bolumde ve `repl_v3` testlerinde kayitli.
+
+**Guven:** yuksek (her satir guncel kaynakta karsiligiyla eslesti)
 

@@ -1228,13 +1228,43 @@ begin
     Chk('f6_stop', ok, msg);
     if ok then
     begin
+      { RPL-03 / SKILL18 Task3-6: STOP bir STANDBY'yi sessizce YAZILABILIR
+        yapmamali (split-brain). Once ayni oturumda reddedilmeli. }
       if SqlFail('INSERT INTO t (id, v) VALUES (3, 30)', rep) then
-        Chk('f7_stop_sonrasi_yazma', False, rep)
+        Chk('f7_stop_sonrasi_yazma_reddedildi', Pos('standby', rep) > 0, rep)
       else
-        Chk('f7_stop_sonrasi_yazma', True, 'yazma yeniden kabul edildi');
+        Chk('f7_stop_sonrasi_yazma_reddedildi', False,
+          'yazma kabul edildi (split-brain riski)');
+
+      { STOP sonrasi rol KALICI olmali: yeniden acilista da salt-okunur. }
+      FreeAndNil(GSq);
+      FreeAndNil(GTb);
+      be := nil;
+      be := OpenPlain(db, 0);
+      GTb := TVTableDb.CreateBackend(be);
+      GTb.Open(dir);
+      GSq := TVSql.Create(GTb);
+      if SqlFail('INSERT INTO t (id, v) VALUES (3, 30)', rep) then
+        Chk('f7b_stop_reopen_yasak', Pos('standby', rep) > 0, rep)
+      else
+        Chk('f7b_stop_reopen_yasak', False,
+          'yeniden acilista yazma kabul edildi (rol kalici degil)');
+
+      { Yazmak icin ACIK terfi gerekir. }
+      ok := VdbReplPromote(be, msg);
+      Chk('f8_promote', ok, msg);
+      if ok then
+      begin
+        if SqlFail('INSERT INTO t (id, v) VALUES (3, 30)', rep) then
+          Chk('f9_promote_sonrasi_yazma', False, rep)
+        else
+          Chk('f9_promote_sonrasi_yazma', True, 'terfi sonrasi yazma kabul');
+      end
+      else
+        Chk('f9_promote_sonrasi_yazma', False, msg);
     end
     else
-      Chk('f7_stop_sonrasi_yazma', False, msg);
+      Chk('f7_stop_sonrasi_yazma_reddedildi', False, msg);
   finally
     FreeAndNil(GSq);
     FreeAndNil(GTb);

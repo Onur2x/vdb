@@ -73,6 +73,10 @@ type
     Name: string;
     Dest: string;         // tasima dizini (birincil: hedef, ikincil: kaynak)
     Role: TVdbReplRole;
+    { RPL-03: rol ile "kosuyor" ayridir. STOP bir standby'de ROLU korur
+      (salt-okunur kalir) ama Running=False yapar. Eski slot dosyalarinda
+      bu anahtar yoktur; yuklemede Role<>vrrNone ise True varsayilir. }
+    Running: Boolean;
     Epoch: QWord;         // monoton artan replikasyon devri (fencing)
     LastSeq: Int64;       // tasinan (birincil) / uygulanan (ikincil) son seq
     LastTsMs: Int64;
@@ -559,10 +563,12 @@ var
   L: TStringList;
   i, p: Integer;
   k, v: string;
+  seenRunning: Boolean;
 begin
   S.Name := '';
   S.Dest := '';
   S.Role := vrrNone;
+  S.Running := False;
   S.Epoch := 0;
   S.LastSeq := 0;
   S.LastTsMs := 0;
@@ -572,6 +578,7 @@ begin
   S.LastMsg := '';
   Result := False;
   if not FileExists(APath) then Exit;
+  seenRunning := False;
   L := TStringList.Create;
   try
     try
@@ -588,6 +595,11 @@ begin
       if k = 'name' then S.Name := v
       else if k = 'dest' then S.Dest := v
       else if k = 'role' then S.Role := StrToRole(v)
+      else if k = 'running' then
+      begin
+        S.Running := v <> '0';
+        seenRunning := True;
+      end
       else if k = 'epoch' then S.Epoch := StrToQWordDef(v, 0)
       else if k = 'last_seq' then S.LastSeq := StrToInt64Def(v, 0)
       else if k = 'last_ts' then S.LastTsMs := StrToInt64Def(v, 0)
@@ -596,6 +608,8 @@ begin
       else if k = 'updated_ms' then S.UpdatedMs := StrToInt64Def(v, 0)
       else if k = 'last_msg' then S.LastMsg := v;
     end;
+    if not seenRunning then
+      S.Running := S.Role <> vrrNone;
     Result := S.Name <> '';
   finally
     L.Free;
@@ -616,6 +630,10 @@ begin
     L.Add('name=' + S.Name);
     L.Add('dest=' + S.Dest);
     L.Add('role=' + RoleToStr(S.Role));
+    if S.Running then
+      L.Add('running=1')
+    else
+      L.Add('running=0');
     L.Add('epoch=' + UIntToStr(S.Epoch));
     L.Add('last_seq=' + IntToStr(S.LastSeq));
     L.Add('last_ts=' + IntToStr(S.LastTsMs));
@@ -1523,7 +1541,7 @@ begin
   arr := VdbReplList(ABe);
   n := 0;
   for i := 0 to High(arr) do
-    if arr[i].Role <> vrrNone then
+    if (arr[i].Role <> vrrNone) and arr[i].Running then
     begin
       Inc(n);
       S := arr[i];
@@ -1585,7 +1603,7 @@ begin
     { Baska etkin slot kalmasin: iki rol ayni anda kosmaz. }
     arr := VdbReplList(ABe);
     for i := 0 to High(arr) do
-      if (arr[i].Role <> vrrNone) and (arr[i].Name <> AName) then
+      if arr[i].Running and (arr[i].Role <> vrrNone) and (arr[i].Name <> AName) then
       begin
         AMsg := 'baska etkin slot var: ' + arr[i].Name;
         Exit(False);
@@ -1625,6 +1643,7 @@ begin
       S.Epoch := ep;
     S.UpdatedMs := VdbLogNowMs;
     S.LastMsg := 'baslatildi';
+    S.Running := True;
     if not SaveSlot(p, S) then
     begin
       AMsg := 'slot dosyasi yazilamadi: ' + p;
@@ -1654,6 +1673,7 @@ var
   S: TVdbReplSlotInfo;
   p, lk, lkErr: string;
   host: IVdbReplHost;
+  oldRole, polRole: TVdbReplRole;
 begin
   AMsg := '';
   ForceDirectories(VdbReplSlotDir(ABe.FilePath));
@@ -1669,7 +1689,25 @@ begin
       AMsg := 'STOP: ' + AMsg;
       Exit(False);
     end;
-    S.Role := vrrNone;
+    oldRole := S.Role;
+    S.Running := False;
+    { RPL-03 / SKILL18 Task3-6: STOP, bir STANDBY'yi SESSIZCE YAZILABILIR
+      yapmamalidir. Rol vrrNone'a dusurulurse backend RequireWritable'dan
+      gecer ve iki dugum ayni anda yazar (split-brain). Bu yuzden:
+        - standby: slot rolu KORUNUR (Running=False ile kosmaz), kalici rol
+          dosyasi da vrrStandby yazilir -> yeniden acilista salt-okunur kalir;
+          yazmak icin acik PROMOTE gerekir,
+        - primary: rol vrrNone -> yazma zaten serbest. }
+    if oldRole = vrrStandby then
+    begin
+      S.Role := vrrStandby;
+      polRole := vrrStandby;
+    end
+    else
+    begin
+      S.Role := vrrNone;
+      polRole := vrrNone;
+    end;
     S.UpdatedMs := VdbLogNowMs;
     S.LastMsg := 'durduruldu';
     if not SaveSlot(p, S) then
@@ -1677,16 +1715,20 @@ begin
       AMsg := 'slot dosyasi yazilamadi: ' + p;
       Exit(False);
     end;
-    if not WritePolicy(ABe.FilePath, vrrNone, S.Epoch) then
+    if not WritePolicy(ABe.FilePath, polRole, S.Epoch) then
     begin
       AMsg := 'replikasyon rol dosyasi yazilamadi';
       Exit(False);
     end;
     host := ReplHostOf(ABe);
     if host <> nil then
-      host.ReplSetRole(vrrNone, S.Epoch);
-    AMsg := 'replikasyon durduruldu (slot: ' + S.Name + ', konum: ' +
-      IntToStr(S.LastSeq) + ')';
+      host.ReplSetRole(polRole, S.Epoch);
+    if polRole = vrrStandby then
+      AMsg := 'replikasyon durduruldu (salt-okunur standby; yazmak icin PROMOTE) (konum: ' +
+        IntToStr(S.LastSeq) + ')'
+    else
+      AMsg := 'replikasyon durduruldu (slot: ' + S.Name + ', konum: ' +
+        IntToStr(S.LastSeq) + ')';
     Result := True;
   finally
     ReplLockRelease(lk);
@@ -1698,6 +1740,8 @@ var
   S: TVdbReplSlotInfo;
   p, lk, lkErr: string;
   host: IVdbReplHost;
+  arr: TVdbReplSlotArray;
+  i, n: Integer;
 begin
   AMsg := '';
   ForceDirectories(VdbReplSlotDir(ABe.FilePath));
@@ -1708,11 +1752,29 @@ begin
     Exit(False);
   end;
   try
-    if not ActiveSlot(ABe, S, p, AMsg) then
+    { RPL-03: STOP edilmis bir standby (Running=False, Role=vrrStandby)
+      de terfi ettirilebilmelidir; aksi halde STOP sonrasi dugum sonsuza
+      kadar salt-okunur kalirdi. Etkin slot yoksa rol atanmis tek slot
+      aranir; birden fazla rol varsa terfi REDDEDILIR (belirsiz). }
+    arr := VdbReplList(ABe);
+    n := 0;
+    for i := 0 to High(arr) do
+      if arr[i].Role <> vrrNone then
+      begin
+        Inc(n);
+        S := arr[i];
+      end;
+    if n = 0 then
     begin
-      AMsg := 'PROMOTE: ' + AMsg;
+      AMsg := 'PROMOTE: rol atanmis slot yok (START REPLICATION gerekli)';
       Exit(False);
     end;
+    if n > 1 then
+    begin
+      AMsg := Format('PROMOTE: %d rol atanmis slot var; tek slot birakilmali', [n]);
+      Exit(False);
+    end;
+    p := SlotPathOf(ABe, S.Name);
     if S.Role <> vrrStandby then
     begin
       AMsg := 'PROMOTE: yalnizca standby terfi ettirilebilir';
@@ -1723,6 +1785,7 @@ begin
       host.ReplEnsureDurableLog;
     S.Epoch := S.Epoch + 1;
     S.Role := vrrPrimary;
+    S.Running := True;
     S.UpdatedMs := VdbLogNowMs;
     S.LastMsg := 'terfi ettirildi';
     if not SaveSlot(p, S) then
@@ -1812,10 +1875,13 @@ end;
 function VdbReplStatus(ABe: IVdbBackend; out AInfo: TVdbReplSlotInfo): Boolean;
 var
   p, msg: string;
+  arr: TVdbReplSlotArray;
+  i, n: Integer;
 begin
   AInfo.Name := '';
   AInfo.Dest := '';
   AInfo.Role := vrrNone;
+  AInfo.Running := False;
   AInfo.Epoch := 0;
   AInfo.LastSeq := 0;
   AInfo.LastTsMs := 0;
@@ -1824,6 +1890,17 @@ begin
   AInfo.UpdatedMs := 0;
   AInfo.LastMsg := '';
   Result := ActiveSlot(ABe, AInfo, p, msg);
+  if Result then Exit;
+  { RPL-03: STOP edilmis standby de raporlanir (Running=False ile). }
+  arr := VdbReplList(ABe);
+  n := 0;
+  for i := 0 to High(arr) do
+    if arr[i].Role <> vrrNone then
+    begin
+      Inc(n);
+      AInfo := arr[i];
+    end;
+  Result := n = 1;
 end;
 
 end.
