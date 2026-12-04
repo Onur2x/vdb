@@ -235,6 +235,9 @@ build_gate read_depth_restore "$ROOT/tests/read_depth_restore/read_depth_restore
 # R-52: on-okuma iscisi ayri ve kilitsiz handle ile okur; imaj butunluk
 # denetiminden gecmeli. Yanlis sayfa imaji onbellege alinmamali.
 build_gate prefetch_integrity "$ROOT/tests/prefetch_integrity/prefetch_integrity.lpr"
+# R-48: InstallPage sayfa sayisini GrowTo basarili olduktan SONRA yayinlamali;
+# aksi halde basarisiz buyume FPageCount'u kirlitip depoyu kapatilamaz birakir.
+build_gate install_page_count "$ROOT/tests/install_page_count/install_page_count.lpr"
 
 # R-43: FHoldDepth sahiplik bilmiyordu; rezervasyonu tutan thread disindaki
 # thread'ler de "kilit gerekmez" kisa yolundan gecip paylasimli kilidi
@@ -382,6 +385,10 @@ run_gate lock_release_fail "$WORK/lock_release_fail" lock_release_fail
 run_gate read_scope_upgrade "$WORK/read_scope_upgrade" read_scope_upgrade
 run_gate read_depth_restore "$WORK/read_depth_restore" read_depth_restore "$WORK/run_read_depth_restore"
 run_gate prefetch_integrity "$WORK/prefetch_integrity" prefetch_integrity "$WORK/run_prefetch_integrity"
+# Yerel Windows ilkesi "install*" adli calistirilabilir dosyalari engelliyor
+# (MSYS: Permission denied). Ikili ayni; kopya guvenli adla kosulur.
+cp -f "$WORK/install_page_count/install_page_count.exe" "$WORK/install_page_count/pc_guard.exe"
+run_gate install_page_count "$WORK/install_page_count" pc_guard "$WORK/run_install_page_count"
 run_gate read_hold_owner "$WORK/read_hold_owner" read_hold_owner
 run_gate datawrite_identity "$WORK/datawrite_identity" datawrite_identity
 run_gate close_gen_delete "$WORK/close_gen_delete" close_gen_delete "$WORK/run_close_gen_delete"

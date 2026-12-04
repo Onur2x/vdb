@@ -92,7 +92,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-45 | P3 | `GenRefEnsure` kilitsiz tembel baslatma (cift init) | STATIK |
 | R-46 | P3 | `LoadMeta` `>=`, `SaveMeta` `>`: esit LSN'de sayfa sayisi geri gidebilir | STATIK, guven dusuk |
 | R-47 | P1 | Artimli yedekte freelist trunk sayfasi LSN gibi okunuyor: degismis trunk kopyalanmiyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
-| R-48 | P2 | `InstallPage` `FPageCount`'u `GrowTo`'dan once yayinliyor: hata halinde yazilmamis sayfa sayilir | STATIK |
+| R-48 | P2 | `InstallPage` `FPageCount`'u `GrowTo`'dan once yayinliyor: hata halinde yazilmamis sayfa sayilir | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-49 | P2 | `Close` kilidi alamasa da `.gen` dosyasini siliyor: nesil sayaci ikiye bolunuyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-50 | P2 | Yedek kopyalari capraz-surec anlik goruntu kilidi tutmuyor: karisik sayfa imaji | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-51 | P2 | `EndIoWrite`/`ReleaseWrite` paylasimli kilidi geri alamazsa `FReadDepth` pozitif kaliyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
@@ -1356,10 +1356,9 @@ incelenmemistir.
 
 ### 13.16 Sirada ne var
 
-1. **Calistirmali kanit bekleyen STATIK bulgular:** R-48
-   (VDbPageStore yedek/onbellek). Her biri icin `proof_rel`'e
-   kirmizi kontrol yaz, sonra duzelt, sonra tam kapi paketi.
-   (R-27, R-29, R-30, R-31, R-32, R-33, R-34, R-35, R-36, R-37, R-38, R-39, R-40, R-41, R-42, R-43, R-44, R-47, R-49, R-50, R-51 ve R-52 bu turda DUZELTILDI; kanitlari ilgili bolumlerde. R-36 ek olarak Linux konumsal okuma yarisi pread ile kapatildi, bkz. 13.18.9 "Ek (R-36b)".)
+1. **Calistirmali kanit bekleyen STATIK bulgu KALMADI.** Bu turdaki tum
+   bulgular once kirmizi kontrolle dogrulanip sonra duzeltildi.
+   (R-27, R-29, R-30, R-31, R-32, R-33, R-34, R-35, R-36, R-37, R-38, R-39, R-40, R-41, R-42, R-43, R-44, R-47, R-48, R-49, R-50, R-51 ve R-52 bu turda DUZELTILDI; kanitlari ilgili bolumlerde. R-36 ek olarak Linux konumsal okuma yarisi pread ile kapatildi, bkz. 13.18.9 "Ek (R-36b)".)
 2. **R-27 (parser `IsRecursive` sifirlanmasi) DUZELTILDI.** Parser bayragi
    artik tum CTE listesine tasiyor; `RECURSIVE` olmadan kendine basvuran
    CTE `ecSyntaxError` ile reddediliyor (SM27). Kanit: `13.11b`.
@@ -2621,24 +2620,70 @@ sayfasi artik kopyalaniyor.
 
 ### 13.18.21 R-48 - `InstallPage` `FPageCount`'u `GrowTo`'dan once yayinliyor (P2)
 
-**Durum:** STATIK
+**Durum:** DUZELTILDI (once CALISTIRILARAK DOGRULANDI)
 
 **Dosya/satir**
-- `VDbPageStore.pas:5835-5843` - `if isNew then begin FPageCount := PageNo + 1;` ... `GrowTo(...)`
-- `VDbPageStore.pas:4262-4268` - `ExtendFile` dogru sirayi kullaniyor (once buyut, sonra yayinla)
+- `VDbPageStore.pas:6053-6074` - `InstallPage` yeni sayfa dali (duzeltilmis sira)
+- `VDbPageStore.pas:4448-4454` - `ExtendFile` ayni dogru sirayi kullaniyor (v3.42)
 
-**Mekanizma ve etki**
-`FPageCount` ve `FStructDirty` `GrowTo` basarisiz olsa da ilerlemis kalir;
-sayfa ne buyutulmus ne yazilmistir. Kurtarma/checkpoint sirasinda gecici disk
-dolmasi sonrasi mantiksal sayfa sayisi fiziksel icerigin onune gecer; sonraki
-`Flush`/`SaveMeta` bunu diske yazar. `AViewOnly=False` yolunda tekrar
-denenecek cerceve kopyasi da yoktur.
+**Mekanizma ve etki (duzeltme oncesi)**
+`InstallPage` yeni bir sayfa kurarken ONCE `FPageCount := PageNo + 1`
+yapiyor, SONRA `GrowTo(RequiredFileSize(FPageCount))` cagiriyordu. `GrowTo`
+basarisiz olursa (disk dolu ya da 1 TiB `VDB_MAX_DB_BYTES` siniri) mantiksal
+sayfa sayisi ve `FStructDirty` ilerlemis kaliyor, sayfa ne buyutulmus ne
+yazilmis oluyordu. Sonraki `Flush`/`SaveMeta` ayni degeri diske yazarak
+mantiksal sayfa sayisini fiziksel icerigin onune geciriyordu; ayrica `Flush`
+basinda ayni `GrowTo` cagrisi patladigi icin depo `Close` ile temiz
+kapatilamiyordu. `AViewOnly=False` yolunda tekrar denenecek cerceve kopyasi da
+yoktur.
 
-**Oneri**
-`NewCount := PageNo + 1` hesapla, sinir denetle, `GrowTo` basarili olduktan
-sonra `FPageCount := NewCount` ata; istisnada geri al.
+**Duzeltme**
+`GrowTo(RequiredFileSize(PageNo + 1))` once cagrilir; yalniz basarili olursa
+`FPageCount := PageNo + 1`, `FMetaDirty` ve `FStructDirty` isaretlenir. Boylece
+basarisiz buyume defteri hic degistirmez ve depo kapatilabilir kalir.
+`AViewOnly` yolunda (tazeleme; paylasimli kilit altinda disk buyutmesi
+yapilmaz) `GrowTo` atlanir, mantiksal sayfa sayisi yine artar; fiziksel buyume
+bir sonraki `Flush`'te yapilir.
 
-**Guven:** orta
+**Test**
+`tests/install_page_count/install_page_count.lpr` (7 kontrol). Diski
+DOLDURMAZ: `VDB_MAX_DB_BYTES` sinirini kesin asan bir PageNo (268435456)
+kullanilir; `GrowTo` sinir kontrolu IO'dan ONCE oldugu icin hic yazma
+denenmez ve kesin `ecLimit` hatasi alinir.
+- A: depo acilir, `InstallPage(268435456)` cagrilir -> istisna atar,
+  `PageCount` DEGISMEDEN kalir, depo `Close` ile temiz kapanir.
+- B (yanlis pozitif): gecerli yeni sayfa normal kurulur, `PageCount` bir
+  artar, sayfa geri okunur ve basligi dogrudur.
+
+Not: bu yerel Windows ortaminda adi `install*` ile baslayan `.exe` dosyalari
+calistirilamiyor (MSYS `Permission denied`, ikili saglam). Bu yuzden kapilar
+(`tests/run_gates.sh`, `build/s9/r48_gates.sh`) ayni ikiliyi `pc_guard.exe`
+adina kopyalayip kosar; urunle ilgili degildir.
+
+**Kanit tablosu**
+
+| Kosum | Sonuc |
+|---|---|
+| Duzeltme oncesi (HEAD `551b85f`), Windows | 5 PASS, **2 FAIL** (A3 PageCount=268435457, A4 Close ecLimit) |
+| Duzeltme oncesi, Linux (fpc 3.2.2) | 5 PASS, **2 FAIL** (ayni iki kontrol) |
+| Duzeltilmis, Windows (Delphi modu, fpc 3.2.4) | **7 PASS, 0 FAIL** |
+| Duzeltilmis, Linux (ObjFPC, fpc 3.2.2) | **7 PASS, 0 FAIL**, RC=0 |
+| Hedefli kapilar (`build/s9/r48_gates.sh`) | 9 kapi **SONUC: PASS** (read_depth_restore 23P, prefetch_integrity 17P, install_page_count 7P, lock_release_fail 30P, read_scope_upgrade 38P, read_hold_owner 11P, gate_idle_lock 14P, datawrite_identity 6P, checkpoint_view_consistency 34P) |
+| Genis regresyon (`build/s9/r48_reg.sh`) | 8 kapi **SONUC: PASS** (single_file 35P, maint_lock 19P, backup_restore 31P, incremental_trunk 10P, close_gen_delete 9P, copy_read_lock 26P, failed_delete_consistency 56P, repl_v3 82P) |
+
+Loglar: `build/s9/ipc/run_red.log`, `build/s9/ipc/run_green.log`,
+`build/s9/r48_linux_red.log`, `build/s9/r48_linux_green.log`,
+`build/s9/r48_gates4.log`, `build/s9/r48_reg.log`. Kirmizi kanit
+`build/s9/VDbPageStore.r48_red.pas` (= `git show HEAD:VDbPageStore.pas`) ile
+alindi; duzeltilmis dosya `build/s9/VDbPageStore.r48_fixed.pas`.
+
+**Kalan sinir**
+- `AViewOnly` tazeleme yolunda fiziksel buyume hala bir sonraki `Flush`'e
+  birakilir (paylasimli kilit altinda yazma yasak); bu bilincli tasarimdir.
+- Sinir hatasi alinan cagri yeniden denenmelidir; otomatik yeniden deneme
+  eklenmedi.
+
+**Guven:** yuksek (her iki platformda red -> green reproduksiyon)
 
 ### 13.18.22 R-49 - `Close` kilidi alamasa da `.gen` dosyasini siliyor (P2)
 

@@ -6053,12 +6053,18 @@ begin
   isNew := PageNo >= FPageCount;
   if isNew then
   begin
-    FPageCount := PageNo + 1;
-    { Tazelemede disk buyutmesi yapilmaz (paylasimli kilit altinda yazma
-      EWriteError uretir). Mantiksal sayfa sayisi artar; fiziksel buyume
-      bir sonraki Flush'te GrowTo ile olur. }
+    { R-48: sayfa sayisi ANCAK dosya buyudukten sonra yayinlanir (bkz.
+      ExtendFile v3.42). Eskiden FPageCount once artiriliyor, sonra GrowTo
+      cagriliyordu; GrowTo basarisiz olursa (disk dolu / boyut siniri)
+      mantiksal sayfa sayisi artmis kaliyor, sayfa yazilmamis oluyordu ve
+      sonraki Flush/SaveMeta bunu diske yaziyordu. Ayrica kirlenen sayfa
+      sayisi yuzunden Close/Flush ayni hatayla patliyordu.
+      Tazelemede disk buyutmesi yapilmaz (paylasimli kilit altinda yazma
+      EWriteError uretir): AViewOnly yolunda GrowTo atlanir, mantiksal sayfa
+      sayisi yine artar; fiziksel buyume bir sonraki Flush'te olur. }
     if not AViewOnly then
-      GrowTo(RequiredFileSize(FPageCount));
+      GrowTo(RequiredFileSize(PageNo + 1));
+    FPageCount := PageNo + 1;
     FMetaDirty := True;
     FStructDirty := True;
   end;
