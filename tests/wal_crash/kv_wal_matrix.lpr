@@ -20,6 +20,7 @@ program kv_wal_matrix;
    K9  WAL arsivleme sirasi / WAL-only yazimlarin arsivlenmemesi
    K10 basarisiz CommitBatch .wal'a yazdigi kayitlari geri almali
    K11 SyncWrite=False batch yerinde yazimda da ana dosyayi fsync etmeli
+   K12 yeniden baslatmada WAL LSN sayaci kaldigi yerden devam etmeli
 
   Cikis kodu = FAIL sayisi. }
 
@@ -36,6 +37,7 @@ const
   OFF_MAGIC = 0;
   OFF_VALLEN = 13;
   OFF_CRC = 17;
+  OFF_LSN = 21;
 
 var
   GPass, GFail: Integer;
@@ -700,6 +702,138 @@ begin
   end;
 end;
 
+function LastWalLsn(const AFile: string): QWord;
+{ R-33 test yardimcisi: gecerli kayitlarin son LSN'i. Test dosyalari
+  bozulmadan uretildigi icin yalnizca magic + uzunluk siniri kontrol
+  edilir (replay'in CRC dogrulamasi teste ayrica gerekmiyor). }
+var
+  fs: TFileStream;
+  hdr: array[0..KV_HDR - 1] of Byte;
+  sz, pos: Int64;
+  magic: LongWord;
+  valLen: LongWord;
+  lsn: QWord;
+begin
+  Result := 0;
+  if not FileExists(AFile) then Exit;
+  fs := TFileStream.Create(AFile, fmOpenRead or fmShareDenyNone);
+  try
+    sz := fs.Size;
+    pos := 0;
+    while pos + KV_HDR <= sz do
+    begin
+      fs.Position := pos;
+      fs.ReadBuffer(hdr, KV_HDR);
+      Move(hdr[OFF_MAGIC], magic, SizeOf(magic));
+      if magic <> $57414C52 then Break;   // 'WALR'
+      Move(hdr[OFF_VALLEN], valLen, SizeOf(valLen));
+      Move(hdr[OFF_LSN], lsn, SizeOf(lsn));
+      if pos + KV_HDR + Int64(valLen) > sz then Break;
+      Result := lsn;
+      pos := pos + KV_HDR + Int64(valLen);
+    end;
+  finally
+    fs.Free;
+  end;
+end;
+
+function MaxWalLsnInDir(const ADir: string): QWord;
+var
+  sr: TSearchRec;
+  p: string;
+  q: QWord;
+begin
+  Result := 0;
+  if not DirectoryExists(ADir) then Exit;
+  if FindFirst(IncludeTrailingPathDelimiter(ADir) + 'veritabani_*.wal',
+    faAnyFile, sr) = 0 then
+  try
+    repeat
+      if (sr.Attr and faDirectory) = 0 then
+      begin
+        p := IncludeTrailingPathDelimiter(ADir) + sr.Name;
+        q := LastWalLsn(p);
+        if q > Result then Result := q;
+      end;
+    until FindNext(sr) <> 0;
+  finally
+    FindClose(sr);
+  end;
+end;
+
+procedure K12_LsnContinuesAfterRestart;
+var
+  dir, dbPath, wp, arch: string;
+  Db: TVDb;
+  lsn1, lsn2: QWord;
+begin
+  { A) Aktif .wal: replay edilmemis kayitlar yeniden acilista LSN
+    tabanini yukseltmeli. }
+  dir := FreshDir('k12');
+  dbPath := IncludeTrailingPathDelimiter(dir) + 'veritabani.odb';
+  wp := ChangeFileExt(dbPath, '.wal');
+  if FileExists(wp) then DeleteFile(wp);
+  Db := TVDb.Create;
+  try
+    Db.Open(dir);
+    Db.WALEnabled := True;
+    Db.Put(1, BytesOf('a'));
+    Db.Put(2, BytesOf('b'));
+    lsn1 := LastWalLsn(wp);
+    Chk('k12/wal-written', lsn1 > 0,
+      'aktif .wal LSN okunamadi (boyut=' + IntToStr(FileSizeOf(wp)) + ')');
+  finally
+    Db.Free;
+  end;
+
+  Db := TVDb.Create;
+  try
+    Db.Open(dir);
+    Db.WALEnabled := True;
+    Db.Put(3, BytesOf('c'));
+    lsn2 := LastWalLsn(wp);
+    Chk('k12/wal-lsn-monotonic', (lsn1 > 0) and (lsn2 > lsn1),
+      Format('once=%d sonra=%d', [lsn1, lsn2]));
+  finally
+    Db.Free;
+  end;
+
+  { B) Arsiv: aktif .wal bosalmis olsa bile arsivdeki en buyuk LSN
+    taban olmali. }
+  dir := FreshDir('k12a');
+  dbPath := IncludeTrailingPathDelimiter(dir) + 'veritabani.odb';
+  wp := ChangeFileExt(dbPath, '.wal');
+  arch := IncludeTrailingPathDelimiter(dir) + 'arch';
+  ClearArchive(arch);
+  Db := TVDb.Create;
+  try
+    Db.Open(dir);
+    Db.SetWalSegmentMax(1);
+    Db.SetArchiveDir(arch);
+    Db.WALEnabled := True;
+    Db.Put(10, BytesOf('x'));
+    Db.Put(11, BytesOf('y'));
+    lsn1 := MaxWalLsnInDir(arch);
+    Chk('k12/archive-written', lsn1 > 0,
+      'arsiv segmenti/LSN olusmadi');
+  finally
+    Db.Free;
+  end;
+
+  Db := TVDb.Create;
+  try
+    Db.Open(dir);
+    Db.SetArchiveDir(arch);
+    Db.WALEnabled := True;
+    Db.Put(12, BytesOf('z'));
+    lsn2 := LastWalLsn(wp);
+    Chk('k12/archive-lsn-monotonic', (lsn1 > 0) and (lsn2 > lsn1),
+      Format('arsiv max=%d yeni=%d', [lsn1, lsn2]));
+  finally
+    Db.Free;
+  end;
+end;
+
 { --------------------------------- main ----------------------------------- }
 
 begin
@@ -718,6 +852,7 @@ begin
     K9_WalOnlyDoesNotRotate;
     K10_FailedCommitWal;
     K11_SyncWriteOffBatchDurable;
+    K12_LsnContinuesAfterRestart;
   except
     on E: Exception do
     begin

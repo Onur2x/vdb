@@ -77,7 +77,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-30 | P1 | Basarisiz `CommitBatch` WAL kayitlarini silmiyor: geri alinan islem `ReplayWAL` ile geri geliyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-31 | P1 | `FinalizeInPlaceWrite` `SyncWrite=False` iken fsync'siz undo commit ediyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-32 | P1 | `RestoreFrom`/`Reopen` `DetectFormat` atliyor; baslik/CRC/`FDataStart` dogrulanmiyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
-| R-33 | P2 | `FWalLSN` kalici degil, her acilista 1'den basliyor | STATIK |
+| R-33 | P2 | `FWalLSN` kalici degil, her acilista 1'den basliyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-34 | P2 | `.wal` ilk olusturulurken dizin girdisi fsync edilmiyor | STATIK |
 | R-35 | P2 | `CommitBatch` `ClearSavepoints` cagirmiyor: bayat snapshot sonraki isleme sizabilir | STATIK |
 | R-36 | P2 | `RebuildTableKeys` kilitsiz tarama listelerini serbest birakiyor (use-after-free) | STATIK, guven dusuk |
@@ -1360,7 +1360,7 @@ incelenmemistir.
    R-40, R-41, R-43 (VDbPageStore kilit); R-47, R-49,
    R-50, R-51, R-52 (VDbPageStore yedek/onbellek). Her biri icin `proof_rel`'e
    kirmizi kontrol yaz, sonra duzelt, sonra tam kapi paketi.
-   (R-27, R-29, R-30, R-31 ve R-32 bu turda DUZELTILDI; kanitlari ilgili bolumlerde.)
+   (R-27, R-29, R-30, R-31, R-32 ve R-33 bu turda DUZELTILDI; kanitlari ilgili bolumlerde.)
 2. **R-27 (parser `IsRecursive` sifirlanmasi) DUZELTILDI.** Parser bayragi
    artik tum CTE listesine tasiyor; `RECURSIVE` olmadan kendine basvuran
    CTE `ecSyntaxError` ile reddediliyor (SM27). Kanit: `13.11b`.
@@ -1687,9 +1687,9 @@ birakabiliyordu.
 
 ### 13.18.6 R-33 - `FWalLSN` kalici degil, her acilista 1'den basliyor (P2)
 
-**Durum:** STATIK
+**Durum:** DUZELTILDI (once CALISTIRILARAK DOGRULANDI)
 
-**Dosya/satir**
+**Ilk bulgu (duzeltme oncesi)**
 - `VDbCore.pas:5220-5221` - `Inc(FWalLSN); h.LSN := FWalLSN;`
 - `FWalLSN` baska yerde yalniz tanim (grep: 384, 5220, 5221)
 
@@ -1697,8 +1697,57 @@ birakabiliyordu.
 Yeniden baslatma sonrasi LSN'ler tekrar eder; PITR/CDC/aralik secimi ve
 "LSN artar" varsayimi gecersizlesir.
 
-**Oneri**
-`Open`/`Recover` sirasinda mevcut `.wal` ve arsivdeki en buyuk LSN'i yukle.
+**Duzeltme**
+- `VDbCore.pas:457-458` - private `MaxWalLsnInFile` / `LoadWalLsnFloor`
+  bildirimleri.
+- `VDbCore.pas:1831-1873` - `MaxWalLsnInFile`: `.wal` dosyasini
+  `fmOpenRead or fmShareDenyNone` ile acar; magic, Flags (PUT/DEL), DEL'de
+  `ValLen=0`, `ValLen <= VDB_MAX_VALUE`, kaydin dosyaya sigmasi ve CRC
+  dogrulamasini ReplayWAL ile ayni kurallarla yapar. Yalniz gecerli
+  kayitlarin en buyuk `h.LSN` degerini dondurur; bozuk/yirtik kuyrukta
+  durur.
+- `VDbCore.pas:1875-1900` - `LoadWalLsnFloor`: aktif `WalPath` varsa ve
+  `FArchiveDir <> ''` ise `ListWalArchive` segmentlerini `ArchivePathFor`
+  uzerinden tarar; `FWalLSN`'i bulunan en buyuk LSN'e yukseltir.
+- `VDbCore.pas:2038-2043` - `Recover` ana `begin` blogunun basinda
+  (ClearReadCache'ten once) `LoadWalLsnFloor` cagrilir; boylece ilk yeni
+  WAL kaydi eski LSN'leri tekrar etmez.
+- `VDbCore.pas:6240-6243` - `SetArchiveDir` sonunda `LoadWalLsnFloor`:
+  arsiv Open'dan sonra ayarlanabildigi icin, yeniden baslatmada aktif
+  `.wal` bosalmisken LSN tabani arsivden gelir.
+- `VDbCore.pas:6359-6362` - `ApplySegment` uygulanan segmentteki en buyuk
+  LSN'i sayaca tasir (`if h.LSN > FWalLSN then FWalLSN := h.LSN;`);
+  PITR/`ApplyWalSegmentFile` sonrasi yeni kayitlar eski LSN uretmez.
+
+**Test**
+- `tests/wal_crash/kv_wal_matrix.lpr:705` `LastWalLsn` (tek `.wal`
+  dosyasindaki son gecerli LSN); `:740` `MaxWalLsnInDir` (arsiv
+  segmentlerinin maksimumu).
+- `:764-833` `K12_LsnContinuesAfterRestart` iki asamali:
+  - A) `Put(1)`, `Put(2)` sonrasi `k12/wal-written`; DB kapatilip yeni
+    ornekle acilir, `Put(3)` sonrasi `k12/wal-lsn-monotonic`
+    (`lsn2 > lsn1`).
+  - B) `SetWalSegmentMax(1)` + `SetArchiveDir(arch)` ile `Put(10)`,
+    `Put(11)` arsive tasinir, `k12/archive-written`; kapatilip
+    `SetArchiveDir` ile yeniden acilir, `Put(12)` sonrasi
+    `k12/archive-lsn-monotonic` (`arsiv max < yeni LSN`).
+- `:855` main'de K11'den sonra `K12_LsnContinuesAfterRestart`.
+
+**Kanit**
+
+| Kosum | Sonuc |
+|---|---|
+| Eski HEAD `516b5be` (yalniz yeni test) | 71 PASS / 2 FAIL: `k12/wal-lsn-monotonic` (`once=2 sonra=1`), `k12/archive-lsn-monotonic` (`arsiv max=2 yeni=1`) |
+| Yeni Windows | 73 PASS / 0 FAIL, `RESULT: PASS` |
+| Linux fpc 3.2.2 | 73 PASS / 0 FAIL, `RESULT: PASS`, RC=0 |
+| Windows hedefli 10 kapi | 10/10 PASS (`kv_wal`, `wal_crash`, `wal_recovery`, `backup_restore`, `crash_points`, `multi_writer`, `wal_limit`, `repl_security`, `repl_v3`, `disk_index_crash`) |
+
+**Kalan sinir (kapsam disi)**
+- LSN tabani `.wal` ve arsiv taramasina dayanir; ikisi de yoksa (replay
+  `.wal`'i silmis ve arsiv kapali) sayac yine 0'dan baslar. Kesin kalici
+  bir meta sayac ayri bir is olarak kalir.
+- Gercek guc kesintisi simule edilmez; yeniden baslatma ayri `TVDb`
+  ornegiyle modellenir.
 
 ### 13.18.7 R-34 - `.wal` ilk olusturulurken dizin girdisi fsync edilmiyor (P2)
 

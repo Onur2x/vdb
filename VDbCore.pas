@@ -451,6 +451,11 @@ FPath: string;
     { R-30: basarisiz CommitBatch'in .wal'a yazdigi kayitlari keser.
       ASize commit oncesi boy, AGeneration commit oncesi segment nesli. }
     procedure RollbackWalAfterFailedCommit(ASize: Int64; AGeneration: QWord);
+    { R-33: FWalLSN surecler arasi kalici olmadigi icin acilista aktif
+      .wal ve arsivdeki en buyuk LSN'e yukseltilir. Boylece yeniden
+      baslatmadan sonra LSN'ler tekrar etmez. }
+    function MaxWalLsnInFile(const APath: string): QWord;
+    procedure LoadWalLsnFloor;
     { H11: olu PUT bolgelerini ve FREESPACE kayitlarini tarayip serbest
       listeyi/blok haritasini kurar. }
     procedure RebuildFreeSpans;
@@ -1823,6 +1828,77 @@ begin
   end;
 end;
 
+function TVDb.MaxWalLsnInFile(const APath: string): QWord;
+{ R-33: bir WAL dosyasindaki gecerli (magic + CRC + uzunluk tutan)
+  kayitlarin en buyuk LSN'i. ReplayWAL/CountSegmentValid ile AYNI
+  dogrulama: yirtik/bozuk kuyruk orada kesilir; bozuk kaydin LSN'i
+  sayilmaz, aksi halde cop bir LSN sayaci sisirebilirdi. }
+var
+  fs: TFileStream;
+  h: TVDbWalHead;
+  valBuf: TBytes;
+  walSize, pos: Int64;
+begin
+  Result := 0;
+  if not FileExists(APath) then Exit;
+  fs := TFileStream.Create(APath, fmOpenRead or fmShareDenyNone);
+  try
+    walSize := fs.Size;
+    pos := 0;
+    while pos + Int64(SizeOf(h)) <= walSize do
+    begin
+      fs.Position := pos;
+      if fs.Read(h, SizeOf(h)) <> SizeOf(h) then Break;
+      if h.Magic <> VDB_WAL_MAGIC then Break;
+      if (h.Flags <> VDB_FLAG_PUT) and (h.Flags <> VDB_FLAG_DEL) then Break;
+      if (h.Flags = VDB_FLAG_DEL) and (h.ValLen <> 0) then Break;
+      if h.ValLen > VDB_MAX_VALUE then Break;
+      if pos + Int64(SizeOf(h)) + Int64(h.ValLen) > walSize then Break;
+      SetLength(valBuf, h.ValLen);
+      if h.ValLen > 0 then
+        if fs.Read(valBuf[0], h.ValLen) <> Integer(h.ValLen) then Break;
+      if h.ValLen > 0 then
+      begin
+        if RecCrcWal(h.LSN, h.WalStamp, h.Key, h.ValLen, h.Flags,
+          @valBuf[0]) <> h.Crc then Break;
+      end
+      else if RecCrcWal(h.LSN, h.WalStamp, h.Key, 0, h.Flags, nil) <> h.Crc then
+        Break;
+      if h.LSN > Result then Result := h.LSN;
+      pos := pos + Int64(SizeOf(h)) + Int64(h.ValLen);
+    end;
+  finally
+    fs.Free;
+  end;
+end;
+
+procedure TVDb.LoadWalLsnFloor;
+{ R-33: acilista LSN tabanini yukseltir. Aktif .wal her zaman; arsiv
+  dizini ayarliysa arsiv segmentleri de taranir (yeniden baslatmada
+  .wal bosaltilmis/arsivlenmis olabilir). }
+var
+  p: string;
+  q: QWord;
+  lst: TStrArray;
+  i, seg: Integer;
+begin
+  p := WalPath;
+  if FileExists(p) then
+  begin
+    q := MaxWalLsnInFile(p);
+    if q > FWalLSN then FWalLSN := q;
+  end;
+  if FArchiveDir = '' then Exit;
+  lst := ListWalArchive;
+  for i := 0 to High(lst) do
+  begin
+    seg := StrToIntDef(Copy(lst[i], 1, 8), 0);
+    if seg <= 0 then Continue;
+    q := MaxWalLsnInFile(ArchivePathFor(seg));
+    if q > FWalLSN then FWalLSN := q;
+  end;
+end;
+
 procedure TVDb.AppendBatchEndTo(S: TStream; ASeq: QWord);
 // Compact/BackupTo cikis dosyasi icin batch-end (belirtilen seq ile).
 var
@@ -1960,6 +2036,11 @@ var
   end;
 
 begin
+  { R-33: LSN sayaci surecler arasi kalici olmadigi icin acilista
+    aktif .wal + arsivdeki en buyuk LSN'e yukseltilir. Bu, Recover
+    oncesi yapilir; boylece ilk yeni WAL kaydi eski LSN'leri tekrar
+    etmez (PITR/CDC aralik secimi bozulmaz). }
+  LoadWalLsnFloor;
   // H12: kurtarma offset'leri yeniden kurar (ve gerekirse dosyayi kirpar)
   // -> blok onbellegi gecersiz.
   ClearReadCache;
@@ -6156,6 +6237,10 @@ begin
   end;
   EnsureArchiveDirHelper(d);
   FArchiveDir := d;
+  { R-33: arsiv dizini Open'dan SONRA ayarlanabildigi icin LSN tabani
+    burada da yukseltilir; aksi halde yeniden baslatmada (aktif .wal
+    bosalmisken) yeni LSN'ler arsivdekileri tekrar ederdi. }
+  LoadWalLsnFloor;
 end;
 
 procedure TVDb.EnsureArchiveDirHelper(const ADir: string);
@@ -6270,6 +6355,11 @@ begin
 
       { zaman hedefi asildi mi? o ve sonrakiler uygulanmaz }
       if (AStopStamp > 0) and (h.WalStamp > AStopStamp) then Break;
+
+      { R-33: uygulanan segmentteki en buyuk LSN sayaci ileri tasir.
+        Aksi halde PITR sonrasi yeni kayitlar eski LSN'leri tekrar
+        uretirdi. }
+      if h.LSN > FWalLSN then FWalLSN := h.LSN;
 
 { BATCH BASINA: segment tek batch, ya hep ya hic uygulanir.
         SkipWAL=True: replay eden kaydi .wal'a YAZMAZ (yoksa dongu:
