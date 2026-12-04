@@ -298,8 +298,59 @@ begin
 end;
 
 procedure FixHeaderCrc(var AData: TBytes);
+var
+  crc: LongWord;
 begin
+  { v3: cekirdek CRC + kimlik blogu CRC'si birlikte onarilir; aksi halde
+    testin hedefledigi alan-dogrulama hatasina hic ulasilamazdi. }
   PutU32(AData, 48, VDbCrc32OfBytes(AData, 48));
+  PutU32(AData, VDBREPL_ID_CRC, 0);
+  crc := VDbCrc32OfBytes(AData, VDBREPL_HDR_ID);
+  PutU32(AData, VDBREPL_ID_CRC, crc);
+end;
+
+{ Tek v3 (kimlik bagli) tasima dosyasi uret. }
+procedure CraftV3(const APath: string; ASeq: Int64; AKind, AFlags,
+  AGen: LongWord; const AData: TBytes; const ABaseName: string;
+  AEpoch: QWord; ADbId: QWord; const ASlot: string);
+var
+  h, all: TBytes;
+  nb, dl, sl: Integer;
+  crc: LongWord;
+begin
+  dl := Length(AData);
+  nb := Length(ABaseName);
+  sl := Length(ASlot);
+  SetLength(h, VDBREPL_HDR_ID);
+  FillChar(h[0], VDBREPL_HDR_ID, 0);
+  PutU32(h, 0, VDBREPL_MAGIC);
+  PutU32(h, 4, VDBREPL_VER_ID);
+  PutI64(h, 8, ASeq);
+  PutI64(h, 16, 1000);
+  PutU32(h, 24, AKind);
+  PutU32(h, 28, AFlags);
+  PutU32(h, 32, AGen);
+  PutU32(h, 36, LongWord(dl));
+  if dl > 0 then
+    crc := VDbCrc32OfBytes(AData, dl)
+  else
+    crc := 0;
+  PutU32(h, 40, crc);
+  PutU32(h, 44, LongWord(nb));
+  PutI64(h, 52, Int64(AEpoch));
+  crc := VDbCrc32OfBytes(h, 48);
+  PutU32(h, 48, crc);
+  PutI64(h, VDBREPL_ID_DBID, Int64(ADbId));
+  PutU32(h, VDBREPL_ID_SLOTLEN, LongWord(sl));
+  if sl > 0 then Move(ASlot[1], h[VDBREPL_ID_SLOT], sl);
+  PutU32(h, VDBREPL_ID_CRC, 0);
+  crc := VDbCrc32OfBytes(h, VDBREPL_HDR_ID);
+  PutU32(h, VDBREPL_ID_CRC, crc);
+  SetLength(all, VDBREPL_HDR_ID + dl + nb);
+  Move(h[0], all[0], VDBREPL_HDR_ID);
+  if dl > 0 then Move(AData[0], all[VDBREPL_HDR_ID], dl);
+  if nb > 0 then Move(ABaseName[1], all[VDBREPL_HDR_ID + dl], nb);
+  WriteWhole(APath, all);
 end;
 
 function BytesContains(const AHay, ANeedle: TBytes): Boolean;
@@ -604,23 +655,52 @@ begin
     Chk('b8_tekrar_yok_sayildi', ok and (total = 0),
       Format('ok=%s count=%d msg=%s', [BoolToStr(ok, True), total, err]));
 
-    { Eski devir: v1 dosyada epoch alani 0'dir; slot devri 1 olmus olmali. }
+    { Eski devir: v3 grupta epoch alani 0'dir; slot devri 1 olmus olmali. }
     slotPath := SlotFileOf(bs, SLOT);
     lastSeq := StrToInt64Def(SlotValue(slotPath, 'last_seq'), -1);
-    CraftV1(GroupPath(TransportDir(ship, SLOT), lastSeq + 1), lastSeq + 1,
-      0, 0, 0, BytesOf('x'), '', 0);
+    CraftV3(GroupPath(TransportDir(ship, SLOT), lastSeq + 1), lastSeq + 1,
+      0, 0, 0, BytesOf('x'), '', 0, VdbReplDbId(bp), SLOT);
     ok := VdbReplPump(bs, total, baseInst, err);
     Chk('b9_eski_devir_reddedildi', (not ok) and (Pos('eski replikasyon devri', err) > 0),
       Format('ok=%s err=%s', [BoolToStr(ok, True), err]));
     SysUtils.DeleteFile(GroupPath(TransportDir(ship, SLOT), lastSeq + 1));
 
     { Gelecek seq: LastSeq+2 (LastSeq+1 yok) -> bosluk. }
-    CraftV1(GroupPath(TransportDir(ship, SLOT), lastSeq + 2), lastSeq + 2,
-      0, 0, 0, BytesOf('x'), '', 1);
+    CraftV3(GroupPath(TransportDir(ship, SLOT), lastSeq + 2), lastSeq + 2,
+      0, 0, 0, BytesOf('x'), '', 1, VdbReplDbId(bp), SLOT);
     ok := VdbReplPump(bs, total, baseInst, err);
     Chk('b10_gelecek_seq_bosluk', (not ok) and (Pos('sirada bosluk', err) > 0),
       Format('ok=%s err=%s', [BoolToStr(ok, True), err]));
     SysUtils.DeleteFile(GroupPath(TransportDir(ship, SLOT), lastSeq + 2));
+
+    { v3 kimlik baglama: yanlis DbId KABUL EDILMEZ. }
+    CraftV3(GroupPath(TransportDir(ship, SLOT), lastSeq + 1), lastSeq + 1,
+      0, 0, 0, BytesOf('x'), '', 1, VdbReplDbId(bp) + 1, SLOT);
+    ok := VdbReplPump(bs, total, baseInst, err);
+    Chk('b12_baska_db_reddedildi', (not ok) and
+      (Pos('baska veritabanina ait', err) > 0),
+      Format('ok=%s err=%s', [BoolToStr(ok, True), err]));
+    SysUtils.DeleteFile(GroupPath(TransportDir(ship, SLOT), lastSeq + 1));
+
+    { v3 kimlik baglama: yanlis slot adi KABUL EDILMEZ. }
+    CraftV3(GroupPath(TransportDir(ship, SLOT), lastSeq + 1), lastSeq + 1,
+      0, 0, 0, BytesOf('x'), '', 1, VdbReplDbId(bp), 'baska-slot');
+    ok := VdbReplPump(bs, total, baseInst, err);
+    Chk('b13_baska_slot_reddedildi', (not ok) and
+      (Pos('baska slota ait', err) > 0),
+      Format('ok=%s err=%s', [BoolToStr(ok, True), err]));
+    SysUtils.DeleteFile(GroupPath(TransportDir(ship, SLOT), lastSeq + 1));
+
+    { Surum politikasi: kimlik tasimayan v1 dosya ACIK hatayla reddedilir.
+      Govde 400 bayt: dosya 384 baytlik v3 basligindan uzun olsun ki
+      "cok kisa" degil "eski surum" dalina dusulsun. }
+    CraftV1(GroupPath(TransportDir(ship, SLOT), lastSeq + 1), lastSeq + 1,
+      0, 0, 0, BytesOf(StringOfChar('x', 400)), '', 1);
+    ok := VdbReplPump(bs, total, baseInst, err);
+    Chk('b14_v1_surum_reddedildi', (not ok) and
+      (Pos('eski surum', err) > 0),
+      Format('ok=%s err=%s', [BoolToStr(ok, True), err]));
+    SysUtils.DeleteFile(GroupPath(TransportDir(ship, SLOT), lastSeq + 1));
 
     cnt := bs.Count;
     Chk('b11_son_durum', cnt = 20, Format('standby satir=%d', [cnt]));
@@ -689,8 +769,9 @@ begin
     if not ok then Exit;
     slotPath := SlotFileOf(bs, SLOT);
 
-    { c5 once: LastSeq=0 gerekir (taban adi yolu). }
-    CraftV1(GroupPath(tdir, 1), 1, 1, 0, 1, nil, '..\..\evil.odb', 1);
+    { c5 once: LastSeq=0 gerekir (taban adi yolu). v3 kimlik bagli. }
+    CraftV3(GroupPath(tdir, 1), 1, 1, 0, 1, nil, '..\..\evil.odb', 1,
+      VdbReplDbId(bp), SLOT);
     ok := VdbReplPump(bs, total, baseInst, err);
     Chk('c5_taban_yolu_reddedildi', (not ok) and
       (Pos('guvensiz taban adi', err) > 0) and
@@ -1326,16 +1407,18 @@ begin
     ok := DirContainsBytes(TransportDir(ship, SLOT), need, hit);
     Chk('g4_tasima_canary_yok', not ok, 'hit=' + hit);
 
-    { Tasima dosyalari v2 (sifreli) olmali. }
+    { Tasima dosyalari v3 (kimlik bagli, sifreli) olmali. }
     files.Free;
     files := ListGroups(TransportDir(ship, SLOT));
     ok := files.Count > 0;
     if ok then
     begin
       data := ReadWhole(IncludeTrailingPathDelimiter(TransportDir(ship, SLOT)) + files[0]);
-      ok := (Length(data) >= 64) and (GetU32(data, 4) = VDBREPL_VER_ENC);
+      ok := (Length(data) >= VDBREPL_HDR_ID) and
+        (GetU32(data, 4) = VDBREPL_VER_ID) and
+        ((GetU32(data, 28) and LongWord(2)) <> 0);
     end;
-    Chk('g5_tasima_v2', ok, Format('dosya=%d', [files.Count]));
+    Chk('g5_tasima_v3', ok, Format('dosya=%d', [files.Count]));
 
     bs := OpenEnc(sdb, 0);
     (bs as TVdbBackendV3).EnableChangeLog(True);
@@ -1368,13 +1451,13 @@ begin
     end;
     fpath := IncludeTrailingPathDelimiter(TransportDir(ship, SLOT)) + files[files.Count - 1];
     data := ReadWhole(fpath);
-    if Length(data) < 64 + 16 + 2 then
+    if Length(data) < VDBREPL_HDR_ID + 16 + 2 then
     begin
       Chk('g11_bitflip_reddedildi', False, 'dosya kisa');
       Exit;
     end;
     orig := Copy(data, 0, Length(data));
-    data[64 + 16 + 1] := data[64 + 16 + 1] xor $01;
+    data[VDBREPL_HDR_ID + 16 + 1] := data[VDBREPL_HDR_ID + 16 + 1] xor $01;
     WriteWhole(fpath, data);
     cnt := bs.Count;
     ok := VdbReplPump(bs, total, baseInst, err);

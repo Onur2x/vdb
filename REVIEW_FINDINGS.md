@@ -102,6 +102,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-55 | P1 | ChangeLog `SeqRange`/`ExtractGroups` her çağrıda tüm segmentleri çözüyor: ikinci O(N²) | DÜZELTİLDİ, kırmızı→yeşil |
 | R-56 | P1 | R-55 segment dizini süreç genelinde kilitsiz paylaşılıyor (eşzamanlı PUMP) | DÜZELTİLDİ, 82/82 |
 | R-57 | P1 | `STOP REPLICATION` bir standby'yi sessizce yazılabilir yapıyordu (split-brain) | DÜZELTİLDİ (kırmızı→yeşil, iki platform) |
+| R-58 | P2 | Tasima grubu DB/slot kimligine bagli degildi (ayni anahtarli baska DB/slot gruplari uygulanabilirdi) | DÜZELTİLDİ, format v3 (kırmızı→yeşil, iki platform) |
 
 ---
 
@@ -3356,13 +3357,13 @@ Loglar: `build/s9/repl/run_green.log`, `build/s9/repl_red/run_red.log`,
 
 `VDB_SKILL18_REPLICATION_HARDENING.md` (depo kokunde, commit disi) eski
 bir HEAD'e (`dfe2fb2`) dayanan STATIK bir incelemedir. 12 bulgunun 11'i
-guncel kaynakta ZATEN kapalidir; 1'i (RPL-03'un STOP maddesi) bu turda
-kapatildi (R-57). Bulgu -> kanit yolu:
+guncel kaynakta ZATEN kapalidir; 1'i (RPL-03'un STOP maddesi) R-57 ile
+kapatildi, RPL-02'nin kimlik baglama siniri da R-58 ile kapatildi. Bulgu -> kanit yolu:
 
 | RPL | Durum | Guncel kaynakta kanit |
 |---|---|---|
 | RPL-01 ChangeLog sifreleme | KAPALI | `VDbChangeLog.pas` AES-256-CTR + HMAC-SHA256, amac-ayrik KDF, KeyId; `repl_v3` G grubu (canary, yanlis anahtar, bit flip) |
-| RPL-02 grup dosyasi kimlik dogrulama | KAPALI | `WriteGroupFile`/`ReadGroupFile` `VDBREPL_VER_ENC`: nonce+MAC (once MAC, sonra coz), fail-closed; `repl_v3` G |
+| RPL-02 grup dosyasi kimlik dogrulama | KAPALI (kimlik baglama R-58) | `WriteGroupFile`/`ReadGroupFile` v3: nonce+MAC (once MAC, sonra coz), fail-closed; DbId + slot IdCrc/MAC kapsaminda; `repl_v3` G + b12-b14 |
 | RPL-03 standby salt-okunur | KAPALI (STOP boslugu R-57) | `RequireWritable`, `ReplSetApply`, `LoadReplPolicy`; `repl_v3` F (f1-f9) |
 | RPL-04 slot/surec kilidi | KAPALI | `ReplLockAcquire` + bayat kilit devralma; CREATE/START/STOP/PROMOTE/DROP/PUMP kilitli; `repl_v3` D/E |
 | RPL-05 slot atomik yazim | KAPALI | `ReplTempName` + `VDbFlushStream` + `ReplReplaceFile` + `VDbFlushDir`; hata halinde yalniz temp silinir |
@@ -3372,14 +3373,13 @@ kapatildi (R-57). Bulgu -> kanit yolu:
 | RPL-09 path traversal | KAPALI | `SafeBaseName` tek bilesen (ayrac, `..`, `:`, kontrol karakteri reddi) + `ReadGroupFile`/`ApplyOnce` zorunlu; `repl_v3` C5 |
 | RPL-10 replikasyonda ChangeLog durabilitesi | KAPALI | `ReplEnsureDurableLog` (START ve PROMOTE) |
 | RPL-11 `run_gates.sh` OpenSSL env | KAPALI | `VDB_USER_CRYPTO_DLL` saklanir; kapilar gercekten kosar ya da SKIP |
-| RPL-12 V3 replikasyon kapisi | KAPALI | `tests/repl_v3/repl_v3.lpr` (85 kontrol) + `run_gates.sh` kaydi |
+| RPL-12 V3 replikasyon kapisi | KAPALI | `tests/repl_v3/repl_v3.lpr` (88 kontrol) + `run_gates.sh` kaydi |
 
 **Kalan gercek sinirlar (dokumante edilmis, kapatilmadi)**
-- Grup dosyasi basligi DB/slot KIMLIGINE bagli degil; yalniz devir (epoch)
-  ve (sifreli modda) DB anahtarindan turetilen MAC vardir. Ayni anahtari
-  paylasan iki farkli DB'nin gruplari teorik olarak birbirine uygulanabilir;
-  bunu kapatmak baslik formatinda surum artisi gerektirir. Oncelik: dusuk
-  (anahtar paylasimi zaten operator hatasi; epoch ayni slotta fencing yapar).
+- ~~Grup dosyasi basligi DB/slot KIMLIGINE bagli degil~~ **DUZELTILDI (R-58,
+  format v3):** baslik artik DbId + slot adini tasir, IdCrc ve (sifreli
+  modda) MAC kapsamindadir; yanlis DB/slot grubu KABUL EDILMEZ. Bakiniz
+  §14.8.
 - `SafeBaseName` tek dosya adi oldugu icin dizin disina cikis yapisal
   olarak imkansizdir; ancak tasima dizinindeki bir reparse/symlink noktasi
   ayrica denetlenmez. Tasima dizinine yazabilen bir saldirgan grup
@@ -3389,4 +3389,70 @@ kapatildi (R-57). Bulgu -> kanit yolu:
   olarak yazilmadi; sozlesme bu bolumde ve `repl_v3` testlerinde kayitli.
 
 **Guven:** yuksek (her satir guncel kaynakta karsiligiyla eslesti)
+
+### 14.8 R-58 - Tasima grubu DB/slot kimligine bagli degildi (P2) - DUZELTILDI
+
+**Durum:** DUZELTILDI (once CALISTIRILARAK DOGRULANDI, iki platform)
+
+**Dosya/satir**
+- `VDbReplV3.pas` - `VDBREPL_VER_ID`/`VDBREPL_HDR_ID` ve `VDBREPL_ID_*`
+  sabitleri; `TVdbReplHdr` (`DbId`, `SlotName`); `IVdbReplHost.ReplDbId`;
+  `VdbReplDbId`; `WriteGroupFile` (`AOwnerDbId`, `AOwnerSlot`);
+  `ReadGroupFile` (`AExpectDbId`, `AExpectSlot`); `TVdbReplSlotInfo`
+  (`SourceDbId`); `ShipOnce`; `ApplyOnce`
+- `VDbPageStore.pas` - `property DbId: QWord read FDbId;`
+- `VDbBackendV3.pas` - `ReplDbId` (`FEng.Store.DbId`)
+
+**Mekanizma ve etki (duzeltme oncesi)**
+Grup basligi yalniz sira/tur/devir tasiyordu. Sifreli modda MAC anahtari DB
+anahtarindan turedigi icin yanlis ANAHTAR reddediliyordu; ama ayni anahtari
+paylasan iki farkli veritabani (veya ayni DB'nin iki farki slota ait
+gruplari) birbirine uygulanabiliyordu. Tasima dizinine erisebilen bir
+operatorun yanlis DB/slot dizinini gostermesi sessiz veri karisimina yol
+acabilirdi.
+
+**Duzeltme**
+- Format v3: baslik 384 bayt (64 cekirdek + 320 kimlik blogu). Kimlik blogu
+  DbId (QWord), slot adi uzunlugu, slot adi (256 bayt) ve IdCrc tasir.
+  Sifreleme ayri surum degil `VDBREPL_FLAG_ENC` bayragidir; tek surum hem
+  sifresiz hem sifreli tasir.
+- `WriteGroupFile` slot adini zorunlu kilar (1..255); DbId + slot basliga
+  yazilir, IdCrc tum basligi kapsar; sifreli modda MAC 384 baytin tamamini
+  kapsar.
+- `ReadGroupFile` yalniz v3 kabul eder; v1/v2 acik hata ile reddedilir
+  ("eski surum... slot yeniden kurulmali"). IdCrc dogrulanir, DbId/slot
+  beklentiyle karsilastirilir; MAC once dogrulanir sonra cozulur.
+- Ikincil taraf kimligi `Slot.SourceDbId` ile BAGLAR (TOFU): ilk basarili
+  grupta ogrenilir, sonra her grup ayni DbId'yi tasimak zorundadir. Ikincil
+  kendi DbId'siyle karsilastirmaz (taban RESTORE oncesi farklidir).
+
+**Test**
+`tests/repl_v3/repl_v3.lpr`: `CraftV3` eklendi, `FixHeaderCrc` IdCrc de
+onarir; `b9`/`b10`/`c5` v3 crafting'e cevrildi; yeni `b12` (baska DbId
+reddi), `b13` (baska slot reddi), `b14` (v1 surum reddi); `g5` v3 +
+sifreleme bayragi bekler; `g11` bit-flip konumu 384 basliga gore.
+
+**Kanit tablosu**
+
+| Kosum | Sonuc |
+|---|---|
+| Duzeltme oncesi (HEAD `fadffb3`), Windows | **74 PASS, 7 FAIL** (b9, b12, b13, b14, c5, g5, g11) |
+| Duzeltme oncesi, Linux (fpc 3.2.2) | **74 PASS, 7 FAIL** (ayni yedi kontrol) |
+| Duzeltilmis, Windows (Delphi modu, fpc 3.2.4) | **88 PASS, 0 FAIL, 0 NOTRUN** |
+| Duzeltilmis, Linux (ObjFPC, fpc 3.2.2) | **88 PASS, 0 FAIL, 0 NOTRUN** |
+| Hedefli kapilar (`build/s9/r4546_gates.sh`, 11 kapi) | **SONUC: PASS** |
+| Genis regresyon (`build/s9/r4546_reg.sh`, 8 kapi) | **SONUC: PASS** (repl_v3 88P) |
+
+Loglar: `build/s9/repl/run_green.log`, `build/s9/repl_red/run_red.log`,
+`build/s9/rpl02b_linux_green.log`, `build/s9/rpl02b_linux_red.log`,
+`build/s9/rpl02b_gates.log`, `build/s9/rpl02b_reg.log`.
+
+**Kalan sinir**
+- v1/v2 tasima dosyalari artik KABUL EDILMEZ. Bu bilincli bir uyumluluk
+  kirilmasidir: kimliksiz gruplari kabul etmek baglamayi anlamsiz kilardi.
+  Yari yolda kalan bir standby slotu yeniden kurulmalidir.
+- Kaynak kimligi TOFU ile ogrenilir; ilk grubun guvenilir kanaldan gelmesi
+  gerekir (tasima dizini zaten MAC ile korunur).
+
+**Guven:** yuksek (iki platformda kirmizi -> yesil)
 

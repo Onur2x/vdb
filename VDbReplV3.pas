@@ -52,9 +52,22 @@ uses
 const
   VDBREPL_DIR_SUFFIX = '.repl';
   VDBREPL_MAGIC      = LongWord($31475256);  // 'VRG1'
-  VDBREPL_VER        = 1;                    // sifresiz tasima
-  VDBREPL_VER_ENC    = 2;                    // kimlik dogrulamali sifreli
-  VDBREPL_HDR        = 64;
+  VDBREPL_VER        = 1;                    // sifresiz tasima (ESKI)
+  VDBREPL_VER_ENC    = 2;                    // kimlik dogrulamali sifreli (ESKI)
+  { v3: kimlik bagli tasima. Baslik 64 baytlik cekirdek + 320 baytlik
+    kimlik blogu. Kimlik blogu DbId + slot adini tasir ve baslik CRC'sine
+    ek olarak kendi IdCrc'si ile korunur; sifreli modda MAC zaten tum
+    basligi kapsar. Eski v1/v2 dosyalari KIMLIK TASIMADIGI icin reddedilir
+    (slot yeniden kurulur); sessizce kabul etmek baglamayi anlamsiz kilardi. }
+  VDBREPL_VER_ID     = 3;                    // kimlik bagli (DbId + slot)
+  VDBREPL_HDR        = 64;                   // v1/v2 cekirdek baslik
+  VDBREPL_HDR_ID     = 384;                  // v3: 64 + 320 kimlik blogu
+  VDBREPL_ID_OFF     = 64;                   // kimlik blogu baslangici
+  VDBREPL_ID_DBID    = 64;                   // +0 : DbId (QWord)
+  VDBREPL_ID_SLOTLEN = 72;                   // +8 : slot adi uzunlugu (U32)
+  VDBREPL_ID_CRC     = 76;                   // +12: kimlik blogu CRC (U32)
+  VDBREPL_ID_SLOT    = 80;                   // +16: slot adi (256 bayt)
+  VDBREPL_ID_SLOTMAX = 255;
   VDBREPL_BATCH      = 256;                  // tek PUMP'ta azami grup
   VDBREPL_MAX_DATA   = 128 * 1024 * 1024;    // VDBLOG_GROUP_MAX ile ayni
   VDBREPL_MAX_NAME   = 255;
@@ -78,6 +91,10 @@ type
       bu anahtar yoktur; yuklemede Role<>vrrNone ise True varsayilir. }
     Running: Boolean;
     Epoch: QWord;         // monoton artan replikasyon devri (fencing)
+    { v3: bu slotun KAYNAK veritabani kimligi (ikincil taraf). 0 = henuz
+      ogrenilmedi; ilk basarili grupta bir kez baglanir (TOFU) ve sonra
+      TUM gruplar bu DbId ile eslesmek zorundadir. }
+    SourceDbId: QWord;
     LastSeq: Int64;       // tasinan (birincil) / uygulanan (ikincil) son seq
     LastTsMs: Int64;
     Shipped: Int64;       // birincil: tasinan grup sayisi (toplam)
@@ -94,6 +111,9 @@ type
   IVdbReplHost = interface
     ['{7C0B1E44-9A1D-4F0B-9C11-2A5E3D4F6A01}']
     function ReplLogKey: TBytes;
+    { v3: veritabani kimligi (meta sayfadaki DbId). Kimlik bagli tasimada
+      grup basligindaki DbId ile karsilastirilir. }
+    function ReplDbId: QWord;
     procedure ReplEnsureDurableLog;
     procedure ReplSetApply(AValue: Boolean);
     procedure ReplSetRole(ARole: TVdbReplRole; AEpoch: QWord);
@@ -116,6 +136,9 @@ function VdbReplStop(ABe: IVdbBackend; out AMsg: string): Boolean;
 function VdbReplPump(ABe: IVdbBackend; out ACount: Int64;
   out ABaseInstalled: Boolean; out AMsg: string): Boolean;
 function VdbReplStatus(ABe: IVdbBackend; out AInfo: TVdbReplSlotInfo): Boolean;
+{ v3: bu veritabaninin replikasyon kimligi (0 = alinamadi). Bagli tasimada
+  grup basligi bu degerle karsilastirilir. }
+function VdbReplDbId(ABe: IVdbBackend): QWord;
 { Ikincil -> birincil terfi: devri (epoch) artirir, yazma kilidini kaldirir.
   Eski birincil ayni devirle yazamaz; acik ve denetlenebilir tek yol. }
 function VdbReplPromote(ABe: IVdbBackend; out AMsg: string): Boolean;
@@ -128,6 +151,12 @@ implementation
 const
   VDBREPL_KIND_DATA = 0;
   VDBREPL_KIND_BASE = 1;
+  { v3: sifreli tasima ayri bir surum numarasi degil, basliktaki bayraktir.
+    Bit0 taban grubunun "nesil kopmasi (RESTORE)" isaretidir; bit1 sifreleme
+    (nonce+MAC govdesi vardir) demektir. Boylece tek surum (v3) hem sifresiz
+    hem sifreli tasimayi TASIR ve okuyucu bunu basliktan anlar. }
+  VDBREPL_FLAG_GENBREAK = 1;
+  VDBREPL_FLAG_ENC      = 2;
 
 type
   TVdbReplHdr = record
@@ -140,6 +169,8 @@ type
     DataCrc: LongWord;
     NameLen: LongWord;
     Epoch: QWord;
+    DbId: QWord;          // v3: kaynak veritabani kimligi (0 = eski surum)
+    SlotName: string;     // v3: kaynak slot adi
     BaseName: string;
   end;
 
@@ -570,6 +601,7 @@ begin
   S.Role := vrrNone;
   S.Running := False;
   S.Epoch := 0;
+  S.SourceDbId := 0;
   S.LastSeq := 0;
   S.LastTsMs := 0;
   S.Shipped := 0;
@@ -601,6 +633,7 @@ begin
         seenRunning := True;
       end
       else if k = 'epoch' then S.Epoch := StrToQWordDef(v, 0)
+      else if k = 'source_db_id' then S.SourceDbId := StrToQWordDef(v, 0)
       else if k = 'last_seq' then S.LastSeq := StrToInt64Def(v, 0)
       else if k = 'last_ts' then S.LastTsMs := StrToInt64Def(v, 0)
       else if k = 'shipped' then S.Shipped := StrToInt64Def(v, 0)
@@ -635,6 +668,7 @@ begin
     else
       L.Add('running=0');
     L.Add('epoch=' + UIntToStr(S.Epoch));
+    L.Add('source_db_id=' + UIntToStr(S.SourceDbId));
     L.Add('last_seq=' + IntToStr(S.LastSeq));
     L.Add('last_ts=' + IntToStr(S.LastTsMs));
     L.Add('shipped=' + IntToStr(S.Shipped));
@@ -719,10 +753,11 @@ end;
 
 function WriteGroupFile(const ADir: string; ASeq, ATsMs: Int64;
   AKind, AFlags, AGen: LongWord; const ABaseName: string;
-  const AData: TBytes; const AKey: TBytes; AEpoch: QWord): Boolean;
+  const AData: TBytes; const AKey: TBytes; AEpoch: QWord;
+  AOwnerDbId: QWord; const AOwnerSlot: string): Boolean;
 var
   hdr, enc, macIn, mac, nonce: TBytes;
-  nb, dl: Integer;
+  nb, dl, sl: Integer;
   dst: TFileStream;
   tmp: string;
   crc: LongWord;
@@ -734,18 +769,20 @@ begin
   Result := False;
   nb := Length(ABaseName);
   dl := Length(AData);
+  sl := Length(AOwnerSlot);
+  if (sl = 0) or (sl > VDBREPL_ID_SLOTMAX) then Exit;
   encMode := Length(AKey) > 0;
-  SetLength(hdr, VDBREPL_HDR);
-  FillChar(hdr[0], VDBREPL_HDR, 0);
+  SetLength(hdr, VDBREPL_HDR_ID);
+  FillChar(hdr[0], VDBREPL_HDR_ID, 0);
   PutU32(hdr, 0, VDBREPL_MAGIC);
-  if encMode then
-    PutU32(hdr, 4, VDBREPL_VER_ENC)
-  else
-    PutU32(hdr, 4, VDBREPL_VER);
+  PutU32(hdr, 4, VDBREPL_VER_ID);
   PutI64(hdr, 8, ASeq);
   PutI64(hdr, 16, ATsMs);
   PutU32(hdr, 24, AKind);
-  PutU32(hdr, 28, AFlags);
+  if encMode then
+    PutU32(hdr, 28, AFlags or VDBREPL_FLAG_ENC)
+  else
+    PutU32(hdr, 28, AFlags);
   PutU32(hdr, 32, AGen);
   PutU32(hdr, 36, LongWord(dl));
   if dl > 0 then
@@ -760,6 +797,17 @@ begin
   PutI64(hdr, 52, Int64(AEpoch));
   crc := VDbCrc32OfBytes(hdr, 48);
   PutU32(hdr, 48, crc);
+
+  { v3 kimlik blogu: DbId + slot adi. IdCrc, kimlik blogunun TAMAMINI
+    kapsar (CRC alaninin kendisi sifir kabul edilir). }
+  PutI64(hdr, VDBREPL_ID_DBID, Int64(AOwnerDbId));
+  PutU32(hdr, VDBREPL_ID_SLOTLEN, LongWord(sl));
+  Move(AOwnerSlot[1], hdr[VDBREPL_ID_SLOT], sl);
+  PutU32(hdr, VDBREPL_ID_CRC, 0);
+  crc := VDbCrc32OfBytes(hdr, VDBREPL_HDR_ID);
+  PutU32(hdr, VDBREPL_ID_CRC, crc);
+  { Kimlik blogu degistiginde cekirdek CRC'si degismez; ama blok artik
+    basligin parcasi. IdCrc dogrulamasi ReadGroupFile'da yapilir. }
 
   if encMode then
   begin
@@ -782,11 +830,11 @@ begin
       VDbAes256CtrInit(encKey, @nonce[0], ct);
       VDbAes256CtrCrypt(ct, @enc[0], @enc[0], dl);
     end;
-    SetLength(macIn, VDBREPL_HDR + 16 + dl);
-    Move(hdr[0], macIn[0], VDBREPL_HDR);
-    Move(nonce[0], macIn[VDBREPL_HDR], 16);
+    SetLength(macIn, VDBREPL_HDR_ID + 16 + dl);
+    Move(hdr[0], macIn[0], VDBREPL_HDR_ID);
+    Move(nonce[0], macIn[VDBREPL_HDR_ID], 16);
     if dl > 0 then
-      Move(enc[0], macIn[VDBREPL_HDR + 16], dl);
+      Move(enc[0], macIn[VDBREPL_HDR_ID + 16], dl);
     mac := VDbHmacSha256(macKey, macIn);
     if Length(mac) <> 32 then Exit;
   end;
@@ -796,7 +844,7 @@ begin
   try
     dst := TFileStream.Create(tmp, fmCreate);
     try
-      dst.WriteBuffer(hdr[0], VDBREPL_HDR);
+      dst.WriteBuffer(hdr[0], VDBREPL_HDR_ID);
       if encMode then
       begin
         dst.WriteBuffer(nonce[0], 16);
@@ -824,12 +872,14 @@ begin
 end;
 
 function ReadGroupFile(const APath: string; const AKey: TBytes;
+  AExpectDbId: QWord; const AExpectSlot: string;
   out H: TVdbReplHdr; out AData: TBytes; out AErr: string): Boolean;
 var
   S: TFileStream;
   hdr, nonce, enc, macIn, mac, cdata: TBytes;
   crc: LongWord;
-  nb, dl, ver: Integer;
+  idCrcStored: LongWord;
+  nb, dl, ver, sl: Integer;
   master, encKey, macKey: TBytes;
   ct: TVdbAes256Ctr;
   encMode: Boolean;
@@ -839,15 +889,16 @@ begin
   AData := nil;
   FillChar(H, SizeOf(H), 0);
   H.BaseName := '';
+  H.SlotName := '';
   S := TFileStream.Create(APath, fmOpenRead or fmShareDenyNone);
   try
-    if S.Size < VDBREPL_HDR then
+    if S.Size < VDBREPL_HDR_ID then
     begin
       AErr := 'tasima dosyasi cok kisa: ' + ExtractFileName(APath);
       Exit;
     end;
-    SetLength(hdr, VDBREPL_HDR);
-    if S.Read(hdr[0], VDBREPL_HDR) <> VDBREPL_HDR then
+    SetLength(hdr, VDBREPL_HDR_ID);
+    if S.Read(hdr[0], VDBREPL_HDR_ID) <> VDBREPL_HDR_ID then
     begin
       AErr := 'tasima dosyasi okunamadi';
       Exit;
@@ -858,9 +909,14 @@ begin
       Exit;
     end;
     ver := Integer(ReadU32(hdr, 4));
-    if (ver <> VDBREPL_VER) and (ver <> VDBREPL_VER_ENC) then
+    if (ver <> VDBREPL_VER_ID) then
     begin
-      AErr := 'tasima dosyasi surumu desteklenmiyor';
+      { v1/v2 kimlik tasimaz; kabul etmek DB/slot baglamasini anlamsiz
+        kilardi. Acik hata + slot yeniden kurulumu dogru yol. }
+      if (ver = VDBREPL_VER) or (ver = VDBREPL_VER_ENC) then
+        AErr := 'tasima dosyasi eski surum (kimlik bagli degil); slot yeniden kurulmali'
+      else
+        AErr := 'tasima dosyasi surumu desteklenmiyor';
       Exit;
     end;
     crc := VDbCrc32OfBytes(hdr, 48);
@@ -869,6 +925,30 @@ begin
       AErr := 'tasima dosyasi bozuk (baslik crc)';
       Exit;
     end;
+    { v3 kimlik blogu: IdCrc dogrula, sonra DbId + slot adini beklentiyle
+      karsilastir. Sifreli modda MAC zaten basligi kapsar; IdCrc ayrica
+      sifresiz modda da blogu korur ve hatalari erken/ayirt edilebilir
+      kilar. }
+    idCrcStored := ReadU32(hdr, VDBREPL_ID_CRC);
+    PutU32(hdr, VDBREPL_ID_CRC, 0);
+    crc := VDbCrc32OfBytes(hdr, VDBREPL_HDR_ID);
+    if crc <> idCrcStored then
+    begin
+      AErr := 'tasima dosyasi bozuk (kimlik crc)';
+      Exit;
+    end;
+    { MAC dogrulamasi basligi AYNEN yazildigi gibi kapsamali: IdCrc geri
+      konur. }
+    PutU32(hdr, VDBREPL_ID_CRC, idCrcStored);
+    H.DbId := QWord(ReadI64(hdr, VDBREPL_ID_DBID));
+    sl := Integer(ReadU32(hdr, VDBREPL_ID_SLOTLEN));
+    if (sl <= 0) or (sl > VDBREPL_ID_SLOTMAX) then
+    begin
+      AErr := 'tasima dosyasi gecersiz kimlik (slot uzunlugu)';
+      Exit;
+    end;
+    SetLength(H.SlotName, sl);
+    Move(hdr[VDBREPL_ID_SLOT], H.SlotName[1], sl);
     H.Seq := ReadI64(hdr, 8);
     H.TsMs := ReadI64(hdr, 16);
     H.Kind := ReadU32(hdr, 24);
@@ -879,12 +959,26 @@ begin
     H.NameLen := ReadU32(hdr, 44);
     { Epoch hem v1 hem v2 basliginda @52'dedir; v1'de CRC kapsami disinda. }
     H.Epoch := QWord(ReadI64(hdr, 52));
+    { v3 kimlik beklentisi: grup BASKA bir veritabanindan ya da BASKA bir
+      slottan geldiyse UYGULANMAZ. DbId meta sayfadaki kimliktir; ayni
+      anahtari paylasan iki farkli veritabani bile karismaz. }
+    if AExpectDbId <> 0 then
+      if H.DbId <> AExpectDbId then
+      begin
+        AErr := 'tasima dosyasi baska veritabanina ait (kimlik uyusmuyor)';
+        Exit;
+      end;
+    if (AExpectSlot <> '') and (H.SlotName <> AExpectSlot) then
+    begin
+      AErr := 'tasima dosyasi baska slota ait: ' + H.SlotName;
+      Exit;
+    end;
     if (H.Kind <> VDBREPL_KIND_DATA) and (H.Kind <> VDBREPL_KIND_BASE) then
     begin
       AErr := 'tasima dosyasi bilinmeyen tur';
       Exit;
     end;
-    if (H.Flags and not LongWord(1)) <> 0 then
+    if (H.Flags and not LongWord(VDBREPL_FLAG_GENBREAK or VDBREPL_FLAG_ENC)) <> 0 then
     begin
       AErr := 'tasima dosyasi bilinmeyen bayrak';
       Exit;
@@ -911,7 +1005,7 @@ begin
       AErr := 'veri grubunda taban adi olamaz';
       Exit;
     end;
-    encMode := ver = VDBREPL_VER_ENC;
+    encMode := (H.Flags and VDBREPL_FLAG_ENC) <> 0;
     if encMode then
     begin
       if Length(AKey) = 0 then
@@ -919,7 +1013,7 @@ begin
         AErr := 'tasima dosyasi sifreli; veritabani anahtari yok';
         Exit;
       end;
-      if S.Size <> Int64(VDBREPL_HDR) + 48 + dl + nb then
+      if S.Size <> Int64(VDBREPL_HDR_ID) + 48 + dl + nb then
       begin
         AErr := 'tasima dosyasi boyutu tutmuyor';
         Exit;
@@ -948,11 +1042,11 @@ begin
       else
         master := VDbSha256(AKey);
       macKey := VDbHmacSha256(master, ReplLabel('VDBREPL-MAC-v1'));
-      SetLength(macIn, VDBREPL_HDR + 16 + dl);
-      Move(hdr[0], macIn[0], VDBREPL_HDR);
-      Move(nonce[0], macIn[VDBREPL_HDR], 16);
+      SetLength(macIn, VDBREPL_HDR_ID + 16 + dl);
+      Move(hdr[0], macIn[0], VDBREPL_HDR_ID);
+      Move(nonce[0], macIn[VDBREPL_HDR_ID], 16);
       if dl > 0 then
-        Move(enc[0], macIn[VDBREPL_HDR + 16], dl);
+        Move(enc[0], macIn[VDBREPL_HDR_ID + 16], dl);
       mac := VDbHmacSha256(macKey, macIn);
       if (Length(mac) <> 32) or (not CompareMem(@mac[0], @cdata[0], 32)) then
       begin
@@ -970,7 +1064,7 @@ begin
     end
     else
     begin
-      if S.Size <> Int64(VDBREPL_HDR) + dl + nb then
+      if S.Size <> Int64(VDBREPL_HDR_ID) + dl + nb then
       begin
         AErr := 'tasima dosyasi boyutu tutmuyor';
         Exit;
@@ -1071,6 +1165,7 @@ var
   more: Boolean;
   dir, src: string;
   tkey: TBytes;
+  ownerId: QWord;
 begin
   Result := 0;
   AErr := '';
@@ -1085,6 +1180,7 @@ begin
     Exit;
   end;
   tkey := ReplTransportKeyOf(ReplLogKeyOf(ABe));
+  ownerId := VdbReplDbId(ABe);
   rd := TVdbLogReader.Create(ABe.FilePath, ReplLogKeyOf(ABe));
   try
     if not rd.SeqRange(minS, maxS) then
@@ -1124,7 +1220,7 @@ begin
           Exit;
         end;
         if not WriteGroupFile(dir, b.Seq, b.TsMs, VDBREPL_KIND_BASE,
-          b.Flags, b.Gen, b.Name, nil, tkey, S.Epoch) then
+          b.Flags, b.Gen, b.Name, nil, tkey, S.Epoch, ownerId, S.Name) then
         begin
           AErr := 'taban isareti yazilamadi';
           Exit;
@@ -1157,7 +1253,7 @@ begin
           end;
           { Saf checkpoint: veri degismedi, yalniz konum ilerler. }
           if not WriteGroupFile(dir, g.Seq, g.TsMs, VDBREPL_KIND_BASE,
-            g.Flags, g.Gen, '', nil, tkey, S.Epoch) then
+            g.Flags, g.Gen, '', nil, tkey, S.Epoch, ownerId, S.Name) then
           begin
             AErr := 'checkpoint isareti yazilamadi';
             Exit;
@@ -1166,7 +1262,7 @@ begin
         else
         begin
           if not WriteGroupFile(dir, g.Seq, g.TsMs, VDBREPL_KIND_DATA,
-            0, 0, '', g.Data, tkey, S.Epoch) then
+            0, 0, '', g.Data, tkey, S.Epoch, ownerId, S.Name) then
           begin
             AErr := 'grup dosyasi yazilamadi (seq ' + IntToStr(g.Seq) + ')';
             Exit;
@@ -1255,6 +1351,7 @@ var
   ok: Boolean;
   tkey: TBytes;
   host: IVdbReplHost;
+  expectedId: QWord;
 begin
   Result := 0;
   AErr := '';
@@ -1271,6 +1368,9 @@ begin
   end;
   host := ReplHostOf(ABe);
   tkey := ReplTransportKeyOf(ReplLogKeyOf(ABe));
+  { v3: kaynak kimligi slot dosyasindan gelir; ikincil KENDI DbId'siyle
+    karsilastirilmaz (taban RESTORE oncesi farklidir). 0 = ilk temas. }
+  expectedId := S.SourceDbId;
   dir := IncludeTrailingPathDelimiter(S.Dest) + S.Name;
   files := CollectGroupFiles(dir, S.LastSeq, VDBREPL_BATCH, first, gapAt);
   try
@@ -1302,10 +1402,23 @@ begin
         Exit;
       end;
       nm := IncludeTrailingPathDelimiter(dir) + files[i];
-      if not ReadGroupFile(nm, tkey, H, data, err) then
+      if not ReadGroupFile(nm, tkey, expectedId, S.Name, H, data, err) then
       begin
         AErr := err + ' (' + files[i] + ')';
         Exit;
+      end;
+      { Ilk basarili grup kaynak kimligini BAGLAR; sonraki her grup ayni
+        DbId'yi tasimak zorundadir. Boylece ayni anahtari paylasan baska
+        bir veritabaninin gruplari sessizce karismaz. }
+      if S.SourceDbId = 0 then
+      begin
+        if H.DbId = 0 then
+        begin
+          AErr := 'tasima dosyasinda veritabani kimligi yok';
+          Exit;
+        end;
+        S.SourceDbId := H.DbId;
+        expectedId := H.DbId;
       end;
       if H.Seq <> seq then
       begin
@@ -1414,7 +1527,9 @@ begin
   S.Name := AName;
   S.Dest := '';
   S.Role := vrrNone;
+  S.Running := False;
   S.Epoch := 0;
+  S.SourceDbId := 0;
   S.LastSeq := 0;
   S.LastTsMs := 0;
   S.Shipped := 0;
@@ -1870,6 +1985,17 @@ begin
   finally
     ReplLockRelease(lk);
   end;
+end;
+
+function VdbReplDbId(ABe: IVdbBackend): QWord;
+var
+  host: IVdbReplHost;
+begin
+  Result := 0;
+  if ABe = nil then Exit;
+  host := ReplHostOf(ABe);
+  if host <> nil then
+    Result := host.ReplDbId;
 end;
 
 function VdbReplStatus(ABe: IVdbBackend; out AInfo: TVdbReplSlotInfo): Boolean;

@@ -802,6 +802,8 @@ type
     procedure SetFullRefreshHandler(AProc: TVdbFullRefreshProc; AUser: Pointer);
     { SKILL13: IVdbReplHost uygulamasi (IVdbBackend'e metot eklenmez). }
     function ReplLogKey: TBytes;
+    { v3: tasima grubu basligina yazilan veritabani kimligi. }
+    function ReplDbId: QWord;
     procedure ReplEnsureDurableLog;
     procedure ReplSetApply(AValue: Boolean);
     procedure ReplSetRole(ARole: TVdbReplRole; AEpoch: QWord);
@@ -7049,6 +7051,17 @@ begin
   SetLength(Result, Length(FKey));
   if Length(FKey) > 0 then
     Move(FKey[0], Result[0], Length(FKey));
+end;
+
+function TVdbBackendV3.ReplDbId: QWord;
+begin
+  { DbId meta sayfadadir; motor kapaliyken 0 doner ve tasima baglamasi
+    devre disi kalir (fail-closed degil, ama pratikte START/PUMP motor
+    acikken cagrilir). }
+  if FEng = nil then
+    Result := 0
+  else
+    Result := FEng.Store.DbId;
 end;
 
 procedure TVdbBackendV3.ReplEnsureDurableLog;

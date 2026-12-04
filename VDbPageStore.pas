@@ -1006,6 +1006,9 @@ type
       tuzu kullanir). }
     property Encrypted: Boolean read FEncrypted;
     property Key: TBytes read FKey;
+    { v3 replikasyon kimligi: meta sayfadaki DbId. Tasima grubu basligi
+      bu degerle baglanir (IVdbBackend arayuzu DEGISMEZ). }
+    property DbId: QWord read FDbId;
     property Salt: TBytes read FSalt;
     { RESTORE dogrulamasi: 16 baytlik anahtar dogrulayici. }
     property KeyCheck: TBytes read FKeyCheck;
