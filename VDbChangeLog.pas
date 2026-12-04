@@ -45,7 +45,11 @@ unit VDbChangeLog;
 interface
 
 uses
-  SysUtils, Classes, Generics.Collections, DateUtils, VDbCrc32, VDbSync;
+  SysUtils, Classes, Generics.Collections, DateUtils, VDbCrc32, VDbSync,
+  VDbCryptoCore
+  {$IFDEF WINDOWS}, Windows{$ENDIF}
+  {$IFDEF UNIX}, BaseUnix{$ENDIF}
+  , SyncObjs;
 
 const
   VDBLOG_DIR_SUFFIX   = '.log';
@@ -59,12 +63,31 @@ const
   VDBLOG_MAGIC_BASE   = LongWord($31424C56);  // 'VLB1'
   VDBLOG_VER          = 1;
 
+  { v4 guvenlik: kimlik dogrulamali sifreleme (AES-256-CTR + HMAC-SHA256).
+    Segment basliginda bayrak/anahtar kimligi, kayit yukunde nonce+tag. }
+  VDBLOG_SEG_FLAG_ENC = LongWord(1);
+  VDBLOG_ENC_NONCE    = 16;
+  VDBLOG_ENC_TAG      = 32;
+  VDBLOG_ENC_OVERHEAD = VDBLOG_ENC_NONCE + VDBLOG_ENC_TAG;
+
   VDBLOG_KIND_PUT     = 1;
   VDBLOG_KIND_DEL     = 2;
   VDBLOG_KIND_BASE    = 3;
 
 type
   EVdbChangeLog = class(Exception);
+
+  { v4: segment/kayit sifreleme baglami. Anahtar yoksa Encrypted=False ve
+    bicim ESKI (duz metin) kalir; sifreli veritabani anahtari verilince
+    yazici yeni segmenti sifreli acar, okuyucu segment basligindan karar verir. }
+  TVdbLogCrypto = record
+    Encrypted: Boolean;
+    EncKey: TBytes;
+    MacKey: TBytes;
+    KeyId: QWord;
+    NonceSalt: QWord;
+    NonceCounter: QWord;
+  end;
 
   TVdbLogEntry = record
     Kind: Byte;              // PUT / DEL / BASE
@@ -148,6 +171,8 @@ type
     FCount: Integer;
     FGroupSeq: Int64;
     FGroupTs: Int64;
+    FKey: TBytes;
+    FCrypto: TVdbLogCrypto;
     function SegPath(No: LongWord): string;
     procedure WriteSegHeader(S: TFileStream; SegNo: LongWord);
     procedure OpenNewSeg(No: LongWord);
@@ -169,7 +194,8 @@ type
     { ADbPath: .odb dosya yolu; gunluk <ADbPath>.log\ altina yazilir.
       ACreate=False ve dizin yoksa gunluk KAPALI kalir (Enabled=False) —
       sessizce baska yere yazmaz. }
-    procedure Open(const ADbPath: string; ACreate: Boolean);
+    procedure Open(const ADbPath: string; ACreate: Boolean;
+      const AKey: TBytes = nil);
     procedure Close;
     property Enabled: Boolean read FEnabled;
     property Dir: string read FDir;
@@ -224,14 +250,19 @@ type
   private
     FDbPath: string;
     FDir: string;
+    FKey: TBytes;
     FSegs: TList<LongWord>;
     function SegPath(No: LongWord): string;
     procedure CollectSegs;
+    { v4: segment basligindan sifreleme baglami; anahtar yoksa/yanlissa False. }
+    function CryptoForSeg(const AHdr: TBytes; out C: TVdbLogCrypto): Boolean;
+    function ReadSegCrypto(S: TFileStream; out C: TVdbLogCrypto;
+      out AHdr: TBytes): Boolean;
     { v3.7: bir segmentin ozeti (budama karari icin). }
     function SegSpan(const APath: string; out AMaxSeq, AMaxTs,
       ABytes: Int64; out ANames: TVdbLogBaseNameArray): Boolean;
   public
-    constructor Create(const ADbPath: string);
+    constructor Create(const ADbPath: string; const AKey: TBytes = nil);
     destructor Destroy; override;
     property Dir: string read FDir;
     function Exists: Boolean;
@@ -280,9 +311,10 @@ function VdbLogDirOf(const ADbPath: string): string;
   VdbLogPruneAt: kesim noktasi ACIKCA verilir (test/operasyon icin). }
 function VdbLogPruneAt(const ADbPath: string; CutoffMs: Int64;
   KeepBases: Integer; out AR: TVdbLogPruneResult;
-  out AErr: string): Boolean;
+  out AErr: string; const AKey: TBytes = nil): Boolean;
 function VdbLogPrune(const ADbPath: string; KeepDays, KeepBases: Integer;
-  out AR: TVdbLogPruneResult; out AErr: string): Boolean;{ SQL 'AS OF TIMESTAMP' metnini gunluk zamanina (UTC unix ms) cevirir.
+  out AR: TVdbLogPruneResult; out AErr: string;
+  const AKey: TBytes = nil): Boolean;{ SQL 'AS OF TIMESTAMP' metnini gunluk zamanina (UTC unix ms) cevirir.
   Kabul: 'YYYY-MM-DD' | 'YYYY-MM-DD HH:MM' | 'YYYY-MM-DD HH:MM:SS[.mmm]'
   Ayirici olarak 'T' de olabilir, sonda 'Z' yok sayilir. }
 function VdbLogParseTimestamp(const S: string; out Ms: Int64): Boolean;
@@ -301,11 +333,13 @@ function VdbLogDecodeGroup(const AData: TBytes;
 implementation
 
 function ReadOneRecordRaw(S: TStream; out E: TVdbLogEntry;
-  out AIsEnd: Boolean; out EndCount: LongWord; out ARaw: TBytes): Boolean;
+  out AIsEnd: Boolean; out EndCount: LongWord; out ARaw: TBytes;
+  const C: TVdbLogCrypto): Boolean;
   forward;
 
 function ReadOneRecord(S: TStream; out E: TVdbLogEntry;
-  out AIsEnd: Boolean; out EndCount: LongWord): Boolean; forward;
+  out AIsEnd: Boolean; out EndCount: LongWord;
+  const C: TVdbLogCrypto): Boolean; forward;
 
 function VdbLogNowMs: Int64;
 var
@@ -431,6 +465,135 @@ begin
   Result := 8 + Length(AOld) + Length(ANew);
 end;
 
+{ ------------------------------------------------ v4 sifreleme yardimcilari }
+
+function LogStrBytes(const S: string): TBytes;
+var
+  i: Integer;
+begin
+  SetLength(Result, Length(S));
+  for i := 1 to Length(S) do
+    Result[i - 1] := Ord(S[i]);
+end;
+
+procedure LogDerive(const AKey: TBytes; out C: TVdbLogCrypto);
+var
+  master, h: TBytes;
+begin
+  FillChar(C, SizeOf(C), 0);
+  if Length(AKey) = 0 then Exit;
+  if Length(AKey) > 64 then
+    master := VDbSha256(AKey)
+  else
+  begin
+    SetLength(master, Length(AKey));
+    Move(AKey[0], master[0], Length(AKey));
+  end;
+  C.Encrypted := True;
+  C.EncKey := VDbHmacSha256(master, LogStrBytes('VDBLOG-ENC-v1'));
+  C.MacKey := VDbHmacSha256(master, LogStrBytes('VDBLOG-MAC-v1'));
+  h := VDbSha256(master);
+  Move(h[0], C.KeyId, 8);
+end;
+
+function LogCryptoForSeg(const AHdr: TBytes; const AKey: TBytes;
+  out C: TVdbLogCrypto): Boolean;
+var
+  flags: LongWord;
+  keyId: QWord;
+begin
+  Result := False;
+  FillChar(C, SizeOf(C), 0);
+  if Length(AHdr) < VDBLOG_SEG_HDR then Exit;
+  flags := ReadU32(AHdr, 32);
+  if (flags and not VDBLOG_SEG_FLAG_ENC) <> 0 then Exit;
+  if (flags and VDBLOG_SEG_FLAG_ENC) = 0 then Exit(True);
+  if Length(AKey) = 0 then Exit;
+  LogDerive(AKey, C);
+  keyId := ReadU64(AHdr, 36);
+  if C.KeyId <> keyId then
+  begin
+    FillChar(C, SizeOf(C), 0);
+    Exit;
+  end;
+  Result := True;
+end;
+
+procedure LogNonce(var C: TVdbLogCrypto; out N: TBytes);
+var
+  ctr: QWord;
+begin
+  SetLength(N, VDBLOG_ENC_NONCE);
+  Inc(C.NonceCounter);
+  ctr := C.NonceCounter;
+  Move(C.NonceSalt, N[0], 8);
+  Move(ctr, N[8], 8);
+end;
+
+procedure LogXorInPlace(const AKey, ANonce: TBytes; P: PByte; ALen: Integer);
+var
+  ctx: TVdbAes256Ctr;
+begin
+  if ALen <= 0 then Exit;
+  VDbAes256CtrInit(@AKey[0], @ANonce[0], ctx);
+  VDbAes256CtrCrypt(ctx, P, P, ALen);
+end;
+
+function LogMac(const C: TVdbLogCrypto; AHdr: PByte;
+  const AEnv: TBytes): TBytes;
+var
+  buf: TBytes;
+begin
+  SetLength(buf, VDBLOG_REC_HDR + Length(AEnv));
+  Move(AHdr^, buf[0], VDBLOG_REC_HDR);
+  if Length(AEnv) > 0 then
+    Move(AEnv[0], buf[VDBLOG_REC_HDR], Length(AEnv));
+  Result := VDbHmacSha256(C.MacKey, buf);
+end;
+
+function LogEqual32(const A, B: TBytes): Boolean;
+var
+  i, d: Integer;
+begin
+  Result := False;
+  if (Length(A) <> 32) or (Length(B) <> 32) then Exit;
+  d := 0;
+  for i := 0 to 31 do
+    d := d or (A[i] xor B[i]);
+  Result := d = 0;
+end;
+
+{ Sifreli kayit yukunden duz metni cikarir; tag ONCE dogrulanir. }
+function LogDecodePayload(const C: TVdbLogCrypto; const ARec: TBytes;
+  APayloadLen: Integer; out APlain: TBytes): Boolean;
+var
+  tag, calc, nonce: TBytes;
+  cipherLen: Integer;
+begin
+  APlain := nil;
+  Result := False;
+  if APayloadLen < 0 then Exit;
+  if not C.Encrypted then
+  begin
+    APlain := Copy(ARec, VDBLOG_REC_HDR, APayloadLen);
+    Exit(True);
+  end;
+  if APayloadLen < VDBLOG_ENC_OVERHEAD then Exit;
+  SetLength(nonce, VDBLOG_ENC_NONCE);
+  Move(ARec[VDBLOG_REC_HDR], nonce[0], VDBLOG_ENC_NONCE);
+  cipherLen := APayloadLen - VDBLOG_ENC_OVERHEAD;
+  SetLength(tag, VDBLOG_ENC_TAG);
+  Move(ARec[VDBLOG_REC_HDR + VDBLOG_ENC_NONCE + cipherLen], tag[0],
+    VDBLOG_ENC_TAG);
+  calc := LogMac(C, @ARec[0], Copy(ARec, VDBLOG_REC_HDR,
+    APayloadLen - VDBLOG_ENC_TAG));
+  if not LogEqual32(tag, calc) then Exit;
+  APlain := Copy(ARec, VDBLOG_REC_HDR + VDBLOG_ENC_NONCE, cipherLen);
+  if cipherLen > 0 then
+    LogXorInPlace(C.EncKey, nonce, @APlain[0], cipherLen);
+  Result := True;
+end;
+
 { ================================================================ yazici }
 
 constructor TVdbChangeLog.Create;
@@ -473,6 +636,11 @@ begin
   PutU32(h, 12, SegNo);
   PutU64(h, 16, FGuid);
   PutU64(h, 24, QWord(VdbLogNowMs));
+  if FCrypto.Encrypted then
+  begin
+    PutU32(h, 32, VDBLOG_SEG_FLAG_ENC);
+    PutU64(h, 36, FCrypto.KeyId);
+  end;
   crc := VDbCrc32OfBytes(h, VDBLOG_SEG_HDR - 4);
   PutU32(h, VDBLOG_SEG_HDR - 4, crc);
   S.WriteBuffer(h[0], VDBLOG_SEG_HDR);
@@ -591,7 +759,7 @@ begin
       repeat
         if (sr.Attr and faDirectory) = 0 then NoteSeg(ExtractFileName(sr.Name));
       until FindNext(sr) <> 0;
-      FindClose(sr);
+      SysUtils.FindClose(sr);
     end;
     if segs.Count = 0 then Exit;
     segs.Sort;
@@ -652,16 +820,32 @@ begin
     xor QWord(GetTickCount64) xor QWord(VdbLogNowMs);
 end;
 
-procedure TVdbChangeLog.Open(const ADbPath: string; ACreate: Boolean);
+procedure TVdbChangeLog.Open(const ADbPath: string; ACreate: Boolean;
+  const AKey: TBytes);
 var
   lastSeq: Int64;
   lastGen, lastSeg: LongWord;
+  hdr, tmpKey: TBytes;
+  segCrypto: TVdbLogCrypto;
+  segFlags: LongWord;
+  segKeyId: QWord;
 begin
   Close;
   FDbPath := ADbPath;
   FDir := VdbLogDirOf(ADbPath);
   FEnabled := False;
   FError := '';
+  SetLength(FKey, Length(AKey));
+  if Length(AKey) > 0 then
+    Move(AKey[0], FKey[0], Length(AKey));
+  LogDerive(FKey, FCrypto);
+  if FCrypto.Encrypted then
+  begin
+    Randomize;
+    FCrypto.NonceSalt := QWord(VdbLogNowMs) xor QWord(GetTickCount64) xor
+      (QWord(Random(MaxInt)) shl 21) xor QWord(Random(MaxInt));
+    FCrypto.NonceCounter := 0;
+  end;
   if not DirectoryExists(FDir) then
   begin
     if not ACreate then Exit;
@@ -704,6 +888,43 @@ begin
       Exit;
     end;
   end;
+  { v4: son segmentin sifreleme modu bizimkinden farkliysa (eski duz metin
+    gunluk + sifreli acilis ya da tersi) o segmente EKLEME YAPILAMAZ:
+    kayit bicimi segment basligiyla belirlenir. Yeni segment acilir.
+    Sifreli segmentin anahtar kimligi farkliysa acikca hata verilir. }
+  if FSeg.Size >= VDBLOG_SEG_HDR then
+  begin
+    SetLength(hdr, VDBLOG_SEG_HDR);
+    FSeg.Position := 0;
+    if FSeg.Read(hdr[0], VDBLOG_SEG_HDR) = VDBLOG_SEG_HDR then
+    begin
+      segFlags := ReadU32(hdr, 32);
+      segKeyId := ReadU64(hdr, 36);
+      if (segFlags and VDBLOG_SEG_FLAG_ENC) <> 0 then
+      begin
+        if not FCrypto.Encrypted then
+        begin
+          FError := 'degisim gunlugu sifreli; veritabani anahtari yok';
+          FSeg.Free;
+          FSeg := nil;
+          Exit;
+        end;
+        if segKeyId <> FCrypto.KeyId then
+        begin
+          FError := 'degisim gunlugu anahtar kimligi uyusmuyor';
+          FSeg.Free;
+          FSeg := nil;
+          Exit;
+        end;
+      end
+      else if FCrypto.Encrypted then
+      begin
+        FreeAndNil(FSeg);
+        OpenNewSeg(lastSeg + 1);
+      end;
+    end;
+    FSeg.Position := FSeg.Size;
+  end;
   FEnabled := True;
 end;
 
@@ -730,21 +951,51 @@ end;
 function TVdbChangeLog.BuildRec(AMagic: LongWord; AKind: Byte; ASeq, ATsMs: Int64;
   ATableId: Integer; AKey: QWord; const Payload: TBytes): TBytes;
 var
-  total: Integer;
+  total, plainLen, envLen: Integer;
   crc: LongWord;
+  nonce, env, tag: TBytes;
 begin
-  total := VDBLOG_REC_HDR + Length(Payload) + 4;
+  plainLen := Length(Payload);
+  if FCrypto.Encrypted then
+  begin
+    envLen := VDBLOG_ENC_OVERHEAD + plainLen;
+    total := VDBLOG_REC_HDR + envLen + 4;
+    SetLength(Result, total);
+    FillChar(Result[0], VDBLOG_REC_HDR, 0);
+    PutU32(Result, 0, AMagic);
+    PutU32(Result, 4, LongWord(envLen));
+    Move(ASeq, Result[8], 8);
+    Move(ATsMs, Result[16], 8);
+    Result[24] := AKind;
+    PutU32(Result, 28, LongWord(ATableId));
+    PutU64(Result, 32, AKey);
+    LogNonce(FCrypto, nonce);
+    Move(nonce[0], Result[VDBLOG_REC_HDR], VDBLOG_ENC_NONCE);
+    if plainLen > 0 then
+      Move(Payload[0], Result[VDBLOG_REC_HDR + VDBLOG_ENC_NONCE], plainLen);
+    if plainLen > 0 then
+      LogXorInPlace(FCrypto.EncKey, nonce,
+        @Result[VDBLOG_REC_HDR + VDBLOG_ENC_NONCE], plainLen);
+    env := Copy(Result, VDBLOG_REC_HDR, envLen - VDBLOG_ENC_TAG);
+    tag := LogMac(FCrypto, @Result[0], env);
+    Move(tag[0], Result[VDBLOG_REC_HDR + envLen - VDBLOG_ENC_TAG],
+      VDBLOG_ENC_TAG);
+    crc := VDbCrc32OfBytes(Result, total - 4);
+    PutU32(Result, total - 4, crc);
+    Exit;
+  end;
+  total := VDBLOG_REC_HDR + plainLen + 4;
   SetLength(Result, total);
   FillChar(Result[0], VDBLOG_REC_HDR, 0);
   PutU32(Result, 0, AMagic);;
-  PutU32(Result, 4, LongWord(Length(Payload)));
+  PutU32(Result, 4, LongWord(plainLen));
   Move(ASeq, Result[8], 8);
   Move(ATsMs, Result[16], 8);
   Result[24] := AKind;
   PutU32(Result, 28, LongWord(ATableId));
   PutU64(Result, 32, AKey);
-  if Length(Payload) > 0 then
-    Move(Payload[0], Result[VDBLOG_REC_HDR], Length(Payload));
+  if plainLen > 0 then
+    Move(Payload[0], Result[VDBLOG_REC_HDR], plainLen);
   crc := VDbCrc32OfBytes(Result, total - 4);
   PutU32(Result, total - 4, crc);
 end;
@@ -773,12 +1024,54 @@ end;
   P-68: TBytes yerine isaretciler — bos dizi icin @Dizi[0] riski yok. }
 function PutChangeRecAt(var Buf: TBytes; Pos: Integer; AMagic: LongWord;
   AKind: Byte; ASeq, ATsMs: Int64; ATableId: Integer; AKey: QWord;
-  AOld: PByte; AOldLen: Integer; ANew: PByte; ANewLen: Integer): Integer;
+  AOld: PByte; AOldLen: Integer; ANew: PByte; ANewLen: Integer;
+  var C: TVdbLogCrypto): Integer;
 var
-  payloadLen, recLen, p: Integer;
+  payloadLen, recLen, envLen, p: Integer;
+  nonce, env, tag: TBytes;
 begin
   payloadLen := 8 + AOldLen;
   if AKind = VDBLOG_KIND_PUT then Inc(payloadLen, ANewLen);
+  if C.Encrypted then
+  begin
+    envLen := VDBLOG_ENC_OVERHEAD + payloadLen;
+    recLen := VDBLOG_REC_HDR + envLen + 4;
+    FillChar(Buf[Pos], VDBLOG_REC_HDR, 0);
+    PutU32(Buf, Pos, AMagic);
+    PutU32(Buf, Pos + 4, LongWord(envLen));
+    Move(ASeq, Buf[Pos + 8], 8);
+    Move(ATsMs, Buf[Pos + 16], 8);
+    Buf[Pos + 24] := AKind;
+    PutU32(Buf, Pos + 28, LongWord(ATableId));
+    PutU64(Buf, Pos + 32, AKey);
+    LogNonce(C, nonce);
+    Move(nonce[0], Buf[Pos + VDBLOG_REC_HDR], VDBLOG_ENC_NONCE);
+    p := Pos + VDBLOG_REC_HDR + VDBLOG_ENC_NONCE;
+    PutU32(Buf, p, LongWord(AOldLen));
+    if AKind = VDBLOG_KIND_PUT then
+      PutU32(Buf, p + 4, LongWord(ANewLen))
+    else
+      PutU32(Buf, p + 4, 0);
+    Inc(p, 8);
+    if AOldLen > 0 then
+    begin
+      Move(AOld^, Buf[p], AOldLen);
+      Inc(p, AOldLen);
+    end;
+    if (AKind = VDBLOG_KIND_PUT) and (ANewLen > 0) then
+    begin
+      Move(ANew^, Buf[p], ANewLen);
+      Inc(p, ANewLen);
+    end;
+    LogXorInPlace(C.EncKey, nonce,
+      @Buf[Pos + VDBLOG_REC_HDR + VDBLOG_ENC_NONCE], payloadLen);
+    env := Copy(Buf, Pos + VDBLOG_REC_HDR, envLen - VDBLOG_ENC_TAG);
+    tag := LogMac(C, @Buf[Pos], env);
+    Move(tag[0], Buf[Pos + VDBLOG_REC_HDR + envLen - VDBLOG_ENC_TAG],
+      VDBLOG_ENC_TAG);
+    PutU32(Buf, Pos + recLen - 4, VDbCrc32Of(Buf[Pos], recLen - 4));
+    Exit(Pos + recLen);
+  end;
   recLen := VDBLOG_REC_HDR + payloadLen + 4;
   FillChar(Buf[Pos], VDBLOG_REC_HDR, 0);
   PutU32(Buf, Pos, AMagic);
@@ -837,6 +1130,8 @@ begin
   payloadLen := 8 + AOldLen;
   if AKind = VDBLOG_KIND_PUT then Inc(payloadLen, ANewLen);
   recLen := VDBLOG_REC_HDR + payloadLen + 4;
+  if FCrypto.Encrypted then
+    Inc(recLen, VDBLOG_ENC_OVERHEAD);
   FGroupBytes := FGroupBytes + recLen;
   if FGroupBytes > VDBLOG_GROUP_MAX then
     raise EVdbChangeLog.Create(Format(
@@ -844,7 +1139,8 @@ begin
       [FGroupBytes, VDBLOG_GROUP_MAX]));
   GrowBuf(recLen);
   FPos := PutChangeRecAt(FBuf, FPos, VDBLOG_MAGIC_REC, AKind,
-    FGroupSeq, FGroupTs, ATableId, AKey, AOld, AOldLen, ANew, ANewLen);
+    FGroupSeq, FGroupTs, ATableId, AKey, AOld, AOldLen, ANew, ANewLen,
+    FCrypto);
   Inc(FCount);
 end;
 
@@ -895,6 +1191,7 @@ function TVdbChangeLog.EndGroup(AEngineLsn: LongWord;
   out ASeq, ATsMs: Int64): Boolean;
 var
   total, pos, recLen: Integer;
+  nonce, env, tag: TBytes;
   seq, ts: Int64;
   posBefore: Int64;
 begin
@@ -918,19 +1215,47 @@ begin
     SetLength + FillChar + CRC, (c) Move ile ucuncu kopya vardi — satir basina
     2 bellek ayirmasi + 1 kopya. Alanlar BuildRec ile BIREBIR ayni
     (magic/boy/seq/ts/kind/tableId/LSN/payload/CRC, ayni sira). }
-  recLen := VDBLOG_REC_HDR + 4 + 4;
-  GrowBuf(recLen);
-  pos := FPos;
-  FillChar(FBuf[pos], VDBLOG_REC_HDR, 0);
-  PutU32(FBuf, pos, VDBLOG_MAGIC_END);
-  PutU32(FBuf, pos + 4, 4);
-  Move(seq, FBuf[pos + 8], 8);
-  Move(ts, FBuf[pos + 16], 8);
-  FBuf[pos + 24] := 0;
-  PutU32(FBuf, pos + 28, 0);
-  PutU64(FBuf, pos + 32, AEngineLsn);
-  PutU32(FBuf, pos + VDBLOG_REC_HDR, LongWord(FCount));
-  PutU32(FBuf, pos + recLen - 4, VDbCrc32Of(FBuf[pos], recLen - 4));
+  if FCrypto.Encrypted then
+  begin
+    recLen := VDBLOG_REC_HDR + VDBLOG_ENC_OVERHEAD + 4 + 4;
+    GrowBuf(recLen);
+    pos := FPos;
+    FillChar(FBuf[pos], VDBLOG_REC_HDR, 0);
+    PutU32(FBuf, pos, VDBLOG_MAGIC_END);
+    PutU32(FBuf, pos + 4, LongWord(VDBLOG_ENC_OVERHEAD + 4));
+    Move(seq, FBuf[pos + 8], 8);
+    Move(ts, FBuf[pos + 16], 8);
+    FBuf[pos + 24] := 0;
+    PutU32(FBuf, pos + 28, 0);
+    PutU64(FBuf, pos + 32, AEngineLsn);
+    LogNonce(FCrypto, nonce);
+    Move(nonce[0], FBuf[pos + VDBLOG_REC_HDR], VDBLOG_ENC_NONCE);
+    PutU32(FBuf, pos + VDBLOG_REC_HDR + VDBLOG_ENC_NONCE, LongWord(FCount));
+    LogXorInPlace(FCrypto.EncKey, nonce,
+      @FBuf[pos + VDBLOG_REC_HDR + VDBLOG_ENC_NONCE], 4);
+    env := Copy(FBuf, pos + VDBLOG_REC_HDR,
+      VDBLOG_ENC_OVERHEAD + 4 - VDBLOG_ENC_TAG);
+    tag := LogMac(FCrypto, @FBuf[pos], env);
+    Move(tag[0], FBuf[pos + VDBLOG_REC_HDR + VDBLOG_ENC_OVERHEAD + 4 -
+      VDBLOG_ENC_TAG], VDBLOG_ENC_TAG);
+    PutU32(FBuf, pos + recLen - 4, VDbCrc32Of(FBuf[pos], recLen - 4));
+  end
+  else
+  begin
+    recLen := VDBLOG_REC_HDR + 4 + 4;
+    GrowBuf(recLen);
+    pos := FPos;
+    FillChar(FBuf[pos], VDBLOG_REC_HDR, 0);
+    PutU32(FBuf, pos, VDBLOG_MAGIC_END);
+    PutU32(FBuf, pos + 4, 4);
+    Move(seq, FBuf[pos + 8], 8);
+    Move(ts, FBuf[pos + 16], 8);
+    FBuf[pos + 24] := 0;
+    PutU32(FBuf, pos + 28, 0);
+    PutU64(FBuf, pos + 32, AEngineLsn);
+    PutU32(FBuf, pos + VDBLOG_REC_HDR, LongWord(FCount));
+    PutU32(FBuf, pos + recLen - 4, VDbCrc32Of(FBuf[pos], recLen - 4));
+  end;
   total := pos + recLen;
   try
     if FSeg = nil then
@@ -1008,10 +1333,12 @@ function TVdbChangeLog.AppendForeignGroup(const ARaw: TBytes;
   AEngineLsn: LongWord): Int64;
 var
   ms: TMemoryStream;
-  frame: TBytes;
-  pos, fl, rl, n: Integer;
+  frame, payload: TBytes;
+  pos, fl, rl, n, tid: Integer;
   magic: LongWord;
-  newSeq: Int64;
+  newSeq, ts: Int64;
+  kind: Byte;
+  keyv: QWord;
   crc: LongWord;
   total: Int64;
   posBefore: Int64;
@@ -1059,12 +1386,22 @@ begin
         Exit;
       end;
       frame := Copy(ARaw, pos, fl);
-      PutU64(frame, 8, QWord(newSeq));
+      payload := Copy(frame, VDBLOG_REC_HDR, rl);
+      ts := ReadI64(frame, 16);
       if magic = VDBLOG_MAGIC_END then
-        PutU64(frame, 32, QWord(AEngineLsn));
-      crc := VDbCrc32OfBytes(frame, fl - 4);
-      PutU32(frame, fl - 4, crc);
-      ms.WriteBuffer(frame[0], fl);
+      begin
+        kind := 0;
+        tid := 0;
+        keyv := QWord(AEngineLsn);
+      end
+      else
+      begin
+        kind := frame[24];
+        tid := Integer(ReadU32(frame, 28));
+        keyv := ReadU64(frame, 32);
+      end;
+      frame := BuildRec(magic, kind, newSeq, ts, tid, keyv, payload);
+      ms.WriteBuffer(frame[0], Length(frame));
       pos := pos + fl;
     end;
     if pos <> n then
@@ -1107,11 +1444,15 @@ end;
 
 { =============================================================== okuyucu }
 
-constructor TVdbLogReader.Create(const ADbPath: string);
+constructor TVdbLogReader.Create(const ADbPath: string;
+  const AKey: TBytes);
 begin
   inherited Create;
   FDbPath := ADbPath;
   FDir := VdbLogDirOf(ADbPath);
+  SetLength(FKey, Length(AKey));
+  if Length(AKey) > 0 then
+    Move(AKey[0], FKey[0], Length(AKey));
   FSegs := TList<LongWord>.Create;
   CollectSegs;
 end;
@@ -1147,7 +1488,7 @@ begin
         if v > 0 then FSegs.Add(v);
       end;
     until FindNext(sr) <> 0;
-    FindClose(sr);
+    SysUtils.FindClose(sr);
   end;
   FSegs.Sort;
 end;
@@ -1162,6 +1503,23 @@ begin
   Result := FSegs.Count;
 end;
 
+function TVdbLogReader.CryptoForSeg(const AHdr: TBytes;
+  out C: TVdbLogCrypto): Boolean;
+begin
+  Result := LogCryptoForSeg(AHdr, FKey, C);
+end;
+
+function TVdbLogReader.ReadSegCrypto(S: TFileStream; out C: TVdbLogCrypto;
+  out AHdr: TBytes): Boolean;
+begin
+  Result := False;
+  SetLength(AHdr, VDBLOG_SEG_HDR);
+  S.Position := 0;
+  if S.Read(AHdr[0], VDBLOG_SEG_HDR) <> VDBLOG_SEG_HDR then Exit;
+  if ReadU32(AHdr, 0) <> VDBLOG_MAGIC_SEG then Exit;
+  Result := CryptoForSeg(AHdr, C);
+end;
+
 function TVdbLogReader.LastState(out ALastSeq: Int64;
   out ALastEndLsn: LongWord): Boolean;
 var
@@ -1174,6 +1532,7 @@ var
   tailSeq: Int64;
   tailLsn: LongWord;
   tailEnd: Boolean;
+  segC: TVdbLogCrypto;
 begin
   Result := False;
   ALastSeq := 0;
@@ -1187,6 +1546,7 @@ begin
       SetLength(hdr, VDBLOG_SEG_HDR);
       if S.Read(hdr[0], VDBLOG_SEG_HDR) <> VDBLOG_SEG_HDR then Continue;
       if ReadU32(hdr, 0) <> VDBLOG_MAGIC_SEG then Continue;
+      if not CryptoForSeg(hdr, segC) then Continue;
       { v3.5: son kayit O(1) okunur. Eskiden her ACILISTA tum gunluk
         (600k kayit / 57 MB) bastan sona CRC'lenerek okunuyordu: acilis
         20 s'ye cikiyordu. Kuyruk END ise durum odur; BASE ise ya da kuyruk
@@ -1202,7 +1562,7 @@ begin
         end;
       end;
       S.Position := VDBLOG_SEG_HDR;
-      while ReadOneRecord(S, E, isEnd, cnt) do
+      while ReadOneRecord(S, E, isEnd, cnt, segC) do
       begin
         if not isEnd then Continue;
         ALastSeq := E.Seq;
@@ -1219,10 +1579,11 @@ end;
   End=True ise kayit grup sonudur (END); EndCount grup kayit sayisidir.
   Kesik/bozuk kuyrukta False doner. }
 function ReadOneRecordRaw(S: TStream; out E: TVdbLogEntry;
-  out AIsEnd: Boolean; out EndCount: LongWord; out ARaw: TBytes): Boolean;
+  out AIsEnd: Boolean; out EndCount: LongWord; out ARaw: TBytes;
+  const C: TVdbLogCrypto): Boolean;
 var
-  hdr, payload, all: TBytes;
-  rl, oldLen, newLen, nb: Integer;
+  hdr, payload, all, plain, prec: TBytes;
+  rl, oldLen, newLen, nb, precLen: Integer;
   crcCalc, crcStored: LongWord;
 begin
   Result := False;
@@ -1246,7 +1607,24 @@ begin
   crcCalc := VDbCrc32OfBytes(all, Length(all) - 4);
   crcStored := ReadU32(all, Length(all) - 4);
   if crcCalc <> crcStored then Exit;
-  ARaw := all;
+  { v4: sifreli kayitta tag ONCE dogrulanir; cozulen DUZ kayit hem ARaw
+    (tasima icin) hem de alan ayristirmasi icin kullanilir. }
+  if C.Encrypted then
+  begin
+    if not LogDecodePayload(C, all, rl, plain) then Exit;
+    precLen := VDBLOG_REC_HDR + Length(plain) + 4;
+    SetLength(prec, precLen);
+    Move(all[0], prec[0], VDBLOG_REC_HDR);
+    PutU32(prec, 4, LongWord(Length(plain)));
+    if Length(plain) > 0 then
+      Move(plain[0], prec[VDBLOG_REC_HDR], Length(plain));
+    PutU32(prec, precLen - 4, VDbCrc32OfBytes(prec, precLen - 4));
+    ARaw := prec;
+    payload := plain;
+    rl := Length(plain);
+  end
+  else
+    ARaw := all;
 
   E.Seq := ReadI64(hdr, 8);
   E.TsMs := ReadI64(hdr, 16);
@@ -1298,11 +1676,250 @@ end;
 
 { Geriye uyumlu sarmalayici: ham baytlari istemeyen cagirilar. }
 function ReadOneRecord(S: TStream; out E: TVdbLogEntry;
-  out AIsEnd: Boolean; out EndCount: LongWord): Boolean;
+  out AIsEnd: Boolean; out EndCount: LongWord;
+  const C: TVdbLogCrypto): Boolean;
 var
   dummy: TBytes;
 begin
-  Result := ReadOneRecordRaw(S, E, AIsEnd, EndCount, dummy);
+  Result := ReadOneRecordRaw(S, E, AIsEnd, EndCount, dummy, C);
+end;
+
+{ --- segment kayit dizini (R-55) ------------------------------------------
+
+  SeqRange ve ExtractGroups ONCEDEN her cagrida tum segmentleri bastan sona
+  okuyup SIFRE COZUYORDU. PUMP basina iki tam tarama => O(N^2): 900 s soak'ta
+  verim 23 satir/s'den ~3 satir/s'ye dusuyordu. Burada segment basina kayit
+  konumlari ONBELLEKTE tutulur; dosya yalnizca BUYUDUGUNDE kuyruk taranir.
+
+  Onbellek yalniz hizlandiricidir: her yeni kayit ReadOneRecordRaw ile ayni
+  dogrulamadan (cerceve/CRC/HMAC) gecer. ExtractGroups aramayi onbellekten
+  yapar ama bulunan konumdaki kaydin seq'ini BEKLENEN degerle karsilastirir;
+  uyusmazsa tam taramaya duser (bayat/degistirilmis dosya guvenle ele alinir).
+
+  AIdxRec: bir kaydin dosya konumu + seq'i. IsPoint: grup sonu (END) ya da
+  taban (BASE) - yalniz bunlar SeqRange'e sayilir.
+}
+type
+  TVdbLogIdxRec = packed record
+    Seq: Int64;
+    Pos: Int64;
+    IsPoint: Boolean;
+  end;
+
+  TVdbLogSegIdx = class
+  public
+    Path: string;
+    KeyId: QWord;
+    Encrypted: Boolean;
+    ParsedSize: Int64;   // onbellege alinmis onek uzunlugu
+    ParsePos: Int64;     // son basarili kayittan sonraki konum
+    Stamp: Int64;        // ParsedSize icin dosya damgasi
+    Recs: array of TVdbLogIdxRec;
+    HasPoint: Boolean;
+    FirstSeq, LastSeq: Int64;
+    Complete: Boolean;
+  end;
+
+var
+  GSegIdx: TList<TVdbLogSegIdx> = nil;
+  { R-56: segment dizini surec genelinde PAYLASILIR. Replikasyon okumasi
+    (SeqRange/ExtractGroups) birden fazla is parcacigindan cagrilabildigi
+    icin tum dizin erisimi bu kilit altinda yapilir; aksi halde TList.Add
+    ve Recs yeniden boyutlandirmasi yarisir (bellek bozulmasi). }
+  GSegIdxGate: TCriticalSection;
+
+function LogSegStamp(const APath: string): Int64;
+{$IFDEF WINDOWS}
+var
+  d: TWin32FileAttributeData;
+begin
+  Result := -1;
+  if GetFileAttributesExW(PWideChar(UTF8Decode(APath)), GetFileExInfoStandard,
+    @d) then
+    Result := (Int64(d.ftLastWriteTime.dwHighDateTime) shl 32) or
+      Int64(d.ftLastWriteTime.dwLowDateTime);
+end;
+{$ENDIF}
+{$IFDEF UNIX}
+var
+  st: Stat;
+begin
+  Result := -1;
+  if fpStat(PChar(APath), st) = 0 then
+    Result := (Int64(st.st_mtime) shl 32) xor Int64(st.st_size);
+end;
+{$ENDIF}
+
+function LogSegIdxOf(const APath: string): TVdbLogSegIdx;
+var
+  i: Integer;
+begin
+  if GSegIdx = nil then GSegIdx := TList<TVdbLogSegIdx>.Create;
+  for i := 0 to GSegIdx.Count - 1 do
+    if GSegIdx[i].Path = APath then Exit(GSegIdx[i]);
+  Result := TVdbLogSegIdx.Create;
+  Result.Path := APath;
+  Result.ParsePos := 0;
+  Result.ParsedSize := 0;
+  Result.HasPoint := False;
+  Result.Complete := False;
+  GSegIdx.Add(Result);
+end;
+
+{ Segment dizinini guncel tut. False: baslik/anahtar okunamadi (cagiran
+  segmenti atlar; eski tam tarama yolu da ayni sekilde atlardi). }
+function LogSegIdxEnsure(const APath: string; const AKey: TBytes;
+  out AIdx: TVdbLogSegIdx): Boolean;
+var
+  S: TFileStream;
+  hdr: TBytes;
+  E: TVdbLogEntry;
+  isEnd: Boolean;
+  cnt: LongWord;
+  raw: TBytes;
+  C: TVdbLogCrypto;
+  sz, startPos, goodPos, stamp: Int64;
+  n: Integer;
+  restart: Boolean;
+begin
+  AIdx := LogSegIdxOf(APath);
+  Result := False;
+  restart := False;
+  while True do
+  begin
+  if not FileExists(APath) then Exit;
+  stamp := LogSegStamp(APath);
+  sz := 0;
+  S := nil;
+  try
+    S := TFileStream.Create(APath, fmOpenRead or fmShareDenyNone);
+  except
+    Exit;
+  end;
+  try
+    sz := S.Size;
+    { Dosya kuculdu ya da ayni boyutta icerik degisti: onbellegi sifirla. }
+    if (AIdx.ParsedSize > 0) and
+       ((sz < AIdx.ParsedSize) or
+        ((sz = AIdx.ParsedSize) and (stamp <> AIdx.Stamp))) then
+    begin
+      AIdx.Recs := nil;
+      AIdx.ParsePos := 0;
+      AIdx.ParsedSize := 0;
+      AIdx.HasPoint := False;
+      AIdx.Complete := False;
+    end;
+    if (AIdx.ParsedSize > 0) and (sz = AIdx.ParsedSize) and
+       (stamp = AIdx.Stamp) then
+      Exit(True);
+    if AIdx.ParsePos = 0 then
+    begin
+      SetLength(hdr, VDBLOG_SEG_HDR);
+      S.Position := 0;
+      if S.Read(hdr[0], VDBLOG_SEG_HDR) <> VDBLOG_SEG_HDR then Exit;
+      if ReadU32(hdr, 0) <> VDBLOG_MAGIC_SEG then Exit;
+      if not LogCryptoForSeg(hdr, AKey, C) then Exit;
+      AIdx.KeyId := C.KeyId;
+      AIdx.Encrypted := C.Encrypted;
+      AIdx.ParsePos := VDBLOG_SEG_HDR;
+      AIdx.ParsedSize := VDBLOG_SEG_HDR;
+      AIdx.HasPoint := False;
+      AIdx.Recs := nil;
+    end
+    else
+    begin
+      { Ayni segment tekrar okunuyorsa anahtar/sifreleme kimligi ayni olmali. }
+      SetLength(hdr, VDBLOG_SEG_HDR);
+      S.Position := 0;
+      if S.Read(hdr[0], VDBLOG_SEG_HDR) <> VDBLOG_SEG_HDR then Exit;
+      if ReadU32(hdr, 0) <> VDBLOG_MAGIC_SEG then Exit;
+      if not LogCryptoForSeg(hdr, AKey, C) then Exit;
+      if (C.KeyId <> AIdx.KeyId) or (C.Encrypted <> AIdx.Encrypted) then
+      begin
+        AIdx.Recs := nil;
+        AIdx.ParsePos := VDBLOG_SEG_HDR;
+        AIdx.ParsedSize := VDBLOG_SEG_HDR;
+        AIdx.HasPoint := False;
+      end;
+    end;
+    n := Length(AIdx.Recs);
+    goodPos := AIdx.ParsePos;
+    S.Position := goodPos;
+    restart := False;
+    while True do
+    begin
+      startPos := S.Position;
+      if not ReadOneRecordRaw(S, E, isEnd, cnt, raw, C) then
+      begin
+        S.Position := startPos;
+        goodPos := startPos;
+        Break;
+      end;
+      { Buyume sirasinda dosya yeniden yazildiysa seq geri gider: sifirla. }
+      if AIdx.HasPoint and (startPos >= AIdx.ParsedSize) and
+         (E.Seq <= AIdx.LastSeq) then
+      begin
+        restart := True;
+        Break;
+      end;
+      SetLength(AIdx.Recs, n + 1);
+      AIdx.Recs[n].Seq := E.Seq;
+      AIdx.Recs[n].Pos := startPos;
+      AIdx.Recs[n].IsPoint := isEnd or (E.Kind = VDBLOG_KIND_BASE);
+      if AIdx.Recs[n].IsPoint then
+      begin
+        if not AIdx.HasPoint then AIdx.FirstSeq := E.Seq;
+        AIdx.LastSeq := E.Seq;
+        AIdx.HasPoint := True;
+      end;
+      Inc(n);
+      goodPos := S.Position;
+    end;
+    if restart then
+    begin
+      AIdx.Recs := nil;
+      AIdx.ParsePos := 0;
+      AIdx.ParsedSize := 0;
+      AIdx.HasPoint := False;
+      AIdx.Complete := False;
+    end
+    else
+    begin
+      AIdx.ParsePos := goodPos;
+      AIdx.ParsedSize := goodPos;
+      AIdx.Complete := (goodPos >= sz);
+      AIdx.Stamp := stamp;
+      Result := True;
+    end;
+  finally
+    S.Free;
+  end;
+  if not restart then Exit;
+  restart := False;
+  end;
+end;
+
+{ FromSeq'ten BUYUK ilk kaydin konumu (ikili arama). True + APos/ASeq. }
+function LogSegIdxFirstAfter(AIdx: TVdbLogSegIdx; AFrom: Int64;
+  out APos, ASeq: Int64): Boolean;
+var
+  lo, hi, mid: Integer;
+begin
+  Result := False;
+  APos := 0;
+  ASeq := 0;
+  lo := 0;
+  hi := Length(AIdx.Recs) - 1;
+  while lo <= hi do
+  begin
+    mid := (lo + hi) div 2;
+    if AIdx.Recs[mid].Seq <= AFrom then lo := mid + 1
+    else hi := mid - 1;
+  end;
+  if lo >= Length(AIdx.Recs) then Exit;
+  APos := AIdx.Recs[lo].Pos;
+  ASeq := AIdx.Recs[lo].Seq;
+  Result := True;
 end;
 
 function VdbLogDecodeGroup(const AData: TBytes;
@@ -1314,16 +1931,18 @@ var
   cnt: LongWord;
   raw: TBytes;
   n: Integer;
+  nk: TVdbLogCrypto;
 begin
   AEntries := nil;
   Result := False;
   n := 0;
+  FillChar(nk, SizeOf(nk), 0);
   ms := TMemoryStream.Create;
   try
     if Length(AData) > 0 then
       ms.WriteBuffer(AData[0], Length(AData));
     ms.Position := 0;
-    while ReadOneRecordRaw(ms, E, isEnd, cnt, raw) do
+    while ReadOneRecordRaw(ms, E, isEnd, cnt, raw, nk) do
     begin
       if isEnd then
       begin
@@ -1344,9 +1963,10 @@ function TVdbLogReader.ListBases: TVdbLogBaseArray;
 var
   i, n, rl, pos, segSize, nb: Integer;
   S: TFileStream;
-  buf, rec: TBytes;
+  buf, rec, plain: TBytes;
   b: TVdbLogBase;
   magic: LongWord;
+  segC: TVdbLogCrypto;
 begin
   Result := nil;
   n := 0;
@@ -1366,6 +1986,7 @@ begin
       S.Position := 0;
       if S.Read(buf[0], segSize) <> segSize then Continue;
       if ReadU32(buf, 0) <> VDBLOG_MAGIC_SEG then Continue;
+      if not CryptoForSeg(buf, segC) then Continue;
       pos := VDBLOG_SEG_HDR;
       while pos + VDBLOG_REC_HDR <= segSize do
       begin
@@ -1380,21 +2001,22 @@ begin
           { Taban kaydi TAM (CRC dahil) dogrulanir. }
           SetLength(rec, VDBLOG_REC_HDR + rl + 4);
           Move(buf[pos], rec[0], Length(rec));
-          if ReadU32(rec, Length(rec) - 4) = VDbCrc32OfBytes(rec,
-            Length(rec) - 4) then
+          if (ReadU32(rec, Length(rec) - 4) = VDbCrc32OfBytes(rec,
+            Length(rec) - 4)) and LogDecodePayload(segC, rec, rl, plain) and
+            (Length(plain) >= 24) then
           begin
             b.Seq := ReadI64(rec, 8);
             b.TsMs := ReadI64(rec, 16);
-            b.Gen := ReadU32(rec, VDBLOG_REC_HDR);
-            b.DbLsn := ReadU32(rec, VDBLOG_REC_HDR + 4);
-            b.DbBytes := Int64(ReadU64(rec, VDBLOG_REC_HDR + 8));
-            b.Flags := ReadU32(rec, VDBLOG_REC_HDR + 16);
-            nb := Integer(ReadU32(rec, VDBLOG_REC_HDR + 20));
+            b.Gen := ReadU32(plain, 0);
+            b.DbLsn := ReadU32(plain, 4);
+            b.DbBytes := Int64(ReadU64(plain, 8));
+            b.Flags := ReadU32(plain, 16);
+            nb := Integer(ReadU32(plain, 20));
             b.Name := '';
-            if (nb > 0) and (24 + nb <= rl) then
+            if (nb > 0) and (24 + nb <= Length(plain)) then
             begin
               SetLength(b.Name, nb);
-              Move(rec[VDBLOG_REC_HDR + 24], b.Name[1], nb);
+              Move(plain[24], b.Name[1], nb);
             end;
             SetLength(Result, n + 1);
             Result[n] := b;
@@ -1412,35 +2034,27 @@ end;
 function TVdbLogReader.SeqRange(out AMinSeq, AMaxSeq: Int64): Boolean;
 var
   i: Integer;
-  S: TFileStream;
-  hdr: TBytes;
-  E: TVdbLogEntry;
-  isEnd: Boolean;
-  cnt: LongWord;
+  Idx: TVdbLogSegIdx;
 begin
   AMinSeq := 0;
   AMaxSeq := 0;
   Result := False;
   CollectSegs;
+  { R-55: segment dizininden O(segment sayisi). Eskiden tum kayitlar
+    bastan sona okunuyordu (PUMP basina O(N)).
+    R-56: paylasilan dizin; kilit altinda okunur. }
+  GSegIdxGate.Acquire;
+  try
   for i := 0 to FSegs.Count - 1 do
   begin
-    if not FileExists(SegPath(FSegs[i])) then Continue;
-    S := TFileStream.Create(SegPath(FSegs[i]), fmOpenRead or fmShareDenyNone);
-    try
-      SetLength(hdr, VDBLOG_SEG_HDR);
-      if S.Read(hdr[0], VDBLOG_SEG_HDR) <> VDBLOG_SEG_HDR then Continue;
-      if ReadU32(hdr, 0) <> VDBLOG_MAGIC_SEG then Continue;
-      while ReadOneRecord(S, E, isEnd, cnt) do
-      begin
-        { Yalniz TAM noktalar sayilir: grup sonu (END) ve taban isareti. }
-        if (not isEnd) and (E.Kind <> VDBLOG_KIND_BASE) then Continue;
-        if (not Result) or (E.Seq < AMinSeq) then AMinSeq := E.Seq;
-        if (not Result) or (E.Seq > AMaxSeq) then AMaxSeq := E.Seq;
-        Result := True;
-      end;
-    finally
-      S.Free;
-    end;
+    if not LogSegIdxEnsure(SegPath(FSegs[i]), FKey, Idx) then Continue;
+    if not Idx.HasPoint then Continue;
+    if (not Result) or (Idx.FirstSeq < AMinSeq) then AMinSeq := Idx.FirstSeq;
+    if (not Result) or (Idx.LastSeq > AMaxSeq) then AMaxSeq := Idx.LastSeq;
+    Result := True;
+  end;
+  finally
+    GSegIdxGate.Release;
   end;
 end;
 
@@ -1456,6 +2070,9 @@ var
   ms: TMemoryStream;
   g: TVdbLogRawGroup;
   done, open: Boolean;
+  segC: TVdbLogCrypto;
+  Idx: TVdbLogSegIdx;
+  startPos, expectSeq: Int64;
 begin
   Result := nil;
   AMore := False;
@@ -1472,9 +2089,35 @@ begin
       S := TFileStream.Create(SegPath(FSegs[i]), fmOpenRead or fmShareDenyNone);
       try
         SetLength(hdr, VDBLOG_SEG_HDR);
+        S.Position := 0;
         if S.Read(hdr[0], VDBLOG_SEG_HDR) <> VDBLOG_SEG_HDR then Continue;
         if ReadU32(hdr, 0) <> VDBLOG_MAGIC_SEG then Continue;
-        while ReadOneRecordRaw(S, E, isEnd, cnt, raw) do
+        if not CryptoForSeg(hdr, segC) then Continue;
+        startPos := VDBLOG_SEG_HDR;
+        { R-55: segment dizini varsa dogrudan ilk ilgili kayda atla. Once
+          bulunan konumdaki kaydin seq'i beklenenle KARSILASTIRILIR; uyusmazsa
+          (bayat onbellek / degistirilmis dosya) guvenli tam taramaya dusulur.
+          R-56: paylasilan dizin; kilit altinda. }
+        GSegIdxGate.Acquire;
+        try
+          if LogSegIdxEnsure(SegPath(FSegs[i]), FKey, Idx) and Idx.HasPoint then
+          begin
+            if Idx.LastSeq <= FromSeq then Continue;
+            if LogSegIdxFirstAfter(Idx, FromSeq, startPos, expectSeq) then
+            begin
+              S.Position := startPos;
+              if not (ReadOneRecordRaw(S, E, isEnd, cnt, raw, segC) and
+                (E.Seq = expectSeq)) then
+                startPos := VDBLOG_SEG_HDR;
+            end
+            else
+              Continue;
+          end;
+        finally
+          GSegIdxGate.Release;
+        end;
+        S.Position := startPos;
+        while ReadOneRecordRaw(S, E, isEnd, cnt, raw, segC) do
         begin
           if E.Seq <= FromSeq then Continue;
           if E.Kind = VDBLOG_KIND_BASE then
@@ -1555,6 +2198,7 @@ var
   cnt: LongWord;
   group: TList<TVdbLogEntry>;
   k: Integer;
+  segC: TVdbLogCrypto;
 begin
   Result := False;
   AppliedGroups := 0;
@@ -1588,8 +2232,13 @@ begin
           StoppedReason := 'bozuk segment basligi';
           Exit(True);
         end;
+        if not CryptoForSeg(hdr, segC) then
+        begin
+          StoppedReason := 'segment sifreleme anahtari uyusmuyor';
+          Exit(True);
+        end;
         group.Clear;
-        while ReadOneRecord(S, E, isEnd, cnt) do
+        while ReadOneRecord(S, E, isEnd, cnt, segC) do
         begin
           if isEnd then
           begin
@@ -1671,6 +2320,7 @@ var
   buf: TBytes;
   segSize, pos, rl: Integer;
   magic: LongWord;
+  segC: TVdbLogCrypto;
 begin
   ATsMs := 0;
   Result := False;
@@ -1687,6 +2337,7 @@ begin
       S.Position := 0;
       if S.Read(buf[0], segSize) <> segSize then Continue;
       if ReadU32(buf, 0) <> VDBLOG_MAGIC_SEG then Continue;
+      if not CryptoForSeg(buf, segC) then Continue;
       pos := VDBLOG_SEG_HDR;
       while pos + VDBLOG_REC_HDR <= segSize do
       begin
@@ -1714,6 +2365,8 @@ var
   segSize, pos, rl, nb, n: Integer;
   magic: LongWord;
   sq, tsm: Int64;
+  segC: TVdbLogCrypto;
+  plain: TBytes;
 begin
   Result := False;
   AMaxSeq := 0;
@@ -1730,6 +2383,7 @@ begin
     S.Position := 0;
     if S.Read(buf[0], segSize) <> segSize then Exit;
     if ReadU32(buf, 0) <> VDBLOG_MAGIC_SEG then Exit;
+    if not CryptoForSeg(buf, segC) then Exit;
     pos := VDBLOG_SEG_HDR;
     n := 0;
     while pos + VDBLOG_REC_HDR <= segSize do
@@ -1749,15 +2403,16 @@ begin
           adi yuzunden saglam imaj silinmesin. }
         SetLength(rec, VDBLOG_REC_HDR + rl + 4);
         Move(buf[pos], rec[0], Length(rec));
-        if ReadU32(rec, Length(rec) - 4) = VDbCrc32OfBytes(rec,
-          Length(rec) - 4) then
+        if (ReadU32(rec, Length(rec) - 4) = VDbCrc32OfBytes(rec,
+          Length(rec) - 4)) and LogDecodePayload(segC, rec, rl, plain) and
+          (Length(plain) >= 24) then
         begin
-          nb := Integer(ReadU32(rec, VDBLOG_REC_HDR + 20));
-          if (nb > 0) and (24 + nb <= rl) then
+          nb := Integer(ReadU32(plain, 20));
+          if (nb > 0) and (24 + nb <= Length(plain)) then
           begin
             SetLength(ANames, n + 1);
             SetLength(ANames[n], nb);
-            Move(rec[VDBLOG_REC_HDR + 24], ANames[n][1], nb);
+            Move(plain[24], ANames[n][1], nb);
             Inc(n);
           end;
         end;
@@ -1820,7 +2475,7 @@ begin
     end;
     if maxSeq >= keepFrom then Break;
     if (CutoffMs > 0) and (maxTs >= CutoffMs) then Break;
-    if not DeleteFile(p) then
+    if not SysUtils.DeleteFile(p) then
     begin
       AErr := 'segment silinemedi: ' + ExtractFileName(p);
       Exit;
@@ -1841,7 +2496,7 @@ begin
     if doomed[i] = '' then Continue;
     bp := IncludeTrailingPathDelimiter(FDir) + 'base' + PathDelim + doomed[i];
     if not FileExists(bp) then Continue;
-    if DeleteFile(bp) then Inc(AR.DroppedBaseFiles)
+    if SysUtils.DeleteFile(bp) then Inc(AR.DroppedBaseFiles)
     else
     begin
       AErr := 'taban imaji silinemedi: ' + doomed[i];
@@ -1853,11 +2508,11 @@ end;
 
 function VdbLogPruneAt(const ADbPath: string; CutoffMs: Int64;
   KeepBases: Integer; out AR: TVdbLogPruneResult;
-  out AErr: string): Boolean;
+  out AErr: string; const AKey: TBytes): Boolean;
 var
   r: TVdbLogReader;
 begin
-  r := TVdbLogReader.Create(ADbPath);
+  r := TVdbLogReader.Create(ADbPath, AKey);
   try
     Result := r.Prune(CutoffMs, KeepBases, AR, AErr);
   finally
@@ -1866,7 +2521,8 @@ begin
 end;
 
 function VdbLogPrune(const ADbPath: string; KeepDays, KeepBases: Integer;
-  out AR: TVdbLogPruneResult; out AErr: string): Boolean;
+  out AR: TVdbLogPruneResult; out AErr: string;
+  const AKey: TBytes): Boolean;
 var
   cut: Int64;
 begin
@@ -1874,7 +2530,23 @@ begin
     cut := VdbLogNowMs - Int64(KeepDays) * Int64(86400000)
   else
     cut := 0;
-  Result := VdbLogPruneAt(ADbPath, cut, KeepBases, AR, AErr);
+  Result := VdbLogPruneAt(ADbPath, cut, KeepBases, AR, AErr, AKey);
 end;
+
+initialization
+  GSegIdxGate := TCriticalSection.Create;
+
+finalization
+  if GSegIdx <> nil then
+  begin
+    while GSegIdx.Count > 0 do
+    begin
+      GSegIdx[GSegIdx.Count - 1].Free;
+      GSegIdx.Delete(GSegIdx.Count - 1);
+    end;
+    GSegIdx.Free;
+    GSegIdx := nil;
+  end;
+  FreeAndNil(GSegIdxGate);
 
 end.

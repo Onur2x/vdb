@@ -4876,9 +4876,40 @@ begin
 end;
 
 function TVSqlExecutor.CteIsRecursive(const W: TWithQuery): Boolean;
+
+  function SelRefsName(S: TSqlSelectStmt; const Nm: string): Boolean;
+  var k: Integer;
+  begin
+    Result := False;
+    if S = nil then Exit;
+    if SameText(S.FromTable, Nm) then Exit(True);
+    if S.HasJoin then
+    begin
+      if SameText(S.Join.Table, Nm) then Exit(True);
+      for k := 0 to S.MoreJoins.Count - 1 do
+        if SameText(S.MoreJoins[k].Table, Nm) then Exit(True);
+    end;
+    if S.RightSelect <> nil then
+      if SelRefsName(S.RightSelect, Nm) then Exit(True);
+  end;
+
 begin
-  Result := (W.Select <> nil) and (W.Select.SetOp = sokUnionAll) and
-            (W.Select.RightSelect <> nil);
+  Result := False;
+  if (W.Select = nil) or (W.Name = '') then Exit;
+  if W.Select.SetOp <> sokUnionAll then Exit;
+  if W.Select.RightSelect = nil then Exit;
+  { R-20: gercek ozyineleme, ozyinelemeli terimin KENDI CTE adini
+    okumasidir. Eskiden yalniz "UNION ALL + ikinci SELECT var" kosuluna
+    bakiliyordu; bu yuzden yinelemesiz bir UNION ALL CTE ozyinelemeli
+    sanilip 100000 tura kadar bos doniyordu (DoS). }
+  if not SelRefsName(W.Select.RightSelect, W.Name) then Exit;
+  { R-27: SQL standardinda kendine basvuran CTE yalniz WITH RECURSIVE ile
+    gecerlidir. Parser bu bayragi artik her CTE'ye tasiyor; bayrak yoksa
+    sessizce ozyinelemeye girmek yerine acik sozdizimi hatasi verilir. }
+  if not W.IsRecursive then
+    raise EVDbException.CreateFmt(ecSyntaxError,
+      'CTE kendine basvuruyor ancak WITH RECURSIVE belirtilmemis: %s', [W.Name]);
+  Result := True;
 end;
 
 procedure TVSqlExecutor.RunRecursiveCte(Stmt: TSqlSelectStmt; Idx: Integer);
@@ -5009,7 +5040,11 @@ begin
           Break;
         end;
 
-        SetLength(deltaRows, Length(stepR.Rows));
+        { R-26: CYCLE'a takilan satir sonuca YAZILIR ama bir sonraki
+          turun DELTA'sina KONMAZ. Aksi halde dongu kapanmiyordu: cycle
+          satiri tekrar beslenip ayni dongu 100000 tura kadar (veya
+          zaman asimina kadar) suruyordu. }
+        SetLength(deltaRows, 0);
         for i := 0 to High(stepR.Rows) do
         begin
           step := Copy(stepR.Rows[i], 0, Length(stepR.Rows[i]));
@@ -5031,9 +5066,13 @@ begin
               step[Length(names) + 1] := '';
             end;
           end;
-          deltaRows[i] := step;
           SetLength(allRows, Length(allRows) + 1);
           allRows[High(allRows)] := step;
+          if not isCyc then
+          begin
+            SetLength(deltaRows, Length(deltaRows) + 1);
+            deltaRows[High(deltaRows)] := step;
+          end;
         end;
         { v3.55 (Sprint F): SATIR TAVANI. Derinlik siniri tur sayisini
           sinirlar ama her tur COK satir uretebilir; tek bir turda 2M
@@ -5244,7 +5283,15 @@ begin
       if i < Length(WinVals) then newWin[qn] := WinVals[i];
       Inc(qn);
     end;
-  if qn = 0 then Exit;   // hicbir satir elenmedi
+  if qn = 0 then
+  begin
+    { R-15: qn yalniz kosulu SAGLAYAN satirlarda artiyor; qn=0 demek
+      "tum satirlar elendi" demektir. Eski `Exit` Rows'u hic kisaltmiyor,
+      boylece tum satirlar siziyordu. }
+    SetLength(Rows, 0);
+    SetLength(WinVals, 0);
+    Exit;
+  end;
   SetLength(Rows, qn);
   for i := 0 to qn - 1 do Rows[i] := newRows[i];
   if Length(WinVals) > 0 then
@@ -11509,7 +11556,23 @@ begin
         Inc(plans[j].Cnt, pc.Ctxs[w].Plans[j].Cnt);
         Inc(plans[j].AvgCnt, pc.Ctxs[w].Plans[j].AvgCnt);
         // D-Y1/Y2: INTEGER planlarda Int64 birlestir; tasma yedegi Double.
-        if (c >= 0) and (ct[c] = VCT_INT) then
+        // R-19: DECIMAL icin tam ondalik biriktirici (SumD) ayri tutulur;
+        // eskiden bu birlesimde DECIMAL dali yoktu, ana plan 0 kaliyordu.
+        if (c >= 0) and (ct[c] = VCT_DECIMAL) then
+        begin
+          if pc.Ctxs[w].Plans[j].SumDOk then
+          begin
+            if not plans[j].SumDOk then
+            begin
+              plans[j].SumD := pc.Ctxs[w].Plans[j].SumD;
+              plans[j].SumDOk := True;
+            end
+            else
+              VdbDecAdd(plans[j].SumD, pc.Ctxs[w].Plans[j].SumD,
+                plans[j].SumD);
+          end;
+        end
+        else if (c >= 0) and (ct[c] = VCT_INT) then
         begin
           if pc.Ctxs[w].Plans[j].Ovf then
           begin
@@ -11536,6 +11599,12 @@ begin
             plans[j].HasMin := True;
             plans[j].MinI := pc.Ctxs[w].Plans[j].MinI;
             plans[j].MinF := pc.Ctxs[w].Plans[j].MinF;
+            plans[j].MinD := pc.Ctxs[w].Plans[j].MinD;
+          end
+          else if (c >= 0) and (ct[c] = VCT_DECIMAL) then
+          begin
+            if VdbDecCmp(pc.Ctxs[w].Plans[j].MinD, plans[j].MinD) < 0 then
+              plans[j].MinD := pc.Ctxs[w].Plans[j].MinD;
           end
           else if (c >= 0) and (ct[c] = VCT_INT) then
           begin
@@ -11552,6 +11621,12 @@ begin
             plans[j].HasMax := True;
             plans[j].MaxI := pc.Ctxs[w].Plans[j].MaxI;
             plans[j].MaxF := pc.Ctxs[w].Plans[j].MaxF;
+            plans[j].MaxD := pc.Ctxs[w].Plans[j].MaxD;
+          end
+          else if (c >= 0) and (ct[c] = VCT_DECIMAL) then
+          begin
+            if VdbDecCmp(pc.Ctxs[w].Plans[j].MaxD, plans[j].MaxD) > 0 then
+              plans[j].MaxD := pc.Ctxs[w].Plans[j].MaxD;
           end
           else if (c >= 0) and (ct[c] = VCT_INT) then
           begin
@@ -11946,6 +12021,10 @@ begin
   if not FT.TryGetTableDef(Stmt.Join.Table, tdR) then Exit;
   if tdL.IsView or tdR.IsView then Exit;
   if FT.RlsApplies(Stmt.FromTable) or FT.RlsApplies(Stmt.Join.Table) then Exit;
+  { R-18: bu hizli yol NULL'u gercek deger sayar (COUNT kosulsuz artar,
+    MIN/MAX '' degeri gorur). Diger hizli yollar `not td.HasNulls` ile
+    kapili; burada esdeger kapi eksikti. NULL tasiyan taraf varsa genel yol. }
+  if tdL.HasNulls or tdR.HasNulls then Exit;
 
   if Stmt.FromAlias <> '' then aliasL := Stmt.FromAlias
   else aliasL := Stmt.FromTable;
@@ -17748,7 +17827,7 @@ begin
       begin
         { M5: TS_MATCH conjunct'lari varsa once inverted index ile daralt.
           WHERE yine asagida aynen uygulanir; sonuc kumesi degismez. }
-        if (not td.HasNulls) and
+        if (not td.HasNulls) and (not Stmt.ForUpdate) and
            TryFtsNarrow(Stmt, td, colNames, colTypes, pks, allRows) then
         begin
           SkipOffsetLimit := False;
@@ -17757,7 +17836,7 @@ begin
         end
         { M4: ORDER BY VECTOR_DISTANCE(...) LIMIT k -> HNSW adaylari.
           WHERE/ORDER/LIMIT asagida aynen uygulanir. }
-        else if (not td.HasNulls) and
+        else if (not td.HasNulls) and (not Stmt.ForUpdate) and
                 TryVectorNarrow(Stmt, td, colNames, colTypes, pks, allRows) then
         begin
           SkipOffsetLimit := False;
@@ -17766,9 +17845,13 @@ begin
         end
         else
         begin
+        { R-21: SELECT ... FOR UPDATE satir kilitleri yalniz genel yolda
+          (LockSelectRows) alinir. Bu blogun hizli yollari kilidi atlayip
+          erken Exit ettigi icin FOR UPDATE'te hepsi devre disi birakilir;
+          boylece genel yol calisir ve kilit gercekten alinir. }
         // H16: tek kolonlu SELECT DISTINCT -> ham akistan tek pass.
         // F-49 (2c): NULL tasiyan tablo bu hizli yollari kullanmaz.
-        if (not td.HasNulls) and
+        if (not td.HasNulls) and (not Stmt.ForUpdate) and
            TryStreamDistinct(Stmt, td, colNames, colTypes, Res) then
         begin
           SetPlanTag('stream_distinct');
@@ -17776,20 +17859,20 @@ begin
         end;
         // H1 (2026-10-18): indekssiz, LIMIT'li, ORDER BY'siz tek tablo
         // SELECT'i ham akistan okuyup LIMIT dolunca durur. Uymazsa False.
-        if (not td.HasNulls) and TryStreamProbe(Stmt, td, Res) then
+        if (not td.HasNulls) and (not Stmt.ForUpdate) and TryStreamProbe(Stmt, td, Res) then
         begin
           SetPlanTag('stream_select');
           Exit;
         end;
         // P-12: WHERE/GROUP'suz tek tablo agregasi -> ham akistan say.
         // Sekli uymazsa False; asagidaki genel yol AYNEN calisir.
-        if (not td.HasNulls) and TryStreamAgg(Stmt, td, Res) then
+        if (not td.HasNulls) and (not Stmt.ForUpdate) and TryStreamAgg(Stmt, td, Res) then
         begin
           SetPlanTag('stream_agg');
           Exit;
         end;
         // H13: GROUP BY + basit aggregate -> ham akistan tek pass.
-        if (not td.HasNulls) and
+        if (not td.HasNulls) and (not Stmt.ForUpdate) and
            TryStreamGroupBy(Stmt, td, colNames, colTypes, Res, outTypes) then
         begin
           SetPlanTag('stream_groupby');
@@ -17797,7 +17880,8 @@ begin
           Exit;
         end;
         // H3: WHERE'li saf COUNT(*) -> indeks dilimini satir okumadan say.
-        if (not td.HasNulls) and TryIndexCount(td, Stmt, colNames, colTypes, cnt64) then
+        if (not td.HasNulls) and (not Stmt.ForUpdate) and
+           TryIndexCount(td, Stmt, colNames, colTypes, cnt64) then
         begin
           SetPlanTag('index_count');
           SetLength(Res.Fields, 1);
@@ -17814,7 +17898,7 @@ begin
         end;
         // H17: WHERE'li saf COUNT(*) -> ham akistan, yalniz WHERE'in
         // referans verdigi kolonlari cozerek tek pass.
-        if (not td.HasNulls) and
+        if (not td.HasNulls) and (not Stmt.ForUpdate) and
            TryStreamFilteredCount(Stmt, td, colNames, colTypes, Res) then
         begin
           SetPlanTag('stream_count');
@@ -18512,6 +18596,7 @@ var
   colTypes: TByteArray;
   // F-33: VIEW desteği
   baseTable: string;
+  viewName: string;
   viewColMap: TStrArray;
   mappedCols: array of string;
   // F-36: BEFORE trigger'dan donen duzenlenmis yeni satir
@@ -18610,6 +18695,10 @@ begin
     trNames := FT.TriggersFor(Stmt.Table, Byte(Byte(ttInsteadOf)), Byte(Byte(teInsert)));
     if Length(trNames) > 0 then
     begin
+      { R-24: INSTEAD OF dali asagidaki tek RequirePriv cagrisina (18723
+        civari) hic ulasmiyordu; `Exit` yetki denetimini atliyordu. Yetki
+        denetimi govde calismadan ONCE burada yapilir. }
+      FT.RequirePriv(Stmt.Table, Ord(pkInsert));
       // view kolonlarinin adi (NEW.kolon cozumu icin)
       if Length(Stmt.Columns) > 0 then
       begin
@@ -18692,6 +18781,7 @@ begin
   begin
     // View -> base table'a yeniden yaz
     FStmtMutated := True;   // P-CACHE: AST yerinde degisiyor
+    viewName := Stmt.Table; // R-16: eski view adi (SELECT yonlendirmesi icin)
     Stmt.Table := baseTable;
     // Kolon eslemesi: view kolonlari -> base kolonlari
     if Length(Stmt.Columns) > 0 then
@@ -18713,8 +18803,11 @@ begin
       end;
       Stmt.Columns := mappedCols;
     end;
-    // SELECT FROM view için de base table'a yönlendir (INSERT ... SELECT)
-    if Stmt.SelectSrc <> nil then
+    // R-16: SELECT FROM view icin de base table'a yonlendir, ANCAK yalniz
+    // SELECT'in kaynagi HEDEF view'in kendisiyse. Eskiden kosulsuz
+    // eziliyordu: `INSERT INTO v SELECT ... FROM baska_tablo` yanlislikla
+    // base tablodan okuyordu (veri cogaltma).
+    if (Stmt.SelectSrc <> nil) and SameText(Stmt.SelectSrc.FromTable, viewName) then
       Stmt.SelectSrc.FromTable := baseTable;
   end;
 
@@ -18751,7 +18844,11 @@ begin
   end;
 
   // F-33: INSERT view icin cnames base kolon adlari olmali
-  if (baseTable <> '') and (Length(viewColMap) > 0) then
+  // R-17: ANCAK acik kolon listesi verildiyse (Stmt.Columns dolu) o liste
+  // 18697-18731'de zaten base kolon adlarina cevrildi; burada kosulsuz
+  // ezmek gecerli INSERT'i reddettiriyordu (sutun sayisi uyusmuyor).
+  if (baseTable <> '') and (Length(viewColMap) > 0) and
+     (Length(Stmt.Columns) = 0) then
   begin
     SetLength(cnames, Length(viewColMap));
     for i := 0 to High(viewColMap) do
@@ -19166,6 +19263,11 @@ begin
             NewRow := [];
             if hasInsTrig then
               FireTriggers(Stmt.Table, Byte(ttBefore), Byte(teInsert), nil, NewRow, cnames, Res, True);
+            { R-22: bu tek-satir bos-kolon dali RLS WITH CHECK'i atliyordu;
+              ayni dal cok-satirli yolda (19079) ve diger INSERT yollarinda
+              kontrol ediliyor. Diger 8 yolla ayni sira: BEFORE -> RLS -> yaz. }
+            if needRls then
+              RlsRequireInsert(Stmt.Table, cnames, NewRow);
             FT.Insert(Stmt.Table, [], NewRow, @td);   // P-55
             Inc(rCount);
             if hasInsTrig then
@@ -19248,6 +19350,11 @@ begin
                 end;
                 SetLength(returningRows, Length(returningRows) + 1);
                 returningRows[High(returningRows)] := retRow;
+                { R-23: RETURNING dalinda AFTER INSERT ROW tetikleyicisi
+                  eksikti; RETURNING'siz dal calistiriyordu. Satir basina
+                  tek BEFORE + tek AFTER sozlesmesi burada da gecerli. }
+                if hasInsTrig then
+                  FireTriggers(Stmt.Table, Byte(ttAfter), Byte(teInsert), nil, NewRow, cnames, Res, True);
               end;
             end
             else

@@ -382,6 +382,11 @@ FPath: string;
     { R-16 (2026-10-12): bir sonraki WAL kaydinin LSN'i. Segment
       rotasyonu ve PITR bu sayacla calisir. }
     FWalLSN: QWord;
+    { R-30: aktif .wal dosyasinin nesil sayaci. Her basarili segment
+      rotasyonunda artar. Basarisiz CommitBatch geri alinirken .wal'i
+      yalnizca ayni nesil icinde kirpabiliriz; rotasyon olduysa onceki
+      kayitlar arsive tasinmistir ve aktif dosya onlari tasimaz. }
+    FWalGen: QWord;
     { R-16: WAL arsiv dizini. Bos ise arsivleme KAPALI.
       Segmentler <dir>/<dbadi>_NNNNNNNN.wal olarak yazilir. }
     FArchiveDir: string;
@@ -439,6 +444,18 @@ FPath: string;
     procedure SetWALEnabled(AValue: Boolean);
     procedure AppendBatchEnd(DoFlush: Boolean);
     procedure AppendBatchEndTo(S: TStream; ASeq: QWord);
+    { R-29: .wal arsivleme noktasi. YALNIZCA ana dosya fsync edildikten
+      sonra cagrilir; aksi halde crash'te kayit yalniz arsiv segmentinde
+      kalip normal ReplayWAL tarafindan gorulemezdi. }
+    procedure RotateWalAfterCommit;
+    { R-30: basarisiz CommitBatch'in .wal'a yazdigi kayitlari keser.
+      ASize commit oncesi boy, AGeneration commit oncesi segment nesli. }
+    procedure RollbackWalAfterFailedCommit(ASize: Int64; AGeneration: QWord);
+    { R-33: FWalLSN surecler arasi kalici olmadigi icin acilista aktif
+      .wal ve arsivdeki en buyuk LSN'e yukseltilir. Boylece yeniden
+      baslatmadan sonra LSN'ler tekrar etmez. }
+    function MaxWalLsnInFile(const APath: string): QWord;
+    procedure LoadWalLsnFloor;
     { H11: olu PUT bolgelerini ve FREESPACE kayitlarini tarayip serbest
       listeyi/blok haritasini kurar. }
     procedure RebuildFreeSpans;
@@ -469,7 +486,16 @@ FPath: string;
     { KR-1: tablo anahtar dizinini temizler / FIndex'ten yeniden kurar. }
     procedure ClearTableKeys;
     procedure RebuildTableKeys;
+    { R-36: tablo anahtar listesinin KILIT ALTINDA kopyasini cikarir.
+      Donen dizi, liste baska bir tarama tarafindan Free edilse bile
+      gecerlidir; paylasilan liste asla kilit disinda dolasilmaz. }
+    function CopyTableKeyList(TableId: Integer;
+      out Keys: TQWordArray): Boolean;
     procedure SetRowTagFunc(AValue: TVDbRowTagFunc);
+    { R-38: Verify'in cekirdegi; verilen akis uzerinde calisir (kilit ve
+      CheckOpen cagirana aittir). Verify acik FS'i, VerifyPath kapali
+      dosyayi verir. }
+    function VerifyStream(S: TFileStream; out Report: string): Boolean;
     function FindPending(Key: QWord; out Op: TPendOp): Boolean;
     procedure PendingAdd(const Op: TPendOp);
     procedure PendingRemove(const Idx: Integer);
@@ -645,6 +671,10 @@ private
     function AutoCompact(out OldBytes, NewBytes: Int64;
       MaxDeadRatio: Double = 0.3; MinBytes: Int64 = 65536): Boolean;
     function Verify(out Report: string): Boolean;
+    { R-38: kapali bir dosyayi (yedek/kopya) AÇMADAN ve KIRPMADAN dogrular.
+      Verify'dan farkli olarak Recover calismaz; bu yuzden commit edilmemis
+      kuyruk dosyada duruyorsa rapor bunu acikca soyler. }
+    function VerifyPath(const APath: string; out Report: string): Boolean;
     function GetIsOpen: Boolean;
     { H12 (2026-10-18): sinirli blok onbellegi denetimi. BlockCount=0 kapatir.
       Varsayilan: ReadCacheDefaultBlocks (bkz. implementation). }
@@ -848,7 +878,8 @@ function VDbGetTxnSession: Cardinal;
 implementation
 
 uses
-  VDbCrc32, VDbSync, VDbCrypt, VDbUndo;
+  VDbCrc32, VDbSync, VDbCrypt, VDbUndo
+  {$IFDEF UNIX}, BaseUnix{$ENDIF};
 
 threadvar
   GVdbTxnSession: Cardinal;
@@ -1273,6 +1304,19 @@ var
     PendingClear;
     FPendingPuts.Clear;
     FPendingDels.Clear;
+    // R-32 DUZELTME: geri yuklenen dosyanin basligi (magic, CRC, surum)
+    // ve FDataStart/FEncFlags degerleri DOGRULANMALI. Onceden yalnizca
+    // Recover cagriliyordu: eski dosyadan kalan FDataStart ile yeni imaj
+    // yanlis offsetten taranip "yirtik kuyruk" sayilabiliyor, bozuk baslik
+    // sessizce kabul edilebiliyordu. Basarisiz dogrulamada FS kapatilir ki
+    // ReplaceWith .bak'tan geri donebilsin.
+    try
+      DetectFormat;
+    except
+      FreeAndNil(FS);
+      FLcked := False;
+      raise;
+    end;
     Recover;
     // H3: offsetler fiziksel olarak degisti -> zone map gecersiz.
     Inc(FDataEpoch);
@@ -1314,8 +1358,16 @@ begin
       try
         if FS = nil then
         begin
-          if FileExists(bakPath) and not FileExists(FPath) then
-            RenameFile(bakPath, FPath);
+          // R-32: yeni dosya dogrulanamadiysa hedefte birakilmaz; eski
+          // dosya .bak'tan geri getirilir (aksi halde basarisiz RESTORE
+          // canli veritabaniyi bozuk imajla birakirdi).
+          if FileExists(bakPath) then
+          begin
+            if FileExists(FPath) then DeleteFile(FPath);
+            if not RenameFile(bakPath, FPath) then
+              raise EVDbException.Create(ecIOError,
+                'VDb: yedekten geri donulemedi: ' + bakPath);
+          end;
           if FileExists(FPath) then
           begin
             FS := TFileStream.Create(FPath, fmOpenReadWrite);
@@ -1746,7 +1798,119 @@ begin
   AppendBlockFooter;
   FDirty := True;
   if DoFlush then
+  begin
     VDbFlushStream(FS);
+    { R-29: ana dosya artik kalici; .wal arsivlenip kirpilabilir. }
+    RotateWalAfterCommit;
+  end;
+end;
+
+procedure TVDb.RotateWalAfterCommit;
+begin
+  { R-29: Buraya YALNIZCA ana dosya fsync edildikten sonra gelinir.
+    Otomatik WAL kapaliysa arsivleme yapilmaz: .wal'da henuz replay
+    edilmemis kayitlar kalmis olabilir ve bunlari aktif gunlukten
+    dusurmek veri kaybi olur. }
+  if not FWALEnabled then Exit;
+  if FArchiveDir = '' then Exit;
+  MaybeRotateWal(False);
+end;
+
+procedure TVDb.RollbackWalAfterFailedCommit(ASize: Int64;
+  AGeneration: QWord);
+var
+  fs: TFileStream;
+begin
+  { R-30: CommitBatch kayitlari ana dosyaya yazmadan ONCE .wal'a ekler.
+    Batch geri alininca ana dosya savedSize'a kirpilir; .wal'daki ayni
+    kayitlar da kesilmezse ReplayWAL, ROLLBACK edilmis islemi yeniden
+    uygular (atomiklik ihlali). Yalnizca ayni segment neslinde kirp:
+    rotasyon olduysa onceki kayitlar arsivdedir. }
+  if FWalGen <> AGeneration then Exit;
+  if not FileExists(WalPath) then Exit;
+  fs := TFileStream.Create(WalPath, fmOpenReadWrite);
+  try
+    if fs.Size > ASize then
+    begin
+      fs.Size := ASize;
+      { Kirpma kalici olmali: aksi halde crash'te eski uzunluk geri
+        gelebilir ve geri alinan kayitlar yeniden canlanir. }
+      VDbFlushStream(fs);
+    end;
+  finally
+    fs.Free;
+  end;
+end;
+
+function TVDb.MaxWalLsnInFile(const APath: string): QWord;
+{ R-33: bir WAL dosyasindaki gecerli (magic + CRC + uzunluk tutan)
+  kayitlarin en buyuk LSN'i. ReplayWAL/CountSegmentValid ile AYNI
+  dogrulama: yirtik/bozuk kuyruk orada kesilir; bozuk kaydin LSN'i
+  sayilmaz, aksi halde cop bir LSN sayaci sisirebilirdi. }
+var
+  fs: TFileStream;
+  h: TVDbWalHead;
+  valBuf: TBytes;
+  walSize, pos: Int64;
+begin
+  Result := 0;
+  if not FileExists(APath) then Exit;
+  fs := TFileStream.Create(APath, fmOpenRead or fmShareDenyNone);
+  try
+    walSize := fs.Size;
+    pos := 0;
+    while pos + Int64(SizeOf(h)) <= walSize do
+    begin
+      fs.Position := pos;
+      if fs.Read(h, SizeOf(h)) <> SizeOf(h) then Break;
+      if h.Magic <> VDB_WAL_MAGIC then Break;
+      if (h.Flags <> VDB_FLAG_PUT) and (h.Flags <> VDB_FLAG_DEL) then Break;
+      if (h.Flags = VDB_FLAG_DEL) and (h.ValLen <> 0) then Break;
+      if h.ValLen > VDB_MAX_VALUE then Break;
+      if pos + Int64(SizeOf(h)) + Int64(h.ValLen) > walSize then Break;
+      SetLength(valBuf, h.ValLen);
+      if h.ValLen > 0 then
+        if fs.Read(valBuf[0], h.ValLen) <> Integer(h.ValLen) then Break;
+      if h.ValLen > 0 then
+      begin
+        if RecCrcWal(h.LSN, h.WalStamp, h.Key, h.ValLen, h.Flags,
+          @valBuf[0]) <> h.Crc then Break;
+      end
+      else if RecCrcWal(h.LSN, h.WalStamp, h.Key, 0, h.Flags, nil) <> h.Crc then
+        Break;
+      if h.LSN > Result then Result := h.LSN;
+      pos := pos + Int64(SizeOf(h)) + Int64(h.ValLen);
+    end;
+  finally
+    fs.Free;
+  end;
+end;
+
+procedure TVDb.LoadWalLsnFloor;
+{ R-33: acilista LSN tabanini yukseltir. Aktif .wal her zaman; arsiv
+  dizini ayarliysa arsiv segmentleri de taranir (yeniden baslatmada
+  .wal bosaltilmis/arsivlenmis olabilir). }
+var
+  p: string;
+  q: QWord;
+  lst: TStrArray;
+  i, seg: Integer;
+begin
+  p := WalPath;
+  if FileExists(p) then
+  begin
+    q := MaxWalLsnInFile(p);
+    if q > FWalLSN then FWalLSN := q;
+  end;
+  if FArchiveDir = '' then Exit;
+  lst := ListWalArchive;
+  for i := 0 to High(lst) do
+  begin
+    seg := StrToIntDef(Copy(lst[i], 1, 8), 0);
+    if seg <= 0 then Continue;
+    q := MaxWalLsnInFile(ArchivePathFor(seg));
+    if q > FWalLSN then FWalLSN := q;
+  end;
 end;
 
 procedure TVDb.AppendBatchEndTo(S: TStream; ASeq: QWord);
@@ -1886,6 +2050,11 @@ var
   end;
 
 begin
+  { R-33: LSN sayaci surecler arasi kalici olmadigi icin acilista
+    aktif .wal + arsivdeki en buyuk LSN'e yukseltilir. Bu, Recover
+    oncesi yapilir; boylece ilk yeni WAL kaydi eski LSN'leri tekrar
+    etmez (PITR/CDC aralik secimi bozulmaz). }
+  LoadWalLsnFloor;
   // H12: kurtarma offset'leri yeniden kurar (ve gerekirse dosyayi kirpar)
   // -> blok onbellegi gecersiz.
   ClearReadCache;
@@ -2486,22 +2655,23 @@ begin
   ClearDeferredInPlace;
   UpdateDirtyBlockCrcs;
   // Yerinde yazim + footer CRC guncellemeleri ayni fsync ile kalici olur.
-  // SyncWrite=False ise kullanici dayanikliliktan vazgecmistir; ana dosya
-  // fsync edilmez, yalniz undo commit isareti yazilir.
-  if FSyncWrite then
-  begin
-    VDbFlushStream(FS);
-    FDirty := False;
-    FSyncWriteLast := GetTickCount64;
-  end
-  else
-    FDirty := True;
+  // R-31 DUZELTME: bu yol yalnizca CommitBatch icinden ulasilir ve toplu
+  // commit, SyncWrite=False olsa bile DAYANIKLI olmak zorundadir (P-DUR;
+  // batch'in sadece-ekleme dali da SyncWrite'a bakmadan fsync eder).
+  // Onceden SyncWrite=False iken ana dosya fsync EDILMEDEN undo commit
+  // edilip siliniyordu: crash halinde yarim yerinde yazim geri alinamaz,
+  // Recover yirtik kuyrugu keser ve islem sessizce kaybolurdu.
+  VDbFlushStream(FS);
+  FDirty := False;
+  FSyncWriteLast := GetTickCount64;
   if not VDbUndoCommit(FPath) then
     raise EVDbException.Create(ecIOError, 'VDb: undo commit isareti yazilamadi');
   VDbUndoDelete(VDbUndoPath(FPath));
   FUsedInPlace := False;
   FUndoMarkerWritten := False;
   FlushDeadQueue;
+  { R-29: ana dosya gercekten fsync edildi; .wal arsivlenip kirpilabilir. }
+  RotateWalAfterCommit;
 end;
 
 function TVDb.FindPending(Key: QWord; out Op: TPendOp): Boolean;
@@ -2898,19 +3068,19 @@ begin
 end;
 {$ELSE}
 function VDbPosRead(H: THandle; Offset: Int64; var Buf; Count: Integer): Integer;
-// Tasinabilir yol (Linux/macOS/BSD): System.FileSeek + FileRead. Bunlar
-// FPC'nin KENDI THandleStream'inin kullandigi ilkellerdir (Classes),
-// yani ayni ilkel uzerinde calisir; TFileStream'in Position+Read+Read
-// zincirinden (3 syscall) daha az is yapar. Windows'ta OVERLAPPED yolu
-// (1 syscall) secilir. Basarisizsa -1 -> cagiran ESKI yola duser.
+// Tasinabilir yol (Linux/macOS/BSD): POSIX pread. FileSeek+FileRead dosyanin
+// PAYLASILAN konum belirtecini kullanir; ayni handle uzerinde paralel iki
+// tarama seek/read'i ic ice gecirir ve kayitlar yanlis ofsetten okunur
+// (magic/anahtar uyusmaz -> kayit SESSIZCE atlanir; K15 Linux'ta 0/64/1097
+// satir dondu). pread konumu degistirmez: paralel okumalar guvenli.
+// Basarisizsa -1 -> cagiran ESKI yola duser.
 var
-  n: Integer;
+  n: ssize_t;
 begin
   if Count <= 0 then Exit(0);
-  if FileSeek(H, Offset, 0) < 0 then Exit(-1);
-  n := FileRead(H, Buf, Count);
+  n := FpPRead(cint(H), @Buf, Count, Offset);
   if n < 0 then Exit(-1);
-  Result := n;
+  Result := Integer(n);
 end;
 {$ENDIF}
 
@@ -3429,7 +3599,10 @@ end;
     for lst in FTableKeys.Values do
       lst.Free;
     FTableKeys.Clear;
-    FTableKeysDirty := False;
+    { R-36: burada FTableKeysDirty := False YAPILMAZ. Yeniden kurulum
+      surerken bayragin erken False'lanmasi, kilit beklemeyen bir okuyucunun
+      YARIM listeyi kopyalamasina yol acar. Bayrak yalnizca kurulum
+      TAMAMLANDIKTAN sonra (RebuildTableKeys sonunda) dusurulur. }
   end;
 
   procedure TVDb.RebuildTableKeys;
@@ -3442,8 +3615,11 @@ end;
     tid: Integer;
   begin
     ClearTableKeys;
-    FTableKeysDirty := False;
-    if @FRowTagFunc = nil then Exit;   // ham KV: filtre yok, dizin gerekmez
+    if @FRowTagFunc = nil then
+    begin
+      FTableKeysDirty := False;
+      Exit;   // ham KV: filtre yok, dizin gerekmez
+    end;
     for pair in FIndex do
     begin
       tid := pair.Value.TableId;
@@ -3454,6 +3630,36 @@ end;
         FTableKeys.Add(tid, lst);
       end;
       lst.Add(pair.Key);
+    end;
+    { R-36: bayrak ancak liste TAMAMEN kurulduktan sonra duser; aksi
+      halde es zamanli okuyucu yarim listeyi gecerli sanar. }
+    FTableKeysDirty := False;
+  end;
+
+  function TVDb.CopyTableKeyList(TableId: Integer;
+    out Keys: TQWordArray): Boolean;
+  { R-36: liste KILIT ALTINDA kopyalanir. Cagiranlar (ScanSnapshot,
+    ScanRawIter, PrepareRawScan) kopyayi dolasir; boylece paralel iki
+    tarama ayni anda RebuildTableKeys'i cagirip listeleri Free etse de
+    okuma gecersiz bellege dokunmaz. }
+  var
+    lst: TList<QWord>;
+    n: Integer;
+  begin
+    Result := False;
+    Keys := nil;
+    EnsureTableKeys;   // kirliyse FLock altinda TEK kez kurar
+    FLock.Enter;
+    try
+      if FTableKeys.TryGetValue(TableId, lst) then
+      begin
+        SetLength(Keys, lst.Count);
+        for n := 0 to lst.Count - 1 do
+          Keys[n] := lst[n];
+        Result := True;
+      end;
+    finally
+      FLock.Leave;
     end;
   end;
 
@@ -3534,7 +3740,8 @@ var
   // KR-1: hedef-tablo anahtar dizini dolasim durumu
   stop: Boolean;
   tloc: TDbLoc;
-  tl: TList<QWord>;
+  tkMain, tkUnlabeled: TQWordArray;
+  hasMain, hasUnlab: Boolean;
 
   procedure DecryptIfNeeded(var V: TBytes; Flags: Byte; RecKey: QWord);
   var
@@ -3623,19 +3830,25 @@ begin
     if TableFilter >= 0 then
     begin
       // KR-1: YALNIZCA hedef tablonun anahtarlari (O(tablo), O(toplam) degil).
-      if FTableKeysDirty then RebuildTableKeys;
-      if FTableKeys.TryGetValue(TableFilter, tl) then
-        for n := 0 to tl.Count - 1 do
+      { R-36: listeler KILIT ALTINDA kopyalanir. Onceki hali paylasilan
+        listeyi kilit disinda dolasiyordu; paralel iki tarama ayni anda
+        RebuildTableKeys -> ClearTableKeys ile listeleri Free edebiliyordu
+        (use-after-free / yanlis sonuc). }
+      hasMain := CopyTableKeyList(TableFilter, tkMain);
+      hasUnlab := CopyTableKeyList(-1, tkUnlabeled);
+      if hasMain then
+        for n := 0 to Length(tkMain) - 1 do
         begin
           if stop then Break;
-          if FIndex.TryGetValue(tl[n], tloc) then Consider(tl[n], tloc);
+          if FIndex.TryGetValue(tkMain[n], tloc) then Consider(tkMain[n], tloc);
         end;
       // R-26: TableId < 0 (sema kaydi) hicbir filtrede elenmez.
-      if (not stop) and FTableKeys.TryGetValue(-1, tl) then
-        for n := 0 to tl.Count - 1 do
+      if (not stop) and hasUnlab then
+        for n := 0 to Length(tkUnlabeled) - 1 do
         begin
           if stop then Break;
-          if FIndex.TryGetValue(tl[n], tloc) then Consider(tl[n], tloc);
+          if FIndex.TryGetValue(tkUnlabeled[n], tloc) then
+            Consider(tkUnlabeled[n], tloc);
         end;
     end
     else
@@ -3812,7 +4025,8 @@ var
   got, p: Integer;
   // KR-1: hedef-tablo anahtar dizini dolasim durumu
   tloc: TDbLoc;
-  tl: TList<QWord>;
+  tkMain, tkUnlabeled: TQWordArray;
+  hasMain, hasUnlab: Boolean;
   direct: Boolean;              // P-100: yogun tabloda FIndex'i dogrudan dolas
 
   procedure DecryptIfNeeded(var V: TBytes; Flags: Byte; RecKey: QWord);
@@ -3896,9 +4110,11 @@ begin
     direct := True;
     if TableFilter >= 0 then
     begin
-      if FTableKeysDirty then RebuildTableKeys;
-      if FTableKeys.TryGetValue(TableFilter, tl) then
-        direct := (Int64(tl.Count) * 3 >= FIndex.Count)
+      { R-36: kopyalar KILIT ALTINDA alinir; paylasilan liste dolasilmaz. }
+      hasMain := CopyTableKeyList(TableFilter, tkMain);
+      hasUnlab := CopyTableKeyList(-1, tkUnlabeled);
+      if hasMain then
+        direct := (Int64(Length(tkMain)) * 3 >= FIndex.Count)
       else
         direct := True;
     end;
@@ -3921,13 +4137,14 @@ begin
     else
     begin
       // KR-1: YALNIZCA hedef tablonun anahtarlari (O(tablo), O(toplam) degil).
-      if FTableKeys.TryGetValue(TableFilter, tl) then
-        for n := 0 to tl.Count - 1 do
-          if FIndex.TryGetValue(tl[n], tloc) then Consider(tl[n], tloc);
+      if hasMain then
+        for n := 0 to Length(tkMain) - 1 do
+          if FIndex.TryGetValue(tkMain[n], tloc) then Consider(tkMain[n], tloc);
       // R-26: TableId < 0 (sema kaydi) hicbir filtrede elenmez.
-      if FTableKeys.TryGetValue(-1, tl) then
-        for n := 0 to tl.Count - 1 do
-          if FIndex.TryGetValue(tl[n], tloc) then Consider(tl[n], tloc);
+      if hasUnlab then
+        for n := 0 to Length(tkUnlabeled) - 1 do
+          if FIndex.TryGetValue(tkUnlabeled[n], tloc) then
+            Consider(tkUnlabeled[n], tloc);
     end;
 
     // ---- PAS B: bucket sayim-donusturmesi (ScanSnapshot ile birebir) ----
@@ -4160,8 +4377,14 @@ var
 begin
   Result := 0;
   if FClosed then Exit;
+  { R-36: Count okumasi da liste Free edilirken yarisabilir -> kilit. }
   EnsureTableKeys;
-  if FTableKeys.TryGetValue(TableId, tl) then Result := tl.Count;
+  FLock.Enter;
+  try
+    if FTableKeys.TryGetValue(TableId, tl) then Result := tl.Count;
+  finally
+    FLock.Leave;
+  end;
 end;
 
 function TVDb.PrepareRawScan(TableFilter: Integer;
@@ -4182,7 +4405,8 @@ var
   tmpOff: array of Int64;
   tmpSize: array of LongWord;
   tmpKey: array of QWord;
-  tl: TList<QWord>;
+  tkMain, tkUnlabeled: TQWordArray;
+  hasMain, hasUnlab: Boolean;
   loc: TDbLoc;
   pair: TPair<QWord, TDbLoc>;
   fmap: TVDbFileMap;
@@ -4233,12 +4457,14 @@ var
     end
     else if TableFilter >= 0 then
     begin
-      if FTableKeys.TryGetValue(TableFilter, tl) then
-        for i := 0 to tl.Count - 1 do
-          if FIndex.TryGetValue(tl[i], loc) then Visit(tl[i], loc);
-      if FTableKeys.TryGetValue(-1, tl) then
-        for i := 0 to tl.Count - 1 do
-          if FIndex.TryGetValue(tl[i], loc) then Visit(tl[i], loc);
+      { R-36: kopyalar KILIT ALTINDA alinmis durumda (bkz. begin blogu). }
+      if hasMain then
+        for i := 0 to Length(tkMain) - 1 do
+          if FIndex.TryGetValue(tkMain[i], loc) then Visit(tkMain[i], loc);
+      if hasUnlab then
+        for i := 0 to Length(tkUnlabeled) - 1 do
+          if FIndex.TryGetValue(tkUnlabeled[i], loc) then
+            Visit(tkUnlabeled[i], loc);
     end
     else
       for pair in FIndex do Visit(pair.Key, pair.Value);
@@ -4254,12 +4480,22 @@ begin
   EnsureTableKeys;
   // Kaynak secimi: tablo FIndex'e KOMSU ise dogrudan dolas (hash lookup
   // yok); seyrekse tablo anahtar listesi (O(tablo), O(toplam) degil).
+  { R-36: liste kopyalari KILIT ALTINDA alinir. }
   if TableFilter < 0 then
-    direct := True
-  else if not FTableKeys.TryGetValue(TableFilter, tl) then
-    direct := True
+  begin
+    direct := True;
+    hasMain := False;
+    hasUnlab := False;
+  end
   else
-    direct := (Int64(tl.Count) * 3 >= FIndex.Count);
+  begin
+    hasMain := CopyTableKeyList(TableFilter, tkMain);
+    hasUnlab := CopyTableKeyList(-1, tkUnlabeled);
+    if not hasMain then
+      direct := True
+    else
+      direct := (Int64(Length(tkMain)) * 3 >= FIndex.Count);
+  end;
   P.BucketShift := VDB_PREP_SHIFT;
   fsize := FS.Size;
   P.FSize := fsize;
@@ -4290,8 +4526,8 @@ begin
   else
   begin
     cap := 0;
-    if FTableKeys.TryGetValue(TableFilter, tl) then Inc(cap, tl.Count);
-    if FTableKeys.TryGetValue(-1, tl) then Inc(cap, tl.Count);
+    if hasMain then Inc(cap, Length(tkMain));
+    if hasUnlab then Inc(cap, Length(tkUnlabeled));
   end;
   if cap < 0 then cap := 0;
   SetLength(tmpOff, cap);
@@ -4615,6 +4851,11 @@ var
   i: Integer;
   op: TPendOp;
   savedSize: Int64;
+  { R-30: commit oncesi .wal boyu ve segment nesli. Basarisiz commit'te
+    .wal'a yazilmis kayitlar bu boya kadar kesilir. }
+  savedWalSize: Int64;
+  savedWalGen: QWord;
+  walErr: string;
   restored: Integer;
   { H25: yalnizca BASARILI commit sonrasi otomatik sikistirma denenir. }
   committed: Boolean;
@@ -4634,6 +4875,9 @@ begin
     if Assigned(FBeforeCommit) then
       FBeforeCommit();
     savedSize := FS.Size;
+    { R-30: .wal'in commit oncesi sinirini ve segment neslini sakla. }
+    savedWalSize := CurrentWalSize;
+    savedWalGen := FWalGen;
     FUndoStartSize := savedSize;
     FUndoMarkerWritten := False;
     try
@@ -4690,6 +4934,8 @@ begin
             VDbFlushStream(FS);
             FDirty := False;
             FSyncWriteLast := GetTickCount64;
+            { R-29: ana dosya fsync edildi; .wal arsivlenip kirpilabilir. }
+            RotateWalAfterCommit;
           end;
           FlushDeadQueue;
         end;
@@ -4713,10 +4959,24 @@ begin
             ClearReadCache;
           except
           end;
+          { R-30: ana dosya geri alindi; simdi .wal'daki commit
+            kayitlarini da kes. Aksi halde ReplayWAL, ROLLBACK edilmis
+            islemi yeniden uygular. Hata sessizce yutulmaz: asagida
+            orijinal hatayla birlikte raporlanir. }
+          try
+            RollbackWalAfterFailedCommit(savedWalSize, savedWalGen);
+          except
+            on E2: Exception do
+              walErr := E2.Message;
+          end;
           try
             Recover;
           except
           end;
+          if walErr <> '' then
+            raise EVDbException.CreateFmt(ecIOError,
+              'VDb: geri alma sonrasi WAL temizlenemedi: %s (orijinal hata: %s)',
+              [walErr, E.Message]);
           raise;
         end;
       end;
@@ -4727,6 +4987,12 @@ begin
       FInBatch := False;
       FBatchOwner := 0;
       TxnGateClose;
+      { R-35: onceki islemden kalan savepoint'ler bu islemle birlikte
+        gecersizdir. Temizlenmezlerse sonraki islemde RollbackToSavepoint
+        BAYAT FIndex/FSeq kopyasini geri yukleyebilir (veri kaybi) ve
+        IndexSnapshot bellegi sizar. AbortBatch zaten temizliyordu;
+        CommitBatch her iki dalda da (basari/hata) temizler. }
+      ClearSavepoints;
       { H25: batch kapandi, kilit elimizde. Esik asildiysa tek parca
         icinde sikistir (Compact kilidi rekursif olarak yeniden alir). }
       if committed then MaybeAutoCompact;
@@ -5206,8 +5472,10 @@ var
   fs: TFileStream;
   wp: string;
   h: TVDbWalHead;
+  newWal: Boolean;
 begin
   Result := False;
+  newWal := False;
   if (Flags <> VDB_FLAG_PUT) and (Flags <> VDB_FLAG_DEL) then Exit(False);
   if (Flags = VDB_FLAG_DEL) and (Length(Value) > 0) then Exit(False);
   if Length(Value) > VDB_MAX_VALUE then Exit(False);
@@ -5231,22 +5499,36 @@ begin
   if FileExists(wp) then
     fs := TFileStream.Create(wp, fmOpenReadWrite)
   else
+  begin
+    newWal := True;
     fs := TFileStream.Create(wp, fmCreate);
+  end;
   try
     fs.Position := fs.Size;
     fs.WriteBuffer(h, SizeOf(h));
     if h.ValLen > 0 then fs.WriteBuffer(Value[0], h.ValLen);
     { write-ahead: kayit ana dosyaya GECMEDEN once kalici olmali }
     VDbFlushStream(fs);
+    { R-34: .wal ILK KEZ olusturulduysa dosya ICERIGI fsync edilmis olsa
+      da dizin girdisi (dosya adi) ayri fsync ister. UNIX'te crash
+      sonrasi ad kaybolabilir; o zaman fsync'li kayit da gorunmez olur.
+      Ad kalici olmadiysa kaydi geri al: aksi halde basarisiz bildirilen
+      islem yeniden baslatmada replay ile geri gelebilirdi. }
+    if newWal and not VDbFlushDir(ExtractFileDir(wp)) then
+    begin
+      fs.Size := 0;
+      VDbFlushStream(fs);
+      Exit(False);
+    end;
     Result := True;
   finally
     fs.Free;
   end;
-  { R-16: segment limiti asildiysa KAYIT YAZILDIKTAN SONRA arsivle.
-    (Onceki arsivleme kaydi bozmazdi; ama yine de yazim oncesi
-    yapmak, limit dolu dosyaya yeni kayit eklemeyi riske atardi.) }
-  if FArchiveDir <> '' then
-    MaybeRotateWal(False);
+  { R-29: Burada arsivleme YAPILMAZ. Burasi ana dosyaya yazimdan
+    ONCEdir; .wal'i burada kirpmak, crash halinde kaydin yalniz arsiv
+    segmentinde kalmasina ve normal ReplayWAL'in onu gorememesine yol
+    aciyordu. Arsivleme, ana dosya fsync edildikten sonra
+    AppendBatchEnd/FinalizeInPlaceWrite/CommitBatch icinden yapilir. }
 end;
 
 procedure TVDb.SetWALEnabled(AValue: Boolean);
@@ -5325,6 +5607,7 @@ procedure TVDb.RekeyWithPassword(const NewPassword: string);
 // Atomik: tmp.odb + ReplaceWith (Compact ile ayni desen), .key.tmp -> .key.
 var
   tmpPath, keyTmp: string;
+  keyBak: string;
   ts: TFileStream;
   pair: TPair<QWord, TDbLoc>;
   loc: TDbLoc;
@@ -5418,17 +5701,49 @@ begin
       ts.Free;
     end;
 
-    // Once .key.tmp hedef .key'e; basarisizsa eski .key korunur
+    // R-37: .key degisimi DB degisiminden hemen once yapilir ve DB
+    // degisimi (ReplaceWith) basarisiz olursa .key ESKI haline dondurulur.
+    // ONCEDEN .key kosulsuz kuruluyordu: ReplaceWith hata verse DB eski
+    // anahtarla sifreli kalirken .key yeni anahtari tasiyor, boylece DB
+    // bir daha acilamiyordu.
+    keyBak := KeyPath + '.bak';
+    if FileExists(keyBak) then DeleteFile(keyBak);
     if FileExists(KeyPath) then
-      RenameFile(KeyPath, KeyPath + '.bak');
+      if not RenameFile(KeyPath, keyBak) then
+        raise EVDbException.Create(ecIOError,
+          'VDb: REKEY eski .key yedeklenemedi: ' + KeyPath);
     if not RenameFile(keyTmp, KeyPath) then
     begin
-      if FileExists(KeyPath + '.bak') then
-        RenameFile(KeyPath + '.bak', KeyPath);
+      if FileExists(keyBak) then RenameFile(keyBak, KeyPath);
       raise EVDbException.Create(ecIOError, 'VDb: .key rename basarisiz');
     end;
+    try
+      if not VDbFlushDir(ExtractFileDir(KeyPath)) then
+        raise EVDbException.Create(ecIOError,
+          'VDb: REKEY .key dizini fsync edilemedi');
+      ReplaceWith(tmpPath);
+    except
+      on E: Exception do
+      begin
+        // DB degisimi tamamlanmadi -> .key eski anahtara donmeli.
+        if FileExists(tmpPath) then DeleteFile(tmpPath);
+        if FileExists(KeyPath) then
+          if not DeleteFile(KeyPath) then
+            raise EVDbException.CreateFmt(ecIOError,
+              'VDb: REKEY geri alma basarisiz (.key silinemedi): %s (orijinal hata: %s)',
+              [KeyPath, E.Message]);
+        if FileExists(keyBak) then
+          if not RenameFile(keyBak, KeyPath) then
+            raise EVDbException.CreateFmt(ecIOError,
+              'VDb: REKEY geri alma basarisiz (.key geri konamadi): %s (orijinal hata: %s)',
+              [KeyPath, E.Message]);
+        raise;
+      end;
+    end;
+    // Basarili: eski anahtar dosyasi artik gerekmiyor (eski parolanin
+    // diskte kalmasi REKEY'in amacini bosa cikarirdi).
+    if FileExists(keyBak) then DeleteFile(keyBak);
 
-    ReplaceWith(tmpPath);
     FDataStart := VDB_HDR_SIZE;
     FDeadBytes := 0;
 
@@ -5676,7 +5991,10 @@ begin
         'VDb: batch icinde WAL replay yapilamaz');
     applied := 0;
     ownBatch := False;
-    fs := TFileStream.Create(wp, fmOpenRead);
+    { R-30: ReplayWAL bu tutamaci acik tutarken CommitBatch cagirir;
+      CommitBatch da .wal boyunu olcmek icin ikinci bir tutamac acar.
+      Paylasima acik okuma, ayni dosyanin yeniden acilmasini engellemez. }
+    fs := TFileStream.Create(wp, fmOpenRead or fmShareDenyNone);
     try
       walSize := fs.Size;
       pos := 0;
@@ -5815,10 +6133,17 @@ end;
 // kurtarma olur.
 
 function TVDb.NowUnixMS: QWord;
+{ R-39: GERCEK milisaniye. Onceki hal `DateTimeToUnix(Now) * 1000` idi;
+  bu saniye cozunurlugu veriyordu ve ayni saniyedeki tum WAL kayitlari ayni
+  damgayi tasiyordu. PITR hedefi (`AStopStamp`) bu yuzden 1 saniyeye kadar
+  kayiyordu. TDateTime'in kendi ms hassasiyetinden okunur; `Now` tek kez
+  cagrilir ki saniye ve ms bilesenleri ayni andan gelsin. }
 var
+  t: TDateTime;
   a: Int64;
 begin
-  a := DateTimeToUnix(Now) * 1000;
+  t := Now;
+  a := Int64(DateTimeToUnix(t)) * 1000 + MilliSecondOfTheSecond(t);
   if a < 0 then a := 0;
   Result := QWord(a);
 end;
@@ -5958,10 +6283,16 @@ begin
   if not CopyFileRaw(src, dst + '.tmp') then Exit;
   if FileExists(dst) then DeleteFile(dst);
   if not RenameFile(dst + '.tmp', dst) then Exit;
+  { R-29: arsiv segmentinin DIZIN KAYDI, aktif .wal kirpilmadan ONCE
+    kalici olmali. Eskiden once .wal kirpiliyor, sonra VDbFlushDir
+    cagriliyordu; arada crash olursa kayit ne aktif .wal'da ne de
+    kalici arsivde kalirdi. }
+  if not VDbFlushDir(FArchiveDir) then Exit;
   fs := TFileStream.Create(src, fmCreate);  // yeni bos segment
   fs.Free;
-  { Segmentin kalici olmasini sagla }
-  VDbFlushDir(FArchiveDir);
+  { R-30: aktif .wal artik yeni bir segment; eski nesle ait bir
+    CommitBatch geri almasi bu dosyayi kirpmamali. }
+  Inc(FWalGen);
   Result := seg;
 end;
 
@@ -6048,6 +6379,10 @@ begin
   end;
   EnsureArchiveDirHelper(d);
   FArchiveDir := d;
+  { R-33: arsiv dizini Open'dan SONRA ayarlanabildigi icin LSN tabani
+    burada da yukseltilir; aksi halde yeniden baslatmada (aktif .wal
+    bosalmisken) yeni LSN'ler arsivdekileri tekrar ederdi. }
+  LoadWalLsnFloor;
 end;
 
 procedure TVDb.EnsureArchiveDirHelper(const ADir: string);
@@ -6163,6 +6498,11 @@ begin
       { zaman hedefi asildi mi? o ve sonrakiler uygulanmaz }
       if (AStopStamp > 0) and (h.WalStamp > AStopStamp) then Break;
 
+      { R-33: uygulanan segmentteki en buyuk LSN sayaci ileri tasir.
+        Aksi halde PITR sonrasi yeni kayitlar eski LSN'leri tekrar
+        uretirdi. }
+      if h.LSN > FWalLSN then FWalLSN := h.LSN;
+
 { BATCH BASINA: segment tek batch, ya hep ya hic uygulanir.
         SkipWAL=True: replay eden kaydi .wal'a YAZMAZ (yoksa dongu:
         segmenti okuyor, ana dosyaya yaziyor, .wal'i buyutuyor). }
@@ -6178,7 +6518,15 @@ begin
   finally
     fs.Free;
   end;
-  if ownBatch then CommitBatch;
+  if ownBatch then
+  begin
+    { R-28: AppendRec kayitlari dogrudan dosyaya yazar, FPending'e eklemez;
+      bu yuzden CommitBatch icindeki `PendingCount > 0` kosulu BATCHEND'i
+      atlar ve uygulanan kayitlar yeniden acilista "yirtik kuyruk" sayilip
+      kirpilir. ReplayWAL bu yuzden BATCHEND'i elle yazar (bkz. 5750). }
+    AppendBatchEnd(False);
+    CommitBatch;
+  end;
   Result := applied;
 end;
 
@@ -6372,7 +6720,7 @@ begin
   end;
 end;
 
-function TVDb.Verify(out Report: string): Boolean;
+function TVDb.VerifyStream(S: TFileStream; out Report: string): Boolean;
 // Salt-okunur butunluk denetimi: baslik + tum kayitlarin CRC + seq
 // surekliligi. Dosyayi degistirmez (truncate yok).
 //
@@ -6393,6 +6741,12 @@ var
   nBlock: Integer;
   sawBlock: Boolean;
   hasInPlace: Boolean;
+  { R-38: Recover ile AYNI commit kapsami takibi. Kuyruk commit edilmemis
+    kayitlarla (veya yarim batch'in blok footer'iyla) bitiyorsa Verify
+    "OK" DEMEMELI: acilista Recover o kuyrugu kirpar. }
+  sawBatchEnd: Boolean;
+  committed: Boolean;
+  committedThrough: Int64;
 
   procedure Bad(const Fmt: string; const Args: array of const);
   begin
@@ -6409,12 +6763,12 @@ var
     if (AStart < VDB_HDR_SIZE) or (ALen < 0) or (AStart + ALen > fsize) then Exit;
     SetLength(b, 65536);
     ACrc := VDbCrc32Init;
-    FS.Position := AStart;
+    S.Position := AStart;
     rem := ALen;
     while rem > 0 do
     begin
       if rem > Int64(Length(b)) then got := Length(b) else got := Integer(rem);
-      if FS.Read(b[0], got) <> got then Exit;
+      if S.Read(b[0], got) <> got then Exit;
       ACrc := VDbCrc32Update(ACrc, b[0], got);
       Dec(rem, got);
     end;
@@ -6425,10 +6779,8 @@ var
 begin
   Result := False;
   Report := '';
-  FLock.Enter;
-  try
-    CheckOpen;
-    fsize := FS.Size;
+  if S = nil then Exit;
+    fsize := S.Size;
     // ONCEDEN dosyanin TAMAMI bellege aliniyordu:
     //   SetLength(buf, fsize); FS.ReadBuffer(buf[0], fsize);
     // 500 MB dosyada OutOfMemoryError; Verify GUI'de HER ACILISTA
@@ -6436,8 +6788,8 @@ begin
     // SIMDI sabit boyutlu tamponla kayit kayit okunur (ScanAll ile ayni).
     if fsize < VDB_HDR_SIZE then begin Report := 'BOZUK: dosya basliktan kisa'; Exit; end;
     SetLength(buf, 65536);
-    FS.Position := 0;
-    FS.ReadBuffer(buf[0], VDB_HDR_SIZE);
+    S.Position := 0;
+    S.ReadBuffer(buf[0], VDB_HDR_SIZE);
     Move(buf[0], fh, SizeOf(fh));
     if fh.Magic <> VDB_FILE_MAGIC then begin Report := 'BOZUK: VODB imzasi yok'; Exit; end;
     if (fh.Ver <> VDB_FILE_VER) and (fh.Ver <> VDB_FILE_VER_V3) then
@@ -6450,10 +6802,13 @@ begin
     blockStart := pos;
     nBlock := 0;
     sawBlock := False;
+    sawBatchEnd := False;
+    committed := True;
+    committedThrough := VDB_HDR_SIZE;
     while pos + Int64(SizeOf(h)) <= fsize do
     begin
-      FS.Position := pos;
-      if FS.Read(h, SizeOf(h)) <> SizeOf(h) then
+      S.Position := pos;
+      if S.Read(h, SizeOf(h)) <> SizeOf(h) then
       begin Bad('okunamadi', []); Exit; end;
       if h.Magic <> VDB_MAGIC then begin Bad('kayit imzasi yok', []); Exit; end;
       if h.ValLen > VDB_MAX_VALUE then begin Bad('asiri vallen=%d', [h.ValLen]); Exit; end;
@@ -6479,6 +6834,8 @@ begin
         begin Bad('blok CRC tutmadi (baslangic=%d)', [Int64(h.Key)]); Exit; end;
         Inc(nBlock);
         sawBlock := True;
+        { R-38: footer yalnizca commit edilmis bolgeyi kapatir. }
+        if committed then committedThrough := next;
         blockCrc := VDbCrc32Init;
         blockStart := next;
         pos := next;
@@ -6489,7 +6846,7 @@ begin
       begin
         if Length(buf) < Integer(h.ValLen) then
           SetLength(buf, h.ValLen);
-        if FS.Read(buf[0], h.ValLen) <> Integer(h.ValLen) then
+        if S.Read(buf[0], h.ValLen) <> Integer(h.ValLen) then
         begin Bad('deger okunamadi', []); Exit; end;
         pv := @buf[0];
         blockCrc := VDbCrc32Update(blockCrc, buf[0], Integer(h.ValLen));
@@ -6524,9 +6881,17 @@ begin
       // BATCHEND -> "put=798"). Artik ucuncu sayac ayri.
       // 2026-10-05 Adim 16: sifreli kayit sayaci.
       if h.Flags = VDB_FLAG_BATCHEND then
-        Inc(nEnd)
+      begin
+        Inc(nEnd);
+        { R-38: BATCHEND = commit isareti (Recover ile ayni kural). }
+        committed := True;
+        sawBatchEnd := True;
+        committedThrough := next;
+      end
       else
       begin
+        { R-38: commit edilmemis kayit: kuyruk commit'li degil. }
+        committed := False;
         case h.Flags and not VDB_FLAG_ENCRYPTED of
           VDB_FLAG_PUT: Inc(nPut);
           VDB_FLAG_DEL: Inc(nDel);
@@ -6538,13 +6903,64 @@ begin
       pos := next;
     end;
     if pos <> fsize then begin Bad('artik %d byte', [fsize - pos]); Exit; end;
+    { R-38: commit kapsami. Dosya BATCHEND iceriyor ama kuyrugu commit
+      edilmemis kayitlarla (ya da yarim batch'in blok footer'iyla)
+      bitiyorsa acilista Recover bu kuyrugu KIRPAR. "OK" demek sessiz veri
+      kaybini gizlerdi; bunu ayri ve acik bir raporla bildir. }
+    if sawBatchEnd and (committedThrough < fsize) then
+    begin
+      Report := Format('COMMIT YOK: %d byte commit edilmemis kuyruk ' +
+        '(acilista kirpilacak; son commit @%d)', [fsize - committedThrough,
+        committedThrough]);
+      Exit;
+    end;
     if sawBlock and (blockCrc <> VDbCrc32Init) then
     begin Bad('blok footer yok (baslangic=%d)', [blockStart]); Exit; end;
     Report := Format('OK kayit=%d put=%d del=%d batchend=%d sifreli=%d canli=%d olu=%d boyut=%d blok=%d',
       [n, nPut, nDel, nEnd, nEnc, FIndex.Count, FDeadBytes, fsize, nBlock]);
     Result := True;
+end;
+
+function TVDb.Verify(out Report: string): Boolean;
+begin
+  Report := '';
+  FLock.Enter;
+  try
+    CheckOpen;
+    Result := VerifyStream(FS, Report);
   finally
     FLock.Leave;
+  end;
+end;
+
+function TVDb.VerifyPath(const APath: string; out Report: string): Boolean;
+{ R-38: kapali (veya yedek) bir dosyayi ACMADAN dogrular: Recover
+  calismaz, dosya degismez. Verify'in commit kapsami kontrolu burada da
+  gecerlidir; bu yuzden commit edilmemis kuyruk "COMMIT YOK" olarak
+  raporlanir. }
+var
+  S: TFileStream;
+begin
+  Result := False;
+  Report := '';
+  if not FileExists(APath) then
+  begin
+    Report := 'BOZUK: dosya yok: ' + APath;
+    Exit;
+  end;
+  try
+    S := TFileStream.Create(APath, fmOpenRead or fmShareDenyNone);
+  except
+    on E: Exception do
+    begin
+      Report := 'BOZUK: dosya acilamadi: ' + E.Message;
+      Exit;
+    end;
+  end;
+  try
+    Result := VerifyStream(S, Report);
+  finally
+    S.Free;
   end;
 end;
 

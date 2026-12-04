@@ -44,14 +44,40 @@ unit VDbReplV3;
 interface
 
 uses
-  SysUtils, Classes, VDbBackendApi, VDbChangeLog, VDbCrc32, VDbSync;
+  SysUtils, Classes, VDbBackendApi, VDbChangeLog, VDbCrc32, VDbSync,
+  VDbCryptoCore
+  {$IFDEF WINDOWS}, Windows{$ENDIF}
+  {$IFDEF UNIX}, BaseUnix{$ENDIF};
 
 const
   VDBREPL_DIR_SUFFIX = '.repl';
   VDBREPL_MAGIC      = LongWord($31475256);  // 'VRG1'
-  VDBREPL_VER        = 1;
-  VDBREPL_HDR        = 64;
+  VDBREPL_VER        = 1;                    // sifresiz tasima (ESKI)
+  VDBREPL_VER_ENC    = 2;                    // kimlik dogrulamali sifreli (ESKI)
+  { v3: kimlik bagli tasima. Baslik 64 baytlik cekirdek + 320 baytlik
+    kimlik blogu. Kimlik blogu DbId + slot adini tasir ve baslik CRC'sine
+    ek olarak kendi IdCrc'si ile korunur; sifreli modda MAC zaten tum
+    basligi kapsar. Eski v1/v2 dosyalari KIMLIK TASIMADIGI icin reddedilir
+    (slot yeniden kurulur); sessizce kabul etmek baglamayi anlamsiz kilardi. }
+  VDBREPL_VER_ID     = 3;                    // kimlik bagli (DbId + slot)
+  VDBREPL_HDR        = 64;                   // v1/v2 cekirdek baslik
+  VDBREPL_HDR_ID     = 384;                  // v3: 64 + 320 kimlik blogu
+  VDBREPL_ID_OFF     = 64;                   // kimlik blogu baslangici
+  VDBREPL_ID_DBID    = 64;                   // +0 : DbId (QWord)
+  VDBREPL_ID_SLOTLEN = 72;                   // +8 : slot adi uzunlugu (U32)
+  VDBREPL_ID_CRC     = 76;                   // +12: kimlik blogu CRC (U32)
+  VDBREPL_ID_SLOT    = 80;                   // +16: slot adi (256 bayt)
+  VDBREPL_ID_SLOTMAX = 255;
   VDBREPL_BATCH      = 256;                  // tek PUMP'ta azami grup
+  VDBREPL_MAX_DATA   = 128 * 1024 * 1024;    // VDBLOG_GROUP_MAX ile ayni
+  VDBREPL_MAX_NAME   = 255;
+  VDBREPL_LOCK_MS    = 5000;
+
+{$IFDEF WINDOWS}
+  { Bu FPC surumunun windows biriminde MOVEFILE_WRITE_THROUGH bildirilmemis
+    ("Identifier not found"); Win32 API degeri dogrudan tanimlanir. }
+  VDBREPL_MOVEFILE_WRITE_THROUGH = $00000008;
+{$ENDIF}
 
 type
   TVdbReplRole = (vrrNone, vrrPrimary, vrrStandby);
@@ -60,6 +86,15 @@ type
     Name: string;
     Dest: string;         // tasima dizini (birincil: hedef, ikincil: kaynak)
     Role: TVdbReplRole;
+    { RPL-03: rol ile "kosuyor" ayridir. STOP bir standby'de ROLU korur
+      (salt-okunur kalir) ama Running=False yapar. Eski slot dosyalarinda
+      bu anahtar yoktur; yuklemede Role<>vrrNone ise True varsayilir. }
+    Running: Boolean;
+    Epoch: QWord;         // monoton artan replikasyon devri (fencing)
+    { v3: bu slotun KAYNAK veritabani kimligi (ikincil taraf). 0 = henuz
+      ogrenilmedi; ilk basarili grupta bir kez baglanir (TOFU) ve sonra
+      TUM gruplar bu DbId ile eslesmek zorundadir. }
+    SourceDbId: QWord;
     LastSeq: Int64;       // tasinan (birincil) / uygulanan (ikincil) son seq
     LastTsMs: Int64;
     Shipped: Int64;       // birincil: tasinan grup sayisi (toplam)
@@ -69,6 +104,21 @@ type
   end;
 
   TVdbReplSlotArray = array of TVdbReplSlotInfo;
+
+  { Backend'in replikasyon icin SAGLADIGI ozel yetenek. IVdbBackend'e metot
+    EKLENMEZ; yalnizca bu unit'in ihtiyac duydugu anahtar/rol/durabilite
+    kontrolleri bu arayuzle alinir. }
+  IVdbReplHost = interface
+    ['{7C0B1E44-9A1D-4F0B-9C11-2A5E3D4F6A01}']
+    function ReplLogKey: TBytes;
+    { v3: veritabani kimligi (meta sayfadaki DbId). Kimlik bagli tasimada
+      grup basligindaki DbId ile karsilastirilir. }
+    function ReplDbId: QWord;
+    procedure ReplEnsureDurableLog;
+    procedure ReplSetApply(AValue: Boolean);
+    procedure ReplSetRole(ARole: TVdbReplRole; AEpoch: QWord);
+    procedure ReplGetRole(out ARole: TVdbReplRole; out AEpoch: QWord);
+  end;
 
 { <db>.repl dizini. }
 function VdbReplSlotDir(const ADbPath: string): string;
@@ -86,12 +136,30 @@ function VdbReplStop(ABe: IVdbBackend; out AMsg: string): Boolean;
 function VdbReplPump(ABe: IVdbBackend; out ACount: Int64;
   out ABaseInstalled: Boolean; out AMsg: string): Boolean;
 function VdbReplStatus(ABe: IVdbBackend; out AInfo: TVdbReplSlotInfo): Boolean;
+{ v3: bu veritabaninin replikasyon kimligi (0 = alinamadi). Bagli tasimada
+  grup basligi bu degerle karsilastirilir. }
+function VdbReplDbId(ABe: IVdbBackend): QWord;
+{ v3 teshis (test kapisi): tasima yolu guvenlik yardimcilari. }
+function VdbDebugPathInsideDir(const ADir, APath: string): Boolean;
+function VdbDebugRejectReparse(const APath: string; out AErr: string): Boolean;
+{ Ikincil -> birincil terfi: devri (epoch) artirir, yazma kilidini kaldirir.
+  Eski birincil ayni devirle yazamaz; acik ve denetlenebilir tek yol. }
+function VdbReplPromote(ABe: IVdbBackend; out AMsg: string): Boolean;
+{ Kalici rol politikasi (<db>.repl\\mode). Backend acilista bunu okur. }
+function VdbReplReadPolicy(const ADbPath: string; out ARole: TVdbReplRole;
+  out AEpoch: QWord): Boolean;
 
 implementation
 
 const
   VDBREPL_KIND_DATA = 0;
   VDBREPL_KIND_BASE = 1;
+  { v3: sifreli tasima ayri bir surum numarasi degil, basliktaki bayraktir.
+    Bit0 taban grubunun "nesil kopmasi (RESTORE)" isaretidir; bit1 sifreleme
+    (nonce+MAC govdesi vardir) demektir. Boylece tek surum (v3) hem sifresiz
+    hem sifreli tasimayi TASIR ve okuyucu bunu basliktan anlar. }
+  VDBREPL_FLAG_GENBREAK = 1;
+  VDBREPL_FLAG_ENC      = 2;
 
 type
   TVdbReplHdr = record
@@ -103,6 +171,9 @@ type
     DataLen: LongWord;
     DataCrc: LongWord;
     NameLen: LongWord;
+    Epoch: QWord;
+    DbId: QWord;          // v3: kaynak veritabani kimligi (0 = eski surum)
+    SlotName: string;     // v3: kaynak slot adi
     BaseName: string;
   end;
 
@@ -133,6 +204,331 @@ begin
   Result := ADbPath + VDBREPL_DIR_SUFFIX;
 end;
 
+{ InterLockedIncrement `var LongInt` ister; sayac da LongInt tutulur
+  (LongWord ile "Call by var ... Got LongWord expected LongInt" hatasi). }
+var
+  GReplTmpCounter: LongInt = 0;
+
+function ReplTempName(const APath: string): string;
+begin
+  Result := APath + '.' + IntToStr(GetProcessID) + '.' +
+    IntToStr(InterLockedIncrement(GReplTmpCounter)) + '.tmp';
+end;
+
+{ Gercek atomik yer degistirme: hedef HER ZAMAN ya eski ya yeni TAM dosyadir.
+  Windows'da MoveFileEx(REPLACE_EXISTING|WRITE_THROUGH), POSIX'te rename(). }
+function ReplReplaceFile(const ATmp, ADst: string): Boolean;
+begin
+{$IFDEF WINDOWS}
+  Result := MoveFileExW(PWideChar(WideString(ATmp)),
+    PWideChar(WideString(ADst)),
+    MOVEFILE_REPLACE_EXISTING or VDBREPL_MOVEFILE_WRITE_THROUGH);
+{$ELSE}
+  Result := fpRename(ATmp, ADst) = 0;
+{$ENDIF}
+end;
+
+function ReplHostOf(ABe: IVdbBackend): IVdbReplHost;
+begin
+  if not Supports(ABe, IVdbReplHost, Result) then
+    Result := nil;
+end;
+
+function ReplLogKeyOf(ABe: IVdbBackend): TBytes;
+var
+  H: IVdbReplHost;
+begin
+  Result := nil;
+  H := ReplHostOf(ABe);
+  if H <> nil then
+    Result := H.ReplLogKey;
+end;
+
+function ReplLabel(const S: string): TBytes;
+begin
+  Result := nil;
+  SetLength(Result, Length(S));
+  if Length(S) > 0 then
+    Move(S[1], Result[0], Length(S));
+end;
+
+function ReplTransportKeyOf(const ALogKey: TBytes): TBytes;
+var
+  master: TBytes;
+begin
+  Result := nil;
+  if Length(ALogKey) = 0 then Exit;
+  if Length(ALogKey) <= 64 then
+    master := ALogKey
+  else
+    master := VDbSha256(ALogKey);
+  Result := VDbHmacSha256(master, ReplLabel('VDBREPL-TRANSPORT-v1'));
+end;
+
+function ReplHostName: string;
+{$IFDEF WINDOWS}
+var
+  buf: array[0..MAX_COMPUTERNAME_LENGTH + 1] of Char;
+  n: DWORD;
+begin
+  n := SizeOf(buf);
+  Result := '';
+  if GetComputerName(PChar(@buf[0]), n) then
+    Result := string(AnsiString(PAnsiChar(@buf[0])));
+end;
+{$ELSE}
+var
+  u: utsname;
+begin
+  Result := '';
+  FillChar(u, SizeOf(u), 0);
+  if fpUname(u) = 0 then
+    Result := string(AnsiString(PAnsiChar(@u.nodename[0])));
+end;
+{$ENDIF}
+
+{ Surec yasiyor mu? Yanlis cevap GUVENLI yone kacar: emin degilsek
+  "yasiyor" deriz, kilidi ASLA bozmayiz. }
+function ReplPidAlive(const APid: LongWord): Boolean;
+{$IFDEF WINDOWS}
+var
+  h: THandle;
+  code: DWORD;
+begin
+  Result := False;
+  if APid = 0 then Exit;
+  h := OpenProcess(PROCESS_QUERY_INFORMATION, False, APid);
+  if h = 0 then
+  begin
+    { Erisim reddedildiyse surec vardir (baska kullanici hesabi). }
+    Result := (GetLastError = ERROR_ACCESS_DENIED);
+    Exit;
+  end;
+  try
+    if GetExitCodeProcess(h, code) then
+      Result := (code = STILL_ACTIVE);
+  finally
+    CloseHandle(h);
+  end;
+end;
+{$ELSE}
+var
+  st: Stat;
+begin
+  Result := False;
+  if APid = 0 then Exit;
+  { /proc girdisi varsa surec yasiyor demektir. }
+  Result := (fpStat('/proc/' + IntToStr(APid), st) = 0);
+end;
+{$ENDIF}
+
+{ Oldurulmus bir surecden kalan kilit dizinini devralir.
+
+  GUVENLIK: kilit yalniz AYNI makinede ve sahibi OLU ise bozulur. Farkli
+  makineden gelen bir kilit (ag paylasimi) asla bozulmaz: oradaki pid
+  yerel pid ile karisir ve iki yazar olusurdu. Sahip bilgisi okunamiyorsa
+  da bozulmaz; kalici kilit, iki yazarli bozulmadan iyidir.
+
+  Atomiklik: dizin benzersiz bir ada rename edilir; rename'i kazanan tek
+  surec temizler, kaybeden beklemede kalir. }
+function ReplTryBreakStaleLock(const ALockDir, AHost: string): Boolean;
+var
+  ownerPath, txt, pidStr, hostStr, stale: string;
+  f: TFileStream;
+  buf: array[0..511] of AnsiChar;
+  n, sp1, sp2: Integer;
+  pid: LongWord;
+begin
+  Result := False;
+  if AHost = '' then Exit;
+  ownerPath := IncludeTrailingPathDelimiter(ALockDir) + 'owner.txt';
+  if not FileExists(ownerPath) then Exit;
+  txt := '';
+  try
+    f := TFileStream.Create(ownerPath, fmOpenRead or fmShareDenyNone);
+    try
+      n := f.Read(buf, SizeOf(buf));
+      if n > 0 then SetString(txt, PAnsiChar(@buf[0]), n);
+    finally
+      f.Free;
+    end;
+  except
+    Exit;
+  end;
+  txt := Trim(txt);
+  sp1 := Pos(' ', txt);
+  if sp1 <= 0 then Exit;
+  pidStr := Copy(txt, 1, sp1 - 1);
+  pid := LongWord(StrToInt64Def(pidStr, 0));
+  if pid = 0 then Exit;
+  { Ayni pid: bu surec icindeki baska bir thread kilidi tutuyor. }
+  if pid = LongWord(GetProcessID) then Exit;
+  hostStr := Copy(txt, sp1 + 1, MaxInt);
+  sp2 := Pos(' ', hostStr);
+  if sp2 > 0 then hostStr := Copy(hostStr, sp2 + 1, MaxInt) else hostStr := '';
+  hostStr := Trim(hostStr);
+  if not SameText(hostStr, AHost) then Exit;
+  if ReplPidAlive(pid) then Exit;
+  stale := ALockDir + '.stale.' + IntToStr(GetProcessID) + '.' +
+    IntToStr(VdbLogNowMs);
+  if not SysUtils.RenameFile(ALockDir, stale) then Exit;
+  SysUtils.DeleteFile(IncludeTrailingPathDelimiter(stale) + 'owner.txt');
+  RemoveDir(stale);
+  Result := True;
+end;
+
+function ReplLockAcquire(const ALockDir: string; out AErr: string): Boolean;
+var
+  waited: Integer;
+  f: TFileStream;
+  owner, host: string;
+  broken: Boolean;
+begin
+  AErr := '';
+  host := ReplHostName;
+  broken := False;
+  waited := 0;
+  while not CreateDir(ALockDir) do
+  begin
+    if waited >= VDBREPL_LOCK_MS then
+    begin
+      { Bos bir bekleme yerine bir kez olu sahip devralmayi dene. }
+      if (not broken) and ReplTryBreakStaleLock(ALockDir, host) then
+      begin
+        broken := True;
+        waited := 0;
+        Continue;
+      end;
+      AErr := 'replikasyon kilidi zaman asimi: ' + ALockDir;
+      Exit(False);
+    end;
+    Sleep(10);
+    Inc(waited, 10);
+  end;
+  owner := IncludeTrailingPathDelimiter(ALockDir) + 'owner.txt';
+  try
+    f := TFileStream.Create(owner, fmCreate);
+    try
+      owner := IntToStr(GetProcessID) + ' ' + IntToStr(VdbLogNowMs) + ' ' +
+        host + LineEnding;
+      f.WriteBuffer(owner[1], Length(owner));
+      VDbFlushStream(f);
+    finally
+      f.Free;
+    end;
+  except
+    { Sahip dosyasi yalnizca teshis icindir; kilidin kendisi dizindir. }
+  end;
+  Result := True;
+end;
+
+procedure ReplLockRelease(const ALockDir: string);
+begin
+  SysUtils.DeleteFile(IncludeTrailingPathDelimiter(ALockDir) + 'owner.txt');
+  RemoveDir(ALockDir);
+end;
+
+{ BaseName yalnizca TEK ve GUVENLI dosya adi olabilir; yol bilesenleri,
+  surucu oneki, UNC, .. ve ayraclar REDDEDILIR. }
+function SafeBaseName(const AName: string; out AErr: string): Boolean;
+var
+  i: Integer;
+  c: Char;
+begin
+  AErr := '';
+  Result := False;
+  if (Length(AName) < 1) or (Length(AName) > VDBREPL_MAX_NAME) then
+  begin
+    AErr := 'taban adi uzunlugu gecersiz';
+    Exit;
+  end;
+  if (AName = '.') or (AName = '..') then
+  begin
+    AErr := 'taban adi gecersiz';
+    Exit;
+  end;
+  if (Pos('..', AName) > 0) or (Pos(':', AName) > 0) then
+  begin
+    AErr := 'taban adi yol iceriyor';
+    Exit;
+  end;
+  for i := 1 to Length(AName) do
+  begin
+    c := AName[i];
+    if (c = '/') or (c = '\') or (c < ' ') then
+    begin
+      AErr := 'taban adi ayrac iceriyor';
+      Exit;
+    end;
+  end;
+  Result := True;
+end;
+
+{ Yol bilesenlerinden biri baglanti (symlink/reparse) mi? Unix'te
+  FileGetAttr baglantiyi COZER; bu yuzden lstat kullanilir. Windows'ta
+  junction/symlink FILE_ATTRIBUTE_REPARSE_POINT tasir. }
+function ReplIsLink(const APath: string): Boolean;
+{$IFDEF UNIX}
+var
+  st: BaseUnix.Stat;
+{$ELSE}
+var
+  a: Integer;
+{$ENDIF}
+begin
+{$IFDEF UNIX}
+  Result := (BaseUnix.fpLStat(APath, st) = 0) and
+    ((st.st_mode and S_IFMT) = S_IFLNK);
+{$ELSE}
+  a := FileGetAttr(APath);
+  { FILE_ATTRIBUTE_REPARSE_POINT = $400: junction ve symlink tasir.
+    faSymLink sabiti tasinabilirlik uyarisi verdigi icin deger sabittir. }
+  Result := (a <> -1) and ((a and $400) <> 0);
+{$ENDIF}
+end;
+
+{ Kanonik icerme: APath, ADir agacinin ICINDE mi? ExpandFileName '..'
+  bilesenlerini cozer; Windows'ta harf buyuklugu duyarsizdir. }
+function ReplPathInsideDir(const ADir, APath: string): Boolean;
+var
+  d, p: string;
+begin
+  d := IncludeTrailingPathDelimiter(ExpandFileName(ADir));
+  p := ExpandFileName(APath);
+  {$IFDEF WINDOWS}
+  d := LowerCase(d);
+  p := LowerCase(p);
+  {$ENDIF}
+  Result := (Length(p) > Length(d)) and (Copy(p, 1, Length(d)) = d);
+end;
+
+{ Yol boyunca (dizinler ve son dosya) baglanti noktasi var mi? Yalniz son
+  bilesene bakmak yetmez: ara dizin bir junction/symlink ise hedef agacin
+  DISINA cikar. Boyle bir yoldan grup okumak/restore etmek REDDEDILIR. }
+function ReplRejectReparse(const APath: string; out AErr: string): Boolean;
+var
+  p, parent: string;
+  guard: Integer;
+begin
+  AErr := '';
+  Result := False;
+  p := ExcludeTrailingPathDelimiter(ExpandFileName(APath));
+  guard := 0;
+  while (p <> '') and (guard < 64) do
+  begin
+    if ReplIsLink(p) then
+    begin
+      AErr := 'tasima yolunda baglanti (reparse) noktasi var: ' + p;
+      Exit;
+    end;
+    parent := ExcludeTrailingPathDelimiter(ExtractFileDir(p));
+    if (parent = '') or (parent = p) then Break;
+    p := parent;
+    Inc(guard);
+  end;
+  Result := True;
+end;
+
 function SlotFileName(const AName: string): Boolean;
 var
   i: Integer;
@@ -152,6 +548,96 @@ function SlotPathOf(ABe: IVdbBackend; const AName: string): string;
 begin
   Result := IncludeTrailingPathDelimiter(VdbReplSlotDir(ABe.FilePath)) +
     AName + '.slot';
+end;
+
+function PolicyPathOf(const ADbPath: string): string;
+begin
+  Result := IncludeTrailingPathDelimiter(VdbReplSlotDir(ADbPath)) + 'mode';
+end;
+
+function SlotLockDir(ABe: IVdbBackend; const AName: string): string;
+begin
+  Result := SlotPathOf(ABe, AName) + '.lock';
+end;
+
+function RoleToStr(R: TVdbReplRole): string; forward;
+function StrToRole(const S: string): TVdbReplRole; forward;
+
+function VdbReplReadPolicy(const ADbPath: string; out ARole: TVdbReplRole;
+  out AEpoch: QWord): Boolean;
+var
+  L: TStringList;
+  i, p: Integer;
+  k, v, f: string;
+begin
+  ARole := vrrNone;
+  AEpoch := 0;
+  Result := False;
+  f := PolicyPathOf(ADbPath);
+  if not FileExists(f) then Exit;
+  L := TStringList.Create;
+  try
+    try
+      L.LoadFromFile(f);
+    except
+      Exit;
+    end;
+    for i := 0 to L.Count - 1 do
+    begin
+      p := Pos('=', L[i]);
+      if p <= 1 then Continue;
+      k := Copy(L[i], 1, p - 1);
+      v := Copy(L[i], p + 1, Length(L[i]) - p);
+      if k = 'role' then ARole := StrToRole(v)
+      else if k = 'epoch' then AEpoch := StrToQWordDef(v, 0);
+    end;
+    Result := True;
+  finally
+    L.Free;
+  end;
+end;
+
+function WritePolicy(const ADbPath: string; ARole: TVdbReplRole;
+  AEpoch: QWord): Boolean;
+var
+  txt, tmp, dst: string;
+  f: TFileStream;
+begin
+  Result := False;
+  dst := PolicyPathOf(ADbPath);
+  ForceDirectories(ExtractFileDir(dst));
+  txt := 'vdb.repl.mode=1' + LineEnding +
+    'role=' + RoleToStr(ARole) + LineEnding +
+    'epoch=' + UIntToStr(AEpoch) + LineEnding;
+  tmp := ReplTempName(dst);
+  try
+    f := TFileStream.Create(tmp, fmCreate);
+    try
+      f.WriteBuffer(txt[1], Length(txt));
+      VDbFlushStream(f);
+    finally
+      f.Free;
+    end;
+  except
+    SysUtils.DeleteFile(tmp);
+    Exit;
+  end;
+  Result := ReplReplaceFile(tmp, dst);
+  if Result then
+    VDbFlushDir(ExtractFileDir(dst))
+  else
+    SysUtils.DeleteFile(tmp);
+end;
+
+{ Tum slotlardaki en buyuk devir; yeni birincil bunun bir fazlasini alir. }
+function MaxEpoch(const AArr: TVdbReplSlotArray): QWord;
+var
+  i: Integer;
+begin
+  Result := 0;
+  for i := 0 to High(AArr) do
+    if AArr[i].Epoch > Result then
+      Result := AArr[i].Epoch;
 end;
 
 function RoleToStr(R: TVdbReplRole): string;
@@ -176,10 +662,14 @@ var
   L: TStringList;
   i, p: Integer;
   k, v: string;
+  seenRunning: Boolean;
 begin
   S.Name := '';
   S.Dest := '';
   S.Role := vrrNone;
+  S.Running := False;
+  S.Epoch := 0;
+  S.SourceDbId := 0;
   S.LastSeq := 0;
   S.LastTsMs := 0;
   S.Shipped := 0;
@@ -188,6 +678,7 @@ begin
   S.LastMsg := '';
   Result := False;
   if not FileExists(APath) then Exit;
+  seenRunning := False;
   L := TStringList.Create;
   try
     try
@@ -204,6 +695,13 @@ begin
       if k = 'name' then S.Name := v
       else if k = 'dest' then S.Dest := v
       else if k = 'role' then S.Role := StrToRole(v)
+      else if k = 'running' then
+      begin
+        S.Running := v <> '0';
+        seenRunning := True;
+      end
+      else if k = 'epoch' then S.Epoch := StrToQWordDef(v, 0)
+      else if k = 'source_db_id' then S.SourceDbId := StrToQWordDef(v, 0)
       else if k = 'last_seq' then S.LastSeq := StrToInt64Def(v, 0)
       else if k = 'last_ts' then S.LastTsMs := StrToInt64Def(v, 0)
       else if k = 'shipped' then S.Shipped := StrToInt64Def(v, 0)
@@ -211,6 +709,8 @@ begin
       else if k = 'updated_ms' then S.UpdatedMs := StrToInt64Def(v, 0)
       else if k = 'last_msg' then S.LastMsg := v;
     end;
+    if not seenRunning then
+      S.Running := S.Role <> vrrNone;
     Result := S.Name <> '';
   finally
     L.Free;
@@ -220,7 +720,8 @@ end;
 function SaveSlot(const APath: string; const S: TVdbReplSlotInfo): Boolean;
 var
   L: TStringList;
-  tmp: string;
+  tmp, txt: string;
+  f: TFileStream;
 begin
   Result := False;
   ForceDirectories(ExtractFileDir(APath));
@@ -230,23 +731,41 @@ begin
     L.Add('name=' + S.Name);
     L.Add('dest=' + S.Dest);
     L.Add('role=' + RoleToStr(S.Role));
+    if S.Running then
+      L.Add('running=1')
+    else
+      L.Add('running=0');
+    L.Add('epoch=' + UIntToStr(S.Epoch));
+    L.Add('source_db_id=' + UIntToStr(S.SourceDbId));
     L.Add('last_seq=' + IntToStr(S.LastSeq));
     L.Add('last_ts=' + IntToStr(S.LastTsMs));
     L.Add('shipped=' + IntToStr(S.Shipped));
     L.Add('applied=' + IntToStr(S.Applied));
     L.Add('updated_ms=' + IntToStr(S.UpdatedMs));
     L.Add('last_msg=' + S.LastMsg);
-    tmp := APath + '.tmp';
-    try
-      L.SaveToFile(tmp);
-      if FileExists(APath) then DeleteFile(APath);
-      Result := RenameFile(tmp, APath);
-    except
-      Result := False;
-    end;
+    txt := L.Text;
   finally
     L.Free;
   end;
+  tmp := ReplTempName(APath);
+  try
+    f := TFileStream.Create(tmp, fmCreate);
+    try
+      if Length(txt) > 0 then
+        f.WriteBuffer(txt[1], Length(txt));
+      VDbFlushStream(f);
+    finally
+      f.Free;
+    end;
+  except
+    SysUtils.DeleteFile(tmp);
+    Exit;
+  end;
+  Result := ReplReplaceFile(tmp, APath);
+  if Result then
+    VDbFlushDir(ExtractFileDir(APath))
+  else
+    SysUtils.DeleteFile(tmp);
 end;
 
 function CopyFileAtomic(const ASrc, ADst: string): Boolean;
@@ -255,22 +774,30 @@ var
   tmp: string;
 begin
   Result := False;
-  tmp := ADst + '.tmp';
-  if FileExists(tmp) then DeleteFile(tmp);
-  src := TFileStream.Create(ASrc, fmOpenRead or fmShareDenyNone);
+  ForceDirectories(ExtractFileDir(ADst));
+  tmp := ReplTempName(ADst);
   try
-    dst := TFileStream.Create(tmp, fmCreate);
+    src := TFileStream.Create(ASrc, fmOpenRead or fmShareDenyNone);
     try
-      dst.CopyFrom(src, 0);
-      VDbFlushStream(dst);
+      dst := TFileStream.Create(tmp, fmCreate);
+      try
+        dst.CopyFrom(src, 0);
+        VDbFlushStream(dst);
+      finally
+        dst.Free;
+      end;
     finally
-      dst.Free;
+      src.Free;
     end;
-  finally
-    src.Free;
+  except
+    SysUtils.DeleteFile(tmp);
+    Exit;
   end;
-  if FileExists(ADst) then DeleteFile(ADst);
-  Result := RenameFile(tmp, ADst);
+  Result := ReplReplaceFile(tmp, ADst);
+  if Result then
+    VDbFlushDir(ExtractFileDir(ADst))
+  else
+    SysUtils.DeleteFile(tmp);
 end;
 
 { --- tasima dosyasi ------------------------------------------------------ }
@@ -294,42 +821,107 @@ end;
 
 function WriteGroupFile(const ADir: string; ASeq, ATsMs: Int64;
   AKind, AFlags, AGen: LongWord; const ABaseName: string;
-  const AData: TBytes): Boolean;
+  const AData: TBytes; const AKey: TBytes; AEpoch: QWord;
+  AOwnerDbId: QWord; const AOwnerSlot: string): Boolean;
 var
-  hdr, buf: TBytes;
-  nb: Integer;
+  hdr, enc, macIn, mac, nonce: TBytes;
+  nb, dl, sl: Integer;
   dst: TFileStream;
   tmp: string;
   crc: LongWord;
+  master, encKey, macKey: TBytes;
+  ct: TVdbAes256Ctr;
+  n64: QWord;
+  encMode: Boolean;
 begin
   Result := False;
   nb := Length(ABaseName);
-  SetLength(hdr, VDBREPL_HDR);
-  FillChar(hdr[0], VDBREPL_HDR, 0);
+  dl := Length(AData);
+  sl := Length(AOwnerSlot);
+  if (sl = 0) or (sl > VDBREPL_ID_SLOTMAX) then Exit;
+  encMode := Length(AKey) > 0;
+  SetLength(hdr, VDBREPL_HDR_ID);
+  FillChar(hdr[0], VDBREPL_HDR_ID, 0);
   PutU32(hdr, 0, VDBREPL_MAGIC);
-  PutU32(hdr, 4, VDBREPL_VER);
+  PutU32(hdr, 4, VDBREPL_VER_ID);
   PutI64(hdr, 8, ASeq);
   PutI64(hdr, 16, ATsMs);
   PutU32(hdr, 24, AKind);
-  PutU32(hdr, 28, AFlags);
+  if encMode then
+    PutU32(hdr, 28, AFlags or VDBREPL_FLAG_ENC)
+  else
+    PutU32(hdr, 28, AFlags);
   PutU32(hdr, 32, AGen);
-  PutU32(hdr, 36, LongWord(Length(AData)));
-  if Length(AData) > 0 then
-    crc := VDbCrc32OfBytes(AData, Length(AData))
+  PutU32(hdr, 36, LongWord(dl));
+  if dl > 0 then
+    crc := VDbCrc32OfBytes(AData, dl)
   else
     crc := 0;
   PutU32(hdr, 40, crc);
   PutU32(hdr, 44, LongWord(nb));
+  { Epoch (devir) v1'de de yazilir: eski devirden gelen grup fencing'i
+    sifresiz tasimada da calisir. (CRC yalniz ilk 48 bayti kapsar; v1
+    kimlik dogrulama zaten yok, epoch alani butunluk iddiasinda degil.) }
+  PutI64(hdr, 52, Int64(AEpoch));
   crc := VDbCrc32OfBytes(hdr, 48);
   PutU32(hdr, 48, crc);
-  tmp := GroupFileName(ADir, ASeq) + '.tmp';
-  if FileExists(tmp) then DeleteFile(tmp);
+
+  { v3 kimlik blogu: DbId + slot adi. IdCrc, kimlik blogunun TAMAMINI
+    kapsar (CRC alaninin kendisi sifir kabul edilir). }
+  PutI64(hdr, VDBREPL_ID_DBID, Int64(AOwnerDbId));
+  PutU32(hdr, VDBREPL_ID_SLOTLEN, LongWord(sl));
+  Move(AOwnerSlot[1], hdr[VDBREPL_ID_SLOT], sl);
+  PutU32(hdr, VDBREPL_ID_CRC, 0);
+  crc := VDbCrc32OfBytes(hdr, VDBREPL_HDR_ID);
+  PutU32(hdr, VDBREPL_ID_CRC, crc);
+  { Kimlik blogu degistiginde cekirdek CRC'si degismez; ama blok artik
+    basligin parcasi. IdCrc dogrulamasi ReadGroupFile'da yapilir. }
+
+  if encMode then
+  begin
+    if Length(AKey) <= 64 then
+      master := AKey
+    else
+      master := VDbSha256(AKey);
+    encKey := VDbHmacSha256(master, ReplLabel('VDBREPL-ENC-v1'));
+    macKey := VDbHmacSha256(master, ReplLabel('VDBREPL-MAC-v1'));
+    SetLength(nonce, 16);
+    n64 := QWord(VdbLogNowMs) xor (QWord(GetProcessID) shl 32) xor
+      QWord(InterLockedIncrement(GReplTmpCounter));
+    Move(n64, nonce[0], 8);
+    n64 := QWord(GetTickCount64);
+    Move(n64, nonce[8], 8);
+    SetLength(enc, dl);
+    if dl > 0 then
+    begin
+      Move(AData[0], enc[0], dl);
+      VDbAes256CtrInit(encKey, @nonce[0], ct);
+      VDbAes256CtrCrypt(ct, @enc[0], @enc[0], dl);
+    end;
+    SetLength(macIn, VDBREPL_HDR_ID + 16 + dl);
+    Move(hdr[0], macIn[0], VDBREPL_HDR_ID);
+    Move(nonce[0], macIn[VDBREPL_HDR_ID], 16);
+    if dl > 0 then
+      Move(enc[0], macIn[VDBREPL_HDR_ID + 16], dl);
+    mac := VDbHmacSha256(macKey, macIn);
+    if Length(mac) <> 32 then Exit;
+  end;
+
+  tmp := ReplTempName(GroupFileName(ADir, ASeq));
+  ForceDirectories(ADir);
   try
     dst := TFileStream.Create(tmp, fmCreate);
     try
-      dst.WriteBuffer(hdr[0], VDBREPL_HDR);
-      if Length(AData) > 0 then
-        dst.WriteBuffer(AData[0], Length(AData));
+      dst.WriteBuffer(hdr[0], VDBREPL_HDR_ID);
+      if encMode then
+      begin
+        dst.WriteBuffer(nonce[0], 16);
+        if dl > 0 then
+          dst.WriteBuffer(enc[0], dl);
+        dst.WriteBuffer(mac[0], 32);
+      end
+      else if dl > 0 then
+        dst.WriteBuffer(AData[0], dl);
       if nb > 0 then
         dst.WriteBuffer(ABaseName[1], nb);
       VDbFlushStream(dst);
@@ -337,36 +929,47 @@ begin
       dst.Free;
     end;
   except
+    SysUtils.DeleteFile(tmp);
     Exit;
   end;
-  ForceDirectories(ADir);
-  if FileExists(GroupFileName(ADir, ASeq)) then
-    DeleteFile(GroupFileName(ADir, ASeq));
-  Result := RenameFile(tmp, GroupFileName(ADir, ASeq));
+  Result := ReplReplaceFile(tmp, GroupFileName(ADir, ASeq));
+  if Result then
+    VDbFlushDir(ADir)
+  else
+    SysUtils.DeleteFile(tmp);
 end;
 
-function ReadGroupFile(const APath: string; out H: TVdbReplHdr;
-  out AData: TBytes; out AErr: string): Boolean;
+function ReadGroupFile(const APath: string; const AKey: TBytes;
+  AExpectDbId: QWord; const AExpectSlot: string;
+  out H: TVdbReplHdr; out AData: TBytes; out AErr: string): Boolean;
 var
   S: TFileStream;
-  hdr: TBytes;
+  hdr, nonce, enc, macIn, mac, cdata: TBytes;
   crc: LongWord;
-  nb, dl: Integer;
+  idCrcStored: LongWord;
+  nb, dl, ver, sl: Integer;
+  master, encKey, macKey: TBytes;
+  ct: TVdbAes256Ctr;
+  encMode: Boolean;
 begin
   Result := False;
   AErr := '';
   AData := nil;
   FillChar(H, SizeOf(H), 0);
   H.BaseName := '';
+  H.SlotName := '';
+  { Yol boyunca baglanti noktasi varsa hic okumadan reddet: aksi halde
+    tasima dizini disindaki bir dosya "grup" gibi okunabilirdi. }
+  if not ReplRejectReparse(APath, AErr) then Exit;
   S := TFileStream.Create(APath, fmOpenRead or fmShareDenyNone);
   try
-    if S.Size < VDBREPL_HDR then
+    if S.Size < VDBREPL_HDR_ID then
     begin
       AErr := 'tasima dosyasi cok kisa: ' + ExtractFileName(APath);
       Exit;
     end;
-    SetLength(hdr, VDBREPL_HDR);
-    if S.Read(hdr[0], VDBREPL_HDR) <> VDBREPL_HDR then
+    SetLength(hdr, VDBREPL_HDR_ID);
+    if S.Read(hdr[0], VDBREPL_HDR_ID) <> VDBREPL_HDR_ID then
     begin
       AErr := 'tasima dosyasi okunamadi';
       Exit;
@@ -376,9 +979,15 @@ begin
       AErr := 'tasima dosyasi bozuk (magic)';
       Exit;
     end;
-    if ReadU32(hdr, 4) <> VDBREPL_VER then
+    ver := Integer(ReadU32(hdr, 4));
+    if (ver <> VDBREPL_VER_ID) then
     begin
-      AErr := 'tasima dosyasi surumu desteklenmiyor';
+      { v1/v2 kimlik tasimaz; kabul etmek DB/slot baglamasini anlamsiz
+        kilardi. Acik hata + slot yeniden kurulumu dogru yol. }
+      if (ver = VDBREPL_VER) or (ver = VDBREPL_VER_ENC) then
+        AErr := 'tasima dosyasi eski surum (kimlik bagli degil); slot yeniden kurulmali'
+      else
+        AErr := 'tasima dosyasi surumu desteklenmiyor';
       Exit;
     end;
     crc := VDbCrc32OfBytes(hdr, 48);
@@ -387,6 +996,30 @@ begin
       AErr := 'tasima dosyasi bozuk (baslik crc)';
       Exit;
     end;
+    { v3 kimlik blogu: IdCrc dogrula, sonra DbId + slot adini beklentiyle
+      karsilastir. Sifreli modda MAC zaten basligi kapsar; IdCrc ayrica
+      sifresiz modda da blogu korur ve hatalari erken/ayirt edilebilir
+      kilar. }
+    idCrcStored := ReadU32(hdr, VDBREPL_ID_CRC);
+    PutU32(hdr, VDBREPL_ID_CRC, 0);
+    crc := VDbCrc32OfBytes(hdr, VDBREPL_HDR_ID);
+    if crc <> idCrcStored then
+    begin
+      AErr := 'tasima dosyasi bozuk (kimlik crc)';
+      Exit;
+    end;
+    { MAC dogrulamasi basligi AYNEN yazildigi gibi kapsamali: IdCrc geri
+      konur. }
+    PutU32(hdr, VDBREPL_ID_CRC, idCrcStored);
+    H.DbId := QWord(ReadI64(hdr, VDBREPL_ID_DBID));
+    sl := Integer(ReadU32(hdr, VDBREPL_ID_SLOTLEN));
+    if (sl <= 0) or (sl > VDBREPL_ID_SLOTMAX) then
+    begin
+      AErr := 'tasima dosyasi gecersiz kimlik (slot uzunlugu)';
+      Exit;
+    end;
+    SetLength(H.SlotName, sl);
+    Move(hdr[VDBREPL_ID_SLOT], H.SlotName[1], sl);
     H.Seq := ReadI64(hdr, 8);
     H.TsMs := ReadI64(hdr, 16);
     H.Kind := ReadU32(hdr, 24);
@@ -395,27 +1028,134 @@ begin
     H.DataLen := ReadU32(hdr, 36);
     H.DataCrc := ReadU32(hdr, 40);
     H.NameLen := ReadU32(hdr, 44);
-    dl := Integer(H.DataLen);
-    nb := Integer(H.NameLen);
-    if Int64(VDBREPL_HDR) + dl + nb > S.Size then
-    begin
-      AErr := 'tasima dosyasi kesik (govde)';
-      Exit;
-    end;
-    if dl > 0 then
-    begin
-      SetLength(AData, dl);
-      if S.Read(AData[0], dl) <> dl then
+    { Epoch hem v1 hem v2 basliginda @52'dedir; v1'de CRC kapsami disinda. }
+    H.Epoch := QWord(ReadI64(hdr, 52));
+    { v3 kimlik beklentisi: grup BASKA bir veritabanindan ya da BASKA bir
+      slottan geldiyse UYGULANMAZ. DbId meta sayfadaki kimliktir; ayni
+      anahtari paylasan iki farkli veritabani bile karismaz. }
+    if AExpectDbId <> 0 then
+      if H.DbId <> AExpectDbId then
       begin
-        AErr := 'tasima dosyasi kesik (govde)';
+        AErr := 'tasima dosyasi baska veritabanina ait (kimlik uyusmuyor)';
         Exit;
       end;
+    if (AExpectSlot <> '') and (H.SlotName <> AExpectSlot) then
+    begin
+      AErr := 'tasima dosyasi baska slota ait: ' + H.SlotName;
+      Exit;
+    end;
+    if (H.Kind <> VDBREPL_KIND_DATA) and (H.Kind <> VDBREPL_KIND_BASE) then
+    begin
+      AErr := 'tasima dosyasi bilinmeyen tur';
+      Exit;
+    end;
+    if (H.Flags and not LongWord(VDBREPL_FLAG_GENBREAK or VDBREPL_FLAG_ENC)) <> 0 then
+    begin
+      AErr := 'tasima dosyasi bilinmeyen bayrak';
+      Exit;
+    end;
+    if H.Seq <= 0 then
+    begin
+      AErr := 'tasima dosyasi gecersiz seq';
+      Exit;
+    end;
+    if H.DataLen > LongWord(VDBREPL_MAX_DATA) then
+    begin
+      AErr := 'tasima dosyasi gecersiz govde uzunlugu';
+      Exit;
+    end;
+    if H.NameLen > LongWord(VDBREPL_MAX_NAME) then
+    begin
+      AErr := 'tasima dosyasi gecersiz ad uzunlugu';
+      Exit;
+    end;
+    dl := Integer(H.DataLen);
+    nb := Integer(H.NameLen);
+    if (H.Kind = VDBREPL_KIND_DATA) and (nb > 0) then
+    begin
+      AErr := 'veri grubunda taban adi olamaz';
+      Exit;
+    end;
+    encMode := (H.Flags and VDBREPL_FLAG_ENC) <> 0;
+    if encMode then
+    begin
+      if Length(AKey) = 0 then
+      begin
+        AErr := 'tasima dosyasi sifreli; veritabani anahtari yok';
+        Exit;
+      end;
+      if S.Size <> Int64(VDBREPL_HDR_ID) + 48 + dl + nb then
+      begin
+        AErr := 'tasima dosyasi boyutu tutmuyor';
+        Exit;
+      end;
+      SetLength(nonce, 16);
+      if S.Read(nonce[0], 16) <> 16 then
+      begin
+        AErr := 'tasima dosyasi kesik (nonce)';
+        Exit;
+      end;
+      SetLength(enc, dl);
+      if dl > 0 then
+        if S.Read(enc[0], dl) <> dl then
+        begin
+          AErr := 'tasima dosyasi kesik (govde)';
+          Exit;
+        end;
+      SetLength(cdata, 32);
+      if S.Read(cdata[0], 32) <> 32 then
+      begin
+        AErr := 'tasima dosyasi kesik (etiket)';
+        Exit;
+      end;
+      if Length(AKey) <= 64 then
+        master := AKey
+      else
+        master := VDbSha256(AKey);
+      macKey := VDbHmacSha256(master, ReplLabel('VDBREPL-MAC-v1'));
+      SetLength(macIn, VDBREPL_HDR_ID + 16 + dl);
+      Move(hdr[0], macIn[0], VDBREPL_HDR_ID);
+      Move(nonce[0], macIn[VDBREPL_HDR_ID], 16);
+      if dl > 0 then
+        Move(enc[0], macIn[VDBREPL_HDR_ID + 16], dl);
+      mac := VDbHmacSha256(macKey, macIn);
+      if (Length(mac) <> 32) or (not CompareMem(@mac[0], @cdata[0], 32)) then
+      begin
+        AErr := 'tasima dosyasi kimlik dogrulama basarisiz (anahtar/bozulma)';
+        Exit;
+      end;
+      encKey := VDbHmacSha256(master, ReplLabel('VDBREPL-ENC-v1'));
+      SetLength(AData, dl);
+      if dl > 0 then
+      begin
+        Move(enc[0], AData[0], dl);
+        VDbAes256CtrInit(encKey, @nonce[0], ct);
+        VDbAes256CtrCrypt(ct, @AData[0], @AData[0], dl);
+      end;
+    end
+    else
+    begin
+      if S.Size <> Int64(VDBREPL_HDR_ID) + dl + nb then
+      begin
+        AErr := 'tasima dosyasi boyutu tutmuyor';
+        Exit;
+      end;
+      if dl > 0 then
+      begin
+        SetLength(AData, dl);
+        if S.Read(AData[0], dl) <> dl then
+        begin
+          AErr := 'tasima dosyasi kesik (govde)';
+          Exit;
+        end;
+      end;
+    end;
+    if dl > 0 then
       if VDbCrc32OfBytes(AData, dl) <> H.DataCrc then
       begin
         AErr := 'tasima dosyasi bozuk (govde crc)';
         Exit;
       end;
-    end;
     if nb > 0 then
     begin
       SetLength(H.BaseName, nb);
@@ -424,6 +1164,12 @@ begin
         AErr := 'tasima dosyasi kesik (ad)';
         Exit;
       end;
+      if H.Kind = VDBREPL_KIND_BASE then
+        if not SafeBaseName(H.BaseName, AErr) then
+        begin
+          AErr := 'guvensiz taban adi: ' + AErr;
+          Exit;
+        end;
     end;
     Result := True;
   finally
@@ -489,6 +1235,8 @@ var
   i: Integer;
   more: Boolean;
   dir, src: string;
+  tkey: TBytes;
+  ownerId: QWord;
 begin
   Result := 0;
   AErr := '';
@@ -502,7 +1250,9 @@ begin
     AErr := 'tasima dizini bos (START REPLICATION ... DEST)';
     Exit;
   end;
-  rd := TVdbLogReader.Create(ABe.FilePath);
+  tkey := ReplTransportKeyOf(ReplLogKeyOf(ABe));
+  ownerId := VdbReplDbId(ABe);
+  rd := TVdbLogReader.Create(ABe.FilePath, ReplLogKeyOf(ABe));
   try
     if not rd.SeqRange(minS, maxS) then
     begin
@@ -515,6 +1265,10 @@ begin
       AErr := 'tasima dizini olusturulamadi: ' + dir;
       Exit;
     end;
+    { Birincil de yazmadan once baglanti noktasini reddeder: tasima dizini
+      disina yazmak (junction/symlink) sessiz veri sizintisi olurdu. }
+    if not ReplRejectReparse(dir, AErr) then
+      Exit;
     { Ilk tasima: taban imaji + isareti (ikincil kurulumu icin). }
     if S.Shipped = 0 then
     begin
@@ -541,7 +1295,7 @@ begin
           Exit;
         end;
         if not WriteGroupFile(dir, b.Seq, b.TsMs, VDBREPL_KIND_BASE,
-          b.Flags, b.Gen, b.Name, nil) then
+          b.Flags, b.Gen, b.Name, nil, tkey, S.Epoch, ownerId, S.Name) then
         begin
           AErr := 'taban isareti yazilamadi';
           Exit;
@@ -574,7 +1328,7 @@ begin
           end;
           { Saf checkpoint: veri degismedi, yalniz konum ilerler. }
           if not WriteGroupFile(dir, g.Seq, g.TsMs, VDBREPL_KIND_BASE,
-            g.Flags, g.Gen, '', nil) then
+            g.Flags, g.Gen, '', nil, tkey, S.Epoch, ownerId, S.Name) then
           begin
             AErr := 'checkpoint isareti yazilamadi';
             Exit;
@@ -583,7 +1337,7 @@ begin
         else
         begin
           if not WriteGroupFile(dir, g.Seq, g.TsMs, VDBREPL_KIND_DATA,
-            0, 0, '', g.Data) then
+            0, 0, '', g.Data, tkey, S.Epoch, ownerId, S.Name) then
           begin
             AErr := 'grup dosyasi yazilamadi (seq ' + IntToStr(g.Seq) + ')';
             Exit;
@@ -603,36 +1357,59 @@ end;
 
 { --- ikincil: uygulama --------------------------------------------------- }
 
-function CollectGroupFiles(const ADir: string; AAfter: Int64;
-  out AFirst: Int64): TStringList;
+{ AAfter'dan SONRAKI siradaki grup dosyalarini topla (artan sirada).
+
+  Dosya adlari KANONIKTIR: g-<seq:020d>.vrgp. Bu yuzden bir sonraki dosya
+  dogrudan yoklanabilir. ONCEDEN tum dizin taranip sirali TStringList'e
+  ekleniyordu: her PUMP O(N log N) ve toplam O(N^2). Olculen sonuc: 900 s
+  soak'ta verim 23 satir/s'den ~3 satir/s'ye dusuyordu (biriken tasima
+  dizini). Artik maliyet HER ZAMAN O(AMax); dizin taramasi YOK.
+
+  Onemli: dizin zaman damgasina dayali onbellek KULLANILMAZ. /mnt/d gibi
+  DrvFs/9p birimlerinde dizin mtime'i dosya ekleme/silmede guncellenmedigi
+  icin bayat "bos" karari veriyordu (Linux b7: silinen dosya geri gelince
+  hala bos goruluyordu). Bunun yerine bosluktan sonrasini da AMax penceresi
+  icinde yoklariz; pencere disinda bir dosyanin varligi zaten onceki
+  partilerde yakalanir (yayinci gruplari SIRAYLA yazar).
+
+  AFirst: AAfter'dan buyuk ILK MEVCUT seq (bosluk teshisi); is bittiyse 0.
+  AGapAt: kesintisiz onekten SONRA beklenen ama bulunmayan ilk seq; yoksa 0.
+  Result bos + AFirst>0 ise sirada bosluk vardir. }
+function CollectGroupFiles(const ADir: string; AAfter: Int64; AMax: Integer;
+  out AFirst, AGapAt: Int64): TStringList;
 var
-  sr: TSearchRec;
+  k: Integer;
   nm: string;
-  seq: Int64;
+  laterSeq: Int64;
+  stopped: Boolean;
 begin
   Result := TStringList.Create;
-  Result.Sorted := True;
   AFirst := 0;
+  AGapAt := 0;
+  laterSeq := 0;
+  stopped := False;
   if not DirectoryExists(ADir) then Exit;
-  if FindFirst(IncludeTrailingPathDelimiter(ADir) + 'g-*.vrgp',
-    faAnyFile, sr) = 0 then
+  for k := 1 to AMax do
   begin
-    repeat
-      if (sr.Attr and faDirectory) = 0 then
+    nm := GroupFileName(ADir, AAfter + k);
+    if FileExists(nm) then
+    begin
+      if stopped then
       begin
-        nm := ExtractFileName(sr.Name);
-        if Copy(nm, 1, 2) = 'g-' then
-        begin
-          seq := FileNameSeq(nm);
-          if (seq > AAfter) then
-          begin
-            if (AFirst = 0) or (seq < AFirst) then AFirst := seq;
-            Result.Add(nm);
-          end;
-        end;
+        { Bosluktan sonra bir dosya var: ilk boslukta dur, ATLAMA YOK. }
+        laterSeq := AAfter + k;
+        Break;
       end;
-    until FindNext(sr) <> 0;
-    FindClose(sr);
+      if AFirst = 0 then AFirst := AAfter + k;
+      Result.Add(ExtractFileName(nm));
+    end
+    else
+      stopped := True;
+  end;
+  if laterSeq > 0 then
+  begin
+    if AFirst = 0 then AFirst := laterSeq;
+    AGapAt := AAfter + Result.Count + 1;
   end;
 end;
 
@@ -642,11 +1419,14 @@ var
   dir, nm, bp: string;
   files: TStringList;
   i: Integer;
-  first, seq: Int64;
+  first, gapAt, seq: Int64;
   H: TVdbReplHdr;
   data: TBytes;
   err: string;
   ok: Boolean;
+  tkey: TBytes;
+  host: IVdbReplHost;
+  expectedId: QWord;
 begin
   Result := 0;
   AErr := '';
@@ -661,16 +1441,30 @@ begin
     AErr := 'tasima dizini bos (START REPLICATION ... DEST)';
     Exit;
   end;
+  host := ReplHostOf(ABe);
+  tkey := ReplTransportKeyOf(ReplLogKeyOf(ABe));
+  { v3: kaynak kimligi slot dosyasindan gelir; ikincil KENDI DbId'siyle
+    karsilastirilmaz (taban RESTORE oncesi farklidir). 0 = ilk temas. }
+  expectedId := S.SourceDbId;
   dir := IncludeTrailingPathDelimiter(S.Dest) + S.Name;
-  files := CollectGroupFiles(dir, S.LastSeq, first);
+  files := CollectGroupFiles(dir, S.LastSeq, VDBREPL_BATCH, first, gapAt);
   try
-    if files.Count = 0 then Exit;
+    if (files.Count = 0) and (first = 0) then Exit;
+    if (files.Count = 0) and (first > 0) then
+    begin
+      AErr := Format('sirada bosluk: %d bekleniyor, ilk mevcut %d',
+        [S.LastSeq + 1, first]);
+      Exit;
+    end;
     if first <> S.LastSeq + 1 then
     begin
       AErr := Format('sirada bosluk: %d bekleniyor, ilk mevcut %d',
         [S.LastSeq + 1, first]);
       Exit;
     end;
+    if host <> nil then
+      host.ReplSetApply(True);
+    try
     for i := 0 to files.Count - 1 do
     begin
       seq := FileNameSeq(files[i]);
@@ -683,16 +1477,38 @@ begin
         Exit;
       end;
       nm := IncludeTrailingPathDelimiter(dir) + files[i];
-      if not ReadGroupFile(nm, H, data, err) then
+      if not ReadGroupFile(nm, tkey, expectedId, S.Name, H, data, err) then
       begin
         AErr := err + ' (' + files[i] + ')';
         Exit;
+      end;
+      { Ilk basarili grup kaynak kimligini BAGLAR; sonraki her grup ayni
+        DbId'yi tasimak zorundadir. Boylece ayni anahtari paylasan baska
+        bir veritabaninin gruplari sessizce karismaz. }
+      if S.SourceDbId = 0 then
+      begin
+        if H.DbId = 0 then
+        begin
+          AErr := 'tasima dosyasinda veritabani kimligi yok';
+          Exit;
+        end;
+        S.SourceDbId := H.DbId;
+        expectedId := H.DbId;
       end;
       if H.Seq <> seq then
       begin
         AErr := 'tasima dosyasinda seq uyusmazligi: ' + files[i];
         Exit;
       end;
+      { Fencing: daha eski devirden gelen grup KABUL EDILMEZ. }
+      if H.Epoch < S.Epoch then
+      begin
+        AErr := Format('eski replikasyon devri: grup %d, slot %d',
+          [H.Epoch, S.Epoch]);
+        Exit;
+      end;
+      if H.Epoch > S.Epoch then
+        S.Epoch := H.Epoch;
       if H.Kind = VDBREPL_KIND_BASE then
       begin
         { Konum 0 = hic kurulmamis ikincil: taban imajini RESTORE et.
@@ -710,6 +1526,19 @@ begin
             Exit;
           end;
           bp := IncludeTrailingPathDelimiter(dir) + 'bases' + PathDelim + H.BaseName;
+          { Kanonik icerme + baglanti denetimi: '<slot>/bases' bir junction
+            ise restore BASKA bir agactan okur ve tasima dizini siniri
+            anlamsiz kalir. }
+          if not ReplPathInsideDir(IncludeTrailingPathDelimiter(dir) + 'bases', bp) then
+          begin
+            AErr := 'taban imaji tasima dizini disinda: ' + H.BaseName;
+            Exit;
+          end;
+          if not ReplRejectReparse(bp, err) then
+          begin
+            AErr := err;
+            Exit;
+          end;
           if not FileExists(bp) then
           begin
             AErr := 'taban imaji yok: ' + bp;
@@ -751,6 +1580,18 @@ begin
       Inc(Result);
       if Result >= VDBREPL_BATCH then Break;
     end;
+    { Kesintisiz onek uygulandi; ardindan bosluk varsa ATLAMA YOK, acik
+      hata ile dur. Konum cagiranda kaydedilir (b5: last_seq = gap-1). }
+    if gapAt <> 0 then
+    begin
+      AErr := Format('sirada bosluk: %d bekleniyor (kesintisiz onek uygulandi)',
+        [gapAt]);
+      Exit;
+    end;
+    finally
+      if host <> nil then
+        host.ReplSetApply(False);
+    end;
   finally
     files.Free;
   end;
@@ -758,18 +1599,13 @@ end;
 
 { --- genel --------------------------------------------------------------- }
 
-function VdbReplCreate(ABe: IVdbBackend; const AName: string;
+function CreateSlotRaw(ABe: IVdbBackend; const AName: string;
   out AMsg: string): Boolean;
 var
   S: TVdbReplSlotInfo;
   p: string;
 begin
   AMsg := '';
-  if not SlotFileName(AName) then
-  begin
-    AMsg := 'slot adi gecersiz (1-64 karakter: A-Z, 0-9, _, -)';
-    Exit(False);
-  end;
   p := SlotPathOf(ABe, AName);
   if FileExists(p) then
   begin
@@ -779,6 +1615,9 @@ begin
   S.Name := AName;
   S.Dest := '';
   S.Role := vrrNone;
+  S.Running := False;
+  S.Epoch := 0;
+  S.SourceDbId := 0;
   S.LastSeq := 0;
   S.LastTsMs := 0;
   S.Shipped := 0;
@@ -794,10 +1633,35 @@ begin
   Result := True;
 end;
 
+function VdbReplCreate(ABe: IVdbBackend; const AName: string;
+  out AMsg: string): Boolean;
+var
+  lk, lkErr: string;
+begin
+  AMsg := '';
+  if not SlotFileName(AName) then
+  begin
+    AMsg := 'slot adi gecersiz (1-64 karakter: A-Z, 0-9, _, -)';
+    Exit(False);
+  end;
+  ForceDirectories(VdbReplSlotDir(ABe.FilePath));
+  lk := SlotLockDir(ABe, AName);
+  if not ReplLockAcquire(lk, lkErr) then
+  begin
+    AMsg := lkErr;
+    Exit(False);
+  end;
+  try
+    Result := CreateSlotRaw(ABe, AName, AMsg);
+  finally
+    ReplLockRelease(lk);
+  end;
+end;
+
 function VdbReplDrop(ABe: IVdbBackend; const AName: string;
   out AMsg: string): Boolean;
 var
-  p: string;
+  p, lk, lkErr: string;
   S: TVdbReplSlotInfo;
 begin
   AMsg := '';
@@ -806,24 +1670,35 @@ begin
     AMsg := 'slot adi gecersiz: ' + AName;
     Exit(False);
   end;
-  p := SlotPathOf(ABe, AName);
-  if not FileExists(p) then
+  ForceDirectories(VdbReplSlotDir(ABe.FilePath));
+  lk := SlotLockDir(ABe, AName);
+  if not ReplLockAcquire(lk, lkErr) then
   begin
-    AMsg := 'slot yok: ' + AName;
+    AMsg := lkErr;
     Exit(False);
   end;
-  if LoadSlot(p, S) and (S.Role <> vrrNone) then
-  begin
-    AMsg := 'slot etkin, once STOP REPLICATION: ' + AName;
-    Exit(False);
+  try
+    p := SlotPathOf(ABe, AName);
+    if not FileExists(p) then
+    begin
+      AMsg := 'slot yok: ' + AName;
+      Exit(False);
+    end;
+    if LoadSlot(p, S) and (S.Role <> vrrNone) then
+    begin
+      AMsg := 'slot etkin, once STOP REPLICATION: ' + AName;
+      Exit(False);
+    end;
+    if not SysUtils.DeleteFile(p) then
+    begin
+      AMsg := 'slot silinemedi: ' + p;
+      Exit(False);
+    end;
+    AMsg := 'slot silindi: ' + AName;
+    Result := True;
+  finally
+    ReplLockRelease(lk);
   end;
-  if not DeleteFile(p) then
-  begin
-    AMsg := 'slot silinemedi: ' + p;
-    Exit(False);
-  end;
-  AMsg := 'slot silindi: ' + AName;
-  Result := True;
 end;
 
 function VdbReplList(ABe: IVdbBackend): TVdbReplSlotArray;
@@ -837,7 +1712,7 @@ begin
   n := 0;
   dir := VdbReplSlotDir(ABe.FilePath);
   if not DirectoryExists(dir) then Exit;
-  if FindFirst(IncludeTrailingPathDelimiter(dir) + '*.slot', faAnyFile, sr) = 0 then
+  if SysUtils.FindFirst(IncludeTrailingPathDelimiter(dir) + '*.slot', faAnyFile, sr) = 0 then
   begin
     repeat
       if (sr.Attr and faDirectory) <> 0 then Continue;
@@ -846,8 +1721,8 @@ begin
       SetLength(Result, n + 1);
       Result[n] := S;
       Inc(n);
-    until FindNext(sr) <> 0;
-    FindClose(sr);
+    until SysUtils.FindNext(sr) <> 0;
+    SysUtils.FindClose(sr);
   end;
 end;
 
@@ -869,7 +1744,7 @@ begin
   arr := VdbReplList(ABe);
   n := 0;
   for i := 0 to High(arr) do
-    if arr[i].Role <> vrrNone then
+    if (arr[i].Role <> vrrNone) and arr[i].Running then
     begin
       Inc(n);
       S := arr[i];
@@ -888,13 +1763,21 @@ begin
   Result := True;
 end;
 
+function DbLockDir(ABe: IVdbBackend): string;
+begin
+  Result := IncludeTrailingPathDelimiter(VdbReplSlotDir(ABe.FilePath)) +
+    '_db.lock';
+end;
+
 function VdbReplStart(ABe: IVdbBackend; AIsPrimary: Boolean;
   const AName, ADest: string; out AMsg: string): Boolean;
 var
   S: TVdbReplSlotInfo;
-  p, other: string;
+  p, other, lk, lkErr: string;
   arr: TVdbReplSlotArray;
   i: Integer;
+  host: IVdbReplHost;
+  ep: QWord;
 begin
   AMsg := '';
   if not ABe.ReplSupported then
@@ -912,74 +1795,226 @@ begin
     AMsg := 'tasima dizini bos';
     Exit(False);
   end;
-  { Baska etkin slot kalmasin: iki rol ayni anda kosmaz. }
-  arr := VdbReplList(ABe);
-  for i := 0 to High(arr) do
-    if (arr[i].Role <> vrrNone) and (arr[i].Name <> AName) then
-    begin
-      AMsg := 'baska etkin slot var: ' + arr[i].Name;
-      Exit(False);
-    end;
-  if not FindSlot(ABe, AName, S, p) then
+  ForceDirectories(VdbReplSlotDir(ABe.FilePath));
+  lk := DbLockDir(ABe);
+  if not ReplLockAcquire(lk, lkErr) then
   begin
-    if not VdbReplCreate(ABe, AName, other) then
-    begin
-      AMsg := other;
-      Exit(False);
-    end;
-    if not FindSlot(ABe, AName, S, p) then
-    begin
-      AMsg := 'slot dosyasi okunamadi: ' + p;
-      Exit(False);
-    end;
-  end;
-  S.Dest := ADest;
-  if AIsPrimary then S.Role := vrrPrimary else S.Role := vrrStandby;
-  S.UpdatedMs := VdbLogNowMs;
-  S.LastMsg := 'baslatildi';
-  if not SaveSlot(p, S) then
-  begin
-    AMsg := 'slot dosyasi yazilamadi: ' + p;
+    AMsg := lkErr;
     Exit(False);
   end;
-  if AIsPrimary then
-    AMsg := Format('PRIMARY replikasyon basladi (slot: %s, dest: %s, konum: %d)',
-      [AName, ADest, S.LastSeq])
-  else
-    AMsg := Format('STANDBY replikasyon basladi (slot: %s, kaynak: %s, konum: %d)',
-      [AName, ADest, S.LastSeq]);
-  Result := True;
+  try
+    { Baska etkin slot kalmasin: iki rol ayni anda kosmaz. }
+    arr := VdbReplList(ABe);
+    for i := 0 to High(arr) do
+      if arr[i].Running and (arr[i].Role <> vrrNone) and (arr[i].Name <> AName) then
+      begin
+        AMsg := 'baska etkin slot var: ' + arr[i].Name;
+        Exit(False);
+      end;
+    if not FindSlot(ABe, AName, S, p) then
+    begin
+      if not CreateSlotRaw(ABe, AName, other) then
+      begin
+        AMsg := other;
+        Exit(False);
+      end;
+      if not FindSlot(ABe, AName, S, p) then
+      begin
+        AMsg := 'slot dosyasi okunamadi: ' + p;
+        Exit(False);
+      end;
+    end;
+    host := ReplHostOf(ABe);
+    S.Dest := ADest;
+    if AIsPrimary then
+    begin
+      { Replikasyon acikken gunluk durabilitesi ZORUNLUDUR. }
+      if host <> nil then
+        host.ReplEnsureDurableLog;
+      ep := MaxEpoch(VdbReplList(ABe)) + 1;
+      S.Role := vrrPrimary;
+    end
+    else
+    begin
+      if S.Epoch = 0 then
+        ep := MaxEpoch(VdbReplList(ABe))
+      else
+        ep := S.Epoch;
+      S.Role := vrrStandby;
+    end;
+    if ep > 0 then
+      S.Epoch := ep;
+    S.UpdatedMs := VdbLogNowMs;
+    S.LastMsg := 'baslatildi';
+    S.Running := True;
+    if not SaveSlot(p, S) then
+    begin
+      AMsg := 'slot dosyasi yazilamadi: ' + p;
+      Exit(False);
+    end;
+    if not WritePolicy(ABe.FilePath, S.Role, S.Epoch) then
+    begin
+      AMsg := 'replikasyon rol dosyasi yazilamadi';
+      Exit(False);
+    end;
+    if host <> nil then
+      host.ReplSetRole(S.Role, S.Epoch);
+    if AIsPrimary then
+      AMsg := Format('PRIMARY replikasyon basladi (slot: %s, dest: %s, konum: %d, devir: %d)',
+        [AName, ADest, S.LastSeq, S.Epoch])
+    else
+      AMsg := Format('STANDBY replikasyon basladi (slot: %s, kaynak: %s, konum: %d, devir: %d)',
+        [AName, ADest, S.LastSeq, S.Epoch]);
+    Result := True;
+  finally
+    ReplLockRelease(lk);
+  end;
 end;
 
 function VdbReplStop(ABe: IVdbBackend; out AMsg: string): Boolean;
 var
   S: TVdbReplSlotInfo;
-  p: string;
+  p, lk, lkErr: string;
+  host: IVdbReplHost;
+  oldRole, polRole: TVdbReplRole;
 begin
   AMsg := '';
-  if not ActiveSlot(ABe, S, p, AMsg) then
+  ForceDirectories(VdbReplSlotDir(ABe.FilePath));
+  lk := DbLockDir(ABe);
+  if not ReplLockAcquire(lk, lkErr) then
   begin
-    AMsg := 'STOP: ' + AMsg;
+    AMsg := 'STOP: ' + lkErr;
     Exit(False);
   end;
-  S.Role := vrrNone;
-  S.UpdatedMs := VdbLogNowMs;
-  S.LastMsg := 'durduruldu';
-  if not SaveSlot(p, S) then
+  try
+    if not ActiveSlot(ABe, S, p, AMsg) then
+    begin
+      AMsg := 'STOP: ' + AMsg;
+      Exit(False);
+    end;
+    oldRole := S.Role;
+    S.Running := False;
+    { RPL-03 / SKILL18 Task3-6: STOP, bir STANDBY'yi SESSIZCE YAZILABILIR
+      yapmamalidir. Rol vrrNone'a dusurulurse backend RequireWritable'dan
+      gecer ve iki dugum ayni anda yazar (split-brain). Bu yuzden:
+        - standby: slot rolu KORUNUR (Running=False ile kosmaz), kalici rol
+          dosyasi da vrrStandby yazilir -> yeniden acilista salt-okunur kalir;
+          yazmak icin acik PROMOTE gerekir,
+        - primary: rol vrrNone -> yazma zaten serbest. }
+    if oldRole = vrrStandby then
+    begin
+      S.Role := vrrStandby;
+      polRole := vrrStandby;
+    end
+    else
+    begin
+      S.Role := vrrNone;
+      polRole := vrrNone;
+    end;
+    S.UpdatedMs := VdbLogNowMs;
+    S.LastMsg := 'durduruldu';
+    if not SaveSlot(p, S) then
+    begin
+      AMsg := 'slot dosyasi yazilamadi: ' + p;
+      Exit(False);
+    end;
+    if not WritePolicy(ABe.FilePath, polRole, S.Epoch) then
+    begin
+      AMsg := 'replikasyon rol dosyasi yazilamadi';
+      Exit(False);
+    end;
+    host := ReplHostOf(ABe);
+    if host <> nil then
+      host.ReplSetRole(polRole, S.Epoch);
+    if polRole = vrrStandby then
+      AMsg := 'replikasyon durduruldu (salt-okunur standby; yazmak icin PROMOTE) (konum: ' +
+        IntToStr(S.LastSeq) + ')'
+    else
+      AMsg := 'replikasyon durduruldu (slot: ' + S.Name + ', konum: ' +
+        IntToStr(S.LastSeq) + ')';
+    Result := True;
+  finally
+    ReplLockRelease(lk);
+  end;
+end;
+
+function VdbReplPromote(ABe: IVdbBackend; out AMsg: string): Boolean;
+var
+  S: TVdbReplSlotInfo;
+  p, lk, lkErr: string;
+  host: IVdbReplHost;
+  arr: TVdbReplSlotArray;
+  i, n: Integer;
+begin
+  AMsg := '';
+  ForceDirectories(VdbReplSlotDir(ABe.FilePath));
+  lk := DbLockDir(ABe);
+  if not ReplLockAcquire(lk, lkErr) then
   begin
-    AMsg := 'slot dosyasi yazilamadi: ' + p;
+    AMsg := 'PROMOTE: ' + lkErr;
     Exit(False);
   end;
-  AMsg := 'replikasyon durduruldu (slot: ' + S.Name + ', konum: ' +
-    IntToStr(S.LastSeq) + ')';
-  Result := True;
+  try
+    { RPL-03: STOP edilmis bir standby (Running=False, Role=vrrStandby)
+      de terfi ettirilebilmelidir; aksi halde STOP sonrasi dugum sonsuza
+      kadar salt-okunur kalirdi. Etkin slot yoksa rol atanmis tek slot
+      aranir; birden fazla rol varsa terfi REDDEDILIR (belirsiz). }
+    arr := VdbReplList(ABe);
+    n := 0;
+    for i := 0 to High(arr) do
+      if arr[i].Role <> vrrNone then
+      begin
+        Inc(n);
+        S := arr[i];
+      end;
+    if n = 0 then
+    begin
+      AMsg := 'PROMOTE: rol atanmis slot yok (START REPLICATION gerekli)';
+      Exit(False);
+    end;
+    if n > 1 then
+    begin
+      AMsg := Format('PROMOTE: %d rol atanmis slot var; tek slot birakilmali', [n]);
+      Exit(False);
+    end;
+    p := SlotPathOf(ABe, S.Name);
+    if S.Role <> vrrStandby then
+    begin
+      AMsg := 'PROMOTE: yalnizca standby terfi ettirilebilir';
+      Exit(False);
+    end;
+    host := ReplHostOf(ABe);
+    if host <> nil then
+      host.ReplEnsureDurableLog;
+    S.Epoch := S.Epoch + 1;
+    S.Role := vrrPrimary;
+    S.Running := True;
+    S.UpdatedMs := VdbLogNowMs;
+    S.LastMsg := 'terfi ettirildi';
+    if not SaveSlot(p, S) then
+    begin
+      AMsg := 'PROMOTE: slot dosyasi yazilamadi';
+      Exit(False);
+    end;
+    if not WritePolicy(ABe.FilePath, vrrPrimary, S.Epoch) then
+    begin
+      AMsg := 'PROMOTE: rol dosyasi yazilamadi';
+      Exit(False);
+    end;
+    if host <> nil then
+      host.ReplSetRole(vrrPrimary, S.Epoch);
+    AMsg := Format('terfi tamam (slot: %s, devir: %d)', [S.Name, S.Epoch]);
+    Result := True;
+  finally
+    ReplLockRelease(lk);
+  end;
 end;
 
 function VdbReplPump(ABe: IVdbBackend; out ACount: Int64;
   out ABaseInstalled: Boolean; out AMsg: string): Boolean;
 var
   S: TVdbReplSlotInfo;
-  p, err: string;
+  p, err, lk, lkErr: string;
   n: Int64;
 begin
   ACount := 0;
@@ -990,45 +2025,88 @@ begin
     AMsg := 'REPLICATION: degisim gunlugu yok: ' + ABe.LogStatus;
     Exit(False);
   end;
+  ForceDirectories(VdbReplSlotDir(ABe.FilePath));
+  { Slot adini once oku; kilit dosyasi ada baglidir. }
   if not ActiveSlot(ABe, S, p, AMsg) then Exit(False);
-  if S.Role = vrrPrimary then
-    n := ShipOnce(ABe, S, err)
-  else
-    n := ApplyOnce(ABe, S, ABaseInstalled, err);
-  ACount := n;
-  if S.Role = vrrPrimary then
-    Inc(S.Shipped, n)
-  else
-    Inc(S.Applied, n);
-  S.UpdatedMs := VdbLogNowMs;
-  if err <> '' then
-    S.LastMsg := err
-  else if n > 0 then
-    S.LastMsg := Format('%d grup islendi (konum %d)', [n, S.LastSeq])
-  else
-    S.LastMsg := 'yeni grup yok';
-  SaveSlot(p, S);
-  if err <> '' then
+  lk := SlotLockDir(ABe, S.Name);
+  if not ReplLockAcquire(lk, lkErr) then
   begin
-    AMsg := err;
+    AMsg := lkErr;
     Exit(False);
   end;
-  if S.Role = vrrPrimary then
-    AMsg := Format('PUMP: %d grup tasindi (slot: %s, konum: %d)',
-      [n, S.Name, S.LastSeq])
-  else
-    AMsg := Format('PUMP: %d grup uygulandi (slot: %s, konum: %d)',
-      [n, S.Name, S.LastSeq]);
-  Result := True;
+  try
+    { Kilit altinda slotu yeniden oku: baska bir PUMP/STOP araya giremez. }
+    if not ActiveSlot(ABe, S, p, AMsg) then Exit(False);
+    if S.Role = vrrPrimary then
+      n := ShipOnce(ABe, S, err)
+    else
+      n := ApplyOnce(ABe, S, ABaseInstalled, err);
+    ACount := n;
+    if S.Role = vrrPrimary then
+      Inc(S.Shipped, n)
+    else
+      Inc(S.Applied, n);
+    S.UpdatedMs := VdbLogNowMs;
+    if err <> '' then
+      S.LastMsg := err
+    else if n > 0 then
+      S.LastMsg := Format('%d grup islendi (konum %d)', [n, S.LastSeq])
+    else
+      S.LastMsg := 'yeni grup yok';
+    if not SaveSlot(p, S) then
+    begin
+      AMsg := 'slot konumu kaydedilemedi; PUMP BASARISIZ: ' + p;
+      Exit(False);
+    end;
+    if err <> '' then
+    begin
+      AMsg := err;
+      Exit(False);
+    end;
+    if S.Role = vrrPrimary then
+      AMsg := Format('PUMP: %d grup tasindi (slot: %s, konum: %d)',
+        [n, S.Name, S.LastSeq])
+    else
+      AMsg := Format('PUMP: %d grup uygulandi (slot: %s, konum: %d)',
+        [n, S.Name, S.LastSeq]);
+    Result := True;
+  finally
+    ReplLockRelease(lk);
+  end;
+end;
+
+function VdbReplDbId(ABe: IVdbBackend): QWord;
+var
+  host: IVdbReplHost;
+begin
+  Result := 0;
+  if ABe = nil then Exit;
+  host := ReplHostOf(ABe);
+  if host <> nil then
+    Result := host.ReplDbId;
+end;
+
+function VdbDebugPathInsideDir(const ADir, APath: string): Boolean;
+begin
+  Result := ReplPathInsideDir(ADir, APath);
+end;
+
+function VdbDebugRejectReparse(const APath: string; out AErr: string): Boolean;
+begin
+  Result := ReplRejectReparse(APath, AErr);
 end;
 
 function VdbReplStatus(ABe: IVdbBackend; out AInfo: TVdbReplSlotInfo): Boolean;
 var
   p, msg: string;
+  arr: TVdbReplSlotArray;
+  i, n: Integer;
 begin
   AInfo.Name := '';
   AInfo.Dest := '';
   AInfo.Role := vrrNone;
+  AInfo.Running := False;
+  AInfo.Epoch := 0;
   AInfo.LastSeq := 0;
   AInfo.LastTsMs := 0;
   AInfo.Shipped := 0;
@@ -1036,6 +2114,17 @@ begin
   AInfo.UpdatedMs := 0;
   AInfo.LastMsg := '';
   Result := ActiveSlot(ABe, AInfo, p, msg);
+  if Result then Exit;
+  { RPL-03: STOP edilmis standby de raporlanir (Running=False ile). }
+  arr := VdbReplList(ABe);
+  n := 0;
+  for i := 0 to High(arr) do
+    if arr[i].Role <> vrrNone then
+    begin
+      Inc(n);
+      AInfo := arr[i];
+    end;
+  Result := n = 1;
 end;
 
 end.

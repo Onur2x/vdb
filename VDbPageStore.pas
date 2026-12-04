@@ -158,6 +158,11 @@ type
     dosyayi sessizce bozmadigini olcebilmek. }
   TVdbWriteFaultFunc = function(APos: Int64; ALen: Integer): Integer of object;
 
+  { R-50 test kancasi: kopya fonksiyonlari her sayfa kopyalandiktan sonra
+    cagirir. Yalniz testler kullanir; nil = kanca yok. Kopya sirasinda
+    capraz-surec kilidin gercekten tutuldugunu olcmek icin. }
+  TVdbCopyProbeProc = procedure(APageNo: LongWord) of object;
+
   TVDbStoreStats = record
     PageCount: LongWord;   // dosyadaki toplam sayfa (0 dahil)
     FreeCount: LongWord;   // freelist'teki sayfa sayisi
@@ -333,6 +338,12 @@ type
         VERI kilidi (FStream tam kilit) yalniz commit penceresinde alinir.
         Boylece uzun bir islem okuyuculari BLOKLAMAZ, yazarlari bloklar. }
       FHoldDepth: Integer;
+      { R-43: rezervasyonu KURAN is parcacigi (0 = yok). Derinlik sayaci
+        surec ici tum thread'leri kapsar; sahiplik etiketi, "rezervasyon
+        bizde oldugu icin kilit/tazeleme gerekmez" iddiasini YALNIZ o
+        thread'e tanir (bkz. AcquireRead). Baska thread'in acik islemi
+        varken okuma yolu normal (paylasimli kilit + tazeleme) yoldan gecer. }
+      FHoldOwner: TThreadID;
       { Rezervasyon su an `.gen` handle'i uzerinde tutuluyor mu? }
       FReserved: Boolean;
       { v3.18: iyimser yazma islemi acikken okuma yolu tazeleme yapmaz
@@ -386,6 +397,9 @@ type
         commit'i diger surecler FARK ETMEZ. }
       FSigLSN: LongWord;
       FOnRefreshed: TNotifyEvent;
+      { Test/teshis (R-41): tam kilit birakildiktan sonra, paylasimli kilit
+        geri alinmadan once cagrilir (bkz. OnAfterWriteUnlock). }
+      FOnAfterWriteUnlock: TNotifyEvent;
       { C-3: bayat okuma uzerine tazeleme cagrisi surerken tekrar bayat
         okuma olusursa sonsuz donguye girmemek icin. }
       FStaleRetry: Boolean;
@@ -437,6 +451,8 @@ type
       FDeferredFree: Int64;
       { v3.40: disk dolu/kisa yazma enjeksiyonu (yalniz test). }
       FOnWriteFault: TVdbWriteFaultFunc;
+      { R-50: kopya ilerleme kancasi (yalniz test). }
+      FOnCopyProbe: TVdbCopyProbeProc;
       FSpillActive: Boolean;
       { P-177: PARALEL SAYFA ON-OKUMA. Slotlar yalnizca cagiran is
         parcacigi tarafindan ele alinir: PrefetchWindow pencereyi doldurup
@@ -510,6 +526,12 @@ type
     procedure SaveMeta;
     { v3.16: kilit gecisleri. }
     function TakeSharedLock: Boolean;
+    { R-51: paylasimli kilit geri ALINAMADI. Fail-closed: kapanmamis okuma
+      kapsami da kapatilir (FReadDepth := 0) ve acik "veritabani mesgul"
+      hatasi atilir. Boylece `FReadDepth > 0` ile `FLockedShared = False`
+      durumu KALICI olarak olusamaz; sonraki AcquireRead kilidi "ic ice"
+      sanip sayaci artirip kilitsiz okumaya devam edemez. }
+    procedure FailSharedLockLost(const ATag: string);
     procedure LockExclusive;
     { v3.18: `.gen` uzerindeki YAZAR REZERVASYONU (bekleme politikasi
       LockExclusive ile ayni: FBusyMs boyunca 1 ms'de bir yokla). }
@@ -664,6 +686,12 @@ type
     { v3.16: meta imzasi degistiginde (baska surec commit etti) cagrilir.
       Motor WAL gorunumunu tazelemek icin baglar. }
     property OnRefreshed: TNotifyEvent read FOnRefreshed write FOnRefreshed;
+    { Test/teshis (R-41): ReleaseWrite/ReleaseDataWrite tam kilidi biraktiktan
+      HEMEN sonra, paylasimli kilit geri alinmadan ONCE cagrilir. Yalniz
+      "paylasimli kilit geri alinamadi" fail-closed yolunu deterministik
+      sinamak icindir; uretimde atanmaz. }
+    property OnAfterWriteUnlock: TNotifyEvent
+      read FOnAfterWriteUnlock write FOnAfterWriteUnlock;
 
     { v3.18: bu oturumun EN SON gordugu `<db>.gen` degeri. Yalnizca bellek
       okumasidir (diskte yoklama yapmaz). Baska bir surec commit ettiginde
@@ -915,6 +943,10 @@ type
     property OnWriteFault: TVdbWriteFaultFunc
       read FOnWriteFault write FOnWriteFault;
 
+    { R-50: kopya sirasinda her sayfa sonrasi cagrilir (yalniz test). }
+    property OnCopyProbe: TVdbCopyProbeProc
+      read FOnCopyProbe write FOnCopyProbe;
+
     { P-177: PARALEL SAYFA ON-OKUMA. AFirst..ALast araligindaki, cerceve
       onbelleginde OLMAYAN ve Skip ile budanmayan sayfalarin HAM baytlarini
       is parcaciklarinda okur. Cagri, tum okumalar bitene kadar doner;
@@ -974,6 +1006,9 @@ type
       tuzu kullanir). }
     property Encrypted: Boolean read FEncrypted;
     property Key: TBytes read FKey;
+    { v3 replikasyon kimligi: meta sayfadaki DbId. Tasima grubu basligi
+      bu degerle baglanir (IVdbBackend arayuzu DEGISMEZ). }
+    property DbId: QWord read FDbId;
     property Salt: TBytes read FSalt;
     { RESTORE dogrulamasi: 16 baytlik anahtar dogrulayici. }
     property KeyCheck: TBytes read FKeyCheck;
@@ -1006,6 +1041,11 @@ var
     bu sayac o yolun gercekten olustugunu gosterir. }
   VdbStatMetaOnlyCommit: Int64 = 0;
 
+{ R-45 (teshis): `.gen` paylasim defterinin kilidi unit acilirken mi
+  kuruldu? Deterministtik kapi bunu program basinda (hicbir depo
+  acilmadan) sorar; tembel kurulumda False doner. }
+function VdbDebugGenRefReady: Boolean;
+
 implementation
 
 { ------------------------------------------------------------------ yardimci }
@@ -1029,6 +1069,18 @@ begin
   Result := c * 1000000 div GPfQpcFreq;
   {$ELSE}
   Result := GetTickCount64 * 1000;
+  {$ENDIF}
+end;
+
+{ R-43: rezervasyon sahipligi icin gecerli is parcacigi kimligi.
+  Windows'ta cekirdek kimligi, Unix'te TThread kimligi (VDbXPrims ile ayni
+  desen). Yalniz "bu rezervasyon bu thread'in mi?" sorusunu yanitlar. }
+function VdbPageStoreThreadId: TThreadID;
+begin
+  {$IFDEF WINDOWS}
+  Result := GetCurrentThreadId;
+  {$ELSE}
+  Result := TThread.CurrentThread.ThreadID;
   {$ENDIF}
 end;
 
@@ -1065,11 +1117,19 @@ var
 
 procedure GenRefEnsure;
 begin
-  if not GGenRefInit then
-  begin
-    InitCriticalSection(GGenRefCs);
-    GGenRefInit := True;
-  end;
+  { R-45: KILIT ARTIK UNIT ACILIRKEN KURULUR (bkz. initialization).
+    Eskiden burada tembel kurulum vardi: `if not GGenRefInit then
+    InitCriticalSection`. Iki thread ayni anda ilk kez GenRefAdd cagirirsa
+    ikisi de `GGenRefInit = False` gorup InitCriticalSection'i IKI KEZ
+    cagirabiliyordu; ikinci init paylasim defterinin ic durumunu sifirlar,
+    kritik bolge bozulur ve `.gen` sayaci/anahtarlari yarisli guncellenir
+    (sessiz veri kaybi riski). Unit initialization tek thread'de ve
+    kullanimdan once calistigi icin yaris tanim geregi yoktur. }
+end;
+
+function VdbDebugGenRefReady: Boolean;
+begin
+  Result := GGenRefInit;
 end;
 
 function GenRefCanon(const APath: string): string;
@@ -1398,6 +1458,8 @@ begin
   FLedgerHeadN := 0;
   { B-05: rezervasyon derinligi de nesne olusturulurken sifirdir. }
   FHoldDepth := 0;
+  { R-43: sahiplik etiketi de sifir. }
+  FHoldOwner := 0;
   FLockedShared := False;
   FLockedExcl := False;
   FStage := 'yeni';
@@ -1637,8 +1699,13 @@ begin
   Move(buf[16], diskTrunk, SizeOf(diskTrunk));
   Move(buf[20], diskFree, SizeOf(diskFree));
   Move(buf[24], diskLsn, SizeOf(diskLsn));
-  if diskLsn >= FLSN then
+  if (diskLsn > FLSN) or
+     ((diskLsn = FLSN) and (diskPages > FPageCount)) then
   begin
+    { R-46: esitlikte SAYFA SAYISI BUYUK OLAN kazanir. Eskiden `>=` idi:
+      ayni LSN ile diskte daha KUCUK bir sayfa sayisi yazilmis olsa (baska
+      oturumun eski SaveMeta'si ya da kesilmis yazim) FPageCount geri
+      duser, AllocPage canli sayfayi yeniden tahsis eder ve satirlari ezerdi. }
     FPageCount := diskPages;
     FFreeTrunk := diskTrunk;
     FFreeCount := diskFree;
@@ -1720,8 +1787,13 @@ begin
       diskPages := PLongWord(@hdr[12])^;
       { SKILL9: meta BIR BUTUN olarak benimsenir. Diskin LSN'i ilerideyse
         onun sayfa sayisi ve o sayfa sayisina ait freelist basi birlikte
-        alinir; aksi halde sayfa numaralari ile zincir uyusmaz. }
-      if diskLsn > FLSN then
+        alinir; aksi halde sayfa numaralari ile zincir uyusmaz.
+        R-46: ESITLIKTE de sayfa sayisi buyuk olan kazanir; aksi halde
+        diskte ayni LSN ile daha ileri bir sayfa sayisi varken bellekten
+        daha kucuk deger yazilir ve canli sayfalar mantiksal olarak
+        kirpilirdi (bkz. LoadMeta'daki ayni kural). }
+      if (diskLsn > FLSN) or
+         ((diskLsn = FLSN) and (diskPages > FPageCount)) then
       begin
         FLSN := diskLsn;
         FPageCount := diskPages;
@@ -1797,6 +1869,20 @@ begin
     if Result then Exit;
     if bekle < 50 then bekle := bekle * 2;
   until GetTickCount64 - t0 >= QWord(FBusyMs);
+end;
+
+{ R-51: bakin bildirim. Kilit geri alinamadi -> oturum artik kilitli
+  DEGIL. Okuma kapsami sifirlanir; cagiran yol istisnayi yukari tasir.
+  `ReleaseRead` FReadDepth = 0 gorunce 'rr:bos' ile zararsiz cikar, yani
+  sifirlama kilit defterini bozmaz. }
+procedure TVDbPageStore.FailSharedLockLost(const ATag: string);
+begin
+  FReadDepth := 0;
+  FReadMark := '';
+  NoteL(ATag + ':sh-yok');
+  raise EVdbPageStore.Create(Format(
+    'veritabani mesgul: paylasimli kilit %d ms icinde geri alinamadi ' +
+    '(baska bir surec tam kilitli): %s', [FBusyMs, FPath]));
 end;
 
 { Tam (yazma) kilidini alir; alinamazsa FBusyMs sonunda ACIK hata verir.
@@ -2020,6 +2106,17 @@ begin
     begin
       FLockedShared := TakeSharedLock;
       FLocked := FLockedShared;
+      { R-51: geri alma basarisizsa okuma kapsami kapatilir. Buradan
+        istisna atmak (finally icinde) tazeleme sirasinda olusan asil
+        hatayi maskelerdi; kapsam kapali kaldigi icin sonraki AcquireRead
+        kilidi YENIDEN almak zorunda kalir ve gerekirse fail-closed hata
+        verir. }
+      if not FLockedShared then
+      begin
+        FReadDepth := 0;
+        FReadMark := '';
+        NoteL('rux:sh-yok');
+      end;
     end;
     NoteL('rux:bitti');
   end;
@@ -2034,8 +2131,14 @@ begin
     if FLockedExcl then Exit;
     if FHoldDepth > 0 then Exit;
     if FWriteDepth > 0 then Exit;
-    FReadDepth := 0;
-    FReadMark := '';
+    { R-42: OKUMA KAPSAMI (FReadDepth) BURADA SIFIRLANMAZ. Eskiden
+      sifirlaniyordu; sonuc: AcquireWrite'in "yukseltme dustu, paylasimli
+      kilide don" except dali hic calismiyordu (FReadDepth > 0 kosulu hep
+      yanlisti) ve basarisiz yukseltmeden sonra acik okuma kapsami KILITSIZ
+      kaliyordu. Kapsam hala aciktir; yalnizca OS paylasimli kilidi birakilir.
+      Yukseltme basarisiz olursa cagiran kilidi geri alir; basarili olursa
+      kapsam yazma boyunca acik kalir ve ReleaseWrite/ReleaseDataWrite
+      paylasimli kilidi geri alir (bkz. R-41). }
     if FLockedShared then
     begin
       VDbUnlockStream(FStream);
@@ -2126,8 +2229,17 @@ begin
   { Islem kapsamli paylasimli kilide geri don. }
   if (FReadDepth > 0) and (FStream <> nil) then
   begin
+    { R-51: geri alma sonucu ARTIK denetlenir. Eskiden
+      `FLockedShared := TakeSharedLock` sonucu yutuluyordu; kilit
+      alinamazsa FReadDepth pozitif kalirken ne OS kilidi ne de defter
+      sahipligi vardi. Sonraki AcquireRead "ic ice" sanip sayaci artirip
+      cikiyor, oturum kilitsiz okuyordu (POSIX'te torn sayfa). Fail-closed:
+      okuma kapsami kapatilir ve acik hata verilir (bkz. FailSharedLockLost). }
+    if Assigned(FOnAfterWriteUnlock) then FOnAfterWriteUnlock(Self);
     FLockedShared := TakeSharedLock;
     FLocked := FLockedShared;
+    if not FLockedShared then
+      FailSharedLockLost('eiw');
   end;
   NoteL('eiw:bitti');
 end;
@@ -2440,31 +2552,36 @@ begin
       FLockedShared := False;
       FLocked := False;
     end;
-    { v3.18: YAZAR REZERVASYONU. Uzun acik islem yalniz rezervasyonu tutar
-      (bkz. AcquireWriteHold); kisa yazma yolu da AYNI rezervasyonu almak
-      ZORUNDA, yoksa acik bir islem varken ikinci yazar paralel girer ve
-      sira garantisi kaybolur. Rezervasyon `.gen` handle'inda tutulur.
-      FHoldDepth > 0 ise rezervasyon zaten BIZDE. }
-    if FHoldDepth = 0 then
-    begin
-      { v3.18 dilim 6: ACILIS rezervasyon ALMAZ (AcquireWriteOpen). Rezervasyon
-        ISLEMLERI siralar; acilis ise yalnizca kisa bir kritik bolum icin tam
-        kilide ihtiyac duyar. Once acilis da rezervasyon istiyordu ve acik bir
-        islem tutan surec varken ikinci yazar HIC ACILAMIYORDU (olculdu:
-        lockchk 3c "yazar rezervasyonu 500 ms icinde alinamadi"). }
-      if not FSkipReserve then
-      begin
-        LockReserve;
-        FReserved := True;
-      end;
-    end;
-    { P-84: LockExclusive basarisiz olursa rezervasyon SIZIYORDU (FReserved
-      True, .gen uzerinde EX kilit acikta kaliyordu) — sonraki tum yazarlar
-      surecin kalaninda bloklaniyordu (prochk/Linux'ta cocuk surecler 20 sn
-      sonra 'yazar rezervasyonu alinamadi' ile dustu; strace ile olculdu).
-      Windows'ta da ayni sizinti varydi (aralik kilidi sızar), yalnizca
-      yarisma pencerelerinde gorunmuyordu. }
+    { R-42: Paylasimli kilit yukarida birakildi. Rezervasyon ya da tam kilit
+      alinamazsa acik okuma kapsami KILITSIZ kalmasin; iki hata da ayni
+      kurtarma yolundan gecer (rezervasyonu geri al, paylasimliya don).
+      Eskiden rezervasyon blogu try'in DISINDAYDI: LockReserve hata verirse
+      kurtarma hic calismiyordu. }
     try
+      { v3.18: YAZAR REZERVASYONU. Uzun acik islem yalniz rezervasyonu tutar
+        (bkz. AcquireWriteHold); kisa yazma yolu da AYNI rezervasyonu almak
+        ZORUNDA, yoksa acik bir islem varken ikinci yazar paralel girer ve
+        sira garantisi kaybolur. Rezervasyon `.gen` handle'inda tutulur.
+        FHoldDepth > 0 ise rezervasyon zaten BIZDE. }
+      if FHoldDepth = 0 then
+      begin
+        { v3.18 dilim 6: ACILIS rezervasyon ALMAZ (AcquireWriteOpen). Rezervasyon
+          ISLEMLERI siralar; acilis ise yalnizca kisa bir kritik bolum icin tam
+          kilide ihtiyac duyar. Once acilis da rezervasyon istiyordu ve acik bir
+          islem tutan surec varken ikinci yazar HIC ACILAMIYORDU (olculdu:
+          lockchk 3c "yazar rezervasyonu 500 ms icinde alinamadi"). }
+        if not FSkipReserve then
+        begin
+          LockReserve;
+          FReserved := True;
+        end;
+      end;
+      { P-84: LockExclusive basarisiz olursa rezervasyon SIZIYORDU (FReserved
+        True, .gen uzerinde EX kilit acikta kaliyordu) — sonraki tum yazarlar
+        surecin kalaninda bloklaniyordu (prochk/Linux'ta cocuk surecler 20 sn
+        sonra 'yazar rezervasyonu alinamadi' ile dustu; strace ile olculdu).
+        Windows'ta da ayni sizinti varydi (aralik kilidi sızar), yalnizca
+        yarisma pencerelerinde gorunmuyordu. }
       Trace('write:ex');
       LockExclusive;
     except
@@ -2554,14 +2671,18 @@ begin
       NoteL('ar:nest');
       Exit;
     end;
-    { v3.22: yazar rezervasyonu BIZDEYKEN (FHoldDepth > 0) baska bir surec
-      commit EDEMEZ: rezervasyon, yazarlarin tam kilit/checkpoint/truncate
-      yolunun onunde durur. Onbellek de rezervasyon aninda tazelenmisti
-      (bkz. AcquireWriteHold). Bu yuzden anahtar basina paylasimli kilit
-      (olculen 0,96 us) ve tazelik yoklamasi gereksizdir.
+    { v3.22: yazar rezervasyonu BU THREAD'DEYKEN (FHoldDepth > 0 ve sahibi
+      bu thread) baska bir surec commit EDEMEZ: rezervasyon, yazarlarin tam
+      kilit/checkpoint/truncate yolunun onunde durur. Onbellek de rezervasyon
+      aninda tazelenmisti (bkz. AcquireWriteHold). Bu yuzden anahtar basina
+      paylasimli kilit (olculen 0,96 us) ve tazelik yoklamasi gereksizdir.
       KILIT ALINMADIGI icin FLockedShared False kalir; ReleaseRead yalniz
-      sayaci dusurur. }
-    if FHoldDepth > 0 then
+      sayaci dusurur.
+      R-43: rezervasyon BASKA bir thread'deyse bu kisa yol KULLANILMAZ.
+      Derinlik sayaci surec ici ortaktir; baska thread'in actigi islem bu
+      thread'in onbellegini "taze" yapmaz ve o thread commit ederken bu
+      okuma kilitsiz kalmamalidir (surec ici koruma yok). }
+    if (FHoldDepth > 0) and (FHoldOwner = VdbPageStoreThreadId) then
     begin
       if FReadDepth = 0 then
         FReadMark := 'ar:hold st=' + FStage;
@@ -2674,8 +2795,6 @@ begin
 end;
 
 procedure TVDbPageStore.ReleaseWrite;
-var
-  t0: QWord;
 begin
   if FStream = nil then Exit;
   EnterCriticalSection(FWriteCs);
@@ -2723,14 +2842,20 @@ begin
       kilit modelinde (FReadDepth = 0) tam kilit tamamen birakilir. }
     if FReadDepth > 0 then
     begin
-      FLockedShared := VDbLockStream(FStream, True);
-      t0 := GetTickCount64;
-      while (not FLockedShared) and (GetTickCount64 - t0 < 5000) do
-      begin
-        Sleep(1);
-        FLockedShared := VDbLockStream(FStream, True);
-      end;
+      { R-41: geri alma SABIT 5000 ms yerine oturumun FBusyMs butcesiyle
+        denenir; basarisizlik artik YUTULMAZ. Eskiden kilit alinamazsa
+        istisna atilmiyor, FLockedShared/FLocked bayat kaliyor ve oturum
+        kilitsiz okumaya devam ediyordu (kilit sessizce kayboluyordu).
+        R-51: basarisizlikta okuma kapsami da KAPATILIR (FReadDepth := 0).
+        R-41 bunu bilincli olarak yapmiyordu ("kapsam kilit sahipligi
+        degil"); ama kilit yokken acik kapsam GUVENLI bir durum degil: sonraki
+        AcquireRead nest hizli yolundan gecip kilitsiz okuma yapiyordu.
+        Defter "kilit yok" olarak tutarli birakilir. }
+      if Assigned(FOnAfterWriteUnlock) then FOnAfterWriteUnlock(Self);
+      FLockedShared := TakeSharedLock;
       FLocked := FLockedShared;
+      if not FLockedShared then
+        FailSharedLockLost('rw');
     end;
     NoteL('rw:bitti');
   finally
@@ -2768,32 +2893,48 @@ begin
     if FExclusiveAccess then
     begin
       FHoldDepth := 1;
+      { R-43: rezervasyonu kuran thread etiketlenir. }
+      FHoldOwner := VdbPageStoreThreadId;
       Exit;
     end;
     if FGenStream = nil then
       raise EVdbPageStore.Create(
         'yazar rezervasyonu kurulamadi: degisiklik sayaci yok: ' + FPath);
-    LockReserve;
-    FReserved := True;
-    gotHold := False;
+    { R-42: LockReserve paylasimli kilidi birakir (bkz. ReleaseReadForUpgrade).
+      Rezervasyon ya da tazeleme duserse acik okuma kapsami kilitsiz kalmasin:
+      asagidaki except paylasimliya doner, sonra hata yukari tasinir. }
     try
-      { v3.63 (SKILL5 7.1): rezervasyon alindi; dosya kimligi hala ayni mi? }
-      EnsureFileIdentity;
-      { v3.21: rezervasyon bizdeyken baska bir yazar commit edemez; nesil
-        degismediyse tam kilit turu gereksiz (bkz. TryAcquireWriteHold). }
-      if ReadGen <> FSigGen then
-        RefreshUnderExclusive;
-      { B-05: derinlik YALNIZ rezervasyon basariyla kurulduktan sonra
-        artar; artirma ile rezervasyon 1:1 kalir. }
-      FHoldDepth := 1;
-      gotHold := True;
-    finally
-      { Istisna FHoldDepth := 1 oncesine duserse rezervasyon sizmaz. }
-      if not gotHold then
-      begin
-        UnlockGen;
-        FReserved := False;
+      LockReserve;
+      FReserved := True;
+      gotHold := False;
+      try
+        { v3.63 (SKILL5 7.1): rezervasyon alindi; dosya kimligi hala ayni mi? }
+        EnsureFileIdentity;
+        { v3.21: rezervasyon bizdeyken baska bir yazar commit edemez; nesil
+          degismediyse tam kilit turu gereksiz (bkz. TryAcquireWriteHold). }
+        if ReadGen <> FSigGen then
+          RefreshUnderExclusive;
+        { B-05: derinlik YALNIZ rezervasyon basariyla kurulduktan sonra
+          artar; artirma ile rezervasyon 1:1 kalir. }
+        FHoldDepth := 1;
+        { R-43: rezervasyonu KURAN thread sahibi olarak etiketlenir. }
+        FHoldOwner := VdbPageStoreThreadId;
+        gotHold := True;
+      finally
+        { Istisna FHoldDepth := 1 oncesine duserse rezervasyon sizmaz. }
+        if not gotHold then
+        begin
+          UnlockGen;
+          FReserved := False;
+        end;
       end;
+    except
+      if (FReadDepth > 0) and (not FLockedShared) then
+      begin
+        FLockedShared := TakeSharedLock;
+        FLocked := FLockedShared;
+      end;
+      raise;
     end;
   finally
     LeaveCriticalSection(FWriteCs);
@@ -2808,6 +2949,9 @@ begin
     if FHoldDepth <= 0 then Exit;
     Dec(FHoldDepth);
     if FHoldDepth > 0 then Exit;
+    { R-43: rezervasyon tamamen birakildi; sahiplik etiketi de temizlenir.
+      (FExclusiveAccess yolunda da tek derinlik vardir.) }
+    FHoldOwner := 0;
     if FExclusiveAccess then Exit;
     if FReserved then
     begin
@@ -2843,6 +2987,8 @@ begin
     if FExclusiveAccess then
     begin
       FHoldDepth := 1;
+      { R-43: rezervasyonu kuran thread etiketlenir. }
+      FHoldOwner := VdbPageStoreThreadId;
       Exit(True);
     end;
     if FGenStream = nil then Exit;
@@ -2858,6 +3004,8 @@ begin
         RefreshUnderExclusive;
       { B-05: derinlik YALNIZ rezervasyon kurulduktan sonra artar. }
       FHoldDepth := 1;
+      { R-43: rezervasyonu KURAN thread sahibi olarak etiketlenir. }
+      FHoldOwner := VdbPageStoreThreadId;
       Result := True;
       gotHold := True;
     finally
@@ -2920,19 +3068,55 @@ begin
       FLocked := False;
     end;
     Trace('dataw:ex');
-    LockExclusive;
+    { R-40: LockExclusive mesgulde istisna atarsa paylasimli kilit yukarida
+      birakilmis, FReadDepth ise hala okuyucu sahipligini gosteriyor olurdu;
+      sonraki ReleaseRead derinlik>0 sanip kilidi hic birakamaz ve okumalar
+      kilitsiz kalirdi. Kurtarma dalinda paylasimli kilidi geri al, boylece
+      defter ile OS durumu ayrismasin; istisnayi yukari tasi.
+      R-51: geri alma da basarisiz olursa kapsam KAPATILIR; burada yeni
+      istisna atilmaz cunku asil nedeni (mesgul/kimlik hatasi) maskelerdi. }
+    try
+      LockExclusive;
+    except
+      if FReadDepth > 0 then
+      begin
+        FLockedShared := TakeSharedLock;
+        FLocked := FLockedShared;
+        if not FLockedShared then
+        begin
+          FReadDepth := 0;
+          FReadMark := '';
+          NoteL('adw:sh-yok');
+        end;
+      end;
+      raise;
+    end;
     FLockedExcl := True;
     FLocked := True;
     try
+      { R-44: tam kilitten sonra once kimlik denetimi. Yol baska bir surecte
+        degistirilmisse (VACUUM/Compact/Restore/Rekey ya da unlink edilmis
+        inode) RefreshIfStaleForce eski inode'u tazeler ve yazim sessizce
+        kaybolurdu. AcquireWrite/AcquireRead/AcquireWriteHold ile ayni sira:
+        once EnsureFileIdentity, sonra RefreshIfStaleForce. }
+      EnsureFileIdentity;
       RefreshIfStaleForce;
     except
       VDbUnlockStream(FStream);
       FLockedExcl := False;
       FLocked := False;
+      { R-51: kimlik/tazeleme hatasindan sonra paylasimli kilide donus de
+        basarisiz olabilir; o durumda kapsam kapatilir (asil hata maskelenmez). }
       if FReadDepth > 0 then
       begin
         FLockedShared := TakeSharedLock;
         FLocked := FLockedShared;
+        if not FLockedShared then
+        begin
+          FReadDepth := 0;
+          FReadMark := '';
+          NoteL('adw2:sh-yok');
+        end;
       end;
       raise;
     end;
@@ -2944,8 +3128,6 @@ begin
 end;
 
 procedure TVDbPageStore.ReleaseDataWrite;
-var
-  t0: QWord;
 begin
   if FStream = nil then Exit;
   EnterCriticalSection(FWriteCs);
@@ -2970,14 +3152,15 @@ begin
     FLocked := False;
     if FReadDepth > 0 then
     begin
-      FLockedShared := VDbLockStream(FStream, True);
-      t0 := GetTickCount64;
-      while (not FLockedShared) and (GetTickCount64 - t0 < 5000) do
-      begin
-        Sleep(1);
-        FLockedShared := VDbLockStream(FStream, True);
-      end;
+      { R-41: bkz. ReleaseWrite. Sabit 5000 ms yerine FBusyMs; geri
+        alinamazsa kilit defteri "kilit yok" kalir ve fail-closed istisna
+        atilir (eskiden hata yutuluyor, kilit sessizce kayboluyordu).
+        R-51: basarisizlikta okuma kapsami da kapatilir. }
+      if Assigned(FOnAfterWriteUnlock) then FOnAfterWriteUnlock(Self);
+      FLockedShared := TakeSharedLock;
       FLocked := FLockedShared;
+      if not FLockedShared then
+        FailSharedLockLost('rdw');
     end;
     NoteL('rdw:bitti');
   finally
@@ -3271,7 +3454,7 @@ end;
 
 procedure TVDbPageStore.Close;
 var
-  keepExcl: Boolean;
+  keepExcl, flushOk: Boolean;
   genPath: string;
 begin
   if FStream = nil then Exit;
@@ -3293,6 +3476,12 @@ begin
     degismez (v3.32 aynen). }
   if keepExcl and HasDiskIdxSidecar(FPath) then
     keepExcl := False;
+  { R-49: `.gen` yalnizca flush GERCEKTEN basariliysa silinir. Eski kod
+    keepExcl'i AcquireWrite/Flush'tan once hesaplayip hata yolunda da
+    siliyordu; POSIX'te baska surecin acik `.gen` inode'u unlink edilir,
+    nesil sayaci ikiye bolunur ve RefreshIfStaleForce yabanci commit'leri
+    goremez. }
+  flushOk := False;
   genPath := FPath + '.gen';
   try
     try
@@ -3304,9 +3493,14 @@ begin
           Flush(True);
           { v3.1: onceden ayrilmis parcayi kirp: dosya boyu = mantiksal boy. }
           TrimToLogical;
+          flushOk := True;
         finally
           FWriteDepth := 0;
           FDataWriteDepth := 0;  { P-184 }
+          { R-49: flush/kilic basarisizsa `.gen` SILINMEZ; ayrica tam kilidi
+            birakmadan once keepExcl'i dusur (asagidaki kosul da bunu ister). }
+          if not flushOk then
+            keepExcl := False;
           if not keepExcl then
           begin
             if FLockedExcl then VDbUnlockStream(FStream);
@@ -3332,7 +3526,7 @@ begin
         dolayisiyla acik handle birakip yarim kalan bir `.gen` olusmaz.
         Silinemezse (izin/antivirus) yalnizca eski davranisa donulur:
         dosya kalir, dogruluk bozulmaz. }
-      if keepExcl and (genPath <> '') then
+      if keepExcl and flushOk and FLockedExcl and (genPath <> '') then
       begin
         try
           if FileExists(genPath) then SysUtils.DeleteFile(genPath);
@@ -3352,6 +3546,7 @@ begin
         halde yeniden acilan ayni nesnede FHoldDepth > 0 gorulup
         rezervasyon ALINMADAN yazma yoluna girilir (sayac sizintisi). }
       FHoldDepth := 0;
+      FHoldOwner := 0;
     end;
   finally
     DropCache;
@@ -3378,6 +3573,8 @@ begin
   FDataWriteDepth := 0;  { P-184 }
   { B-05: bkz. Close - kapanistan sonra derinlik sifir olmali. }
   FHoldDepth := 0;
+  { R-43: sahiplik etiketi de kapanista temizlenir. }
+  FHoldOwner := 0;
   FMetaDirty := False;
   DropCache;
   FreeIndexClear;
@@ -4199,6 +4396,17 @@ begin
       end
       else
         Move(FPfData[i][0], P^, VDB_PAGE_SIZE);
+      { R-52: on-okuma iscisi AYRI ve KILITSIZ bir handle ile okur; imaj
+        torn olabilir. Normal yoldaki butunluk denetimi burada da yapilir.
+        Imaj gecersizse onbellege ALINMAZ; `Result` False doner ve kilitli
+        normal yol (`ReadPageAt`) ayni sayfayi okuyup ayrintili `ecCorrupt`
+        hatasi verir. Bu kontrol olmadan yanlis sayfaya ait gecerli bir imaj
+        istenen sayfa olarak oturuma giriyordu (sessiz veri bozulmasi). }
+      try
+        CheckReadImage(PageNo, P);
+      except
+        on E: EVDbException do Exit;
+      end;
       Inc(FReads);
       { C-3: bayat sayfa korlemesine onbellege alinmaz. }
       CheckFreshRead(PageNo, P);
@@ -5306,53 +5514,67 @@ begin
     raise EVdbPageStore.Create('depolama acik degil (CopyCommittedTo)');
   if DestPath = '' then
     raise EVdbPageStore.Create('CopyCommittedTo: hedef yol bos');
-  dir := ExtractFileDir(DestPath);
-  if dir <> '' then ForceDirectories(dir);
-  { v3.18: gecici ad SÜREÇ benzersiz olmali. Iki surec ayni hedefe kopyalarsa
-    (olculdu: degisim gunlugu taban imaji) ayni .tmp dosyasina yazip
-    "dosya kullanimda" hatasi veriyorlardi. }
-  tmp := DestPath + '.' + VDbProcessToken + '.tmp';
-  if FileExists(tmp) then SysUtils.DeleteFile(tmp);
-  BuildMetaImage(meta);
-  fs := TFileStream.Create(tmp, fmCreate or fmShareDenyNone);
+  { R-50: kopya boyunca capraz-surec paylasimli okuma kilidi tutulur.
+    Eskiden kopya kilitsiz okuyordu: baska bir surec tam kilit alip
+    commit/checkpoint yaptiginda sayfalar karisik okunabiliyor, hedefte
+    meta LSN'i ile sayfa LSN'leri celisen yarim commit olusabiliyordu
+    (sayfa CRC'leri tek tek dogru oldugu icin VERIFY yakalamayabilir).
+    Paylasimli kilit yazarlarin tam kilidini bekletir; okuma-okuma
+    es zamanliligi korunur. Yazma islemi icinde cagrilirsa AcquireRead
+    sayaci artirir, ek isletim sistemi kilidi almaz. }
+  AcquireRead;
   try
-    fs.WriteBuffer(meta, SizeOf(meta));
-    for pno := 1 to FPageCount - 1 do
-    begin
-      if not GetRawPage(pno, P) then
-        raise EVdbPageStore.Create(Format(
-          'kopya: sayfa %d okunamadi', [pno]));
-      try
-        if FEncrypted then
-        begin
-          SetLength(plain, VDB_PAGE_SIZE);
-          Move(P^, plain[0], VDB_PAGE_SIZE);
-          if not VDbPageSeal(FKey, FSalt, pno, plain, env) then
-            raise EVdbPageStore.Create(Format(
-              'kopya: sayfa %d sifrelenemedi', [pno]));
-          fs.WriteBuffer(env[0], VDB_ENC_ENVELOPE);
-        end
-        else
-          fs.WriteBuffer(P^, VDB_PAGE_SIZE);
-      finally
-        Release(pno, False);
-      end;
-    end;
-    VDbFlushStream(fs);
-  finally
-    fs.Free;
-  end;
-  try
-    if FileExists(DestPath) then
-      if not SysUtils.DeleteFile(DestPath) then
-        raise EVdbPageStore.Create('kopya: eski hedef silinemedi: ' + DestPath);
-    if not RenameFile(tmp, DestPath) then
-      raise EVdbPageStore.Create('kopya: hedefe tasinamadi: ' + DestPath);
-    if dir <> '' then
-      VDbFlushDir(dir);
-  except
+    dir := ExtractFileDir(DestPath);
+    if dir <> '' then ForceDirectories(dir);
+    { v3.18: gecici ad SÜREÇ benzersiz olmali. Iki surec ayni hedefe kopyalarsa
+      (olculdu: degisim gunlugu taban imaji) ayni .tmp dosyasina yazip
+      "dosya kullanimda" hatasi veriyorlardi. }
+    tmp := DestPath + '.' + VDbProcessToken + '.tmp';
     if FileExists(tmp) then SysUtils.DeleteFile(tmp);
-    raise;
+    BuildMetaImage(meta);
+    fs := TFileStream.Create(tmp, fmCreate or fmShareDenyNone);
+    try
+      fs.WriteBuffer(meta, SizeOf(meta));
+      for pno := 1 to FPageCount - 1 do
+      begin
+        if not GetRawPage(pno, P) then
+          raise EVdbPageStore.Create(Format(
+            'kopya: sayfa %d okunamadi', [pno]));
+        try
+          if FEncrypted then
+          begin
+            SetLength(plain, VDB_PAGE_SIZE);
+            Move(P^, plain[0], VDB_PAGE_SIZE);
+            if not VDbPageSeal(FKey, FSalt, pno, plain, env) then
+              raise EVdbPageStore.Create(Format(
+                'kopya: sayfa %d sifrelenemedi', [pno]));
+            fs.WriteBuffer(env[0], VDB_ENC_ENVELOPE);
+          end
+          else
+            fs.WriteBuffer(P^, VDB_PAGE_SIZE);
+        finally
+          Release(pno, False);
+        end;
+        if Assigned(FOnCopyProbe) then FOnCopyProbe(pno);
+      end;
+      VDbFlushStream(fs);
+    finally
+      fs.Free;
+    end;
+    try
+      if FileExists(DestPath) then
+        if not SysUtils.DeleteFile(DestPath) then
+          raise EVdbPageStore.Create('kopya: eski hedef silinemedi: ' + DestPath);
+      if not RenameFile(tmp, DestPath) then
+        raise EVdbPageStore.Create('kopya: hedefe tasinamadi: ' + DestPath);
+      if dir <> '' then
+        VDbFlushDir(dir);
+    except
+      if FileExists(tmp) then SysUtils.DeleteFile(tmp);
+      raise;
+    end;
+  finally
+    ReleaseRead;
   end;
 end;
 
@@ -5486,79 +5708,93 @@ begin
         'artimli kopya: taban farkli anahtarla sifrelenmis');
   end;
 
-  dir := ExtractFileDir(DestPath);
-  if dir <> '' then ForceDirectories(dir);
-  tmp := DestPath + '.' + VDbProcessToken + '.tmp';
-  if FileExists(tmp) then SysUtils.DeleteFile(tmp);
-  BuildMetaImage(meta);
-  { P-184: sifreli dosyalarda sayfa adimi VDB_ENC_ENVELOPE'dir (OffsetOf);
-    eskiden boyut ve konum hep VDB_PAGE_SIZE varsayiyordu -> sifreli
-    artimli yedek tamamen bozuk imaj uretiyordu. }
-  wantSize := RequiredFileSize(FPageCount);
+  { R-50: kopya boyunca capraz-surec paylasimli okuma kilidi (bkz.
+    CopyCommittedTo). Artimli kopyada taban imaj okumasi da bu kilidin
+    altinda yapilir; canli sayfalar ile meta LSN'i ayni anlik goruntuden
+    gelir. }
+  AcquireRead;
   try
-    { Taban imajini bayt bayt tasi; sonra degisen sayfalari uzerine yaz. }
-    baseStream := TFileStream.Create(BasePath, fmOpenRead or fmShareDenyNone);
-    try
-      fs := TFileStream.Create(tmp, fmCreate or fmShareDenyNone);
-      try
-        left := baseStream.Size;
-        while left > 0 do
-        begin
-          n := SizeOf(buf);
-          if Int64(n) > left then n := Integer(left);
-          baseStream.ReadBuffer(buf, n);
-          fs.WriteBuffer(buf, n);
-          Dec(left, n);
-        end;
-        if fs.Size <> wantSize then
-          fs.Size := wantSize;
-        fs.Position := 0;
-        fs.WriteBuffer(meta, SizeOf(meta));
-        for pno := 1 to FPageCount - 1 do
-        begin
-          if not GetRawPage(pno, P) then
-            raise EVdbPageStore.Create(Format(
-              'artimli kopya: sayfa %d okunamadi', [pno]));
-          try
-            { Taban LSN'inden sonra degismediyse tabandaki kopya gecerlidir. }
-            if PageHdr(P)^.LSN > bm.Lsn then
-            begin
-              fs.Position := OffsetOf(pno);
-              if FEncrypted then
-              begin
-                SetLength(plain, VDB_PAGE_SIZE);
-                Move(P^, plain[0], VDB_PAGE_SIZE);
-                if not VDbPageSeal(FKey, FSalt, pno, plain, env) then
-                  raise EVdbPageStore.Create(Format(
-                    'artimli kopya: sayfa %d sifrelenemedi', [pno]));
-                fs.WriteBuffer(env[0], VDB_ENC_ENVELOPE);
-              end
-              else
-                fs.WriteBuffer(P^, VDB_PAGE_SIZE);
-              Inc(PagesCopied);
-            end;
-          finally
-            Release(pno, False);
-          end;
-        end;
-        VDbFlushStream(fs);
-      finally
-        fs.Free;
-      end;
-    finally
-      baseStream.Free;
-    end;
-    if FileExists(DestPath) then
-      if not SysUtils.DeleteFile(DestPath) then
-        raise EVdbPageStore.Create('artimli kopya: eski hedef silinemedi: ' + DestPath);
-    if not RenameFile(tmp, DestPath) then
-      raise EVdbPageStore.Create('artimli kopya: hedefe tasinamadi: ' + DestPath);
-    if dir <> '' then VDbFlushDir(dir);
-  except
+    dir := ExtractFileDir(DestPath);
+    if dir <> '' then ForceDirectories(dir);
+    tmp := DestPath + '.' + VDbProcessToken + '.tmp';
     if FileExists(tmp) then SysUtils.DeleteFile(tmp);
-    raise;
+    BuildMetaImage(meta);
+    { P-184: sifreli dosyalarda sayfa adimi VDB_ENC_ENVELOPE'dir (OffsetOf);
+      eskiden boyut ve konum hep VDB_PAGE_SIZE varsayiyordu -> sifreli
+      artimli yedek tamamen bozuk imaj uretiyordu. }
+    wantSize := RequiredFileSize(FPageCount);
+    try
+      { Taban imajini bayt bayt tasi; sonra degisen sayfalari uzerine yaz. }
+      baseStream := TFileStream.Create(BasePath, fmOpenRead or fmShareDenyNone);
+      try
+        fs := TFileStream.Create(tmp, fmCreate or fmShareDenyNone);
+        try
+          left := baseStream.Size;
+          while left > 0 do
+          begin
+            n := SizeOf(buf);
+            if Int64(n) > left then n := Integer(left);
+            baseStream.ReadBuffer(buf, n);
+            fs.WriteBuffer(buf, n);
+            Dec(left, n);
+          end;
+          if fs.Size <> wantSize then
+            fs.Size := wantSize;
+          fs.Position := 0;
+          fs.WriteBuffer(meta, SizeOf(meta));
+          for pno := 1 to FPageCount - 1 do
+          begin
+            if not GetRawPage(pno, P) then
+              raise EVdbPageStore.Create(Format(
+                'artimli kopya: sayfa %d okunamadi', [pno]));
+            try
+              { R-47: freelist trunk sayfalari VDbPage basligi tasimaz; 20. bayt
+                LSN degil, ilk girdi (serbest sayfa numarasi) / ikinci girdidir.
+                LSN karsilastirmasi burada anlamsizdir ve cogu kez 0'dir; eski
+                kod degismis trunk imajini kopyalamiyor, hedefte tabanin eski
+                heap imaji kaliyordu. Trunk sayfalarini kosulsuz kopyala. }
+              if IsTrunkImage(P) or (PageHdr(P)^.LSN > bm.Lsn) then
+              begin
+                fs.Position := OffsetOf(pno);
+                if FEncrypted then
+                begin
+                  SetLength(plain, VDB_PAGE_SIZE);
+                  Move(P^, plain[0], VDB_PAGE_SIZE);
+                  if not VDbPageSeal(FKey, FSalt, pno, plain, env) then
+                    raise EVdbPageStore.Create(Format(
+                      'artimli kopya: sayfa %d sifrelenemedi', [pno]));
+                  fs.WriteBuffer(env[0], VDB_ENC_ENVELOPE);
+                end
+                else
+                  fs.WriteBuffer(P^, VDB_PAGE_SIZE);
+                Inc(PagesCopied);
+              end;
+            finally
+              Release(pno, False);
+            end;
+            if Assigned(FOnCopyProbe) then FOnCopyProbe(pno);
+          end;
+          VDbFlushStream(fs);
+        finally
+          fs.Free;
+        end;
+      finally
+        baseStream.Free;
+      end;
+      if FileExists(DestPath) then
+        if not SysUtils.DeleteFile(DestPath) then
+          raise EVdbPageStore.Create('artimli kopya: eski hedef silinemedi: ' + DestPath);
+      if not RenameFile(tmp, DestPath) then
+        raise EVdbPageStore.Create('artimli kopya: hedefe tasinamadi: ' + DestPath);
+      if dir <> '' then VDbFlushDir(dir);
+    except
+      if FileExists(tmp) then SysUtils.DeleteFile(tmp);
+      raise;
+    end;
+    PagesTotal := FPageCount;
+  finally
+    ReleaseRead;
   end;
-  PagesTotal := FPageCount;
 end;
 
 function TVdbPageStore.VerifyBackupImage(const Path: string;
@@ -5701,38 +5937,46 @@ begin
     raise EVdbPageStore.Create('depolama acik degil (CopyBaseImageTo)');
   if DestPath = '' then
     raise EVdbPageStore.Create('CopyBaseImageTo: hedef yol bos');
-  dir := ExtractFileDir(DestPath);
-  if dir <> '' then ForceDirectories(dir);
-  { v3.18: gecici ad SÜREÇ benzersiz olmali (bkz. CopyCommittedTo). }
-  tmp := DestPath + '.' + VDbProcessToken + '.tmp';
-  if FileExists(tmp) then SysUtils.DeleteFile(tmp);
-  fs := TFileStream.Create(tmp, fmCreate or fmShareDenyNone);
+  { R-50: taban imaj kopyasi da capraz-surec paylasimli okuma kilidi
+    altinda yapilir; aksi halde baska surecin commit/checkpoint'i sirasinda
+    yarim yazilmis sayfa okunabilir. }
+  AcquireRead;
   try
-    FStream.Position := 0;
-    left := FPhysSize;
-    while left > 0 do
-    begin
-      n := SizeOf(buf);
-      if left < n then n := left;
-      FStream.ReadBuffer(buf, n);
-      fs.WriteBuffer(buf, n);
-      Dec(left, n);
-    end;
-    VDbFlushStream(fs);
-  finally
-    fs.Free;
-  end;
-  try
-    if FileExists(DestPath) then
-      if not SysUtils.DeleteFile(DestPath) then
-        raise EVdbPageStore.Create('taban kopyasi: eski hedef silinemedi: ' + DestPath);
-    if not RenameFile(tmp, DestPath) then
-      raise EVdbPageStore.Create('taban kopyasi: hedefe tasinamadi: ' + DestPath);
-    if dir <> '' then
-      VDbFlushDir(dir);
-  except
+    dir := ExtractFileDir(DestPath);
+    if dir <> '' then ForceDirectories(dir);
+    { v3.18: gecici ad SÜREÇ benzersiz olmali (bkz. CopyCommittedTo). }
+    tmp := DestPath + '.' + VDbProcessToken + '.tmp';
     if FileExists(tmp) then SysUtils.DeleteFile(tmp);
-    raise;
+    fs := TFileStream.Create(tmp, fmCreate or fmShareDenyNone);
+    try
+      FStream.Position := 0;
+      left := FPhysSize;
+      while left > 0 do
+      begin
+        n := SizeOf(buf);
+        if left < n then n := left;
+        FStream.ReadBuffer(buf, n);
+        fs.WriteBuffer(buf, n);
+        Dec(left, n);
+      end;
+      VDbFlushStream(fs);
+    finally
+      fs.Free;
+    end;
+    try
+      if FileExists(DestPath) then
+        if not SysUtils.DeleteFile(DestPath) then
+          raise EVdbPageStore.Create('taban kopyasi: eski hedef silinemedi: ' + DestPath);
+      if not RenameFile(tmp, DestPath) then
+        raise EVdbPageStore.Create('taban kopyasi: hedefe tasinamadi: ' + DestPath);
+      if dir <> '' then
+        VDbFlushDir(dir);
+    except
+      if FileExists(tmp) then SysUtils.DeleteFile(tmp);
+      raise;
+    end;
+  finally
+    ReleaseRead;
   end;
 end;
 
@@ -5835,12 +6079,18 @@ begin
   isNew := PageNo >= FPageCount;
   if isNew then
   begin
-    FPageCount := PageNo + 1;
-    { Tazelemede disk buyutmesi yapilmaz (paylasimli kilit altinda yazma
-      EWriteError uretir). Mantiksal sayfa sayisi artar; fiziksel buyume
-      bir sonraki Flush'te GrowTo ile olur. }
+    { R-48: sayfa sayisi ANCAK dosya buyudukten sonra yayinlanir (bkz.
+      ExtendFile v3.42). Eskiden FPageCount once artiriliyor, sonra GrowTo
+      cagriliyordu; GrowTo basarisiz olursa (disk dolu / boyut siniri)
+      mantiksal sayfa sayisi artmis kaliyor, sayfa yazilmamis oluyordu ve
+      sonraki Flush/SaveMeta bunu diske yaziyordu. Ayrica kirlenen sayfa
+      sayisi yuzunden Close/Flush ayni hatayla patliyordu.
+      Tazelemede disk buyutmesi yapilmaz (paylasimli kilit altinda yazma
+      EWriteError uretir): AViewOnly yolunda GrowTo atlanir, mantiksal sayfa
+      sayisi yine artar; fiziksel buyume bir sonraki Flush'te olur. }
     if not AViewOnly then
-      GrowTo(RequiredFileSize(FPageCount));
+      GrowTo(RequiredFileSize(PageNo + 1));
+    FPageCount := PageNo + 1;
     FMetaDirty := True;
     FStructDirty := True;
   end;
@@ -6008,9 +6258,15 @@ initialization
   { SKILL9 (Fix 9aq): canli depo kayit defteri (teshis). }
   InitCriticalSection(GStgCs);
   GStgCsInit := True;
+  { R-45: `.gen` paylasim defterinin kilidi de burada, tek thread'de
+    kurulur; tembel (yarisli) kurulum kaldirildi (bkz. GenRefEnsure). }
+  InitCriticalSection(GGenRefCs);
+  GGenRefInit := True;
 
 finalization
   GStgCsInit := False;
   DoneCriticalSection(GStgCs);
+  GGenRefInit := False;
+  DoneCriticalSection(GGenRefCs);
 
 end.

@@ -359,7 +359,9 @@ type
   TSetOpKind = (sokNone, sokUnion, sokUnionAll, sokExcept, sokIntersect);
 
   { WITH-CTE Tanim (P5-CTE): ad + ic sorgu. Kolon alias'lari (x(a,b))
-    ve RECURSIVE desteklenmez. }
+    desteklenir; RECURSIVE anahtar kelimesi TUM CTE listesi icin gecerlidir
+    ve IsRecursive alanina tasinir (R-27). Kendine basvuran bir CTE
+    WITH RECURSIVE olmadan reddedilir (VDbExecutor.CteIsRecursive). }
   TWithQuery = record
     Name: string;
     Select: TSqlSelectStmt;
