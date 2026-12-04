@@ -22,6 +22,7 @@ program kv_wal_matrix;
    K11 SyncWrite=False batch yerinde yazimda da ana dosyayi fsync etmeli
    K12 yeniden baslatmada WAL LSN sayaci kaldigi yerden devam etmeli
    K13 yeni .wal dosyasinin dizin girdisi de fsync edilmeli
+   K14 CommitBatch eski savepoint'leri temizlemeli
 
   Cikis kodu = FAIL sayisi. }
 
@@ -902,6 +903,75 @@ begin
   end;
 end;
 
+{ R-35: CommitBatch onceki islemden kalan savepoint'leri temizlemeli.
+  Temizlenmezse sonraki islemde RollbackToSavepoint, ONCEKI islemin
+  FIndex/FSeq kopyasini geri yukler: commit edilmis satirlar indeksten
+  silinir (veri kaybi) ve IndexSnapshot bellegi sizar. }
+procedure K14_CommitClearsSavepoints;
+var
+  dir, v, msg: string;
+  Db: TVDb;
+  rejected: Boolean;
+begin
+  dir := FreshDir('k14');
+  Db := TVDb.Create;
+  try
+    Db.Open(dir);
+    Db.WALEnabled := False;
+    Db.Put(1, BytesOf('one'));
+
+    Db.BeginBatch;
+    try
+      Db.Put(2, BytesOf('two'));
+      Db.Savepoint('sp');
+      Db.Put(3, BytesOf('three'));
+      Db.CommitBatch;
+    finally
+      if Db.InBatch then Db.AbortBatch;
+    end;
+    Chk('k14/commit-values',
+      HasKey(Db, 1, v) and HasKey(Db, 2, v) and HasKey(Db, 3, v),
+      'commit sonrasi satirlar eksik');
+
+    { Yeni islem: eski 'sp' artik gecerli OLMAMALI. }
+    Db.BeginBatch;
+    try
+      Db.Put(4, BytesOf('four'));
+      rejected := False;
+      msg := '';
+      try
+        Db.RollbackToSavepoint('sp');
+      except
+        on E: Exception do
+        begin
+          rejected := True;
+          msg := E.Message;
+        end;
+      end;
+      Chk('k14/stale-savepoint-gone', rejected,
+        'onceki islemin savepoint''i hala gecerli');
+      Chk('k14/data-intact',
+        HasKey(Db, 1, v) and HasKey(Db, 2, v) and HasKey(Db, 3, v),
+        'bayat savepoint geri yuklemesi commit edilmis satirlari bozdu: ' + msg);
+    finally
+      if Db.InBatch then Db.AbortBatch;
+    end;
+  finally
+    Db.Free;
+  end;
+
+  Db := TVDb.Create;
+  try
+    Db.Open(dir);
+    Chk('k14/reopen',
+      HasKey(Db, 1, v) and HasKey(Db, 2, v) and HasKey(Db, 3, v) and
+      (not HasKey(Db, 4, v)),
+      'yeniden acilista satirlar yanlis (4 geri alinmis olmali)');
+  finally
+    Db.Free;
+  end;
+end;
+
 { --------------------------------- main ----------------------------------- }
 
 begin
@@ -922,6 +992,7 @@ begin
     K11_SyncWriteOffBatchDurable;
     K12_LsnContinuesAfterRestart;
     K13_NewWalDirDurable;
+    K14_CommitClearsSavepoints;
   except
     on E: Exception do
     begin

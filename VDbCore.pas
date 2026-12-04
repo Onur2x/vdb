@@ -4907,6 +4907,12 @@ begin
       FInBatch := False;
       FBatchOwner := 0;
       TxnGateClose;
+      { R-35: onceki islemden kalan savepoint'ler bu islemle birlikte
+        gecersizdir. Temizlenmezlerse sonraki islemde RollbackToSavepoint
+        BAYAT FIndex/FSeq kopyasini geri yukleyebilir (veri kaybi) ve
+        IndexSnapshot bellegi sizar. AbortBatch zaten temizliyordu;
+        CommitBatch her iki dalda da (basari/hata) temizler. }
+      ClearSavepoints;
       { H25: batch kapandi, kilit elimizde. Esik asildiysa tek parca
         icinde sikistir (Compact kilidi rekursif olarak yeniden alir). }
       if committed then MaybeAutoCompact;

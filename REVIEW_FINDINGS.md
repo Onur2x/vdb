@@ -79,7 +79,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-32 | P1 | `RestoreFrom`/`Reopen` `DetectFormat` atliyor; baslik/CRC/`FDataStart` dogrulanmiyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-33 | P2 | `FWalLSN` kalici degil, her acilista 1'den basliyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-34 | P2 | `.wal` ilk olusturulurken dizin girdisi fsync edilmiyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
-| R-35 | P2 | `CommitBatch` `ClearSavepoints` cagirmiyor: bayat snapshot sonraki isleme sizabilir | STATIK |
+| R-35 | P2 | `CommitBatch` `ClearSavepoints` cagirmiyor: bayat snapshot sonraki isleme sizabilir | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-36 | P2 | `RebuildTableKeys` kilitsiz tarama listelerini serbest birakiyor (use-after-free) | STATIK, guven dusuk |
 | R-37 | P3 | `RekeyWithPassword` yeni `.key`'i DB degismeden once kuruyor | STATIK |
 | R-38 | P3 | `Verify` BATCHEND/commit sart kosmuyor, kirpilacak kuyruga "OK" diyor | STATIK |
@@ -1356,11 +1356,11 @@ incelenmemistir.
 
 ### 13.16 Sirada ne var
 
-1. **Calistirmali kanit bekleyen STATIK bulgular:** R-35, R-36 (VDbCore);
+1. **Calistirmali kanit bekleyen STATIK bulgular:** R-36 (VDbCore);
    R-40, R-41, R-43 (VDbPageStore kilit); R-47, R-49,
    R-50, R-51, R-52 (VDbPageStore yedek/onbellek). Her biri icin `proof_rel`'e
    kirmizi kontrol yaz, sonra duzelt, sonra tam kapi paketi.
-   (R-27, R-29, R-30, R-31, R-32, R-33 ve R-34 bu turda DUZELTILDI; kanitlari ilgili bolumlerde.)
+   (R-27, R-29, R-30, R-31, R-32, R-33, R-34 ve R-35 bu turda DUZELTILDI; kanitlari ilgili bolumlerde.)
 2. **R-27 (parser `IsRecursive` sifirlanmasi) DUZELTILDI.** Parser bayragi
    artik tum CTE listesine tasiyor; `RECURSIVE` olmadan kendine basvuran
    CTE `ecSyntaxError` ile reddediliyor (SM27). Kanit: `13.11b`.
@@ -1797,9 +1797,9 @@ o zaman kayit gorunmez olur ve ana dosyaya gecmis degisiklik WAL'siz kalir.
 
 ### 13.18.8 R-35 - `CommitBatch` `ClearSavepoints` cagirmiyor (P2)
 
-**Durum:** STATIK
+**Durum:** DUZELTILDI (once CALISTIRILARAK DOGRULANDI)
 
-**Dosya/satir**
+**Ilk bulgu (duzeltme oncesi)**
 - `VDbCore.pas:4613-4760` - `CommitBatch` (cagri yok)
 - `VDbCore.pas:4762` - `AbortBatch` cagiriyor
 - `VDbCore.pas:4909-4930` - `ClearSavepoints`
@@ -1807,10 +1807,43 @@ o zaman kayit gorunmez olur ve ana dosyaya gecmis degisiklik WAL'siz kalir.
 **Etki**
 Onceki islemden kalan `IndexSnapshot` sonraki islemde
 `RollbackToSavepoint` ile geri yuklenebilir: `FSeq` geri gider, offsetler
-bayatlar; ayrica bellek sizintisi.
+bayatlar; ayrica bellek sizintisi. Ayrica commit edilmis satirlar bayat
+indeks kopyasi geri yuklendiginde indeksten dusuyordu (veri kaybi).
 
-**Oneri**
-`CommitBatch` sonunda (basari ve hata dallarinda) `ClearSavepoints`.
+**Duzeltme**
+- `VDbCore.pas:4909-4915` - `CommitBatch` `finally` blogunda, `TxnGateClose`
+  sonrasi `ClearSavepoints;` cagriliyor. Hem basari hem hata dalinda calisir;
+  `if committed then MaybeAutoCompact;` oncesine yerlestirildi.
+- `VDbCore.pas:4948` - `AbortBatch` zaten `ClearSavepoints` cagiriyordu
+  (degismedi).
+- `VDbCore.pas:5095` - `ClearSavepoints` govdesi (degismedi): `IndexSnapshot`
+  serbest birakir ve `FSavepoints.Clear` yapar; kilidi cagiran tutar.
+
+**Test**
+- `tests/wal_crash/kv_wal_matrix.lpr:910` `K14_CommitClearsSavepoints`.
+- `:932` `k14/commit-values` (commit sonrasi 1,2,3 okunur).
+- `:951` `k14/stale-savepoint-gone` - commit'ten once alinan `sp` savepoint'i
+  yeni islemde `RollbackToSavepoint` ile reddedilmeli (`ecSavepointNotFound`).
+- `:953` `k14/data-intact` - bayat savepoint geri yuklemesi commit edilmis
+  satirlari bozmamali.
+- `:966` `k14/reopen` - yeniden acilista 1,2,3 durur, yarim kalan 4 yok.
+- `:995` main'e eklendi.
+
+**Kanit**
+
+| Kosum | Sonuc |
+|---|---|
+| Eski HEAD `efd5d25` (yalniz yeni test) | 78 PASS / 2 FAIL: `k14/stale-savepoint-gone` (onceki islemin savepoint'i hala gecerli), `k14/data-intact` (bayat savepoint commit edilmis satirlari bozdu) |
+| Yeni Windows | 80 PASS / 0 FAIL |
+| Linux fpc 3.2.2 | 80 PASS / 0 FAIL, RC=0 |
+| Windows hedefli 10 kapi | 10/10 PASS |
+
+**Kalan sinir (kapsam disi)**
+- SQL katmani (`TVTableDb`) kendi savepoint listesini zaten temizliyordu;
+  R-35 ham `TVDb` API'sindeki sizintiyi kapatir. Test dogrudan `TVDb`
+  API'sini kullanir, SQL oturumlari arasi senaryo ayrica kapsanmaz.
+- Savepoint'lerin es zamanli iki is parcacigi arasinda paylasilmasi
+  desteklenmez (tek yazma kilidi ile serilestirilir).
 
 ### 13.18.9 R-36 - `RebuildTableKeys` kilitsiz tarama listeleri serbest birakiyor (P2, guven dusuk)
 
