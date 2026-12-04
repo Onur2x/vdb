@@ -78,7 +78,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-31 | P1 | `FinalizeInPlaceWrite` `SyncWrite=False` iken fsync'siz undo commit ediyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-32 | P1 | `RestoreFrom`/`Reopen` `DetectFormat` atliyor; baslik/CRC/`FDataStart` dogrulanmiyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-33 | P2 | `FWalLSN` kalici degil, her acilista 1'den basliyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
-| R-34 | P2 | `.wal` ilk olusturulurken dizin girdisi fsync edilmiyor | STATIK |
+| R-34 | P2 | `.wal` ilk olusturulurken dizin girdisi fsync edilmiyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-35 | P2 | `CommitBatch` `ClearSavepoints` cagirmiyor: bayat snapshot sonraki isleme sizabilir | STATIK |
 | R-36 | P2 | `RebuildTableKeys` kilitsiz tarama listelerini serbest birakiyor (use-after-free) | STATIK, guven dusuk |
 | R-37 | P3 | `RekeyWithPassword` yeni `.key`'i DB degismeden once kuruyor | STATIK |
@@ -1360,7 +1360,7 @@ incelenmemistir.
    R-40, R-41, R-43 (VDbPageStore kilit); R-47, R-49,
    R-50, R-51, R-52 (VDbPageStore yedek/onbellek). Her biri icin `proof_rel`'e
    kirmizi kontrol yaz, sonra duzelt, sonra tam kapi paketi.
-   (R-27, R-29, R-30, R-31, R-32 ve R-33 bu turda DUZELTILDI; kanitlari ilgili bolumlerde.)
+   (R-27, R-29, R-30, R-31, R-32, R-33 ve R-34 bu turda DUZELTILDI; kanitlari ilgili bolumlerde.)
 2. **R-27 (parser `IsRecursive` sifirlanmasi) DUZELTILDI.** Parser bayragi
    artik tum CTE listesine tasiyor; `RECURSIVE` olmadan kendine basvuran
    CTE `ecSyntaxError` ile reddediliyor (SM27). Kanit: `13.11b`.
@@ -1751,16 +1751,49 @@ Yeniden baslatma sonrasi LSN'ler tekrar eder; PITR/CDC/aralik secimi ve
 
 ### 13.18.7 R-34 - `.wal` ilk olusturulurken dizin girdisi fsync edilmiyor (P2)
 
-**Durum:** STATIK
+**Durum:** DUZELTILDI (once CALISTIRILARAK DOGRULANDI)
 
-**Dosya/satir**
-- `VDbCore.pas:5231-5240` - `fmCreate` + `VDbFlushStream` (dizin fsync'i yok)
+**Ilk bulgu (dosya/satir)**
+- `VDbCore.pas:5407-5424` (eski `5231-5240`) - `WriteAheadWALCore` yeni
+  `.wal` dosyasini `fmCreate` ile aciyor, kaydi yazip `VDbFlushStream(fs)`
+  ile fsync ediyor; ancak DIZIN girdisi (dosya adi) fsync edilmiyordu.
 
 **Etki**
-Ilk WAL kaydi fsync'li olsa da dosya adi UNIX'te crash sonrasi kaybolabilir.
+Ilk WAL kaydi fsync'li olsa da UNIX'te crash sonrasi dosya adi kaybolabilir;
+o zaman kayit gorunmez olur ve ana dosyaya gecmis degisiklik WAL'siz kalir.
 
-**Oneri**
-Yeni dosya dalinda yazim+fsync sonrasi `VDbFlushDir(ExtractFileDir(wp))`.
+**Duzeltme**
+- `VDbCore.pas:5389` - `newWal: Boolean;` alani.
+- `VDbCore.pas:5392` - `newWal := False;`.
+- `VDbCore.pas:5413-5419` - dosya yoksa dal `newWal := True` ve `fmCreate`;
+  varsa `fmOpenReadWrite` (ekleme).
+- `VDbCore.pas:5426-5436` - kayit yazilip `VDbFlushStream(fs)` yapildiktan
+  SONRA, yalniz yeni dosyada `VDbFlushDir(ExtractFileDir(wp))` cagriliyor.
+  Dizin fsync'i basarisizsa kayit geri aliniyor (`fs.Size := 0;
+  VDbFlushStream(fs); Exit(False)`): ana dosyaya yazim yapilmaz ve basarisiz
+  bildirilen islem replay ile geri gelmez.
+
+**Test**
+- `tests/wal_crash/kv_wal_matrix.lpr:626-647` - `TDirProbe` kancasi
+  (`VdbFlushDirHook`) fsync edilen dizinleri toplar.
+- `:868-905` - `K13_NewWalDirDurable`: temiz dizinde `WALEnabled := True`
+  ile ilk `Put`; `k13/wal-created` `.wal` olustu, `k13/dir-fsync` kancada
+  `.wal` dizini var, `k13/value` deger okunuyor.
+- `:924` - main'de K13 cagrisi.
+
+**Kanit**
+
+| Kosum | Sonuc |
+|---|---|
+| Eski HEAD `de856b3` (yalniz yeni test) | 75 PASS / 1 FAIL: `k13/dir-fsync` - `fsync edilen dizinler=[]` |
+| Yeni Windows | 76 PASS / 0 FAIL, `RESULT: PASS` |
+| Linux fpc 3.2.2 | 76 PASS / 0 FAIL, `RESULT: PASS`, RC=0 |
+| Windows hedefli 10 kapi | 10/10 PASS (`kv_wal`, `wal_crash`, `wal_recovery`, `backup_restore`, `crash_points`, `multi_writer`, `wal_limit`, `repl_security`, `repl_v3`, `disk_index_crash`) |
+
+**Kalan sinir (kapsam disi)**
+- Gercek guc kesintisi simule edilmez; dizin fsync sirasi kanca ile olculur.
+- Dizin fsync'i basarisiz oldugunda dosya silinmez, yalniz kayit sifirlanir;
+  bos `.wal` dosyasi kalabilir (replay icin zararsiz).
 
 ### 13.18.8 R-35 - `CommitBatch` `ClearSavepoints` cagirmiyor (P2)
 

@@ -21,6 +21,7 @@ program kv_wal_matrix;
    K10 basarisiz CommitBatch .wal'a yazdigi kayitlari geri almali
    K11 SyncWrite=False batch yerinde yazimda da ana dosyayi fsync etmeli
    K12 yeniden baslatmada WAL LSN sayaci kaldigi yerden devam etmeli
+   K13 yeni .wal dosyasinin dizin girdisi de fsync edilmeli
 
   Cikis kodu = FAIL sayisi. }
 
@@ -619,6 +620,33 @@ begin
   Sizes.Add(IntToStr(ASize));
 end;
 
+{ R-34: yeni .wal dosyasi olusturuldugunda dizin girdisinin de fsync
+  edildigini olcer. Eski kod yalniz dosya icerigini fsync ediyordu. }
+type
+  TDirProbe = class
+  public
+    Dirs: TStringList;
+    constructor Create;
+    destructor Destroy; override;
+    procedure Flush(const ADir: string);
+  end;
+
+constructor TDirProbe.Create;
+begin
+  Dirs := TStringList.Create;
+end;
+
+destructor TDirProbe.Destroy;
+begin
+  Dirs.Free;
+  inherited;
+end;
+
+procedure TDirProbe.Flush(const ADir: string);
+begin
+  Dirs.Add(ADir);
+end;
+
 procedure K11_SyncWriteOffBatchDurable;
 var
   dir, dbPath, undoPath, v: string;
@@ -834,6 +862,46 @@ begin
   end;
 end;
 
+{ R-34: yeni .wal dosyasinin ADI da kalici olmali; dosya icerigi fsync
+  edilse bile dizin girdisi fsync edilmezse UNIX'te crash sonrasi dosya
+  gorunmeyebilir. Kanca, .wal dizininin fsync edildigini dogrular. }
+procedure K13_NewWalDirDurable;
+var
+  dir, dbPath, wp, v: string;
+  Db: TVDb;
+  probe: TDirProbe;
+begin
+  dir := FreshDir('k13');
+  dbPath := IncludeTrailingPathDelimiter(dir) + 'veritabani.odb';
+  wp := ChangeFileExt(dbPath, '.wal');
+  if FileExists(wp) then DeleteFile(wp);
+  Db := TVDb.Create;
+  try
+    Db.Open(dir);
+    Db.WALEnabled := True;
+    probe := TDirProbe.Create;
+    try
+      VdbFlushDirHook := probe.Flush;
+      Db.Put(1, BytesOf('a'));
+    finally
+      VdbFlushDirHook := nil;
+    end;
+    try
+      Chk('k13/wal-created', FileExists(wp), '.wal olusmadi');
+      Chk('k13/dir-fsync',
+        probe.Dirs.IndexOf(ExtractFileDir(wp)) >= 0,
+        'fsync edilen dizinler=[' + probe.Dirs.CommaText + '] beklenen=' +
+        ExtractFileDir(wp));
+      Chk('k13/value', HasKey(Db, 1, v) and (v = 'a'),
+        'yazilan deger okunamadi');
+    finally
+      probe.Free;
+    end;
+  finally
+    Db.Free;
+  end;
+end;
+
 { --------------------------------- main ----------------------------------- }
 
 begin
@@ -853,6 +921,7 @@ begin
     K10_FailedCommitWal;
     K11_SyncWriteOffBatchDurable;
     K12_LsnContinuesAfterRestart;
+    K13_NewWalDirDurable;
   except
     on E: Exception do
     begin

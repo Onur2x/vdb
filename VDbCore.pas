@@ -5386,8 +5386,10 @@ var
   fs: TFileStream;
   wp: string;
   h: TVDbWalHead;
+  newWal: Boolean;
 begin
   Result := False;
+  newWal := False;
   if (Flags <> VDB_FLAG_PUT) and (Flags <> VDB_FLAG_DEL) then Exit(False);
   if (Flags = VDB_FLAG_DEL) and (Length(Value) > 0) then Exit(False);
   if Length(Value) > VDB_MAX_VALUE then Exit(False);
@@ -5411,13 +5413,27 @@ begin
   if FileExists(wp) then
     fs := TFileStream.Create(wp, fmOpenReadWrite)
   else
+  begin
+    newWal := True;
     fs := TFileStream.Create(wp, fmCreate);
+  end;
   try
     fs.Position := fs.Size;
     fs.WriteBuffer(h, SizeOf(h));
     if h.ValLen > 0 then fs.WriteBuffer(Value[0], h.ValLen);
     { write-ahead: kayit ana dosyaya GECMEDEN once kalici olmali }
     VDbFlushStream(fs);
+    { R-34: .wal ILK KEZ olusturulduysa dosya ICERIGI fsync edilmis olsa
+      da dizin girdisi (dosya adi) ayri fsync ister. UNIX'te crash
+      sonrasi ad kaybolabilir; o zaman fsync'li kayit da gorunmez olur.
+      Ad kalici olmadiysa kaydi geri al: aksi halde basarisiz bildirilen
+      islem yeniden baslatmada replay ile geri gelebilirdi. }
+    if newWal and not VDbFlushDir(ExtractFileDir(wp)) then
+    begin
+      fs.Size := 0;
+      VDbFlushStream(fs);
+      Exit(False);
+    end;
     Result := True;
   finally
     fs.Free;
