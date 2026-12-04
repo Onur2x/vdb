@@ -94,7 +94,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-47 | P1 | Artimli yedekte freelist trunk sayfasi LSN gibi okunuyor: degismis trunk kopyalanmiyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-48 | P2 | `InstallPage` `FPageCount`'u `GrowTo`'dan once yayinliyor: hata halinde yazilmamis sayfa sayilir | STATIK |
 | R-49 | P2 | `Close` kilidi alamasa da `.gen` dosyasini siliyor: nesil sayaci ikiye bolunuyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
-| R-50 | P2 | Yedek kopyalari capraz-surec anlik goruntu kilidi tutmuyor: karisik sayfa imaji | STATIK |
+| R-50 | P2 | Yedek kopyalari capraz-surec anlik goruntu kilidi tutmuyor: karisik sayfa imaji | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-51 | P2 | `EndIoWrite`/`ReleaseWrite` paylasimli kilidi geri alamazsa `FReadDepth` pozitif kaliyor | STATIK |
 | R-52 | P2 | `TryPrefetched` `CheckReadImage`'i atliyor: bozuk/torn sayfa onbellege giriyor | STATIK |
 | R-53 | P0 | Ölü süreçten kalan replikasyon kilidi kalıcı kesinti (kilit devralınmıyor) | DÜZELTİLDİ, kırmızı→yeşil |
@@ -1356,10 +1356,10 @@ incelenmemistir.
 
 ### 13.16 Sirada ne var
 
-1. **Calistirmali kanit bekleyen STATIK bulgular:** R-50, R-51, R-52
+1. **Calistirmali kanit bekleyen STATIK bulgular:** R-48, R-51, R-52
    (VDbPageStore yedek/onbellek). Her biri icin `proof_rel`'e
    kirmizi kontrol yaz, sonra duzelt, sonra tam kapi paketi.
-   (R-27, R-29, R-30, R-31, R-32, R-33, R-34, R-35, R-36, R-37, R-38, R-39, R-40, R-41, R-42, R-43, R-44, R-47 ve R-49 bu turda DUZELTILDI; kanitlari ilgili bolumlerde. R-36 ek olarak Linux konumsal okuma yarisi pread ile kapatildi, bkz. 13.18.9 "Ek (R-36b)".)
+   (R-27, R-29, R-30, R-31, R-32, R-33, R-34, R-35, R-36, R-37, R-38, R-39, R-40, R-41, R-42, R-43, R-44, R-47, R-49 ve R-50 bu turda DUZELTILDI; kanitlari ilgili bolumlerde. R-36 ek olarak Linux konumsal okuma yarisi pread ile kapatildi, bkz. 13.18.9 "Ek (R-36b)".)
 2. **R-27 (parser `IsRecursive` sifirlanmasi) DUZELTILDI.** Parser bayragi
    artik tum CTE listesine tasiyor; `RECURSIVE` olmadan kendine basvuran
    CTE `ecSyntaxError` ile reddediliyor (SM27). Kanit: `13.11b`.
@@ -2704,14 +2704,17 @@ Loglar: `build/s9/r49_win_red.log`, `build/s9/r49_linux_red.log`,
 
 ### 13.18.23 R-50 - Yedek kopyalari capraz-surec anlik goruntu kilidi tutmuyor (P2)
 
-**Durum:** STATIK
+**Durum:** DUZELTILDI (once CALISTIRILARAK DOGRULANDI)
 
 **Dosya/satir**
-- `VDbPageStore.pas:5296-5340` - `CopyCommittedTo`
-- `VDbPageStore.pas:5446-5517` - `CopyCommittedIncrementalTo`
-- `VDbPageStore.pas:5692-5720` - `CopyBaseImageTo`; cagiran 5609-5611
+- `VDbPageStore.pas:5418-5440` - `CopyCommittedTo`; duzeltme `5431-5440` (`AcquireRead` + yorum)
+- `VDbPageStore.pas:5582-5630` - `CopyCommittedIncrementalTo`; duzeltme `5625-5630`
+- `VDbPageStore.pas:5842-5858` - `CopyBaseImageTo`; duzeltme `5854-5858`
+- Kanca: `TVdbCopyProbeProc` `164`, alan `455`, property `941`, cagrilar `5472` ve `5689`
+- Cagiranlar (degismedi): `VDbBackendV3.pas:1274` (EnsureLogBase), `3966`,
+  `5678`, `5700`
 
-**Mekanizma ve etki**
+**Mekanizma ve etki (duzeltme oncesi)**
 Uc kopya fonksiyonu da `AcquireRead` / `AcquireWriteHold` / `EnsureIoWrite`
 cagirmiyor, `FStream`/`GetRawPage` uzerinden dogrudan okuyor. `BackupTo` once
 `Checkpoint(True)` yapar ama checkpoint sonunda kilitler birakilir
@@ -2720,12 +2723,85 @@ baska surec commit/checkpoint yaparsa sayfalar karisik okunur ve hedef, meta
 LSN'i ile sayfa LSN'leri celisen yarim commit icerebilir; sayfa CRC'leri tek
 tek dogru oldugu icin `VERIFY` bunu yakalamayabilir.
 
-**Oneri**
-Kopya boyunca capraz-surec paylasimli okuma kilidi (veya yazma rezervasyonu)
-tut; ya da `Flush` sonrasi tam kilidi birakmadan kopyala; sonunda meta LSN'ini
-maksimum sayfa LSN'i ile karsilastir.
+**En kucuk uretim (olculen)**
+Iki surec, tek depo:
+1. Ebeveyn depoyu acar, 4 heap sayfasi tahsis eder, `Flush(True)` +
+   `ReleaseWrite` (depo bosta).
+2. Cocuk surec tam kilidi alir (`VDbLockStream(S, False)`), `ready` dosyasini
+   yazar ve kilidi `HOLD_MS` boyunca tutar.
+3. Ebeveyn bu sirada `CopyCommittedTo` / `CopyCommittedIncrementalTo` /
+   `CopyBaseImageTo` cagirir.
+4. Ikinci varyant: ebeveyn kopyalarken `OnCopyProbe` kancasi ilk sayfada cocuk
+   sureci calistirir; cocuk tam kilidi almaya calisir.
 
-**Guven:** orta
+Duzeltme oncesi: 2. adimda kopya **basarili** oluyordu (tam kilit varken bile
+okuyordu) ve 4. adimda cocuk tam kilidi **aliyordu** (`rc=10 ALINDI`) - yani
+kopya surerken yazar serbestti. Duzeltme sonrasi: 2. adimda kopya
+`EVdbPageStore: veritabani mesgul: paylasimli kilit alinamadi` ile reddediliyor,
+4. adimda cocuk `rc=11 MESGUL` aliyor.
+
+**Duzeltme**
+Uc fonksiyonun govdesi `AcquireRead; try ... finally ReleaseRead; end;` ile
+sarildi. Paylasimli kilit yazarlarin tam kilidini bekletir, okuma-okuma es
+zamanliligi korunur; yazma islemi icinden cagrilirsa `AcquireRead` (FWriteDepth
+> 0 hizli yolu) yalniz sayaci artirir, ek isletim sistemi kilidi almaz. Artimli
+kopyada taban imaj dogrulamalari (DbId/Enc/Salt/KeyCheck) kilitten **once**
+yapilir; kilitsiz kalan tek sey meta degil, canli sayfalar ve taban bayt
+kopyasidir, bunlar da artik kilit altinda. Hata yollarinda `ReleaseRead`
+`finally` ile calisir; testte `DebugReadDepth` 0 kalir.
+
+Test kancasi `OnCopyProbe` yalniz sayfa kopyalandiktan sonra cagrilir; uretim
+kodunda atanmadigi icin davranis degismez.
+
+**Test**
+`tests/copy_read_lock/copy_read_lock.lpr` (26 kontrol; `BUSY_MS=400`,
+`HOLD_MS=1500`, `ALLOC_COUNT=4`):
+- `C0a-d`: 4 sayfa tahsisi, depo acik, depo bosta iken cocuk tam kilidi alir
+  (on kosul: testin gercekten bos depo olctugunu kanitlar), taban yedegi.
+- `C1a-e`: cocuk tam kilidi tutarken `CopyCommittedTo` reddedilir, hata metni
+  "mesgul" icerir, cocuk normal cikar, hedef dosya birakilmaz.
+- `C2a-c`: kanca ile kopya; kopya basarili, kanca tetiklenir, kopya surerken
+  cocuk tam kilidi **alamaz** (`rc=11`).
+- `C3`, `C3b`: hedef `VerifyBackupImage` ile dogrulanir, okuma derinligi 0.
+- `C4a-d`: ayni olcum artimli kopya icin.
+- `C5a-c`: `CopyBaseImageTo` tam kilit varken reddedilir (mesaj "mesgul").
+- `C6a-b`: okuma derinligi 0, `.tmp` kalintisi yok.
+
+Test kendi veri dizinini argumandan alir; argumansiz calisirsa
+`<cwd>/copy_read_lock_data` alt dizinini kullanir ve `Length(GDir) < 7` ise
+`Halt(2)` ile reddeder (bkz. "Test Wipe guvenlik kurali").
+
+**Kanit tablosu**
+
+| Kosum | Sonuc |
+|---|---|
+| Eski kod, Windows (kopya kilidi yok) | 20 PASS, **6 FAIL** (C1b, C1c, C1e, C2c `rc=10 ALINDI`, C4c `rc=10`, C5b) |
+| Eski kod, Linux (fpc 3.2.2) | 20 PASS, **6 FAIL** (ayni kontroller) |
+| Duzeltilmis, Windows (Delphi modu, fpc 3.2.4) | **26 PASS, 0 FAIL** |
+| Duzeltilmis, Linux (ObjFPC, fpc 3.2.2) | **26 PASS, 0 FAIL**, RC=0 |
+| Hedefli kapilar (`build/s9/r50_gates.sh`) | copy_read_lock 26P, backup_restore 31P, incremental_trunk 10P, datawrite_identity 6P, close_gen_delete 9P, maint_lock 19P; **SONUC: PASS** |
+| Genis regresyon (`build/s9/r50_reg.sh`) | single_file 35P, gate_idle_lock 14P, checkpoint_view_consistency 34P, failed_delete_consistency 56P, repl_v3 82P, disk_index_integration 49P; **SONUC: PASS** |
+
+Loglar: `build/s9/crl/run_green.log`, `build/s9/crl_red/run_red.log`,
+`build/s9/r50_linux_green.log`, `build/s9/r50_linux_red.log`,
+`build/s9/r50_gates.log`, `build/s9/r50_reg.log`. Kirmizi kanit, uc
+`AcquireRead;` satirinin kopya govdesinden cikarilmasiyla uretilen
+`build/s9/VDbPageStore.r50_red.pas` ile alindi; kirmizi kosuda
+`EReadError: Stream read error` gorulen C5b bile "mesgul" metnini saglamadigi
+icin FAIL sayildi (Windows); Linux'ta kilitsiz taban kopyasi hatasiz basarili
+oldu.
+
+**Kalan sinir**
+- Kilit kopya suresince tutulur; cok buyuk depolarda kopya boyunca yazarlar
+  bekler. Bu bilincli bir dogruluk/gecikme takasidir.
+- `CopyCommittedIncrementalTo` taban dosyayi `AcquireRead` altinda okur ama
+  taban dosyanin kendisi baska bir yedek sureci tarafindan degistirilebilir;
+  taban imaj `VDbReadImageMeta` ile dogrulanir, bayt kopyasinin degismezligi
+  ayrica garanti edilmez.
+- Kopya sonrasi meta LSN'i ile maksimum sayfa LSN'i karsilastirilmaz; kilit
+  bunu gereksiz kilar (kilit altinda yarim commit olusamaz).
+
+**Guven:** yuksek (her iki platformda red -> green reproduksiyon)
 
 ### 13.18.24 R-51 - Paylasimli kilit geri alinamazsa `FReadDepth` pozitif kaliyor (P2)
 

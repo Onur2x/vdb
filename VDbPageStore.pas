@@ -158,6 +158,11 @@ type
     dosyayi sessizce bozmadigini olcebilmek. }
   TVdbWriteFaultFunc = function(APos: Int64; ALen: Integer): Integer of object;
 
+  { R-50 test kancasi: kopya fonksiyonlari her sayfa kopyalandiktan sonra
+    cagirir. Yalniz testler kullanir; nil = kanca yok. Kopya sirasinda
+    capraz-surec kilidin gercekten tutuldugunu olcmek icin. }
+  TVdbCopyProbeProc = procedure(APageNo: LongWord) of object;
+
   TVDbStoreStats = record
     PageCount: LongWord;   // dosyadaki toplam sayfa (0 dahil)
     FreeCount: LongWord;   // freelist'teki sayfa sayisi
@@ -446,6 +451,8 @@ type
       FDeferredFree: Int64;
       { v3.40: disk dolu/kisa yazma enjeksiyonu (yalniz test). }
       FOnWriteFault: TVdbWriteFaultFunc;
+      { R-50: kopya ilerleme kancasi (yalniz test). }
+      FOnCopyProbe: TVdbCopyProbeProc;
       FSpillActive: Boolean;
       { P-177: PARALEL SAYFA ON-OKUMA. Slotlar yalnizca cagiran is
         parcacigi tarafindan ele alinir: PrefetchWindow pencereyi doldurup
@@ -929,6 +936,10 @@ type
       gercek disk). Bkz. TVdbWriteFaultFunc. }
     property OnWriteFault: TVdbWriteFaultFunc
       read FOnWriteFault write FOnWriteFault;
+
+    { R-50: kopya sirasinda her sayfa sonrasi cagrilir (yalniz test). }
+    property OnCopyProbe: TVdbCopyProbeProc
+      read FOnCopyProbe write FOnCopyProbe;
 
     { P-177: PARALEL SAYFA ON-OKUMA. AFirst..ALast araligindaki, cerceve
       onbelleginde OLMAYAN ve Skip ile budanmayan sayfalarin HAM baytlarini
@@ -5417,53 +5428,67 @@ begin
     raise EVdbPageStore.Create('depolama acik degil (CopyCommittedTo)');
   if DestPath = '' then
     raise EVdbPageStore.Create('CopyCommittedTo: hedef yol bos');
-  dir := ExtractFileDir(DestPath);
-  if dir <> '' then ForceDirectories(dir);
-  { v3.18: gecici ad SÜREÇ benzersiz olmali. Iki surec ayni hedefe kopyalarsa
-    (olculdu: degisim gunlugu taban imaji) ayni .tmp dosyasina yazip
-    "dosya kullanimda" hatasi veriyorlardi. }
-  tmp := DestPath + '.' + VDbProcessToken + '.tmp';
-  if FileExists(tmp) then SysUtils.DeleteFile(tmp);
-  BuildMetaImage(meta);
-  fs := TFileStream.Create(tmp, fmCreate or fmShareDenyNone);
+  { R-50: kopya boyunca capraz-surec paylasimli okuma kilidi tutulur.
+    Eskiden kopya kilitsiz okuyordu: baska bir surec tam kilit alip
+    commit/checkpoint yaptiginda sayfalar karisik okunabiliyor, hedefte
+    meta LSN'i ile sayfa LSN'leri celisen yarim commit olusabiliyordu
+    (sayfa CRC'leri tek tek dogru oldugu icin VERIFY yakalamayabilir).
+    Paylasimli kilit yazarlarin tam kilidini bekletir; okuma-okuma
+    es zamanliligi korunur. Yazma islemi icinde cagrilirsa AcquireRead
+    sayaci artirir, ek isletim sistemi kilidi almaz. }
+  AcquireRead;
   try
-    fs.WriteBuffer(meta, SizeOf(meta));
-    for pno := 1 to FPageCount - 1 do
-    begin
-      if not GetRawPage(pno, P) then
-        raise EVdbPageStore.Create(Format(
-          'kopya: sayfa %d okunamadi', [pno]));
-      try
-        if FEncrypted then
-        begin
-          SetLength(plain, VDB_PAGE_SIZE);
-          Move(P^, plain[0], VDB_PAGE_SIZE);
-          if not VDbPageSeal(FKey, FSalt, pno, plain, env) then
-            raise EVdbPageStore.Create(Format(
-              'kopya: sayfa %d sifrelenemedi', [pno]));
-          fs.WriteBuffer(env[0], VDB_ENC_ENVELOPE);
-        end
-        else
-          fs.WriteBuffer(P^, VDB_PAGE_SIZE);
-      finally
-        Release(pno, False);
-      end;
-    end;
-    VDbFlushStream(fs);
-  finally
-    fs.Free;
-  end;
-  try
-    if FileExists(DestPath) then
-      if not SysUtils.DeleteFile(DestPath) then
-        raise EVdbPageStore.Create('kopya: eski hedef silinemedi: ' + DestPath);
-    if not RenameFile(tmp, DestPath) then
-      raise EVdbPageStore.Create('kopya: hedefe tasinamadi: ' + DestPath);
-    if dir <> '' then
-      VDbFlushDir(dir);
-  except
+    dir := ExtractFileDir(DestPath);
+    if dir <> '' then ForceDirectories(dir);
+    { v3.18: gecici ad SÜREÇ benzersiz olmali. Iki surec ayni hedefe kopyalarsa
+      (olculdu: degisim gunlugu taban imaji) ayni .tmp dosyasina yazip
+      "dosya kullanimda" hatasi veriyorlardi. }
+    tmp := DestPath + '.' + VDbProcessToken + '.tmp';
     if FileExists(tmp) then SysUtils.DeleteFile(tmp);
-    raise;
+    BuildMetaImage(meta);
+    fs := TFileStream.Create(tmp, fmCreate or fmShareDenyNone);
+    try
+      fs.WriteBuffer(meta, SizeOf(meta));
+      for pno := 1 to FPageCount - 1 do
+      begin
+        if not GetRawPage(pno, P) then
+          raise EVdbPageStore.Create(Format(
+            'kopya: sayfa %d okunamadi', [pno]));
+        try
+          if FEncrypted then
+          begin
+            SetLength(plain, VDB_PAGE_SIZE);
+            Move(P^, plain[0], VDB_PAGE_SIZE);
+            if not VDbPageSeal(FKey, FSalt, pno, plain, env) then
+              raise EVdbPageStore.Create(Format(
+                'kopya: sayfa %d sifrelenemedi', [pno]));
+            fs.WriteBuffer(env[0], VDB_ENC_ENVELOPE);
+          end
+          else
+            fs.WriteBuffer(P^, VDB_PAGE_SIZE);
+        finally
+          Release(pno, False);
+        end;
+        if Assigned(FOnCopyProbe) then FOnCopyProbe(pno);
+      end;
+      VDbFlushStream(fs);
+    finally
+      fs.Free;
+    end;
+    try
+      if FileExists(DestPath) then
+        if not SysUtils.DeleteFile(DestPath) then
+          raise EVdbPageStore.Create('kopya: eski hedef silinemedi: ' + DestPath);
+      if not RenameFile(tmp, DestPath) then
+        raise EVdbPageStore.Create('kopya: hedefe tasinamadi: ' + DestPath);
+      if dir <> '' then
+        VDbFlushDir(dir);
+    except
+      if FileExists(tmp) then SysUtils.DeleteFile(tmp);
+      raise;
+    end;
+  finally
+    ReleaseRead;
   end;
 end;
 
@@ -5597,83 +5622,93 @@ begin
         'artimli kopya: taban farkli anahtarla sifrelenmis');
   end;
 
-  dir := ExtractFileDir(DestPath);
-  if dir <> '' then ForceDirectories(dir);
-  tmp := DestPath + '.' + VDbProcessToken + '.tmp';
-  if FileExists(tmp) then SysUtils.DeleteFile(tmp);
-  BuildMetaImage(meta);
-  { P-184: sifreli dosyalarda sayfa adimi VDB_ENC_ENVELOPE'dir (OffsetOf);
-    eskiden boyut ve konum hep VDB_PAGE_SIZE varsayiyordu -> sifreli
-    artimli yedek tamamen bozuk imaj uretiyordu. }
-  wantSize := RequiredFileSize(FPageCount);
+  { R-50: kopya boyunca capraz-surec paylasimli okuma kilidi (bkz.
+    CopyCommittedTo). Artimli kopyada taban imaj okumasi da bu kilidin
+    altinda yapilir; canli sayfalar ile meta LSN'i ayni anlik goruntuden
+    gelir. }
+  AcquireRead;
   try
-    { Taban imajini bayt bayt tasi; sonra degisen sayfalari uzerine yaz. }
-    baseStream := TFileStream.Create(BasePath, fmOpenRead or fmShareDenyNone);
-    try
-      fs := TFileStream.Create(tmp, fmCreate or fmShareDenyNone);
-      try
-        left := baseStream.Size;
-        while left > 0 do
-        begin
-          n := SizeOf(buf);
-          if Int64(n) > left then n := Integer(left);
-          baseStream.ReadBuffer(buf, n);
-          fs.WriteBuffer(buf, n);
-          Dec(left, n);
-        end;
-        if fs.Size <> wantSize then
-          fs.Size := wantSize;
-        fs.Position := 0;
-        fs.WriteBuffer(meta, SizeOf(meta));
-        for pno := 1 to FPageCount - 1 do
-        begin
-          if not GetRawPage(pno, P) then
-            raise EVdbPageStore.Create(Format(
-              'artimli kopya: sayfa %d okunamadi', [pno]));
-          try
-            { R-47: freelist trunk sayfalari VDbPage basligi tasimaz; 20. bayt
-              LSN degil, ilk girdi (serbest sayfa numarasi) / ikinci girdidir.
-              LSN karsilastirmasi burada anlamsizdir ve cogu kez 0'dir; eski
-              kod degismis trunk imajini kopyalamiyor, hedefte tabanin eski
-              heap imaji kaliyordu. Trunk sayfalarini kosulsuz kopyala. }
-            if IsTrunkImage(P) or (PageHdr(P)^.LSN > bm.Lsn) then
-            begin
-              fs.Position := OffsetOf(pno);
-              if FEncrypted then
-              begin
-                SetLength(plain, VDB_PAGE_SIZE);
-                Move(P^, plain[0], VDB_PAGE_SIZE);
-                if not VDbPageSeal(FKey, FSalt, pno, plain, env) then
-                  raise EVdbPageStore.Create(Format(
-                    'artimli kopya: sayfa %d sifrelenemedi', [pno]));
-                fs.WriteBuffer(env[0], VDB_ENC_ENVELOPE);
-              end
-              else
-                fs.WriteBuffer(P^, VDB_PAGE_SIZE);
-              Inc(PagesCopied);
-            end;
-          finally
-            Release(pno, False);
-          end;
-        end;
-        VDbFlushStream(fs);
-      finally
-        fs.Free;
-      end;
-    finally
-      baseStream.Free;
-    end;
-    if FileExists(DestPath) then
-      if not SysUtils.DeleteFile(DestPath) then
-        raise EVdbPageStore.Create('artimli kopya: eski hedef silinemedi: ' + DestPath);
-    if not RenameFile(tmp, DestPath) then
-      raise EVdbPageStore.Create('artimli kopya: hedefe tasinamadi: ' + DestPath);
-    if dir <> '' then VDbFlushDir(dir);
-  except
+    dir := ExtractFileDir(DestPath);
+    if dir <> '' then ForceDirectories(dir);
+    tmp := DestPath + '.' + VDbProcessToken + '.tmp';
     if FileExists(tmp) then SysUtils.DeleteFile(tmp);
-    raise;
+    BuildMetaImage(meta);
+    { P-184: sifreli dosyalarda sayfa adimi VDB_ENC_ENVELOPE'dir (OffsetOf);
+      eskiden boyut ve konum hep VDB_PAGE_SIZE varsayiyordu -> sifreli
+      artimli yedek tamamen bozuk imaj uretiyordu. }
+    wantSize := RequiredFileSize(FPageCount);
+    try
+      { Taban imajini bayt bayt tasi; sonra degisen sayfalari uzerine yaz. }
+      baseStream := TFileStream.Create(BasePath, fmOpenRead or fmShareDenyNone);
+      try
+        fs := TFileStream.Create(tmp, fmCreate or fmShareDenyNone);
+        try
+          left := baseStream.Size;
+          while left > 0 do
+          begin
+            n := SizeOf(buf);
+            if Int64(n) > left then n := Integer(left);
+            baseStream.ReadBuffer(buf, n);
+            fs.WriteBuffer(buf, n);
+            Dec(left, n);
+          end;
+          if fs.Size <> wantSize then
+            fs.Size := wantSize;
+          fs.Position := 0;
+          fs.WriteBuffer(meta, SizeOf(meta));
+          for pno := 1 to FPageCount - 1 do
+          begin
+            if not GetRawPage(pno, P) then
+              raise EVdbPageStore.Create(Format(
+                'artimli kopya: sayfa %d okunamadi', [pno]));
+            try
+              { R-47: freelist trunk sayfalari VDbPage basligi tasimaz; 20. bayt
+                LSN degil, ilk girdi (serbest sayfa numarasi) / ikinci girdidir.
+                LSN karsilastirmasi burada anlamsizdir ve cogu kez 0'dir; eski
+                kod degismis trunk imajini kopyalamiyor, hedefte tabanin eski
+                heap imaji kaliyordu. Trunk sayfalarini kosulsuz kopyala. }
+              if IsTrunkImage(P) or (PageHdr(P)^.LSN > bm.Lsn) then
+              begin
+                fs.Position := OffsetOf(pno);
+                if FEncrypted then
+                begin
+                  SetLength(plain, VDB_PAGE_SIZE);
+                  Move(P^, plain[0], VDB_PAGE_SIZE);
+                  if not VDbPageSeal(FKey, FSalt, pno, plain, env) then
+                    raise EVdbPageStore.Create(Format(
+                      'artimli kopya: sayfa %d sifrelenemedi', [pno]));
+                  fs.WriteBuffer(env[0], VDB_ENC_ENVELOPE);
+                end
+                else
+                  fs.WriteBuffer(P^, VDB_PAGE_SIZE);
+                Inc(PagesCopied);
+              end;
+            finally
+              Release(pno, False);
+            end;
+            if Assigned(FOnCopyProbe) then FOnCopyProbe(pno);
+          end;
+          VDbFlushStream(fs);
+        finally
+          fs.Free;
+        end;
+      finally
+        baseStream.Free;
+      end;
+      if FileExists(DestPath) then
+        if not SysUtils.DeleteFile(DestPath) then
+          raise EVdbPageStore.Create('artimli kopya: eski hedef silinemedi: ' + DestPath);
+      if not RenameFile(tmp, DestPath) then
+        raise EVdbPageStore.Create('artimli kopya: hedefe tasinamadi: ' + DestPath);
+      if dir <> '' then VDbFlushDir(dir);
+    except
+      if FileExists(tmp) then SysUtils.DeleteFile(tmp);
+      raise;
+    end;
+    PagesTotal := FPageCount;
+  finally
+    ReleaseRead;
   end;
-  PagesTotal := FPageCount;
 end;
 
 function TVdbPageStore.VerifyBackupImage(const Path: string;
@@ -5816,38 +5851,46 @@ begin
     raise EVdbPageStore.Create('depolama acik degil (CopyBaseImageTo)');
   if DestPath = '' then
     raise EVdbPageStore.Create('CopyBaseImageTo: hedef yol bos');
-  dir := ExtractFileDir(DestPath);
-  if dir <> '' then ForceDirectories(dir);
-  { v3.18: gecici ad SÜREÇ benzersiz olmali (bkz. CopyCommittedTo). }
-  tmp := DestPath + '.' + VDbProcessToken + '.tmp';
-  if FileExists(tmp) then SysUtils.DeleteFile(tmp);
-  fs := TFileStream.Create(tmp, fmCreate or fmShareDenyNone);
+  { R-50: taban imaj kopyasi da capraz-surec paylasimli okuma kilidi
+    altinda yapilir; aksi halde baska surecin commit/checkpoint'i sirasinda
+    yarim yazilmis sayfa okunabilir. }
+  AcquireRead;
   try
-    FStream.Position := 0;
-    left := FPhysSize;
-    while left > 0 do
-    begin
-      n := SizeOf(buf);
-      if left < n then n := left;
-      FStream.ReadBuffer(buf, n);
-      fs.WriteBuffer(buf, n);
-      Dec(left, n);
-    end;
-    VDbFlushStream(fs);
-  finally
-    fs.Free;
-  end;
-  try
-    if FileExists(DestPath) then
-      if not SysUtils.DeleteFile(DestPath) then
-        raise EVdbPageStore.Create('taban kopyasi: eski hedef silinemedi: ' + DestPath);
-    if not RenameFile(tmp, DestPath) then
-      raise EVdbPageStore.Create('taban kopyasi: hedefe tasinamadi: ' + DestPath);
-    if dir <> '' then
-      VDbFlushDir(dir);
-  except
+    dir := ExtractFileDir(DestPath);
+    if dir <> '' then ForceDirectories(dir);
+    { v3.18: gecici ad SÜREÇ benzersiz olmali (bkz. CopyCommittedTo). }
+    tmp := DestPath + '.' + VDbProcessToken + '.tmp';
     if FileExists(tmp) then SysUtils.DeleteFile(tmp);
-    raise;
+    fs := TFileStream.Create(tmp, fmCreate or fmShareDenyNone);
+    try
+      FStream.Position := 0;
+      left := FPhysSize;
+      while left > 0 do
+      begin
+        n := SizeOf(buf);
+        if left < n then n := left;
+        FStream.ReadBuffer(buf, n);
+        fs.WriteBuffer(buf, n);
+        Dec(left, n);
+      end;
+      VDbFlushStream(fs);
+    finally
+      fs.Free;
+    end;
+    try
+      if FileExists(DestPath) then
+        if not SysUtils.DeleteFile(DestPath) then
+          raise EVdbPageStore.Create('taban kopyasi: eski hedef silinemedi: ' + DestPath);
+      if not RenameFile(tmp, DestPath) then
+        raise EVdbPageStore.Create('taban kopyasi: hedefe tasinamadi: ' + DestPath);
+      if dir <> '' then
+        VDbFlushDir(dir);
+    except
+      if FileExists(tmp) then SysUtils.DeleteFile(tmp);
+      raise;
+    end;
+  finally
+    ReleaseRead;
   end;
 end;
 

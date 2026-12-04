@@ -242,6 +242,11 @@ build_gate read_hold_owner "$ROOT/tests/read_hold_owner/read_hold_owner.lpr"
 build_gate datawrite_identity "$ROOT/tests/datawrite_identity/datawrite_identity.lpr"
 # R-49: Close flush hata yolunda `.gen` silinmemeli (POSIX unlink -> nesil bolunmesi).
 build_gate close_gen_delete "$ROOT/tests/close_gen_delete/close_gen_delete.lpr"
+# R-50: yedek kopyalari (tam/artimli/taban) capraz-surec kilidi tutmadan
+# okuyordu; es zamanli commit yarim imaj uretebiliyordu. Kapi, kopya surerken
+# baska surecin tam kilidi alamadigini ve tam kilit varken kopyanin
+# reddedildigini olcer.
+build_gate copy_read_lock   "$ROOT/tests/copy_read_lock/copy_read_lock.lpr"
 build_gate limits          "$ROOT/tests/limits/limits_gate.lpr"
 build_gate sql_memory      "$ROOT/tests/sql_memory/sql_memory.lpr"
 build_gate cache_pressure  "$ROOT/tests/cache_pressure/cache_pressure.lpr"
@@ -371,6 +376,7 @@ run_gate read_scope_upgrade "$WORK/read_scope_upgrade" read_scope_upgrade
 run_gate read_hold_owner "$WORK/read_hold_owner" read_hold_owner
 run_gate datawrite_identity "$WORK/datawrite_identity" datawrite_identity
 run_gate close_gen_delete "$WORK/close_gen_delete" close_gen_delete "$WORK/run_close_gen_delete"
+run_gate copy_read_lock "$WORK/copy_read_lock" copy_read_lock "$WORK/run_copy_read_lock"
 run_gate checkpoint_view_consistency "$WORK/checkpoint_view_consistency" checkpoint_view_consistency
 run_gate repl_security "$WORK/repl_security" repl_security
 run_gate failed_delete_consistency "$WORK/failed_delete_consistency" failed_delete_consistency
