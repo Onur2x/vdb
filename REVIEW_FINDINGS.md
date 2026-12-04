@@ -80,7 +80,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-33 | P2 | `FWalLSN` kalici degil, her acilista 1'den basliyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-34 | P2 | `.wal` ilk olusturulurken dizin girdisi fsync edilmiyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-35 | P2 | `CommitBatch` `ClearSavepoints` cagirmiyor: bayat snapshot sonraki isleme sizabilir | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
-| R-36 | P2 | `RebuildTableKeys` kilitsiz tarama listelerini serbest birakiyor (use-after-free) | STATIK, guven dusuk |
+| R-36 | P2 | `RebuildTableKeys` kilitsiz tarama listelerini serbest birakiyor (use-after-free) | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-37 | P3 | `RekeyWithPassword` yeni `.key`'i DB degismeden once kuruyor | STATIK |
 | R-38 | P3 | `Verify` BATCHEND/commit sart kosmuyor, kirpilacak kuyruga "OK" diyor | STATIK |
 | R-39 | P3 | `NowUnixMS` gercek ms degil (1 s kayma) | STATIK |
@@ -1356,11 +1356,11 @@ incelenmemistir.
 
 ### 13.16 Sirada ne var
 
-1. **Calistirmali kanit bekleyen STATIK bulgular:** R-36 (VDbCore);
+1. **Calistirmali kanit bekleyen STATIK bulgular:** R-37, R-38, R-39 (VDbCore);
    R-40, R-41, R-43 (VDbPageStore kilit); R-47, R-49,
    R-50, R-51, R-52 (VDbPageStore yedek/onbellek). Her biri icin `proof_rel`'e
    kirmizi kontrol yaz, sonra duzelt, sonra tam kapi paketi.
-   (R-27, R-29, R-30, R-31, R-32, R-33, R-34 ve R-35 bu turda DUZELTILDI; kanitlari ilgili bolumlerde.)
+   (R-27, R-29, R-30, R-31, R-32, R-33, R-34, R-35 ve R-36 bu turda DUZELTILDI; kanitlari ilgili bolumlerde.)
 2. **R-27 (parser `IsRecursive` sifirlanmasi) DUZELTILDI.** Parser bayragi
    artik tum CTE listesine tasiyor; `RECURSIVE` olmadan kendine basvuran
    CTE `ecSyntaxError` ile reddediliyor (SM27). Kanit: `13.11b`.
@@ -1847,18 +1847,76 @@ indeks kopyasi geri yuklendiginde indeksten dusuyordu (veri kaybi).
 
 ### 13.18.9 R-36 - `RebuildTableKeys` kilitsiz tarama listeleri serbest birakiyor (P2, guven dusuk)
 
-**Durum:** STATIK
+**Durum:** DUZELTILDI (once CALISTIRILARAK DOGRULANDI)
 
-**Dosya/satir**
-- `VDbCore.pas:3626` - `ScanSnapshot` icinden `RebuildTableKeys`
-- `VDbCore.pas:3899` - `ScanRawIter` icinden
-- `ClearTableKeys` - listeleri `Free` ediyor
+**Ilk bulgu (dosya/satir, duzeltme oncesi)**
+- `VDbCore.pas:3782` - `ScanSnapshot` icinde `if FTableKeysDirty then RebuildTableKeys;`
+  cagrisi `FLock` ALINMADAN yapiliyordu; hemen ardindan `FTableKeys` listeleri
+  kilitsiz dolasiliyordu.
+- `VDbCore.pas:4055` - `ScanRawIter` icinde ayni kilitsiz kurulum + dolasim.
+- `VDbCore.pas:3577-3589` - `ClearTableKeys` listeleri `Free` ediyor, kilit
+  almiyor; `RebuildTableKeys` de kilitsiz cagriliyordu.
+- `VDbCore.pas:4413-4418` / `4390-4397` - `PrepareRawScan` kurulumu kilitli
+  olsa da `Visit` kapanisi listeleri kilit disinda dolasip `tl.Count` okuyordu.
+- `VDbCore.pas:4315-4320` - `TableKeyCount` `tl.Count` degerini kilitsiz okuyordu.
 
 **Etki**
-Paralel tarama listeyi dolasirken `Free` edilirse use-after-free.
+Iki paralel okuyucu (`ScanAll`/`ScanSnapshot`) ayni anda `FTableKeysDirty`
+gorup `RebuildTableKeys` cagirabiliyor; biri listeleri `Free` ederken digeri
+uzerinde dolasiyor -> use-after-free, `EArgumentOutOfRangeException` veya
+sessiz yanlis satir sayisi. Yazici gerekmez; iki SELECT yeterli. Ayrica
+`ClearTableKeys` icindeki erken `FTableKeysDirty := False` yarim kurulmus
+listeyi "gecerli" gosteriyordu.
 
-**Oneri**
-Yeniden kurulumu yazma kilidi altinda yap; okuyuculara kopya ver.
+**Duzeltme**
+- `VDbCore.pas:492-493` - yeni private bildirim
+  `function CopyTableKeyList(TableId: Integer; out Keys: TQWordArray): Boolean;`
+- `VDbCore.pas:3630-3655` - govde: `EnsureTableKeys` (kirliyse `FLock`
+  altinda tek kez kurar) -> `FLock.Enter` -> listeyi `TQWordArray`'e kopyalar
+  -> `FLock.Leave`. Kopya, liste `Free` edilse bile gecerlidir.
+- `VDbCore.pas:3582-3597` - `ClearTableKeys` artik `FTableKeysDirty := False`
+  YAPMIYOR (erken-False hatasi kaldirildi).
+- `VDbCore.pas:3599-3628` - `RebuildTableKeys` bayragi yalnizca kurulum
+  TAMAMEN bittikten sonra (veya `FRowTagFunc = nil` dalinda) dusuruyor.
+- `VDbCore.pas:3828-3829` - `ScanSnapshot` `CopyTableKeyList(TableFilter,
+  tkMain)` + `CopyTableKeyList(-1, tkUnlabeled)`; donguler yerel kopyalar
+  uzerinde.
+- `VDbCore.pas:4105-4106` - `ScanRawIter` ayni kopyalama; `direct`
+  heuristigi korunuyor (`hasMain` yoksa `direct := True`).
+- `VDbCore.pas:4483-4484` - `PrepareRawScan` ayni kopyalama; `cap` hesabi ve
+  `VisitSource` yerel diziler uzerinden.
+- `VDbCore.pas:4365+` - `TableKeyCount` `tl.Count` okumasini `FLock` altina
+  aliyor.
+- `ClearTableKeys` / `RebuildTableKeys` artik yalniz `EnsureTableKeys` (ve
+  `PrepareRawScan`) uzerinden, yani `FLock` altinda cagriliyor.
+
+**Test**
+- `tests/wal_crash/kv_wal_matrix.lpr:44-46` - `K15_ROWS = 8000`,
+  `K15_SCAN_THREADS = 3`, `K15_SCANS_PER_THREAD = 60`.
+- `:990-1046` - `TScanRacer` is parcacigi: her turda `FDb.ScanAll(...)`,
+  satir sayisini dogrular; istisna/yanlis sayi `GRaceErr`/`GRaceBad`'a yazilir.
+- `:1049-1110` - `K15_TableKeysRaceSafe`: `RowTagFunc := TagAll`, 8000 kayit,
+  ardindan 3 okuyucu paralel 60'ar tarama; ana is parcacigi bu sirada
+  `RowTagFunc` atayip `FTableKeysDirty`'yi surekli True'ya cekiyor (yarisi
+  zorlar). Kontroller `k15/setup`, `k15/no-exception`, `k15/counts`,
+  `k15/scans-ran`, `k15/final-scan`, `k15/data-intact`.
+- `:1134` - main'de cagri (K14'ten sonra).
+
+**Kanit**
+
+| Kosum | Sonuc |
+|---|---|
+| Eski HEAD `31e9b2f` (yalniz yeni test) | 84 PASS / 2 FAIL: `k15/no-exception` (tarama is parcacigi istisna verdi: 1), `k15/counts` (yanlis satir sayisi: 3/134); tanilama satirlari `k15/bad-count` (beklenen 8000, gelen 2992 / 5516 / 7801) ve `EArgumentOutOfRangeException` |
+| Yeni Windows | 86 PASS / 0 FAIL, RESULT: PASS |
+| Linux fpc 3.2.2 | 86 PASS / 0 FAIL, RESULT: PASS, RC=0 |
+| Windows hedefli 10 kapi | 10/10 PASS |
+
+**Kalan sinir (kapsam disi)**
+- `FIndex`'in kilitsiz dolasimi bu bulgunun disinda (onceki tasarim; ayri
+  bulgu gerekir).
+- Kopyalama liste basina O(tablo) bellek ayirir; cok buyuk tablolarda tarama
+  basina ek maliyet (dogruluk icin kabul edildi).
+- Gercek guc kesintisi simule edilmez.
 
 ### 13.18.10 R-37 - `RekeyWithPassword` yeni `.key`'i DB degismeden once kuruyor (P3)
 

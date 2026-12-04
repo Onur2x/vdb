@@ -23,6 +23,7 @@ program kv_wal_matrix;
    K12 yeniden baslatmada WAL LSN sayaci kaldigi yerden devam etmeli
    K13 yeni .wal dosyasinin dizin girdisi de fsync edilmeli
    K14 CommitBatch eski savepoint'leri temizlemeli
+   K15 paralel taramalar tablo anahtar dizinini yarista bozmamali (R-36)
 
   Cikis kodu = FAIL sayisi. }
 
@@ -30,7 +31,7 @@ program kv_wal_matrix;
 
 uses
   {$IFDEF UNIX}cthreads,{$ENDIF}
-  SysUtils, Classes, VDbCore, VDbSync;
+  SysUtils, Classes, SyncObjs, VDbCore, VDbSync, VDbBackendApi;
 
 const
   { TVDbWalHead packed: Magic(4) Key(8) Flags(1) ValLen(4) Crc(4)
@@ -39,6 +40,10 @@ const
   OFF_MAGIC = 0;
   OFF_VALLEN = 13;
   OFF_CRC = 17;
+  { R-36: tablo anahtar dizini yaris testi icin satir sayisi. }
+  K15_ROWS = 8000;
+  K15_SCAN_THREADS = 3;
+  K15_SCANS_PER_THREAD = 60;
   OFF_LSN = 21;
 
 var
@@ -972,6 +977,139 @@ begin
   end;
 end;
 
+var
+  GRaceCS: TCriticalSection;
+  GRaceErr, GRaceBad, GRaceScans: Integer;
+
+function TagAll(PlainValue: PByte; ValueLen: Integer): Integer;
+begin
+  Result := 0;
+end;
+
+type
+  TScanRacer = class(TThread)
+  private
+    FDb: TVDb;
+    FIter: Integer;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(ADb: TVDb; AIter: Integer);
+  end;
+
+constructor TScanRacer.Create(ADb: TVDb; AIter: Integer);
+begin
+  FDb := ADb;
+  FIter := AIter;
+  FreeOnTerminate := False;
+  inherited Create(False);
+end;
+
+procedure TScanRacer.Execute;
+var
+  i, n: Integer;
+  keys: TQWordArray;
+  vals: TValArray;
+begin
+  for i := 1 to FIter do
+  begin
+    n := -1;
+    try
+      FDb.ScanAll(keys, vals, 0);
+      n := Length(keys);
+    except
+      on E: Exception do
+      begin
+        GRaceCS.Enter;
+        try
+          Inc(GRaceErr);
+          WriteLn('FAIL k15/exception - ', E.ClassName, ': ', E.Message);
+        finally
+          GRaceCS.Leave;
+        end;
+        Exit;
+      end;
+    end;
+    GRaceCS.Enter;
+    try
+      Inc(GRaceScans);
+      if n <> K15_ROWS then
+      begin
+        Inc(GRaceBad);
+        if GRaceBad <= 3 then
+          WriteLn('FAIL k15/bad-count - beklenen=', K15_ROWS, ' gelen=', n);
+      end;
+    finally
+      GRaceCS.Leave;
+    end;
+  end;
+end;
+
+{ R-36: tablo anahtar dizini yaris testi. }
+procedure K15_TableKeysRaceSafe;
+var
+  dir, v: string;
+  Db: TVDb;
+  workers: array[0..K15_SCAN_THREADS - 1] of TScanRacer;
+  w, i: Integer;
+  keys: TQWordArray;
+  vals: TValArray;
+begin
+  dir := FreshDir('k15');
+  Db := TVDb.Create;
+  try
+    Db.Open(dir);
+    Db.WALEnabled := False;
+    Db.SyncWrite := False;
+    Db.RowTagFunc := TagAll;
+    for i := 1 to K15_ROWS do
+      Db.Put(QWord(i), BytesOf('v' + IntToStr(i)));
+    Chk('k15/setup', Db.Count = K15_ROWS,
+      'kurulum satir sayisi=' + IntToStr(Db.Count));
+
+    GRaceCS := TCriticalSection.Create;
+    try
+      GRaceErr := 0;
+      GRaceBad := 0;
+      GRaceScans := 0;
+      for w := 0 to K15_SCAN_THREADS - 1 do
+      begin
+        workers[w] := TScanRacer.Create(Db, K15_SCANS_PER_THREAD);
+      end;
+      { Ana parcacik dizini tekrar tekrar kirletir: her tarama yeniden
+        kurulumla karsilasir. }
+      for i := 1 to K15_SCANS_PER_THREAD do
+      begin
+        Db.RowTagFunc := TagAll;
+        Sleep(1);
+      end;
+      for w := 0 to K15_SCAN_THREADS - 1 do
+      begin
+        workers[w].WaitFor;
+        workers[w].Free;
+      end;
+    finally
+      GRaceCS.Free;
+    end;
+
+    Chk('k15/no-exception', GRaceErr = 0,
+      'tarama is parcacigi istisna verdi: ' + IntToStr(GRaceErr));
+    Chk('k15/counts', GRaceBad = 0,
+      'yanlis satir sayisi: ' + IntToStr(GRaceBad) + '/' +
+      IntToStr(GRaceScans));
+    Chk('k15/scans-ran', GRaceScans > 0,
+      'hic tarama kosmadi');
+
+    Db.ScanAll(keys, vals, 0);
+    Chk('k15/final-scan', Length(keys) = K15_ROWS,
+      'son tarama satir sayisi=' + IntToStr(Length(keys)));
+    Chk('k15/data-intact', HasKey(Db, 1, v) and HasKey(Db, K15_ROWS, v),
+      'ilk/son satir kayboldu');
+  finally
+    Db.Free;
+  end;
+end;
+
 { --------------------------------- main ----------------------------------- }
 
 begin
@@ -993,6 +1131,7 @@ begin
     K12_LsnContinuesAfterRestart;
     K13_NewWalDirDurable;
     K14_CommitClearsSavepoints;
+    K15_TableKeysRaceSafe;
   except
     on E: Exception do
     begin

@@ -486,6 +486,11 @@ FPath: string;
     { KR-1: tablo anahtar dizinini temizler / FIndex'ten yeniden kurar. }
     procedure ClearTableKeys;
     procedure RebuildTableKeys;
+    { R-36: tablo anahtar listesinin KILIT ALTINDA kopyasini cikarir.
+      Donen dizi, liste baska bir tarama tarafindan Free edilse bile
+      gecerlidir; paylasilan liste asla kilit disinda dolasilmaz. }
+    function CopyTableKeyList(TableId: Integer;
+      out Keys: TQWordArray): Boolean;
     procedure SetRowTagFunc(AValue: TVDbRowTagFunc);
     function FindPending(Key: QWord; out Op: TPendOp): Boolean;
     procedure PendingAdd(const Op: TPendOp);
@@ -3585,7 +3590,10 @@ end;
     for lst in FTableKeys.Values do
       lst.Free;
     FTableKeys.Clear;
-    FTableKeysDirty := False;
+    { R-36: burada FTableKeysDirty := False YAPILMAZ. Yeniden kurulum
+      surerken bayragin erken False'lanmasi, kilit beklemeyen bir okuyucunun
+      YARIM listeyi kopyalamasina yol acar. Bayrak yalnizca kurulum
+      TAMAMLANDIKTAN sonra (RebuildTableKeys sonunda) dusurulur. }
   end;
 
   procedure TVDb.RebuildTableKeys;
@@ -3598,8 +3606,11 @@ end;
     tid: Integer;
   begin
     ClearTableKeys;
-    FTableKeysDirty := False;
-    if @FRowTagFunc = nil then Exit;   // ham KV: filtre yok, dizin gerekmez
+    if @FRowTagFunc = nil then
+    begin
+      FTableKeysDirty := False;
+      Exit;   // ham KV: filtre yok, dizin gerekmez
+    end;
     for pair in FIndex do
     begin
       tid := pair.Value.TableId;
@@ -3610,6 +3621,36 @@ end;
         FTableKeys.Add(tid, lst);
       end;
       lst.Add(pair.Key);
+    end;
+    { R-36: bayrak ancak liste TAMAMEN kurulduktan sonra duser; aksi
+      halde es zamanli okuyucu yarim listeyi gecerli sanar. }
+    FTableKeysDirty := False;
+  end;
+
+  function TVDb.CopyTableKeyList(TableId: Integer;
+    out Keys: TQWordArray): Boolean;
+  { R-36: liste KILIT ALTINDA kopyalanir. Cagiranlar (ScanSnapshot,
+    ScanRawIter, PrepareRawScan) kopyayi dolasir; boylece paralel iki
+    tarama ayni anda RebuildTableKeys'i cagirip listeleri Free etse de
+    okuma gecersiz bellege dokunmaz. }
+  var
+    lst: TList<QWord>;
+    n: Integer;
+  begin
+    Result := False;
+    Keys := nil;
+    EnsureTableKeys;   // kirliyse FLock altinda TEK kez kurar
+    FLock.Enter;
+    try
+      if FTableKeys.TryGetValue(TableId, lst) then
+      begin
+        SetLength(Keys, lst.Count);
+        for n := 0 to lst.Count - 1 do
+          Keys[n] := lst[n];
+        Result := True;
+      end;
+    finally
+      FLock.Leave;
     end;
   end;
 
@@ -3690,7 +3731,8 @@ var
   // KR-1: hedef-tablo anahtar dizini dolasim durumu
   stop: Boolean;
   tloc: TDbLoc;
-  tl: TList<QWord>;
+  tkMain, tkUnlabeled: TQWordArray;
+  hasMain, hasUnlab: Boolean;
 
   procedure DecryptIfNeeded(var V: TBytes; Flags: Byte; RecKey: QWord);
   var
@@ -3779,19 +3821,25 @@ begin
     if TableFilter >= 0 then
     begin
       // KR-1: YALNIZCA hedef tablonun anahtarlari (O(tablo), O(toplam) degil).
-      if FTableKeysDirty then RebuildTableKeys;
-      if FTableKeys.TryGetValue(TableFilter, tl) then
-        for n := 0 to tl.Count - 1 do
+      { R-36: listeler KILIT ALTINDA kopyalanir. Onceki hali paylasilan
+        listeyi kilit disinda dolasiyordu; paralel iki tarama ayni anda
+        RebuildTableKeys -> ClearTableKeys ile listeleri Free edebiliyordu
+        (use-after-free / yanlis sonuc). }
+      hasMain := CopyTableKeyList(TableFilter, tkMain);
+      hasUnlab := CopyTableKeyList(-1, tkUnlabeled);
+      if hasMain then
+        for n := 0 to Length(tkMain) - 1 do
         begin
           if stop then Break;
-          if FIndex.TryGetValue(tl[n], tloc) then Consider(tl[n], tloc);
+          if FIndex.TryGetValue(tkMain[n], tloc) then Consider(tkMain[n], tloc);
         end;
       // R-26: TableId < 0 (sema kaydi) hicbir filtrede elenmez.
-      if (not stop) and FTableKeys.TryGetValue(-1, tl) then
-        for n := 0 to tl.Count - 1 do
+      if (not stop) and hasUnlab then
+        for n := 0 to Length(tkUnlabeled) - 1 do
         begin
           if stop then Break;
-          if FIndex.TryGetValue(tl[n], tloc) then Consider(tl[n], tloc);
+          if FIndex.TryGetValue(tkUnlabeled[n], tloc) then
+            Consider(tkUnlabeled[n], tloc);
         end;
     end
     else
@@ -3968,7 +4016,8 @@ var
   got, p: Integer;
   // KR-1: hedef-tablo anahtar dizini dolasim durumu
   tloc: TDbLoc;
-  tl: TList<QWord>;
+  tkMain, tkUnlabeled: TQWordArray;
+  hasMain, hasUnlab: Boolean;
   direct: Boolean;              // P-100: yogun tabloda FIndex'i dogrudan dolas
 
   procedure DecryptIfNeeded(var V: TBytes; Flags: Byte; RecKey: QWord);
@@ -4052,9 +4101,11 @@ begin
     direct := True;
     if TableFilter >= 0 then
     begin
-      if FTableKeysDirty then RebuildTableKeys;
-      if FTableKeys.TryGetValue(TableFilter, tl) then
-        direct := (Int64(tl.Count) * 3 >= FIndex.Count)
+      { R-36: kopyalar KILIT ALTINDA alinir; paylasilan liste dolasilmaz. }
+      hasMain := CopyTableKeyList(TableFilter, tkMain);
+      hasUnlab := CopyTableKeyList(-1, tkUnlabeled);
+      if hasMain then
+        direct := (Int64(Length(tkMain)) * 3 >= FIndex.Count)
       else
         direct := True;
     end;
@@ -4077,13 +4128,14 @@ begin
     else
     begin
       // KR-1: YALNIZCA hedef tablonun anahtarlari (O(tablo), O(toplam) degil).
-      if FTableKeys.TryGetValue(TableFilter, tl) then
-        for n := 0 to tl.Count - 1 do
-          if FIndex.TryGetValue(tl[n], tloc) then Consider(tl[n], tloc);
+      if hasMain then
+        for n := 0 to Length(tkMain) - 1 do
+          if FIndex.TryGetValue(tkMain[n], tloc) then Consider(tkMain[n], tloc);
       // R-26: TableId < 0 (sema kaydi) hicbir filtrede elenmez.
-      if FTableKeys.TryGetValue(-1, tl) then
-        for n := 0 to tl.Count - 1 do
-          if FIndex.TryGetValue(tl[n], tloc) then Consider(tl[n], tloc);
+      if hasUnlab then
+        for n := 0 to Length(tkUnlabeled) - 1 do
+          if FIndex.TryGetValue(tkUnlabeled[n], tloc) then
+            Consider(tkUnlabeled[n], tloc);
     end;
 
     // ---- PAS B: bucket sayim-donusturmesi (ScanSnapshot ile birebir) ----
@@ -4316,8 +4368,14 @@ var
 begin
   Result := 0;
   if FClosed then Exit;
+  { R-36: Count okumasi da liste Free edilirken yarisabilir -> kilit. }
   EnsureTableKeys;
-  if FTableKeys.TryGetValue(TableId, tl) then Result := tl.Count;
+  FLock.Enter;
+  try
+    if FTableKeys.TryGetValue(TableId, tl) then Result := tl.Count;
+  finally
+    FLock.Leave;
+  end;
 end;
 
 function TVDb.PrepareRawScan(TableFilter: Integer;
@@ -4338,7 +4396,8 @@ var
   tmpOff: array of Int64;
   tmpSize: array of LongWord;
   tmpKey: array of QWord;
-  tl: TList<QWord>;
+  tkMain, tkUnlabeled: TQWordArray;
+  hasMain, hasUnlab: Boolean;
   loc: TDbLoc;
   pair: TPair<QWord, TDbLoc>;
   fmap: TVDbFileMap;
@@ -4389,12 +4448,14 @@ var
     end
     else if TableFilter >= 0 then
     begin
-      if FTableKeys.TryGetValue(TableFilter, tl) then
-        for i := 0 to tl.Count - 1 do
-          if FIndex.TryGetValue(tl[i], loc) then Visit(tl[i], loc);
-      if FTableKeys.TryGetValue(-1, tl) then
-        for i := 0 to tl.Count - 1 do
-          if FIndex.TryGetValue(tl[i], loc) then Visit(tl[i], loc);
+      { R-36: kopyalar KILIT ALTINDA alinmis durumda (bkz. begin blogu). }
+      if hasMain then
+        for i := 0 to Length(tkMain) - 1 do
+          if FIndex.TryGetValue(tkMain[i], loc) then Visit(tkMain[i], loc);
+      if hasUnlab then
+        for i := 0 to Length(tkUnlabeled) - 1 do
+          if FIndex.TryGetValue(tkUnlabeled[i], loc) then
+            Visit(tkUnlabeled[i], loc);
     end
     else
       for pair in FIndex do Visit(pair.Key, pair.Value);
@@ -4410,12 +4471,22 @@ begin
   EnsureTableKeys;
   // Kaynak secimi: tablo FIndex'e KOMSU ise dogrudan dolas (hash lookup
   // yok); seyrekse tablo anahtar listesi (O(tablo), O(toplam) degil).
+  { R-36: liste kopyalari KILIT ALTINDA alinir. }
   if TableFilter < 0 then
-    direct := True
-  else if not FTableKeys.TryGetValue(TableFilter, tl) then
-    direct := True
+  begin
+    direct := True;
+    hasMain := False;
+    hasUnlab := False;
+  end
   else
-    direct := (Int64(tl.Count) * 3 >= FIndex.Count);
+  begin
+    hasMain := CopyTableKeyList(TableFilter, tkMain);
+    hasUnlab := CopyTableKeyList(-1, tkUnlabeled);
+    if not hasMain then
+      direct := True
+    else
+      direct := (Int64(Length(tkMain)) * 3 >= FIndex.Count);
+  end;
   P.BucketShift := VDB_PREP_SHIFT;
   fsize := FS.Size;
   P.FSize := fsize;
@@ -4446,8 +4517,8 @@ begin
   else
   begin
     cap := 0;
-    if FTableKeys.TryGetValue(TableFilter, tl) then Inc(cap, tl.Count);
-    if FTableKeys.TryGetValue(-1, tl) then Inc(cap, tl.Count);
+    if hasMain then Inc(cap, Length(tkMain));
+    if hasUnlab then Inc(cap, Length(tkUnlabeled));
   end;
   if cap < 0 then cap := 0;
   SetLength(tmpOff, cap);
