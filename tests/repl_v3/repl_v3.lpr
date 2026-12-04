@@ -1653,6 +1653,119 @@ begin
   end;
 end;
 
+{ --- I: gecikme/saglik tanisi (R-61) ------------------------------------- }
+
+procedure RunI;
+var
+  dir, pdb, sdb, jdb, ship, ship2, dis, msg: string;
+  bp, bs, b2: IVdbBackend;
+  h: TVdbReplHealth;
+  ok, baseInst: Boolean;
+  total: Int64;
+  i: Integer;
+begin
+  dir := GRoot + 'i';
+  WipeDir(dir);
+  ForceDirectories(dir);
+  pdb := dir + PathDelim + 'p.odb';
+  sdb := dir + PathDelim + 's.odb';
+  jdb := dir + PathDelim + 'j.odb';
+  ship := dir + PathDelim + 'ship';
+  ship2 := dir + PathDelim + 'ship2';
+  dis := dir + PathDelim + 'dis';
+  bp := nil;
+  bs := nil;
+  b2 := nil;
+  try
+    bp := OpenPlain(pdb, 0);
+    ok := VdbReplHealth(bp, h, msg);
+    Chk('i0_slot_yok',
+      (not ok) and (h.State = vhsNoSlot) and (Pos('slot', msg) > 0), msg);
+
+    (bp as TVdbBackendV3).EnableChangeLog(True);
+    for i := 1 to 3 do
+    begin
+      bp.Put(3000 + i, BytesOf(Format('i%d', [i])));
+      bp.Flush;
+    end;
+    ok := VdbReplStart(bp, True, SLOT, ship, msg);
+    Chk('i1_primary_start', ok, msg);
+    if not ok then Exit;
+
+    { Henuz tasinmamis kayitlar: kuyruk > 0 olmali. }
+    ok := VdbReplHealth(bp, h, msg);
+    Chk('i2_birincil_kuyruk',
+      ok and (h.Role = vrrPrimary) and h.Running and
+      (h.State = vhsBacklog) and (h.GapSeqs >= 1) and
+      (h.SourceSeq > h.LocalSeq),
+      Format('state=%d kaynak=%d yerel=%d fark=%d', [Ord(h.State),
+        h.SourceSeq, h.LocalSeq, h.GapSeqs]));
+    if not ok then Exit;
+
+    ok := PumpAll(bp, 30, total, baseInst, msg);
+    Chk('i3_birincil_tasindi', ok, msg);
+    if not ok then Exit;
+    ok := VdbReplHealth(bp, h, msg);
+    Chk('i4_birincil_guncel',
+      ok and (h.State = vhsCurrent) and (h.GapSeqs = 0) and
+      (h.NewestGroupAgeMs >= 0),
+      Format('state=%d fark=%d yas=%d', [Ord(h.State), h.GapSeqs,
+        h.NewestGroupAgeMs]));
+
+    { Ikincil: ayni tasima dizinini okur. }
+    bs := OpenPlain(sdb, 0);
+    (bs as TVdbBackendV3).EnableChangeLog(True);
+    ok := VdbReplStart(bs, False, SLOT, ship, msg);
+    Chk('i5_standby_start', ok, msg);
+    if not ok then Exit;
+    ok := VdbReplHealth(bs, h, msg);
+    Chk('i6_ikincil_geride',
+      ok and (h.Role = vrrStandby) and (h.State = vhsBacklog) and
+      (h.SourceSeq > h.LocalSeq) and (h.GapSeqs >= 1),
+      Format('state=%d kaynak=%d yerel=%d fark=%d', [Ord(h.State),
+        h.SourceSeq, h.LocalSeq, h.GapSeqs]));
+    if not ok then Exit;
+
+    ok := PumpAll(bs, 30, total, baseInst, msg);
+    Chk('i7_ikincil_uygulandi', ok, msg);
+    if not ok then Exit;
+    ok := VdbReplHealth(bs, h, msg);
+    Chk('i8_ikincil_guncel',
+      ok and (h.State = vhsCurrent) and (h.GapSeqs = 0) and
+      (h.LocalSeq = h.SourceSeq),
+      Format('state=%d fark=%d', [Ord(h.State), h.GapSeqs]));
+
+    { Tasima dizini bir junction ise tani REDDEDILMELI (R-59 arka kapi). }
+    ForceDirectories(dis);
+    ForceDirectories(ship2);
+    ok := MakeDirLink(IncludeTrailingPathDelimiter(ship2) + SLOT,
+      ExcludeTrailingPathDelimiter(dis));
+    Chk('i9_baglanti_olusturuldu', ok, ship2);
+    if ok then
+    begin
+      b2 := OpenPlain(jdb, 0);
+      (b2 as TVdbBackendV3).EnableChangeLog(True);
+      ok := VdbReplStart(b2, False, SLOT, ship2, msg);
+      Chk('i10_baglanti_slot_basladi', ok, msg);
+      if ok then
+      begin
+        msg := '';
+        ok := VdbReplHealth(b2, h, msg);
+        Chk('i11_baglantida_tani_red',
+          (not ok) and (Pos('baglanti', msg) > 0), msg);
+      end
+      else
+        Chk('i11_baglantida_tani_red', False, msg);
+    end
+    else
+      Chk('i11_baglantida_tani_red', False, 'baglanti kurulamadi');
+  finally
+    b2 := nil;
+    bs := nil;
+    bp := nil;
+  end;
+end;
+
 { --- cocuk surec modlari -------------------------------------------------- }
 
 procedure ChildPump;
@@ -1746,6 +1859,8 @@ begin
   RunG;
   WriteLn('BILGI grup H: tasima yolu guvenligi (baglanti/reparse)');
   RunH;
+  WriteLn('BILGI grup I: gecikme/saglik tanisi (R-61)');
+  RunI;
 
   WriteLn('SONUC: ', GPass, ' PASS, ', GFail, ' FAIL, ', GNotRun, ' NOTRUN');
   if GFail > 0 then

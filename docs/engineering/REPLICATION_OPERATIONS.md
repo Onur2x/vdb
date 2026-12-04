@@ -324,7 +324,49 @@ ve dogrulanabilir olmasi gerekir.
 
 ---
 
-## 11. Bilinen sinirlar (ozet)
+## 11. Gecikme ve saglik tanisi (R-61)
+
+`VdbReplHealth(db, H, msg)` **salt okunur** bir tanidir: hicbir dosya
+yazmaz, kilit almaz, rol degistirmez. `False` donerse raporlanacak slot
+yoktur ya da tasima yolu guvenlik denetiminden gecmemistir (`msg` nedeni
+soyler; R-59).
+
+| Alan | Birincil | Ikincil |
+|---|---|---|
+| `SourceSeq` | yerel ChangeLog'un en buyuk seq'i | tasima dizinindeki en buyuk grup seq'i |
+| `LocalSeq` | tasinan son seq | uygulanan son seq |
+| `GapSeqs` | `SourceSeq - LocalSeq` (`>= 0`) | ayni |
+| `NewestGroupAgeMs` | en yeni `.vrgp` dosyasinin yasi | ayni |
+
+Durumlar (`State`):
+
+- `vhsNoSlot`: hicbir slot rol tasimiyor.
+- `vhsStopped`: slot var ama `Running=False` (R-57); sayilar kismidir.
+- `vhsNoTransport`: tasima dizini yok ya da kaynak seq bilinmiyor.
+- `vhsBacklog`: `GapSeqs > 0`.
+- `vhsCurrent`: `GapSeqs = 0`.
+
+**Esik yoktur.** "Kac grup geride olmak kabul edilebilir" bir operasyon
+politikasidir; arac yalniz gercek sayilari verir, otomatik alarm veya
+failover uretmez. Birincil `GapSeqs` bir seq araligidir, kayit sayisi
+degildir: iki seq arasinda birden fazla degisiklik olabilir.
+
+Sinirlar:
+
+- `NewestGroupAgeMs` DOS zaman damgasindan gelir: yerel saat, ~2 sn
+  cozunurluk, saat geri alinirsa 0'a kirpilir. Yakit gostergesidir, adli
+  bir olcum degildir.
+- Gunluk kirpildiktan sonra birincil `SourceSeq` dusebilir; `GapSeqs`
+  negatife inmez ama "gercek kayip" degil "mevcut aralik" olarak
+  okunmalidir.
+- Tani, ikincinin grubu ne zaman uyguladigini soylemez (uygulama zamani
+  kalici saklanmaz); yalniz en yeni grubun yasini verir.
+- Tasima dizini bir baglanti (reparse) ise tani REDDEDILIR; R-59 ile
+  ayni sinir gecerledir.
+
+---
+
+## 12. Bilinen sinirlar (ozet)
 
 | Konu | Sinir |
 |---|---|
@@ -335,6 +377,7 @@ ve dogrulanabilir olmasi gerekir.
 | Tam olarak-bir-kez | Yok; idempotent en-az-bir-kez |
 | Paylasilan FS kilidi | `mkdir` atomikligine baglidir |
 | Reparse/symlink | Yol boyunca reddedilir (R-59); TOCTOU teorik penceresi kalir |
+| Gecikme tanisi | Esik/alarm yok; DOS zaman cozunurlugu; uygulama zamani saklanmaz (R-61) |
 | Production statu | Sertifikasyon/iddia yok |
 
 Bu belge bir davranis sozlesmesidir; yeni bir ozellik eklerken ilgili

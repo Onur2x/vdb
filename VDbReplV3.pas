@@ -105,6 +105,29 @@ type
 
   TVdbReplSlotArray = array of TVdbReplSlotInfo;
 
+  { R-61: gecikme/saglik tanisi. Sayilar gercek kaynaktan turetilir; esik
+    veya otomatik karar YOKTUR. Yorum operatorundur (bkz.
+    docs/engineering/REPLICATION_OPERATIONS.md).
+      - Birincil: KaynakSeq = yerel degisim gunlugunun en buyuk seq'i
+        (henuz tasinmamis kayitlar dahil), YerelSeq = tasinan son seq.
+      - Ikincil:  KaynakSeq = tasima dizinindeki en buyuk grup seq'i,
+        YerelSeq = uygulanan son seq.
+    GapSeqs = KaynakSeq - YerelSeq (0'dan kucuk olamaz). }
+  TVdbReplHealthState = (vhsNoSlot, vhsStopped, vhsNoTransport,
+    vhsBacklog, vhsCurrent);
+
+  TVdbReplHealth = record
+    Name: string;
+    Role: TVdbReplRole;
+    Running: Boolean;
+    Epoch: QWord;
+    State: TVdbReplHealthState;
+    SourceSeq: Int64;         // -1 = bilinmiyor / henuz yok
+    LocalSeq: Int64;          // -1 = bilinmiyor
+    GapSeqs: Int64;           // -1 = hesaplanamadi
+    NewestGroupAgeMs: Int64;  // -1 = tasima dosyasi yok / bilinmiyor
+  end;
+
   { Backend'in replikasyon icin SAGLADIGI ozel yetenek. IVdbBackend'e metot
     EKLENMEZ; yalnizca bu unit'in ihtiyac duydugu anahtar/rol/durabilite
     kontrolleri bu arayuzle alinir. }
@@ -136,6 +159,11 @@ function VdbReplStop(ABe: IVdbBackend; out AMsg: string): Boolean;
 function VdbReplPump(ABe: IVdbBackend; out ACount: Int64;
   out ABaseInstalled: Boolean; out AMsg: string): Boolean;
 function VdbReplStatus(ABe: IVdbBackend; out AInfo: TVdbReplSlotInfo): Boolean;
+{ R-61: gecikme/saglik tanisi (SALT OKUNUR; hicbir sey yazmaz). False =
+  raporlanacak slot yok ya da tasima yolu guvenlik denetiminden gecmedi
+  (AMsg nedeni soyler). Basariliysa AInfo doldurulur ve State yorumlanir. }
+function VdbReplHealth(ABe: IVdbBackend; out AInfo: TVdbReplHealth;
+  out AMsg: string): Boolean;
 { v3: bu veritabaninin replikasyon kimligi (0 = alinamadi). Bagli tasimada
   grup basligi bu degerle karsilastirilir. }
 function VdbReplDbId(ABe: IVdbBackend): QWord;
@@ -2125,6 +2153,163 @@ begin
       AInfo := arr[i];
     end;
   Result := n = 1;
+end;
+
+{ --- R-61: gecikme/saglik tanisi ----------------------------------------- }
+
+{ Tasima dizinindeki en buyuk grup seq'i ve o dosyanin yasi. Dizin yoksa
+  hata DEGILDIR (-1 doner): birincil henuz hicbir sey tasimamis olabilir.
+  Dizin bir baglanti (reparse) ise TARAMA REDDEDILIR: aksi halde tani,
+  R-59'un kapattigi kacis yolunu arka kapidan acardi. }
+function TransportNewestSeq(const ADir: string; out ANewestSeq, AAgeMs: Int64;
+  out AErr: string): Boolean;
+var
+  sr: TSearchRec;
+  seq: Int64;
+  found: Boolean;
+begin
+  Result := False;
+  ANewestSeq := -1;
+  AAgeMs := -1;
+  AErr := '';
+  if not DirectoryExists(ADir) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  if not ReplRejectReparse(ADir, AErr) then Exit;
+  found := False;
+  if SysUtils.FindFirst(IncludeTrailingPathDelimiter(ADir) + 'g-*.vrgp',
+    faAnyFile, sr) = 0 then
+  begin
+    repeat
+      if (sr.Attr and faDirectory) = 0 then
+      begin
+        seq := FileNameSeq(sr.Name);
+        if (seq >= 0) and ((not found) or (seq > ANewestSeq)) then
+        begin
+          found := True;
+          ANewestSeq := seq;
+          { Yerel saat ile DOS zaman damgasi ayni tabandadir; 2 sn
+            cozunurluk ve saat geri alma nedeniyle yas yakit gostergesidir,
+            adli bir olcum degil. Negatif yas 0'a kirpilir. }
+          AAgeMs := Round((Now - FileDateToDateTime(sr.Time)) * 86400000.0);
+          if AAgeMs < 0 then
+            AAgeMs := 0;
+        end;
+      end;
+    until SysUtils.FindNext(sr) <> 0;
+    SysUtils.FindClose(sr);
+  end;
+  Result := True;
+end;
+
+function VdbReplHealth(ABe: IVdbBackend; out AInfo: TVdbReplHealth;
+  out AMsg: string): Boolean;
+var
+  S: TVdbReplSlotInfo;
+  arr: TVdbReplSlotArray;
+  p, msg, err, dir: string;
+  n, i: Integer;
+  rt: Boolean;
+  rd: TVdbLogReader;
+  minS, maxS, newest, age: Int64;
+begin
+  AInfo.Name := '';
+  AInfo.Role := vrrNone;
+  AInfo.Running := False;
+  AInfo.Epoch := 0;
+  AInfo.State := vhsNoSlot;
+  AInfo.SourceSeq := -1;
+  AInfo.LocalSeq := -1;
+  AInfo.GapSeqs := -1;
+  AInfo.NewestGroupAgeMs := -1;
+  AMsg := '';
+  Result := False;
+
+  rt := ActiveSlot(ABe, S, p, msg);
+  if not rt then
+  begin
+    { R-57: STOP edilmis tek rol slotu da raporlanir (Running=False). }
+    arr := VdbReplList(ABe);
+    n := 0;
+    for i := 0 to High(arr) do
+      if arr[i].Role <> vrrNone then
+      begin
+        Inc(n);
+        S := arr[i];
+      end;
+    if n = 0 then
+    begin
+      AMsg := 'etkin replikasyon slotu yok (START REPLICATION gerekli)';
+      Exit;
+    end;
+    if n > 1 then
+    begin
+      AMsg := Format('%d slot rol tasiyor; tek slot birakilmali', [n]);
+      Exit;
+    end;
+  end;
+
+  AInfo.Name := S.Name;
+  AInfo.Role := S.Role;
+  AInfo.Running := S.Running;
+  AInfo.Epoch := S.Epoch;
+  AInfo.LocalSeq := S.LastSeq;
+
+  if not S.Running then
+  begin
+    AInfo.State := vhsStopped;
+    Result := True;
+    Exit;
+  end;
+
+  if S.Dest = '' then
+  begin
+    AInfo.State := vhsNoTransport;
+    Result := True;
+    Exit;
+  end;
+
+  dir := IncludeTrailingPathDelimiter(S.Dest) + S.Name;
+  if not TransportNewestSeq(dir, newest, age, err) then
+  begin
+    AMsg := err;
+    AInfo.State := vhsNoTransport;
+    Exit;
+  end;
+  AInfo.NewestGroupAgeMs := age;
+
+  if S.Role = vrrPrimary then
+  begin
+    if ABe.ReplSupported then
+    begin
+      rd := TVdbLogReader.Create(ABe.FilePath, ReplLogKeyOf(ABe));
+      try
+        if rd.SeqRange(minS, maxS) then
+          AInfo.SourceSeq := maxS;
+      finally
+        rd.Free;
+      end;
+    end;
+  end
+  else
+    AInfo.SourceSeq := newest;
+
+  if (AInfo.SourceSeq >= 0) and (AInfo.LocalSeq >= 0) then
+  begin
+    AInfo.GapSeqs := AInfo.SourceSeq - AInfo.LocalSeq;
+    if AInfo.GapSeqs < 0 then
+      AInfo.GapSeqs := 0;
+  end;
+
+  if AInfo.SourceSeq < 0 then
+    AInfo.State := vhsNoTransport
+  else if AInfo.GapSeqs > 0 then
+    AInfo.State := vhsBacklog
+  else
+    AInfo.State := vhsCurrent;
+  Result := True;
 end;
 
 end.

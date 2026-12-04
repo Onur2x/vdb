@@ -105,6 +105,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-58 | P2 | Tasima grubu DB/slot kimligine bagli degildi (ayni anahtarli baska DB/slot gruplari uygulanabilirdi) | DÜZELTİLDİ, format v3 (kırmızı→yeşil, iki platform) |
 | R-59 | P2 | Tasima dizinindeki reparse/symlink (junction) noktalari denetlenmiyordu: okuma/yazma/restore tasima agacinin disina cikabiliyordu | DÜZELTİLDİ (kanonik icerme + baglanti reddi, kırmızı→yeşil, iki platform) |
 | R-60 | P3 | SKILL18 Task10 operasyonel dokumantasyonu ayri belge olarak yoktu | TAMAMLANDI (`docs/engineering/REPLICATION_OPERATIONS.md`) |
+| R-61 | P3 | SKILL18 Part D-3: replikasyon gecikme (lag) metrikleri ve saglik tanisi yoktu | EKLENDI (`VdbReplHealth`, kırmızı→yeşil, iki platform) |
 
 ---
 
@@ -3588,4 +3589,72 @@ okuyacagi bir belge yoktu.
   istedi, kod-kapi eslestirmesi istemedi).
 
 **Guven:** yuksek (her madde kaynakla eslesti)
+
+---
+
+### 14.11 R-61 - SKILL18 Part D-3: gecikme/saglik tanisi yoktu (P3) - EKLENDI
+
+**Durum:** EKLENDI (kirmizi→yesil, iki platform)
+
+**Dosya/satir**
+- `VDbReplV3.pas` - `TVdbReplHealthState`, `TVdbReplHealth`,
+  `VdbReplHealth`, `TransportNewestSeq`
+- `tests/repl_v3/repl_v3.lpr` - I grubu (i0..i11)
+- `docs/engineering/REPLICATION_OPERATIONS.md` - §11
+
+**Mekanizma ve etki (ekleme oncesi)**
+Operator, birincilin ne kadar geride oldugunu ya da ikincilin tasima
+dizinindeki gruplari uygulayip uygulamadigini yalniz `VdbReplStatus`in
+`LastSeq`/`Shipped` sayaclari ve dosya listesinden tahmin edebiliyordu.
+Ozellikle ikincil tarafta "tasima dizininde kac grup var, kaci uygulandi"
+sorusunun dogrudan cevabi yoktu; tani icin elle dizin taramak gerekiyordu.
+
+**Duzeltme**
+`VdbReplHealth(db, H, msg)` salt-okunur tani ekler; hicbir dosya yazmaz,
+kilit almaz, rol degistirmez.
+
+- Birincil: `SourceSeq` = yerel ChangeLog'un en buyuk seq'i,
+  `LocalSeq` = tasinan son seq, `GapSeqs` = fark.
+- Ikincil: `SourceSeq` = tasima dizinindeki en buyuk grup seq'i
+  (`g-*.vrgp` kanonik ad), `LocalSeq` = uygulanan son seq.
+- `NewestGroupAgeMs` = en yeni tasima dosyasinin DOS zaman damgasindan
+  yasi (2 sn cozunurluk, negatif 0'a kirpilir).
+- `State`: `vhsNoSlot`, `vhsStopped` (R-57), `vhsNoTransport`,
+  `vhsBacklog`, `vhsCurrent`.
+- Esik/alarm YOKTUR; yorum operatorundur. Tasima dizini bir baglanti ise
+  tani R-59 ile ayni sekilde REDDEDILIR (`TransportNewestSeq` ->
+  `ReplRejectReparse`).
+
+**Test (I grubu)**
+- i0 slot yok; i1 birincil baslat; i2 tasinmamis kayit -> `Backlog`
+  (`GapSeqs>=1`, `SourceSeq>LocalSeq`); i3 tasima; i4 `Current`,
+  `GapSeqs=0`, yas>=0.
+- i5 ikincil baslat; i6 tasima dizini dolu/uygulanmamis -> `Backlog`;
+  i7 uygula; i8 `Current`, `LocalSeq=SourceSeq`.
+- i9–i11 tasima dizini junction: slot baslar ama tani `False` +
+  `baglanti` mesaji.
+
+**Kanit (kirmizi→yesil)**
+
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows yesil | 110 PASS, 0 FAIL, 0 NOTRUN | `build/s9/repl/run_i_green.log` |
+| Windows kirmizi (HEAD + stub) | 100 PASS, 1 FAIL (i2) | `build/s9/repl_red3/run_red.log` |
+| Linux yesil (fpc 3.2.2) | 110 PASS, 0 FAIL | `/tmp/vdb_rpl02b_green_bfxgOl/run.log` |
+| Linux kirmizi | 100 PASS, 1 FAIL (i2) | `/tmp/vdb_rpl02b_red_LVOULA/run.log` |
+| Hedefli kapilar | 11/11 PASS | `build/s9/r61_gates.log` |
+| Regresyon kapilari | 8/8 PASS (repl_v3 110) | `build/s9/r61_reg.log` |
+
+Kirmizi kopya HEAD `6cac560` + yalniz tip/sozlesme ve `False` donen stub;
+kaynak `_fixed` ile geri yuklendi (`fc /b` temiz).
+
+**Kalan sinir**
+- Esik, alarm ve otomatik failover yoktur (bilincli).
+- `NewestGroupAgeMs` DOS zaman damgasina baglidir (yerel saat, ~2 sn).
+- Ikincinin uygulama zamani kalici saklanmaz; tani yalniz en yeni grubun
+  yasini verir, "ne zaman uygulandi" sorusunu cevaplamaz.
+- Birincil `GapSeqs` seq araligidir, kayit sayisi degildir; gunluk
+  kirpildiktan sonra "mevcut aralik" olarak okunmalidir.
+
+**Guven:** yuksek (iki platformda kirmizi→yesil; kapilar yesil)
 
