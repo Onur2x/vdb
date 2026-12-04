@@ -4370,6 +4370,17 @@ begin
       end
       else
         Move(FPfData[i][0], P^, VDB_PAGE_SIZE);
+      { R-52: on-okuma iscisi AYRI ve KILITSIZ bir handle ile okur; imaj
+        torn olabilir. Normal yoldaki butunluk denetimi burada da yapilir.
+        Imaj gecersizse onbellege ALINMAZ; `Result` False doner ve kilitli
+        normal yol (`ReadPageAt`) ayni sayfayi okuyup ayrintili `ecCorrupt`
+        hatasi verir. Bu kontrol olmadan yanlis sayfaya ait gecerli bir imaj
+        istenen sayfa olarak oturuma giriyordu (sessiz veri bozulmasi). }
+      try
+        CheckReadImage(PageNo, P);
+      except
+        on E: EVDbException do Exit;
+      end;
       Inc(FReads);
       { C-3: bayat sayfa korlemesine onbellege alinmaz. }
       CheckFreshRead(PageNo, P);

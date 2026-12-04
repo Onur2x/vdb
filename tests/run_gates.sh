@@ -232,6 +232,10 @@ build_gate read_scope_upgrade "$ROOT/tests/read_scope_upgrade/read_scope_upgrade
 # hata verilmeli; kapsam kilitsiz acik kalmamali.
 build_gate read_depth_restore "$ROOT/tests/read_depth_restore/read_depth_restore.lpr"
 
+# R-52: on-okuma iscisi ayri ve kilitsiz handle ile okur; imaj butunluk
+# denetiminden gecmeli. Yanlis sayfa imaji onbellege alinmamali.
+build_gate prefetch_integrity "$ROOT/tests/prefetch_integrity/prefetch_integrity.lpr"
+
 # R-43: FHoldDepth sahiplik bilmiyordu; rezervasyonu tutan thread disindaki
 # thread'ler de "kilit gerekmez" kisa yolundan gecip paylasimli kilidi
 # almiyordu. Kapi, ayri thread rezervasyon tutarken ana thread'in okuma
@@ -377,6 +381,7 @@ run_gate lock_upgrade_fail "$WORK/lock_upgrade_fail" lock_upgrade_fail
 run_gate lock_release_fail "$WORK/lock_release_fail" lock_release_fail
 run_gate read_scope_upgrade "$WORK/read_scope_upgrade" read_scope_upgrade
 run_gate read_depth_restore "$WORK/read_depth_restore" read_depth_restore "$WORK/run_read_depth_restore"
+run_gate prefetch_integrity "$WORK/prefetch_integrity" prefetch_integrity "$WORK/run_prefetch_integrity"
 run_gate read_hold_owner "$WORK/read_hold_owner" read_hold_owner
 run_gate datawrite_identity "$WORK/datawrite_identity" datawrite_identity
 run_gate close_gen_delete "$WORK/close_gen_delete" close_gen_delete "$WORK/run_close_gen_delete"

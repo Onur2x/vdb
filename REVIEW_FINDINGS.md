@@ -96,7 +96,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-49 | P2 | `Close` kilidi alamasa da `.gen` dosyasini siliyor: nesil sayaci ikiye bolunuyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-50 | P2 | Yedek kopyalari capraz-surec anlik goruntu kilidi tutmuyor: karisik sayfa imaji | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-51 | P2 | `EndIoWrite`/`ReleaseWrite` paylasimli kilidi geri alamazsa `FReadDepth` pozitif kaliyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
-| R-52 | P2 | `TryPrefetched` `CheckReadImage`'i atliyor: bozuk/torn sayfa onbellege giriyor | STATIK |
+| R-52 | P2 | `TryPrefetched` `CheckReadImage`'i atliyor: bozuk/torn sayfa onbellege giriyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-53 | P0 | Ölü süreçten kalan replikasyon kilidi kalıcı kesinti (kilit devralınmıyor) | DÜZELTİLDİ, kırmızı→yeşil |
 | R-54 | P1 | `CollectGroupFiles` her PUMP'ta tüm taşıma dizinini yeniden tarıyor: O(N²) verim düşüşü | DÜZELTİLDİ, kırmızı→yeşil |
 | R-55 | P1 | ChangeLog `SeqRange`/`ExtractGroups` her çağrıda tüm segmentleri çözüyor: ikinci O(N²) | DÜZELTİLDİ, kırmızı→yeşil |
@@ -1356,10 +1356,10 @@ incelenmemistir.
 
 ### 13.16 Sirada ne var
 
-1. **Calistirmali kanit bekleyen STATIK bulgular:** R-48, R-52
+1. **Calistirmali kanit bekleyen STATIK bulgular:** R-48
    (VDbPageStore yedek/onbellek). Her biri icin `proof_rel`'e
    kirmizi kontrol yaz, sonra duzelt, sonra tam kapi paketi.
-   (R-27, R-29, R-30, R-31, R-32, R-33, R-34, R-35, R-36, R-37, R-38, R-39, R-40, R-41, R-42, R-43, R-44, R-47, R-49, R-50 ve R-51 bu turda DUZELTILDI; kanitlari ilgili bolumlerde. R-36 ek olarak Linux konumsal okuma yarisi pread ile kapatildi, bkz. 13.18.9 "Ek (R-36b)".)
+   (R-27, R-29, R-30, R-31, R-32, R-33, R-34, R-35, R-36, R-37, R-38, R-39, R-40, R-41, R-42, R-43, R-44, R-47, R-49, R-50, R-51 ve R-52 bu turda DUZELTILDI; kanitlari ilgili bolumlerde. R-36 ek olarak Linux konumsal okuma yarisi pread ile kapatildi, bkz. 13.18.9 "Ek (R-36b)".)
 2. **R-27 (parser `IsRecursive` sifirlanmasi) DUZELTILDI.** Parser bayragi
    artik tum CTE listesine tasiyor; `RECURSIVE` olmadan kendine basvuran
    CTE `ecSyntaxError` ile reddediliyor (SM27). Kanit: `13.11b`.
@@ -2893,24 +2893,72 @@ alindi; duzeltilmis dosya `build/s9/VDbPageStore.r51_fixed.pas`.
 
 ### 13.18.25 R-52 - `TryPrefetched` sayfa imaji dogrulamasini atliyor (P2)
 
-**Durum:** STATIK
+**Durum:** DUZELTILDI (once CALISTIRILARAK DOGRULANDI)
 
 **Dosya/satir**
-- `VDbPageStore.pas:4178-4206` - `TryPrefetched`, ozellikle 4201-4204 yalniz `CheckFreshRead`
-- `VDbPageStore.pas:3544-3567` - normal yoldaki `CheckReadImage` (magic, `PageNoOf(P)=PageNo`, CRC)
+- `VDbPageStore.pas:4349-4388` - `TryPrefetched`; duzeltme 4373-4383
+- `VDbPageStore.pas:3715-3738` - normal yoldaki `CheckReadImage` (magic, `PageNoOf(P)=PageNo`, CRC)
+- `VDbPageStore.pas:3785` - `ReadPageAt` (3817'de `CheckReadImage` cagirir)
 
-**Mekanizma ve etki**
-Onbellek on-okuma yolu butunluk denetimini atliyor; on-okuma iscisi ayri ve
-kilitsiz handle ile okudugu icin tam bu kontrol eksikligi torn/yanlis sayfa
-imajini onbellege sokabilir. Bozuk sayfa gecerli sayilir; tam tarama yanlis
-veya sessiz eksik satir dondurebilir. Normal yolda ayni imaj `ecCorrupt` ile
-reddedilirdi.
+**Mekanizma ve etki (duzeltme oncesi)**
+Onbellek on-okuma yolu butunluk denetimini atliyordu; on-okuma iscisi AYRI ve
+KILITSIZ bir handle ile okudugu icin (`VdbPrefetchWorker`) imaj tam olarak bu
+kontrolun yakalamasi gereken torn/yanlis sayfa imaji olabiliyordu. `TryPrefetched`
+yalniz `Move` + `Inc(FReads)` + `CheckFreshRead` yapiyor, `CheckReadImage`
+cagirmiyordu. Sonuc: baska bir sayfanin GECERLI (CRC tutan) imaji istenen
+sayfa olarak oturuma giriyor, `GetPage`/`GetRawPage` sessizce yanlis satir
+donduruyordu. Normal (kilitli) yolda ayni imaj `ecCorrupt` ile reddedilirdi.
 
-**Oneri**
-`TryPrefetched` icinde `CheckReadImage(PageNo, P)` cagir (veya sifresiz dalda
-magic/PageNo/CRC denetle) ve ancak gecerse `Exit(True)`.
+**Duzeltme**
+`Move` sonrasi, `Inc(FReads)` oncesine `CheckReadImage(PageNo, P)` eklendi;
+`EVDbException` yakalanip `Exit` (Result False) ile onbellekten vazgecilir.
+Boylece gecersiz on-okuma imaji oturuma SOKULMAZ; `LoadFrame` ayni sayfayi
+`ReadPageAt` ile kilitli okur ve gercekten bozuksa kanonik `ecCorrupt`
+("sayfa %d: yanlis sayfa imaji (baslikta %d)") hatasini verir. `CheckFreshRead`
+davranisi (bayat sayfada `EVdbPageStale`) korunur. Bu, "on-okuma bir hiz
+optimizasyonudur, dogruluk degildir" sozlesmesini gerceklestirir: hatali
+on-okuma yalniz o sayfayi normal yola birakir.
 
-**Guven:** orta
+**Test**
+`tests/prefetch_integrity/prefetch_integrity.lpr` (17 kontrol). Depo olusturup
+12 canli heap sayfasi yazar (`AllocPage` + `PageInit` + `Release(no, True)` ->
+`Flush`), sonra diskte hedef sayfalarin imajini BASKA GECERLI bir sayfanin tam
+imajiyla degistirir (CRC gecerli, baslik PageNo yanlis). Yeniden acar, kapsam
+`AcquireRead`, `PrefetchForce := True`, `PrefetchWindow(1, PageCount-1)`,
+`PrefetchedPages > 0` dogrulanir; sonra:
+- S3 saglam kaynak `GetPage(A)` basarili ve baslik PageNo = A (yanlis pozitif yok),
+- S4 `GetPage(B)` istisna atar ve mesaj "yanlis sayfa" der,
+- S5 `GetRawPage(C)` (Dogrula=False) de ayni istisnayi atar.
+Dogrulama bicimi (magic/CRC bozma) yerine GECERLI-yanlis-sayfa kopyasi
+secildi: `PageCheckStruct` PageNo alanini karsilastirmadigi icin magic/CRC
+bozma zaten `GetPage` tarafindan reddediliyordu ve kusuru gostermezdi; asil
+eksik olan `CheckReadImage`'in PageNo denetimiydi.
+
+**Kanit tablosu**
+
+| Kosum | Sonuc |
+|---|---|
+| Duzeltme oncesi (`a414c0f`), Windows | 15 PASS, **2 FAIL** (S4, S5 `ok=True`; bozuk imaj kabul) |
+| Duzeltme oncesi, Linux (fpc 3.2.2) | 15 PASS, **2 FAIL** (ayni iki kontrol) |
+| Duzeltilmis, Windows (Delphi modu, fpc 3.2.4) | **17 PASS, 0 FAIL** |
+| Duzeltilmis, Linux (ObjFPC, fpc 3.2.2) | **17 PASS, 0 FAIL**, RC=0 |
+| Hedefli kapilar (`build/s9/r52_gates.sh`) | read_depth_restore 23P, prefetch_integrity 17P, lock_release_fail 30P, read_scope_upgrade 38P, read_hold_owner 11P, gate_idle_lock 14P, datawrite_identity 6P, checkpoint_view_consistency 34P; **SONUC: PASS** |
+| Genis regresyon (`build/s9/r52_reg.sh`) | single_file 35P, maint_lock 19P, backup_restore 31P, incremental_trunk 10P, close_gen_delete 9P, copy_read_lock 26P, failed_delete_consistency 56P, repl_v3 82P; **SONUC: PASS** |
+
+Loglar: `build/s9/pfi/run_green.log`, `build/s9/pfi_red/run_red.log`,
+`build/s9/r52_linux_green.log`, `build/s9/r52_linux_red.log`,
+`build/s9/r52_gates.log`, `build/s9/r52_reg.log`. Kirmizi kaynak
+`build/s9/VDbPageStore.r52_red.pas` (= `a414c0f:VDbPageStore.pas`), duzeltilmis
+`build/s9/VDbPageStore.r52_fixed.pas`.
+
+**Kalan sinir**
+- On-okuma imaji gecersizse sayfa normal yoldan ikinci kez okunur (kucuk hiz
+  kaybi); dogruluk lehine bilincli tercih.
+- Sifreli akista `VDbPageOpen` basarisizligi (zaten `Exit`) ile imaj
+  dogrulama hatasi ayni sekilde "onbellege alma" ile sonuclanir; ayrim normal
+  yolda ortaya cikar.
+
+**Guven:** yuksek (her iki platformda red -> green reproduksiyon)
 
 ---
 
