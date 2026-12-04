@@ -139,6 +139,9 @@ function VdbReplStatus(ABe: IVdbBackend; out AInfo: TVdbReplSlotInfo): Boolean;
 { v3: bu veritabaninin replikasyon kimligi (0 = alinamadi). Bagli tasimada
   grup basligi bu degerle karsilastirilir. }
 function VdbReplDbId(ABe: IVdbBackend): QWord;
+{ v3 teshis (test kapisi): tasima yolu guvenlik yardimcilari. }
+function VdbDebugPathInsideDir(const ADir, APath: string): Boolean;
+function VdbDebugRejectReparse(const APath: string; out AErr: string): Boolean;
 { Ikincil -> birincil terfi: devri (epoch) artirir, yazma kilidini kaldirir.
   Eski birincil ayni devirle yazamaz; acik ve denetlenebilir tek yol. }
 function VdbReplPromote(ABe: IVdbBackend; out AMsg: string): Boolean;
@@ -457,6 +460,71 @@ begin
       AErr := 'taban adi ayrac iceriyor';
       Exit;
     end;
+  end;
+  Result := True;
+end;
+
+{ Yol bilesenlerinden biri baglanti (symlink/reparse) mi? Unix'te
+  FileGetAttr baglantiyi COZER; bu yuzden lstat kullanilir. Windows'ta
+  junction/symlink FILE_ATTRIBUTE_REPARSE_POINT tasir. }
+function ReplIsLink(const APath: string): Boolean;
+{$IFDEF UNIX}
+var
+  st: BaseUnix.Stat;
+{$ELSE}
+var
+  a: Integer;
+{$ENDIF}
+begin
+{$IFDEF UNIX}
+  Result := (BaseUnix.fpLStat(APath, st) = 0) and
+    ((st.st_mode and S_IFMT) = S_IFLNK);
+{$ELSE}
+  a := FileGetAttr(APath);
+  { FILE_ATTRIBUTE_REPARSE_POINT = $400: junction ve symlink tasir.
+    faSymLink sabiti tasinabilirlik uyarisi verdigi icin deger sabittir. }
+  Result := (a <> -1) and ((a and $400) <> 0);
+{$ENDIF}
+end;
+
+{ Kanonik icerme: APath, ADir agacinin ICINDE mi? ExpandFileName '..'
+  bilesenlerini cozer; Windows'ta harf buyuklugu duyarsizdir. }
+function ReplPathInsideDir(const ADir, APath: string): Boolean;
+var
+  d, p: string;
+begin
+  d := IncludeTrailingPathDelimiter(ExpandFileName(ADir));
+  p := ExpandFileName(APath);
+  {$IFDEF WINDOWS}
+  d := LowerCase(d);
+  p := LowerCase(p);
+  {$ENDIF}
+  Result := (Length(p) > Length(d)) and (Copy(p, 1, Length(d)) = d);
+end;
+
+{ Yol boyunca (dizinler ve son dosya) baglanti noktasi var mi? Yalniz son
+  bilesene bakmak yetmez: ara dizin bir junction/symlink ise hedef agacin
+  DISINA cikar. Boyle bir yoldan grup okumak/restore etmek REDDEDILIR. }
+function ReplRejectReparse(const APath: string; out AErr: string): Boolean;
+var
+  p, parent: string;
+  guard: Integer;
+begin
+  AErr := '';
+  Result := False;
+  p := ExcludeTrailingPathDelimiter(ExpandFileName(APath));
+  guard := 0;
+  while (p <> '') and (guard < 64) do
+  begin
+    if ReplIsLink(p) then
+    begin
+      AErr := 'tasima yolunda baglanti (reparse) noktasi var: ' + p;
+      Exit;
+    end;
+    parent := ExcludeTrailingPathDelimiter(ExtractFileDir(p));
+    if (parent = '') or (parent = p) then Break;
+    p := parent;
+    Inc(guard);
   end;
   Result := True;
 end;
@@ -890,6 +958,9 @@ begin
   FillChar(H, SizeOf(H), 0);
   H.BaseName := '';
   H.SlotName := '';
+  { Yol boyunca baglanti noktasi varsa hic okumadan reddet: aksi halde
+    tasima dizini disindaki bir dosya "grup" gibi okunabilirdi. }
+  if not ReplRejectReparse(APath, AErr) then Exit;
   S := TFileStream.Create(APath, fmOpenRead or fmShareDenyNone);
   try
     if S.Size < VDBREPL_HDR_ID then
@@ -1194,6 +1265,10 @@ begin
       AErr := 'tasima dizini olusturulamadi: ' + dir;
       Exit;
     end;
+    { Birincil de yazmadan once baglanti noktasini reddeder: tasima dizini
+      disina yazmak (junction/symlink) sessiz veri sizintisi olurdu. }
+    if not ReplRejectReparse(dir, AErr) then
+      Exit;
     { Ilk tasima: taban imaji + isareti (ikincil kurulumu icin). }
     if S.Shipped = 0 then
     begin
@@ -1451,6 +1526,19 @@ begin
             Exit;
           end;
           bp := IncludeTrailingPathDelimiter(dir) + 'bases' + PathDelim + H.BaseName;
+          { Kanonik icerme + baglanti denetimi: '<slot>/bases' bir junction
+            ise restore BASKA bir agactan okur ve tasima dizini siniri
+            anlamsiz kalir. }
+          if not ReplPathInsideDir(IncludeTrailingPathDelimiter(dir) + 'bases', bp) then
+          begin
+            AErr := 'taban imaji tasima dizini disinda: ' + H.BaseName;
+            Exit;
+          end;
+          if not ReplRejectReparse(bp, err) then
+          begin
+            AErr := err;
+            Exit;
+          end;
           if not FileExists(bp) then
           begin
             AErr := 'taban imaji yok: ' + bp;
@@ -1996,6 +2084,16 @@ begin
   host := ReplHostOf(ABe);
   if host <> nil then
     Result := host.ReplDbId;
+end;
+
+function VdbDebugPathInsideDir(const ADir, APath: string): Boolean;
+begin
+  Result := ReplPathInsideDir(ADir, APath);
+end;
+
+function VdbDebugRejectReparse(const APath: string; out AErr: string): Boolean;
+begin
+  Result := ReplRejectReparse(APath, AErr);
 end;
 
 function VdbReplStatus(ABe: IVdbBackend; out AInfo: TVdbReplSlotInfo): Boolean;

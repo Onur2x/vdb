@@ -103,6 +103,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-56 | P1 | R-55 segment dizini süreç genelinde kilitsiz paylaşılıyor (eşzamanlı PUMP) | DÜZELTİLDİ, 82/82 |
 | R-57 | P1 | `STOP REPLICATION` bir standby'yi sessizce yazılabilir yapıyordu (split-brain) | DÜZELTİLDİ (kırmızı→yeşil, iki platform) |
 | R-58 | P2 | Tasima grubu DB/slot kimligine bagli degildi (ayni anahtarli baska DB/slot gruplari uygulanabilirdi) | DÜZELTİLDİ, format v3 (kırmızı→yeşil, iki platform) |
+| R-59 | P2 | Tasima dizinindeki reparse/symlink (junction) noktalari denetlenmiyordu: okuma/yazma/restore tasima agacinin disina cikabiliyordu | DÜZELTİLDİ (kanonik icerme + baglanti reddi, kırmızı→yeşil, iki platform) |
 
 ---
 
@@ -3370,10 +3371,10 @@ kapatildi, RPL-02'nin kimlik baglama siniri da R-58 ile kapatildi. Bulgu -> kani
 | RPL-06 PUMP SaveSlot sonucu | KAPALI | `VdbReplPump`: `if not SaveSlot(...) then Exit(False)` |
 | RPL-07 grup/kopya atomik | KAPALI | `WriteGroupFile`, `CopyFileAtomic` ayni temp+fsync+replace deseni |
 | RPL-08 parser sinirlari | KAPALI | magic/surum/CRC/kind/flags/uzunluk/tam boyut/nonce/tag/DataCrc; `repl_v3` C |
-| RPL-09 path traversal | KAPALI | `SafeBaseName` tek bilesen (ayrac, `..`, `:`, kontrol karakteri reddi) + `ReadGroupFile`/`ApplyOnce` zorunlu; `repl_v3` C5 |
+| RPL-09 path traversal | KAPALI (reparse R-59) | `SafeBaseName` tek bilesen (ayrac, `..`, `:`, kontrol karakteri reddi) + `ReadGroupFile`/`ApplyOnce` zorunlu; kanonik icerme + yol boyunca baglanti reddi (`ReplPathInsideDir`/`ReplRejectReparse`); `repl_v3` C5 + H |
 | RPL-10 replikasyonda ChangeLog durabilitesi | KAPALI | `ReplEnsureDurableLog` (START ve PROMOTE) |
 | RPL-11 `run_gates.sh` OpenSSL env | KAPALI | `VDB_USER_CRYPTO_DLL` saklanir; kapilar gercekten kosar ya da SKIP |
-| RPL-12 V3 replikasyon kapisi | KAPALI | `tests/repl_v3/repl_v3.lpr` (88 kontrol) + `run_gates.sh` kaydi |
+| RPL-12 V3 replikasyon kapisi | KAPALI | `tests/repl_v3/repl_v3.lpr` (98 kontrol) + `run_gates.sh` kaydi |
 
 **Kalan gercek sinirlar (dokumante edilmis, kapatilmadi)**
 - ~~Grup dosyasi basligi DB/slot KIMLIGINE bagli degil~~ **DUZELTILDI (R-58,
@@ -3384,7 +3385,9 @@ kapatildi, RPL-02'nin kimlik baglama siniri da R-58 ile kapatildi. Bulgu -> kani
   olarak imkansizdir; ancak tasima dizinindeki bir reparse/symlink noktasi
   ayrica denetlenmez. Tasima dizinine yazabilen bir saldirgan grup
   dosyasini da degistirebileceginden (MAC bunu yakalar) bu, mevcut tehdit
-  modelinde ek bir yetki vermez.
+  modelinde ek bir yetki vermez. **DUZELTILDI (R-59):** tasima yolu artik
+  kanonik icerme + yol boyunca baglanti (reparse) reddi ile denetlenir;
+  okuma, yazma ve taban RESTORE noktalarinda zorunludur. Bakiniz §14.9.
 - SKILL18 Task10'un istedigi operasyonel dokumantasyon ayri bir belge
   olarak yazilmadi; sozlesme bu bolumde ve `repl_v3` testlerinde kayitli.
 
@@ -3453,6 +3456,78 @@ Loglar: `build/s9/repl/run_green.log`, `build/s9/repl_red/run_red.log`,
   Yari yolda kalan bir standby slotu yeniden kurulmalidir.
 - Kaynak kimligi TOFU ile ogrenilir; ilk grubun guvenilir kanaldan gelmesi
   gerekir (tasima dizini zaten MAC ile korunur).
+
+**Guven:** yuksek (iki platformda kirmizi -> yesil)
+
+### 14.9 R-59 - Tasima dizinindeki reparse/symlink noktalari denetlenmiyordu (P2) - DUZELTILDI
+
+**Durum:** DUZELTILDI (once CALISTIRILARAK DOGRULANDI, iki platform)
+
+**Dosya/satir**
+- `VDbReplV3.pas` - `ReplIsLink`, `ReplPathInsideDir`,
+  `ReplRejectReparse`; uygulama noktalari `ReadGroupFile` (okumadan once),
+  `ShipOnce` (tasima dizinine yazmadan once), `ApplyOnce` (taban RESTORE
+  yolu: icerme + baglanti); teshis erisimcileri `VdbDebugPathInsideDir`,
+  `VdbDebugRejectReparse`
+- `tests/repl_v3/repl_v3.lpr` - H grubu (h0..h9), `MakeDirLink`,
+  `RunCmdW`
+
+**Mekanizma ve etki (duzeltme oncesi)**
+`SafeBaseName` yalnizca TEK dosya adi oldugunu garanti ediyordu; bu yol
+bilesenleriyle (`..`, ayrac, surucu) kacisi engelliyordu. Ancak tasima
+dizini icindeki bir nokta (Windows junction veya Unix symlink) baska bir
+agaca isaret ederse, `<dest>/<slot>/bases` uzerinden yapilan taban RESTORE
+ve grup okuma/yazma o agactan islem goruyordu. Yani "tasima dizini" siniri
+baglanti uzerinden asilabiliyordu. Ayni sekilde bir grup dosyasi baglanti
+ise tasima disindaki bir dosya okunabilirdi.
+
+**Duzeltme**
+- `ReplIsLink`: Unix'te `fpLStat` + `S_IFLNK` (FileGetAttr baglantiyi
+  cozerdi), Windows'ta `FileGetAttr and FILE_ATTRIBUTE_REPARSE_POINT
+  ($400)`. Windows'ta `faSymLink` sabiti tasinabilirlik uyarisi verdigi
+  icin deger dogrudan sabittir.
+- `ReplPathInsideDir`: `ExpandFileName` ile `..` bilesenlerini cozer ve
+  harf duyarsiz (Windows) onek karsilastirmasi yapar; kanonik icerme.
+- `ReplRejectReparse`: yolu son bilesenden kok'e kadar dolasir; herhangi
+  bir bilesen baglanti ise acik hatayla reddeder (yalniz son bilesene
+  bakmak yetmez, ara dizin de baglanti olabilir).
+- Uygulama: `ReadGroupFile` dosyayi acmadan once; `ShipOnce` tasima
+  dizinini olusturduktan sonra yazmadan once; `ApplyOnce` taban imajini
+  `RestoreFrom` cagirmadan once icerme + baglanti denetimi. Hata halinde
+  islem REDDEDILIR (fail-closed).
+
+**Test**
+`tests/repl_v3/repl_v3.lpr`: yeni H grubu (h0..h9). h3/h4 kanonik icerme
+kabul/`..` reddi; h5 Windows'ta `mklink /J`, Unix'te `fpSymLink` ile
+`<slot>/bases` baglantisi kurar; h6 baglanti reddi; h7 temiz yol kabul;
+h8/h9 baglantili tasima dizininden taban RESTORE'un REDDEDILDIGINI uctan
+uca dogrular.
+
+**Kanit tablosu**
+
+| Kosum | Sonuc |
+|---|---|
+| Duzeltme oncesi (HEAD `5c9dd17`), Windows | **95 PASS, 3 FAIL** (h4, h6, h9) |
+| Duzeltme oncesi, Linux (fpc 3.2.2) | **95 PASS, 3 FAIL** (ayni uc kontrol) |
+| Duzeltilmis, Windows (Delphi modu, fpc 3.2.4) | **98 PASS, 0 FAIL, 0 NOTRUN** |
+| Duzeltilmis, Linux (ObjFPC, fpc 3.2.2) | **98 PASS, 0 FAIL, 0 NOTRUN** |
+| Hedefli kapilar (`build/s9/r4546_gates.sh`, 11 kapi) | **SONUC: PASS** |
+| Genis regresyon (`build/s9/r4546_reg.sh`, 8 kapi) | **SONUC: PASS** (repl_v3 98P) |
+
+Loglar: `build/s9/repl/run_h_green.log`, `build/s9/repl_red2/run_red.log`,
+`build/s9/r59_linux_green.log`, `build/s9/r59_linux_red.log`,
+`build/s9/r59_gates.log`, `build/s9/r59_reg.log`.
+
+**Kalan sinir**
+- Denetim yol bilesenlerini (dizin + dosya) kapsar; denetim ile gercek
+  acma/yazma arasinda baglantinin sonradan degistirilmesi (TOCTOU) teorik
+  bir yaris penceresidir. Tasima dizinine yazabilen bir saldirgan zaten
+  grup MAC'ini de gecemedigi icin mevcut tehdit modelinde ek yetki
+  vermez; tam kapatma platforma ozgu "yeniden parse etmeden ac" API'si
+  gerektirir.
+- Denetim `ExpandFileName` ile sembolik ust dizinleri cozer; cok uzun/ag
+  yollari icin `guard` siniri (64 bilesen) asilirsa yol kabul edilir
+  (pratikte tasima dizinleri sigdir).
 
 **Guven:** yuksek (iki platformda kirmizi -> yesil)
 

@@ -1520,6 +1520,139 @@ begin
   end;
 end;
 
+{ --- H: tasima yolu guvenligi (baglanti/reparse) -------------------------- }
+
+function RunCmdW(const AExe: string; const AArgs: array of string): Integer;
+var
+  pr: TProcess;
+  i: Integer;
+begin
+  pr := TProcess.Create(nil);
+  try
+    pr.Executable := AExe;
+    pr.Options := [poWaitOnExit];
+    for i := 0 to High(AArgs) do
+      pr.Parameters.Add(AArgs[i]);
+    pr.Execute;
+    Result := pr.ExitStatus;
+  finally
+    pr.Free;
+  end;
+end;
+
+{ Windows'ta junction (mklink /J) yonetici gerektirmez; Unix'te symlink.
+  Test, tasima dizinine yazabilen bir saldirganin <slot>/bases'i baska bir
+  agaca baglamasini taklit eder. }
+function MakeDirLink(const ALink, ATarget: string): Boolean;
+begin
+  {$IFDEF WINDOWS}
+  Result := RunCmdW('cmd.exe', ['/c', 'mklink', '/J', ALink, ATarget]) = 0;
+  {$ELSE}
+  Result := fpSymLink(PChar(ATarget), PChar(ALink)) = 0;
+  {$ENDIF}
+end;
+
+procedure RunH;
+var
+  dir, pdb, sdb, ship, ship2, dis, img, imgPath, msg, err: string;
+  bp, bs: IVdbBackend;
+  ok, baseInst: Boolean;
+  total: Int64;
+  i: Integer;
+  sr: TSearchRec;
+  basesDir: string;
+begin
+  dir := GRoot + 'h';
+  WipeDir(dir);
+  ForceDirectories(dir);
+  pdb := dir + PathDelim + 'p.odb';
+  sdb := dir + PathDelim + 's.odb';
+  ship := dir + PathDelim + 'ship';
+  ship2 := dir + PathDelim + 'ship2';
+  dis := dir + PathDelim + 'sizinti';
+  bp := nil;
+  bs := nil;
+  try
+    bp := OpenPlain(pdb, 0);
+    (bp as TVdbBackendV3).EnableChangeLog(True);
+    for i := 1 to 5 do
+    begin
+      bp.Put(2000 + i, BytesOf(Format('h%d', [i])));
+      bp.Flush;
+    end;
+    ok := VdbReplStart(bp, True, SLOT, ship, msg);
+    Chk('h0_primary_start', ok, msg);
+    if not ok then Exit;
+    ok := PumpAll(bp, 30, total, baseInst, err);
+    Chk('h1_primary_ship', ok and (total >= 1),
+      Format('shipped=%d err=%s', [total, err]));
+    if not ok then Exit;
+
+    basesDir := IncludeTrailingPathDelimiter(ship) + SLOT + PathDelim + 'bases';
+    img := '';
+    if DirectoryExists(basesDir) then
+      if FindFirst(IncludeTrailingPathDelimiter(basesDir) + '*', faAnyFile, sr) = 0 then
+      begin
+        repeat
+          if (sr.Attr and faDirectory) = 0 then
+          begin
+            img := sr.Name;
+            Break;
+          end;
+        until FindNext(sr) <> 0;
+        FindClose(sr);
+      end;
+    Chk('h2_taban_imaji_var', img <> '', img);
+    if img = '' then Exit;
+    imgPath := IncludeTrailingPathDelimiter(basesDir) + img;
+
+    { Saf mantik: kanonik icerme. }
+    ok := VdbDebugPathInsideDir(basesDir, imgPath);
+    Chk('h3_icerme_kabul', ok, imgPath);
+    ok := VdbDebugPathInsideDir(basesDir,
+      IncludeTrailingPathDelimiter(ship) + SLOT + PathDelim + '..' + PathDelim + 'x.vdb');
+    Chk('h4_icerme_disari_red', not ok, '.. kacisi reddedildi');
+
+    { Disarida bir dizin + imaj kopyasi; <slot>/bases buna baglanacak. }
+    ForceDirectories(dis);
+    WriteWhole(IncludeTrailingPathDelimiter(dis) + img, ReadWhole(imgPath));
+    ForceDirectories(IncludeTrailingPathDelimiter(ship2) + SLOT);
+    ok := MakeDirLink(IncludeTrailingPathDelimiter(ship2) + SLOT + PathDelim + 'bases',
+      ExcludeTrailingPathDelimiter(dis));
+    Chk('h5_baglanti_olusturuldu', ok,
+      IncludeTrailingPathDelimiter(ship2) + SLOT + PathDelim + 'bases');
+    if not ok then Exit;
+
+    err := '';
+    ok := VdbDebugRejectReparse(IncludeTrailingPathDelimiter(ship2) + SLOT +
+      PathDelim + 'bases' + PathDelim + img, err);
+    Chk('h6_baglanti_reddedildi', (not ok) and (Pos('baglanti', err) > 0), err);
+    err := '';
+    ok := VdbDebugRejectReparse(imgPath, err);
+    Chk('h7_temiz_yol_kabul', ok, err);
+
+    { Uctan uca: baglanti uzerinden taban KURULMAMALI. }
+    CraftV3(IncludeTrailingPathDelimiter(ship2) + SLOT + PathDelim +
+      'g-00000000000000000001.vrgp', 1, 1, 0, 1, nil, img, 0,
+      VdbReplDbId(bp), SLOT);
+    bs := OpenPlain(sdb, 0);
+    (bs as TVdbBackendV3).EnableChangeLog(True);
+    ok := VdbReplStart(bs, False, SLOT, ship2, msg);
+    Chk('h8_standby_start', ok, msg);
+    if ok then
+    begin
+      ok := VdbReplPump(bs, total, baseInst, msg);
+      Chk('h9_baglantidan_restore_red', (not ok) and (Pos('baglanti', msg) > 0),
+        Format('ok=%s msg=%s', [BoolToStr(ok, True), msg]));
+    end
+    else
+      Chk('h9_baglantidan_restore_red', False, msg);
+  finally
+    bs := nil;
+    bp := nil;
+  end;
+end;
+
 { --- cocuk surec modlari -------------------------------------------------- }
 
 procedure ChildPump;
@@ -1611,6 +1744,8 @@ begin
   RunF;
   WriteLn('BILGI grup G: sifreleme');
   RunG;
+  WriteLn('BILGI grup H: tasima yolu guvenligi (baglanti/reparse)');
+  RunH;
 
   WriteLn('SONUC: ', GPass, ' PASS, ', GFail, ' FAIL, ', GNotRun, ' NOTRUN');
   if GFail > 0 then
