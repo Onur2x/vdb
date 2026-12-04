@@ -2043,8 +2043,14 @@ begin
     if FLockedExcl then Exit;
     if FHoldDepth > 0 then Exit;
     if FWriteDepth > 0 then Exit;
-    FReadDepth := 0;
-    FReadMark := '';
+    { R-42: OKUMA KAPSAMI (FReadDepth) BURADA SIFIRLANMAZ. Eskiden
+      sifirlaniyordu; sonuc: AcquireWrite'in "yukseltme dustu, paylasimli
+      kilide don" except dali hic calismiyordu (FReadDepth > 0 kosulu hep
+      yanlisti) ve basarisiz yukseltmeden sonra acik okuma kapsami KILITSIZ
+      kaliyordu. Kapsam hala aciktir; yalnizca OS paylasimli kilidi birakilir.
+      Yukseltme basarisiz olursa cagiran kilidi geri alir; basarili olursa
+      kapsam yazma boyunca acik kalir ve ReleaseWrite/ReleaseDataWrite
+      paylasimli kilidi geri alir (bkz. R-41). }
     if FLockedShared then
     begin
       VDbUnlockStream(FStream);
@@ -2449,31 +2455,36 @@ begin
       FLockedShared := False;
       FLocked := False;
     end;
-    { v3.18: YAZAR REZERVASYONU. Uzun acik islem yalniz rezervasyonu tutar
-      (bkz. AcquireWriteHold); kisa yazma yolu da AYNI rezervasyonu almak
-      ZORUNDA, yoksa acik bir islem varken ikinci yazar paralel girer ve
-      sira garantisi kaybolur. Rezervasyon `.gen` handle'inda tutulur.
-      FHoldDepth > 0 ise rezervasyon zaten BIZDE. }
-    if FHoldDepth = 0 then
-    begin
-      { v3.18 dilim 6: ACILIS rezervasyon ALMAZ (AcquireWriteOpen). Rezervasyon
-        ISLEMLERI siralar; acilis ise yalnizca kisa bir kritik bolum icin tam
-        kilide ihtiyac duyar. Once acilis da rezervasyon istiyordu ve acik bir
-        islem tutan surec varken ikinci yazar HIC ACILAMIYORDU (olculdu:
-        lockchk 3c "yazar rezervasyonu 500 ms icinde alinamadi"). }
-      if not FSkipReserve then
-      begin
-        LockReserve;
-        FReserved := True;
-      end;
-    end;
-    { P-84: LockExclusive basarisiz olursa rezervasyon SIZIYORDU (FReserved
-      True, .gen uzerinde EX kilit acikta kaliyordu) — sonraki tum yazarlar
-      surecin kalaninda bloklaniyordu (prochk/Linux'ta cocuk surecler 20 sn
-      sonra 'yazar rezervasyonu alinamadi' ile dustu; strace ile olculdu).
-      Windows'ta da ayni sizinti varydi (aralik kilidi sızar), yalnizca
-      yarisma pencerelerinde gorunmuyordu. }
+    { R-42: Paylasimli kilit yukarida birakildi. Rezervasyon ya da tam kilit
+      alinamazsa acik okuma kapsami KILITSIZ kalmasin; iki hata da ayni
+      kurtarma yolundan gecer (rezervasyonu geri al, paylasimliya don).
+      Eskiden rezervasyon blogu try'in DISINDAYDI: LockReserve hata verirse
+      kurtarma hic calismiyordu. }
     try
+      { v3.18: YAZAR REZERVASYONU. Uzun acik islem yalniz rezervasyonu tutar
+        (bkz. AcquireWriteHold); kisa yazma yolu da AYNI rezervasyonu almak
+        ZORUNDA, yoksa acik bir islem varken ikinci yazar paralel girer ve
+        sira garantisi kaybolur. Rezervasyon `.gen` handle'inda tutulur.
+        FHoldDepth > 0 ise rezervasyon zaten BIZDE. }
+      if FHoldDepth = 0 then
+      begin
+        { v3.18 dilim 6: ACILIS rezervasyon ALMAZ (AcquireWriteOpen). Rezervasyon
+          ISLEMLERI siralar; acilis ise yalnizca kisa bir kritik bolum icin tam
+          kilide ihtiyac duyar. Once acilis da rezervasyon istiyordu ve acik bir
+          islem tutan surec varken ikinci yazar HIC ACILAMIYORDU (olculdu:
+          lockchk 3c "yazar rezervasyonu 500 ms icinde alinamadi"). }
+        if not FSkipReserve then
+        begin
+          LockReserve;
+          FReserved := True;
+        end;
+      end;
+      { P-84: LockExclusive basarisiz olursa rezervasyon SIZIYORDU (FReserved
+        True, .gen uzerinde EX kilit acikta kaliyordu) — sonraki tum yazarlar
+        surecin kalaninda bloklaniyordu (prochk/Linux'ta cocuk surecler 20 sn
+        sonra 'yazar rezervasyonu alinamadi' ile dustu; strace ile olculdu).
+        Windows'ta da ayni sizinti varydi (aralik kilidi sızar), yalnizca
+        yarisma pencerelerinde gorunmuyordu. }
       Trace('write:ex');
       LockExclusive;
     except
@@ -2789,27 +2800,39 @@ begin
     if FGenStream = nil then
       raise EVdbPageStore.Create(
         'yazar rezervasyonu kurulamadi: degisiklik sayaci yok: ' + FPath);
-    LockReserve;
-    FReserved := True;
-    gotHold := False;
+    { R-42: LockReserve paylasimli kilidi birakir (bkz. ReleaseReadForUpgrade).
+      Rezervasyon ya da tazeleme duserse acik okuma kapsami kilitsiz kalmasin:
+      asagidaki except paylasimliya doner, sonra hata yukari tasinir. }
     try
-      { v3.63 (SKILL5 7.1): rezervasyon alindi; dosya kimligi hala ayni mi? }
-      EnsureFileIdentity;
-      { v3.21: rezervasyon bizdeyken baska bir yazar commit edemez; nesil
-        degismediyse tam kilit turu gereksiz (bkz. TryAcquireWriteHold). }
-      if ReadGen <> FSigGen then
-        RefreshUnderExclusive;
-      { B-05: derinlik YALNIZ rezervasyon basariyla kurulduktan sonra
-        artar; artirma ile rezervasyon 1:1 kalir. }
-      FHoldDepth := 1;
-      gotHold := True;
-    finally
-      { Istisna FHoldDepth := 1 oncesine duserse rezervasyon sizmaz. }
-      if not gotHold then
-      begin
-        UnlockGen;
-        FReserved := False;
+      LockReserve;
+      FReserved := True;
+      gotHold := False;
+      try
+        { v3.63 (SKILL5 7.1): rezervasyon alindi; dosya kimligi hala ayni mi? }
+        EnsureFileIdentity;
+        { v3.21: rezervasyon bizdeyken baska bir yazar commit edemez; nesil
+          degismediyse tam kilit turu gereksiz (bkz. TryAcquireWriteHold). }
+        if ReadGen <> FSigGen then
+          RefreshUnderExclusive;
+        { B-05: derinlik YALNIZ rezervasyon basariyla kurulduktan sonra
+          artar; artirma ile rezervasyon 1:1 kalir. }
+        FHoldDepth := 1;
+        gotHold := True;
+      finally
+        { Istisna FHoldDepth := 1 oncesine duserse rezervasyon sizmaz. }
+        if not gotHold then
+        begin
+          UnlockGen;
+          FReserved := False;
+        end;
       end;
+    except
+      if (FReadDepth > 0) and (not FLockedShared) then
+      begin
+        FLockedShared := TakeSharedLock;
+        FLocked := FLockedShared;
+      end;
+      raise;
     end;
   finally
     LeaveCriticalSection(FWriteCs);

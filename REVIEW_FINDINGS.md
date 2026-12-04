@@ -86,7 +86,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-39 | P3 | `NowUnixMS` gercek ms degil (1 s kayma) | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-40 | P1 | `AcquireDataWrite` kilit yukseltmesi `try` disinda: busy'de kilit sessizce kayboluyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-41 | P2 | `ReleaseWrite`/`ReleaseDataWrite` sabit 5000 ms, hatayi yutuyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
-| R-42 | P3 | `AcquireWrite` yukseltme kurtarma dali olu kod | STATIK |
+| R-42 | P3 | `AcquireWrite` yukseltme kurtarma dali olu kod | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-43 | P2 | `FHoldDepth` sahiplik bilmiyor (thread'ler birbirinin rezervasyonunu sayiyor) | STATIK |
 | R-44 | P2 | `AcquireDataWrite` `EnsureFileIdentity`/`RefreshIfStaleForce` sirasini atliyor | STATIK |
 | R-45 | P3 | `GenRefEnsure` kilitsiz tembel baslatma (cift init) | STATIK |
@@ -1360,7 +1360,7 @@ incelenmemistir.
    (VDbPageStore kilit); R-47, R-49,
    R-50, R-51, R-52 (VDbPageStore yedek/onbellek). Her biri icin `proof_rel`'e
    kirmizi kontrol yaz, sonra duzelt, sonra tam kapi paketi.
-   (R-27, R-29, R-30, R-31, R-32, R-33, R-34, R-35, R-36, R-37, R-38, R-39, R-40 ve R-41 bu turda DUZELTILDI; kanitlari ilgili bolumlerde. R-36 ek olarak Linux konumsal okuma yarisi pread ile kapatildi, bkz. 13.18.9 "Ek (R-36b)".)
+   (R-27, R-29, R-30, R-31, R-32, R-33, R-34, R-35, R-36, R-37, R-38, R-39, R-40, R-41 ve R-42 bu turda DUZELTILDI; kanitlari ilgili bolumlerde. R-36 ek olarak Linux konumsal okuma yarisi pread ile kapatildi, bkz. 13.18.9 "Ek (R-36b)".)
 2. **R-27 (parser `IsRecursive` sifirlanmasi) DUZELTILDI.** Parser bayragi
    artik tum CTE listesine tasiyor; `RECURSIVE` olmadan kendine basvuran
    CTE `ecSyntaxError` ile reddediliyor (SM27). Kanit: `13.11b`.
@@ -2282,18 +2282,88 @@ Kapi `tests/run_gates.sh`'e kaydedildi (`build_gate lock_release_fail`,
 
 ### 13.18.15 R-42 - `AcquireWrite` yukseltme kurtarma dali olu kod (P3)
 
-**Durum:** STATIK
+**Durum:** DUZELTILDI (once CALISTIRILARAK DOGRULANDI)
 
-**Dosya/satir**
+**Ilk bulgu** (duzeltme oncesi satir numaralari)
 - `VDbPageStore.pas:2476-2480` - `except` icinde `if FReadDepth > 0 then`
 - `VDbPageStore.pas:1871, 2037` - `ReleaseReadForUpgrade` kosulsuz
   `FReadDepth := 0`
 
-**Etki**
-Kurtarma dali hic calismaz; yukseltme hatasinda paylasimli kilide donulmez.
+**Mekanizma ve etki**
+`AcquireWrite` yukseltme icin paylasimli kilidi birakir, sonra
+`LockReserve`/`LockExclusive` ister. Her iki cagri da once
+`ReleaseReadForUpgrade`'i cagirir; bu rutin kosulsuz `FReadDepth := 0`
+yaptigi icin `except` icindeki `if FReadDepth > 0` kurtarma dali HIC
+calismiyordu. Basarisiz yukseltmede paylasimli kilide donulmuyor, acik
+okuma kapsami kilitsiz kaliyordu; ayni sekilde basarili yukseltmeden sonra
+`ReleaseWrite`/`ReleaseDataWrite` "okuma kapsami var" bilgisini goremedigi
+icin paylasimli kilidi geri almiyordu. Rezervasyon blogunun `try` disinda
+olmasi ayri bir delikti: `LockReserve` hata verdiginde kurtarma yolu hic
+calismiyordu. `AcquireWriteHold` de ayni deseni tasiyordu.
 
-**Oneri**
-`ReleaseReadForUpgrade` derinligi saklayip geri yukle; ya da dali kaldir.
+**Duzeltme**
+- `ReleaseReadForUpgrade` (`VDbPageStore.pas:2037-2063`): `FReadDepth`/
+  `FReadMark` artik sifirlanmaz. Rutin yalnizca OS paylasimli kilidini
+  birakir; okuma kapsami hala acik oldugu icin cagiran kurtarma dalinda
+  `if FReadDepth > 0` gercekten calisir. Erken cikislar (`FLockedExcl`,
+  `FHoldDepth > 0`, `FWriteDepth > 0`) aynen korundu.
+- `AcquireWrite` (`VDbPageStore.pas:2452-2502`): rezervasyon blogu
+  (`LockReserve; FReserved := True`) `try` icine alindi; tek `except` hem
+  rezervasyon hem tam kilit hatasini karsilar: rezervasyonu geri alir,
+  `FReadDepth > 0` ise `TakeSharedLock` ile paylasimli kilide doner ve
+  hatayi yukari tasir. Tazeleme hatasi temizligi (2511-2526) degismedi.
+- `AcquireWriteHold` (`VDbPageStore.pas:2803-2836`): rezervasyon + kimlik
+  dogrulama + tazeleme blogu dis `try`/`except` icine alindi; hata halinde
+  rezervasyon `finally` ile sizmaz, `FReadDepth > 0` ise paylasimli kilit
+  geri alinir. `LeaveCriticalSection` finally'si korundu.
+- Cagiranlar (`CommitBatch`, arka plan checkpoint, kapanis checkpoint)
+  degistirilmedi: istisna sozlesmesi ayni, yalniz defter artik tutarli.
+
+**Test**
+`tests/read_scope_upgrade/read_scope_upgrade.lpr` (yeni kapi; 38 kontrol,
+Windows'a ozel RW6/RS7/RR6/RH6 disinda Linux'ta 34). Dort senaryo, her biri
+ayri dosya:
+- RW (`:RW0-RW9`): `AcquireRead` -> ikinci handle paylasimli kilit ->
+  `AcquireWrite` mesgulde duser -> `DebugReadDepth = 1` korunur -> yeni
+  handle TAM kilidi ALAMAZ (paylasimli kilit geri alindi) -> `ReleaseRead`
+  sonrasi alir.
+- RS (`:RS0-RS9`): kapsam icinde basarili `AcquireWrite`; `ReleaseWrite`
+  sonrasi yeni handle hala TAM kilidi alamaz (paylasimliye dondu), `rd=1`.
+- RR (`:RR0-RR8`): ikinci depo `.gen` rezervasyonunu tutarken `AcquireWrite`
+  rezervasyon hatasi; `rd=1` ve paylasimli kilit korunur.
+- RH (`:RH0-RH8`): ayni kurgu `AcquireWriteHold` icin.
+Duzeltme sonrasi yeniden derlemede degisen kilit kapilari da elle kosturuldu:
+`maint_lock` 19P, `gate_idle_lock` 14P, `lock_upgrade_fail` 12P,
+`lock_release_fail` 30P; hepsi 0 FAIL.
+
+**Kanit**
+
+| Ortam | Sonuc |
+|---|---|
+| Once (HEAD `5a8d696` kodu, ayni test) | 26 PASS, 12 FAIL: RW4/RW5/RW6, RS5/RS6/RS7, RR4/RR5/RR6, RH4/RH5/RH6 |
+| Yeni kod, Windows FPC 3.2.4 Delphi | 38 PASS, 0 FAIL |
+| Yeni kod, Linux fpc 3.2.2 ObjFPC | 34 PASS, 0 FAIL, RC=0 |
+| Yeni kod, Windows ObjFPC | 38 PASS, 0 FAIL |
+| Hedefli 10 kapi (`build/s9/r29_subset.sh`) | 10/10 PASS |
+| Kilit kapilari (maint_lock, gate_idle_lock, lock_upgrade_fail, lock_release_fail) | 19P/14P/12P/30P, 0 FAIL |
+
+Kirmizi kanit yontemi: duzeltilmis dosya `build/s9/VDbPageStore.r42_fixed.pas`
+olarak saklandi, `git show HEAD:VDbPageStore.pas` ile gercek HEAD kodu geri
+yazildi (diff boss), test derlenip kosturuldu; ardindan duzeltilmis dosya
+geri kopyalanip yesil teyit edildi.
+
+Kapi `tests/run_gates.sh`'e eklendi (build blogu `lock_release_fail`
+sonrasi, run blogu ayni sekilde).
+
+**Kalan sinir**
+- `RefreshUnderExclusive` (`1991-2026`) hala korumasiz `LockExclusive`
+  cagirir; bu R-40'in kalan siniridir ve ayni sekilde paylasimli kilidin
+  sessizce kaybolmasina yol acabilir.
+- `TryAcquireWriteHold` icindeki `RefreshUnderExclusive` hatasi da ayni
+  deseni tasir; rezervasyon `finally` ile korunur ama paylasimli kilit
+  kurtarmasi bu bulgunun kapsaminda ele alinmadi.
+- `TakeSharedLock` basarisiz olursa (R-41 fail-closed istisnasi) kurtarma
+  dalinda da sessiz kalir; bu yol icin ayri bir fail-closed kurali yok.
 
 ### 13.18.16 R-43 - `FHoldDepth` sahiplik bilmiyor (P2)
 
