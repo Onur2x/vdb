@@ -28,6 +28,12 @@ case "$WORK" in
   *) WORK="$ROOT/$WORK" ;;
 esac
 FPC=${FPC:-fpc}
+# SKILL13 §8: kullanicinin OpenSSL DLL'i, betik onu temizlemeden ONCE
+# saklanir. Asagida `unset VDB_CRYPTO_DLL` yapiliyor (yerlesik kripto
+# kapilari kullanici ortamindan etkilenmesin); OpenSSL asamasi bu saklanan
+# degeri geri koyar. Aksi halde `-n "${VDB_CRYPTO_DLL:-}"` HER ZAMAN bos
+# olur ve OpenSSL kapilari sessizce SKIP edilirdi.
+VDB_USER_CRYPTO_DLL=${VDB_CRYPTO_DLL:-}
 
 EXE=""
 NATIVE_PATH=0
@@ -59,10 +65,11 @@ RUN=0
 build_gate() {
   name=$1
   src=$2
+  extra=${3:-}
   out="$WORK/$name"
   mkdir -p "$out/lib"
   log="$WORK/$name.build.log"
-  if "$FPC" -MObjFPC -Scghi -O1 -g -l -vewnhibq \
+  if "$FPC" -MObjFPC -Scghi -O1 -g -l -vewnhibq $extra \
       "-Fu$(npath "$ROOT")" "-FU$(npath "$out/lib")" "-FE$(npath "$out")" \
       "$(npath "$src")" >"$log" 2>&1; then
     echo "BUILD OK   $name"
@@ -137,6 +144,7 @@ build_gate crypto_kat    "$ROOT/tests/crypto_kat/kat_runner.lpr"
 build_gate wal_crash     "$ROOT/tests/wal_crash/wal_crash_matrix.lpr"
 build_gate kv_wal        "$ROOT/tests/wal_crash/kv_wal_matrix.lpr"
 build_gate backup_restore "$ROOT/tests/backup_restore/backup_restore.lpr"
+build_gate incremental_trunk "$ROOT/tests/incremental_trunk/incremental_trunk.lpr"
 build_gate page_integrity "$ROOT/tests/page_integrity/page_integrity.lpr"
 build_gate btree_integrity "$ROOT/tests/btree_integrity/btree_integrity.lpr"
 build_gate perf_baseline  "$ROOT/tests/perf_baseline/perf_baseline.lpr"
@@ -169,6 +177,13 @@ build_gate freelist        "$ROOT/tests/freelist/freelist.lpr"
 # sayfa duzeyindeki mekanizmasini kilitler.
 build_gate stale_image_guard "$ROOT/tests/stale_image_guard/stale_image_guard.lpr"
 
+# R-01 (SKILL12 incelemesi): replikasyon TCP kimlik dogrulamasi. Kapi
+# negatif kontrol olarak yazildi: sir kanitlanmadan WAL alinamamali,
+# dinleme loopback ile sinirli olmali, dogru sirla akis calismali.
+# -dREPL_AUTH, sir protokolunu (v2 challenge/HMAC) kosan kontrolleri
+# derlemeye dahil eder; tanimsizken o kontroller NOTRUN olur.
+build_gate repl_security "$ROOT/tests/repl_security/repl_security.lpr" "-dREPL_AUTH"
+
 # SKILL10 (F17): checkpoint'in WAL tarama tabani oturum gorunumu (ViewLsn)
 # degil, ana dosyaya kalicilastirilmis checkpoint siniridir. Kapi ayni
 # surecte iki backend, ayri OS sureci, arka arkaya checkpoint ve bos WAL
@@ -195,6 +210,62 @@ build_gate writer_reservation_liveness "$ROOT/tests/writer_reservation_liveness/
 # uzerinde iki parcacikla ic ice ifadeler kosar ve is bittikten sonra hem OS
 # yoklamasiyla hem kilit defteriyle kilit kalmadigini dogrular.
 build_gate gate_idle_lock "$ROOT/tests/gate_idle_lock/gate_idle_lock.lpr"
+
+# R-40: AcquireDataWrite kilit yukseltmesi mesgulde dusunce paylasimli
+# kilidi geri almali. Kapi, ikinci bir handle'in paylasimli kilidiyle
+# yukseltmeyi deterministik olarak bloklar; hata sonrasi taze handle'in
+# TAM kilit alamamasini (ve ReleaseRead sonrasi alabilmesini) olcer.
+build_gate lock_upgrade_fail "$ROOT/tests/lock_upgrade_fail/lock_upgrade_fail.lpr"
+
+# R-41: ReleaseWrite/ReleaseDataWrite paylasimli kilidi geri alirken sabit
+# 5000 ms bekleyip hatayi yutuyordu. Kapi, tam kilidi kapanla alip FBusyMs=200
+# ile geri alma denemesini deterministik olarak basarisiz kilar; istisna,
+# FBusyMs siniri, defter tutarliligi ve sizan kilit olmamasi olculur.
+build_gate lock_release_fail "$ROOT/tests/lock_release_fail/lock_release_fail.lpr"
+
+# R-42: AcquireWrite yukseltme kurtarma dali, ReleaseReadForUpgrade'in
+# FReadDepth'u sifirlamasi yuzunden olu koddur. Kapi, basarisiz yukseltme ve
+# rezervasyon hatasi sonrasi okuma kapsaminin (rd=1) ve paylasimli kilidin
+# korundugunu, basarili yazma sonrasi da paylasimli kilide donuldugunu olcer.
+build_gate read_scope_upgrade "$ROOT/tests/read_scope_upgrade/read_scope_upgrade.lpr"
+# R-51: paylasimli kilit geri alinamazsa okuma derinligi 0'a cekilip acik
+# hata verilmeli; kapsam kilitsiz acik kalmamali.
+build_gate read_depth_restore "$ROOT/tests/read_depth_restore/read_depth_restore.lpr"
+
+# R-52: on-okuma iscisi ayri ve kilitsiz handle ile okur; imaj butunluk
+# denetiminden gecmeli. Yanlis sayfa imaji onbellege alinmamali.
+build_gate prefetch_integrity "$ROOT/tests/prefetch_integrity/prefetch_integrity.lpr"
+# R-48: InstallPage sayfa sayisini GrowTo basarili olduktan SONRA yayinlamali;
+# aksi halde basarisiz buyume FPageCount'u kirlitip depoyu kapatilamaz birakir.
+build_gate install_page_count "$ROOT/tests/install_page_count/install_page_count.lpr"
+
+# R-45: `.gen` paylasim defterinin kilidi tembel (kosulsuz InitCriticalSection)
+# kuruluyordu; iki thread ayni anda cagirirsa cift init olabilirdi. Kapi, kilit
+# durumunu hicbir depo acilmadan program basinda olcer.
+build_gate genref_init "$ROOT/tests/genref_init/genref_init.lpr"
+# R-46: ayni LSN'de meta basligi hem okuma (LoadMeta) hem yazma (SaveMeta)
+# yonunde sayfa sayisini geri dusurebiliyordu (canli sayfa yeniden tahsisi).
+# Kapi iki yonu de deterministik olarak olcer.
+build_gate meta_adopt "$ROOT/tests/meta_adopt/meta_adopt.lpr"
+
+# R-43: FHoldDepth sahiplik bilmiyordu; rezervasyonu tutan thread disindaki
+# thread'ler de "kilit gerekmez" kisa yolundan gecip paylasimli kilidi
+# almiyordu. Kapi, ayri thread rezervasyon tutarken ana thread'in okuma
+# yaptigini ve taze bir handle'in TAM kilit alamadigini olcer.
+build_gate read_hold_owner "$ROOT/tests/read_hold_owner/read_hold_owner.lpr"
+
+# R-44: AcquireDataWrite tam kilitten sonra dosya kimligini denetlemiyordu;
+# yol baska dosyaya bakarken (tasinmis/unlink edilmis inode) yazim sessizce
+# eski inode'a gidiyordu. Kapi, Unix'te dosya tasinip ayni yola yeni inode
+# konunca AcquireDataWrite'in fail-closed hata verdigini olcer.
+build_gate datawrite_identity "$ROOT/tests/datawrite_identity/datawrite_identity.lpr"
+# R-49: Close flush hata yolunda `.gen` silinmemeli (POSIX unlink -> nesil bolunmesi).
+build_gate close_gen_delete "$ROOT/tests/close_gen_delete/close_gen_delete.lpr"
+# R-50: yedek kopyalari (tam/artimli/taban) capraz-surec kilidi tutmadan
+# okuyordu; es zamanli commit yarim imaj uretebiliyordu. Kapi, kopya surerken
+# baska surecin tam kilidi alamadigini ve tam kilit varken kopyanin
+# reddedildigini olcer.
+build_gate copy_read_lock   "$ROOT/tests/copy_read_lock/copy_read_lock.lpr"
 build_gate limits          "$ROOT/tests/limits/limits_gate.lpr"
 build_gate sql_memory      "$ROOT/tests/sql_memory/sql_memory.lpr"
 build_gate cache_pressure  "$ROOT/tests/cache_pressure/cache_pressure.lpr"
@@ -230,6 +301,13 @@ build_gate disk_index_scale "$ROOT/tests/disk_index_scale/dixscale.lpr"
 build_gate spill_core "$ROOT/tests/spill_core/spill_core.lpr"
 build_gate stream_spill "$ROOT/tests/stream_spill/stream_spill.lpr"
 
+# SKILL13: V3 mantiksal replikasyon veri guvenligi. ChangeLog kimlik
+# dogrulamali sifreleme (AES-256-CTR + HMAC-SHA256), tasima v2 nonce+HMAC,
+# epoch fencing, OS surec kilidi, atomik slot/taban degistirme, standby
+# yazma yasagi ve cokme/kurtarma. Gruplar A-G; negatif kapilar (bosluk,
+# eski devir, bozuk CRC, bit-flip, yanlis anahtar) veri kabul etmemelidir.
+build_gate repl_v3 "$ROOT/tests/repl_v3/repl_v3.lpr"
+
 # SKILL14: kesin DECIMAL/NUMERIC. Cekirdek kutuphane kendi kendini dogrular;
 # decimal_numeric motorun tam yolunu (tip, aritmetik, karsilastirma, kumeleme,
 # kalicilik, Arrow/Parquet gidis-donus) kapsar.
@@ -264,6 +342,7 @@ run_gate crypto_kat     "$WORK/crypto_kat"     kat_runner "$ROOT/tests/crypto_ka
 run_gate wal_crash      "$WORK/wal_crash"      wal_crash_matrix
 run_gate kv_wal         "$WORK/kv_wal"         kv_wal_matrix
 run_gate backup_restore "$WORK/backup_restore" backup_restore
+run_gate incremental_trunk "$WORK/incremental_trunk" incremental_trunk
 run_gate page_integrity "$WORK/page_integrity" page_integrity
 run_gate btree_integrity "$WORK/btree_integrity" btree_integrity
 run_gate perf_baseline  "$WORK/perf_baseline"  perf_baseline
@@ -310,7 +389,23 @@ run_gate sql_index_scale "$WORK/sql_index_scale" sql_index_scale
 run_gate soak           "$WORK/soak"           soak
 run_gate stale_image_guard "$WORK/stale_image_guard" stale_image_guard
 run_gate gate_idle_lock  "$WORK/gate_idle_lock"  gate_idle_lock
+run_gate lock_upgrade_fail "$WORK/lock_upgrade_fail" lock_upgrade_fail
+run_gate lock_release_fail "$WORK/lock_release_fail" lock_release_fail
+run_gate read_scope_upgrade "$WORK/read_scope_upgrade" read_scope_upgrade
+run_gate read_depth_restore "$WORK/read_depth_restore" read_depth_restore "$WORK/run_read_depth_restore"
+run_gate prefetch_integrity "$WORK/prefetch_integrity" prefetch_integrity "$WORK/run_prefetch_integrity"
+# Yerel Windows ilkesi "install*" adli calistirilabilir dosyalari engelliyor
+# (MSYS: Permission denied). Ikili ayni; kopya guvenli adla kosulur.
+cp -f "$WORK/install_page_count/install_page_count.exe" "$WORK/install_page_count/pc_guard.exe"
+run_gate install_page_count "$WORK/install_page_count" pc_guard "$WORK/run_install_page_count"
+run_gate genref_init "$WORK/genref_init" genref_init
+run_gate meta_adopt "$WORK/meta_adopt" meta_adopt "$WORK/run_meta_adopt"
+run_gate read_hold_owner "$WORK/read_hold_owner" read_hold_owner
+run_gate datawrite_identity "$WORK/datawrite_identity" datawrite_identity
+run_gate close_gen_delete "$WORK/close_gen_delete" close_gen_delete "$WORK/run_close_gen_delete"
+run_gate copy_read_lock "$WORK/copy_read_lock" copy_read_lock "$WORK/run_copy_read_lock"
 run_gate checkpoint_view_consistency "$WORK/checkpoint_view_consistency" checkpoint_view_consistency
+run_gate repl_security "$WORK/repl_security" repl_security
 run_gate failed_delete_consistency "$WORK/failed_delete_consistency" failed_delete_consistency
 run_gate writer_reservation_liveness "$WORK/writer_reservation_liveness" writer_reservation_liveness
 
@@ -326,6 +421,9 @@ run_gate disk_index_scale "$WORK/disk_index_scale" dixscale 200000
 # degil kendi calisma dizininde tutulur.
 run_gate spill_core "$WORK/spill_core" spill_core
 run_gate stream_spill "$WORK/stream_spill" stream_spill
+
+# SKILL13: replikasyon guvenlik kapisi (A-G, ~80 kontrol; cocuk surecler).
+run_gate repl_v3 "$WORK/repl_v3" repl_v3
 
 # SKILL14: kesin DECIMAL. decimal_core saf kutuphane testidir (hizli);
 # decimal_numeric motorun SQL, kalicilik ve Arrow/Parquet DECIMAL yolunu
@@ -362,10 +460,10 @@ run_gate bench_sqlite   "$WORK/bench_sqlite"   bench_sqlite \
 run_gate selftest_builtin "$WORK/crypto_selftest" selftest_runner builtin
 
 # OpenSSL opt-in kapilari: yalniz kutuphane gercekten varsa kosar.
-if [ -n "${VDB_CRYPTO_DLL:-}" ]; then
-  VDB_CRYPTO_PROVIDER=openssl VDB_CRYPTO_DLL="$VDB_CRYPTO_DLL" \
+if [ -n "${VDB_USER_CRYPTO_DLL:-}" ]; then
+  VDB_CRYPTO_PROVIDER=openssl VDB_CRYPTO_DLL="$VDB_USER_CRYPTO_DLL" \
     run_gate fixtures_openssl "$FI" gen_fixtures verify
-  VDB_CRYPTO_PROVIDER=openssl VDB_CRYPTO_DLL="$VDB_CRYPTO_DLL" \
+  VDB_CRYPTO_PROVIDER=openssl VDB_CRYPTO_DLL="$VDB_USER_CRYPTO_DLL" \
     run_gate selftest_openssl "$WORK/crypto_selftest" selftest_runner openssl
 else
   skip_gate fixtures_openssl "VDB_CRYPTO_DLL yok"
