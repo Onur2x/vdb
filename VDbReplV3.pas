@@ -60,6 +60,12 @@ const
   VDBREPL_MAX_NAME   = 255;
   VDBREPL_LOCK_MS    = 5000;
 
+{$IFDEF WINDOWS}
+  { Bu FPC surumunun windows biriminde MOVEFILE_WRITE_THROUGH bildirilmemis
+    ("Identifier not found"); Win32 API degeri dogrudan tanimlanir. }
+  VDBREPL_MOVEFILE_WRITE_THROUGH = $00000008;
+{$ENDIF}
+
 type
   TVdbReplRole = (vrrNone, vrrPrimary, vrrStandby);
 
@@ -160,8 +166,10 @@ begin
   Result := ADbPath + VDBREPL_DIR_SUFFIX;
 end;
 
+{ InterLockedIncrement `var LongInt` ister; sayac da LongInt tutulur
+  (LongWord ile "Call by var ... Got LongWord expected LongInt" hatasi). }
 var
-  GReplTmpCounter: LongWord = 0;
+  GReplTmpCounter: LongInt = 0;
 
 function ReplTempName(const APath: string): string;
 begin
@@ -176,7 +184,7 @@ begin
 {$IFDEF WINDOWS}
   Result := MoveFileExW(PWideChar(WideString(ATmp)),
     PWideChar(WideString(ADst)),
-    MOVEFILE_REPLACE_EXISTING or MOVEFILE_WRITE_THROUGH);
+    MOVEFILE_REPLACE_EXISTING or VDBREPL_MOVEFILE_WRITE_THROUGH);
 {$ELSE}
   Result := fpRename(ATmp, ADst) = 0;
 {$ENDIF}
