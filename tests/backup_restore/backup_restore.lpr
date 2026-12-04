@@ -176,6 +176,39 @@ begin
   end;
 end;
 
+function DataBytes(const S: string): TBytes;
+var
+  i: Integer;
+begin
+  Result := nil;
+  SetLength(Result, Length(S));
+  for i := 1 to Length(S) do
+    Result[i - 1] := Byte(S[i]);
+end;
+
+{ R-32: basliksiz (eski ham) imaj uretmek icin dosyayi AOffset'ten
+  sonuna kadar kopyalar. }
+function CopyFromOffset(const Src, Dst: string; AOffset: Int64): Boolean;
+var
+  a, b: TFileStream;
+begin
+  Result := False;
+  if not FileExists(Src) then Exit;
+  a := TFileStream.Create(Src, fmOpenRead or fmShareDenyNone);
+  try
+    b := TFileStream.Create(Dst, fmCreate);
+    try
+      a.Position := AOffset;
+      b.CopyFrom(a, a.Size - AOffset);
+      Result := True;
+    finally
+      b.Free;
+    end;
+  finally
+    a.Free;
+  end;
+end;
+
 procedure WriteJunkFile(const AFile: string; ASize: Integer);
 var
   fs: TFileStream;
@@ -235,6 +268,9 @@ var
   msg: string;
   pagesCopied, pagesTotal: LongWord;
   beforeSize: Int64;
+  R32SrcDir, R32DstDir, R32Img, R32Legacy, R32SrcFile: string;
+  SrcDb, DstDb: TVDb;
+  b: TBytes;
 
 begin
   GPass := 0;
@@ -464,6 +500,81 @@ begin
       'count=' + Exec1('SELECT COUNT(*) FROM t'));
   finally
     CloseEnv;
+  end;
+
+  { ---------------------------------------------------------------
+    R-32: TVDb cekirdegi RestoreFrom yolu basligi dogrulamali.
+    Onceden Reopen yalniz Recover cagiriyordu: bozuk baslik sessizce
+    kabul ediliyor, basliksiz (eski ham) imaj ise eski FDataStart ile
+    yanlis offsetten taranip veri kaybediyordu.
+    --------------------------------------------------------------- }
+  R32SrcDir := FreshDir('r32src');
+  R32DstDir := FreshDir('r32dst');
+  R32Img := IncludeTrailingPathDelimiter(BkDir) + 'r32.odb';
+  R32Legacy := IncludeTrailingPathDelimiter(BkDir) + 'r32_legacy.odb';
+  if FileExists(R32Img) then DeleteFile(R32Img);
+  if FileExists(R32Legacy) then DeleteFile(R32Legacy);
+
+  ok := False;
+  R32SrcFile := '';
+  SrcDb := TVDb.Create;
+  try
+    SrcDb.Open(R32SrcDir);
+    SrcDb.Put(20, DataBytes('yirmi'));
+    SrcDb.Put(21, DataBytes('yirmibir'));
+    SrcDb.BackupTo(R32Img);
+    { Yol, veritabani ACIKKEN yalniz saklanir; ham kopya kapanistan
+      sonra yapilir (Windows ana dosyayi paylasima kapali tutuyor). }
+    R32SrcFile := SrcDb.FilePath;
+  finally
+    SrcDb.Free;
+  end;
+  if R32SrcFile <> '' then
+    ok := CopyFromOffset(R32SrcFile, R32Legacy, VDB_HDR_SIZE);
+  Chk('B25 R-32 kaynak imajlar hazir',
+    ok and FileExists(R32Img) and FileExists(R32Legacy),
+    'img=' + IntToStr(FileBytes(R32Img)) + ' legacy=' +
+    IntToStr(FileBytes(R32Legacy)));
+
+  { Baslik CRC'sini boz: eski kod Recover'a gidip imaji kabul ederdi. }
+  CorruptByte(R32Img, 12);
+
+  DstDb := TVDb.Create;
+  try
+    DstDb.Open(R32DstDir);
+    DstDb.Put(1, DataBytes('hedef'));
+
+    msg := '';
+    try
+      DstDb.RestoreFrom(R32Img);
+    except
+      on E: Exception do msg := E.Message;
+    end;
+    Chk('B26 R-32 bozuk baslikli imaj reddedildi', msg <> '', 'msg=' + msg);
+    Chk('B27 R-32 basarisiz restore hedefi korudu',
+      DstDb.Exists(1) and (not DstDb.Exists(20)),
+      'hedef=' + BoolToStr(DstDb.Exists(1), True));
+
+    DstDb.Put(2, DataBytes('sonra'));
+    ok := DstDb.Get(2, b) and (Length(b) = 5) and (b[0] = Byte('s'));
+    Chk('B28 R-32 basarisiz restore sonrasi yazilabilir', ok, '');
+
+    { Basliksiz eski imaj: DetectFormat/MigrateLegacy calismali. }
+    msg := '';
+    ok := False;
+    try
+      DstDb.RestoreFrom(R32Legacy);
+      ok := True;
+    except
+      on E: Exception do msg := E.Message;
+    end;
+    Chk('B29 R-32 basliksiz imaj restore edildi', ok, 'msg=' + msg);
+    Chk('B30 R-32 basliksiz imaj satirlari korundu',
+      DstDb.Exists(20) and DstDb.Exists(21) and (not DstDb.Exists(1)),
+      '20=' + BoolToStr(DstDb.Exists(20), True) +
+      ' 21=' + BoolToStr(DstDb.Exists(21), True));
+  finally
+    DstDb.Free;
   end;
 
   WriteLn;

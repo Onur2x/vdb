@@ -1285,6 +1285,19 @@ var
     PendingClear;
     FPendingPuts.Clear;
     FPendingDels.Clear;
+    // R-32 DUZELTME: geri yuklenen dosyanin basligi (magic, CRC, surum)
+    // ve FDataStart/FEncFlags degerleri DOGRULANMALI. Onceden yalnizca
+    // Recover cagriliyordu: eski dosyadan kalan FDataStart ile yeni imaj
+    // yanlis offsetten taranip "yirtik kuyruk" sayilabiliyor, bozuk baslik
+    // sessizce kabul edilebiliyordu. Basarisiz dogrulamada FS kapatilir ki
+    // ReplaceWith .bak'tan geri donebilsin.
+    try
+      DetectFormat;
+    except
+      FreeAndNil(FS);
+      FLcked := False;
+      raise;
+    end;
     Recover;
     // H3: offsetler fiziksel olarak degisti -> zone map gecersiz.
     Inc(FDataEpoch);
@@ -1326,8 +1339,16 @@ begin
       try
         if FS = nil then
         begin
-          if FileExists(bakPath) and not FileExists(FPath) then
-            RenameFile(bakPath, FPath);
+          // R-32: yeni dosya dogrulanamadiysa hedefte birakilmaz; eski
+          // dosya .bak'tan geri getirilir (aksi halde basarisiz RESTORE
+          // canli veritabaniyi bozuk imajla birakirdi).
+          if FileExists(bakPath) then
+          begin
+            if FileExists(FPath) then DeleteFile(FPath);
+            if not RenameFile(bakPath, FPath) then
+              raise EVDbException.Create(ecIOError,
+                'VDb: yedekten geri donulemedi: ' + bakPath);
+          end;
           if FileExists(FPath) then
           begin
             FS := TFileStream.Create(FPath, fmOpenReadWrite);

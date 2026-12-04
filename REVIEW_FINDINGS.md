@@ -76,7 +76,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-29 | P1 | `MaybeRotateWal` rotasyonu ana dosya yazimindan once, arsiv kalici olmadan `.wal` kirpiliyor | DUZELTILDI |
 | R-30 | P1 | Basarisiz `CommitBatch` WAL kayitlarini silmiyor: geri alinan islem `ReplayWAL` ile geri geliyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-31 | P1 | `FinalizeInPlaceWrite` `SyncWrite=False` iken fsync'siz undo commit ediyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
-| R-32 | P1 | `RestoreFrom`/`Reopen` `DetectFormat` atliyor; baslik/CRC/`FDataStart` dogrulanmiyor | STATIK |
+| R-32 | P1 | `RestoreFrom`/`Reopen` `DetectFormat` atliyor; baslik/CRC/`FDataStart` dogrulanmiyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-33 | P2 | `FWalLSN` kalici degil, her acilista 1'den basliyor | STATIK |
 | R-34 | P2 | `.wal` ilk olusturulurken dizin girdisi fsync edilmiyor | STATIK |
 | R-35 | P2 | `CommitBatch` `ClearSavepoints` cagirmiyor: bayat snapshot sonraki isleme sizabilir | STATIK |
@@ -1356,11 +1356,11 @@ incelenmemistir.
 
 ### 13.16 Sirada ne var
 
-1. **Calistirmali kanit bekleyen STATIK bulgular:** R-32,
-   R-35, R-36 (VDbCore); R-40, R-41, R-43 (VDbPageStore kilit); R-47, R-49,
+1. **Calistirmali kanit bekleyen STATIK bulgular:** R-35, R-36 (VDbCore);
+   R-40, R-41, R-43 (VDbPageStore kilit); R-47, R-49,
    R-50, R-51, R-52 (VDbPageStore yedek/onbellek). Her biri icin `proof_rel`'e
    kirmizi kontrol yaz, sonra duzelt, sonra tam kapi paketi.
-   (R-27, R-29, R-30 ve R-31 bu turda DUZELTILDI; kanitlari ilgili bolumlerde.)
+   (R-27, R-29, R-30, R-31 ve R-32 bu turda DUZELTILDI; kanitlari ilgili bolumlerde.)
 2. **R-27 (parser `IsRecursive` sifirlanmasi) DUZELTILDI.** Parser bayragi
    artik tum CTE listesine tasiyor; `RECURSIVE` olmadan kendine basvuran
    CTE `ecSyntaxError` ile reddediliyor (SM27). Kanit: `13.11b`.
@@ -1631,21 +1631,59 @@ bir fsync'tir ve toplu commit zaten dayanikli olmak zorundadir.
 
 ### 13.18.5 R-32 - `RestoreFrom`/`Reopen` `DetectFormat` atliyor (P1)
 
-**Durum:** STATIK
+**Durum:** DUZELTILDI (once CALISTIRILARAK DOGRULANDI)
 
-**Dosya/satir**
+**Ilk bulgu (duzeltme oncesi)**
 - `VDbCore.pas:5103` - `ReplaceWith(tmp)` + `VDbFlushDir`
-- `VDbCore.pas:1262-1276` - `Reopen` yalniz `Recover` cagiriyor
+- `VDbCore.pas:1262-1276` - `Reopen` yalniz `Recover` cagiriyordu
 - `VDbCore.pas:1144-1207` - normal `Open` yolu `DetectFormat` ile baslik
-  CRC'si, surum ve `FDataStart` dogruluyor
+  CRC'si, surum ve `FDataStart` dogruluyordu
 
 **Mekanizma ve etki**
-Geri yukleme sonrasi baslik hic okunmuyor; `FDataStart`/`FEncFlags` eski
-dosyadan kaliyor. Yanlis `FDataStart` ile `Recover` kayitlari okuyamaz,
-"yirtik kuyruk" sayip dosyayi kirpar: sessiz veri kaybi.
+Geri yukleme sonrasi baslik hic okunmuyordu; `FDataStart`/`FEncFlags` eski
+dosyadan kaliyordu. Yanlis `FDataStart` ile `Recover` kayitlari okuyamaz,
+"yirtik kuyruk" sayip dosyayi kirpar: sessiz veri kaybi. Bozuk baslik ise
+sessizce kabul ediliyordu; basarisiz restore canli hedefi bozuk imajla
+birakabiliyordu.
 
-**Oneri**
-`Reopen` icinde (veya `ReplaceWith` sonunda) `DetectFormat` cagir.
+**Duzeltme**
+- `VDbCore.pas:1288-1300` - `Reopen`, `Recover`'dan once `DetectFormat`
+  cagiriyor; dogrulama hata verirse `FreeAndNil(FS); FLcked := False; raise;`
+  ile dosya kapatilip kilit birakiliyor (boylece `ReplaceWith` `.bak`'tan geri
+  donebiliyor).
+- `VDbCore.pas:1342-1351` - `ReplaceWith` except dalinda yeni dosya
+  dogrulanamadiysa hedefte birakilmiyor: `FileExists(bakPath)` ise mevcut hedef
+  silinip `.bak` geri adlandiriliyor; adlandirma basarisizsa `ecIOError`.
+- `VDbCore.pas:1352-1365` - geri alinan eski dosya yeniden acilip
+  `DetectFormat` + `Recover` ile dogrulaniyor.
+- Legacy (basliksiz) imajda `DetectFormat` -> `MigrateLegacy` ->
+  ic ice `ReplaceWith(tmpPath)` akisi calisiyor; test bunu B29/B30 ile
+  kapsiyor.
+
+**Test**
+- `tests/backup_restore/backup_restore.lpr:179` `DataBytes`;
+  `:191` `CopyFromOffset` (basligi atip ham legacy imaj uretir).
+- `:506-534` B25 kaynak + bozuk/legacy imaj hazirligi (`CorruptByte(R32Img, 12)`
+  baslik CRC'si).
+- `:553` B26 bozuk baslikli imaj reddedilmeli; `:554` B27 hedef korunmali;
+  `:560` B28 basarisiz restore sonrasi yazilabilmeli; `:571` B29 basliksiz
+  imaj restore edilmeli; `:572` B30 legacy satirlari korunmali.
+
+**Kanit**
+
+| Kosum | Sonuc |
+|---|---|
+| Eski HEAD `e42696c` (yalniz yeni test) | 28 PASS / 3 FAIL: B26 bozuk baslik kabul (`msg=` bos), B27 hedef bozuldu, B30 legacy satirlari kayboldu (20=False, 21=False) |
+| Yeni Windows | 31 PASS / 0 FAIL |
+| Linux fpc 3.2.2 | 31 PASS / 0 FAIL, RC=0 |
+| Windows hedefli 10 kapi | 10/10 PASS (`backup_restore` dahil) |
+
+**Kalan sinir (kapsam disi)**
+- Gercek guc kesintisi simule edilmez; `ReplaceWith` + `.bak` + dizin fsync
+  sirasinin crash davranisi ayri bir bulgu (R-34 ile iliskili) olarak kalir.
+- Legacy migrasyonunda ic ice `ReplaceWith` calisir; test tek seviye legacy
+  imaji kapsar, cok asamali zincir kapsanmaz.
+
 
 ### 13.18.6 R-33 - `FWalLSN` kalici degil, her acilista 1'den basliyor (P2)
 
