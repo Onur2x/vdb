@@ -104,6 +104,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-57 | P1 | `STOP REPLICATION` bir standby'yi sessizce yazılabilir yapıyordu (split-brain) | DÜZELTİLDİ (kırmızı→yeşil, iki platform) |
 | R-58 | P2 | Tasima grubu DB/slot kimligine bagli degildi (ayni anahtarli baska DB/slot gruplari uygulanabilirdi) | DÜZELTİLDİ, format v3 (kırmızı→yeşil, iki platform) |
 | R-59 | P2 | Tasima dizinindeki reparse/symlink (junction) noktalari denetlenmiyordu: okuma/yazma/restore tasima agacinin disina cikabiliyordu | DÜZELTİLDİ (kanonik icerme + baglanti reddi, kırmızı→yeşil, iki platform) |
+| R-60 | P3 | SKILL18 Task10 operasyonel dokumantasyonu ayri belge olarak yoktu | TAMAMLANDI (`docs/engineering/REPLICATION_OPERATIONS.md`) |
 
 ---
 
@@ -3388,8 +3389,12 @@ kapatildi, RPL-02'nin kimlik baglama siniri da R-58 ile kapatildi. Bulgu -> kani
   modelinde ek bir yetki vermez. **DUZELTILDI (R-59):** tasima yolu artik
   kanonik icerme + yol boyunca baglanti (reparse) reddi ile denetlenir;
   okuma, yazma ve taban RESTORE noktalarinda zorunludur. Bakiniz §14.9.
-- SKILL18 Task10'un istedigi operasyonel dokumantasyon ayri bir belge
-  olarak yazilmadi; sozlesme bu bolumde ve `repl_v3` testlerinde kayitli.
+- ~~SKILL18 Task10'un istedigi operasyonel dokumantasyon ayri bir belge
+  olarak yazilmadi~~ **TAMAMLANDI (R-60):**
+  `docs/engineering/REPLICATION_OPERATIONS.md` — roller/salt-okunur,
+  terfi/fencing, anahtar yasami, format surumleri, kilit sirasi, atomik
+  replace, commit dayaniklilik sirasi, slot-save oncesi cokme kurtarmasi,
+  yedek/geri yukleme ve "consensus degil" acik ifadesi. Bakiniz §14.10.
 
 **Guven:** yuksek (her satir guncel kaynakta karsiligiyla eslesti)
 
@@ -3530,4 +3535,57 @@ Loglar: `build/s9/repl/run_h_green.log`, `build/s9/repl_red2/run_red.log`,
   (pratikte tasima dizinleri sigdir).
 
 **Guven:** yuksek (iki platformda kirmizi -> yesil)
+
+### 14.10 R-60 - SKILL18 Task10 operasyonel dokumantasyonu yoktu (P3) - TAMAMLANDI
+
+**Durum:** TAMAMLANDI (dokumantasyon; kod degisikligi yok)
+
+**Dosya**
+- `docs/engineering/REPLICATION_OPERATIONS.md` (yeni)
+
+**Neden ayri belge**
+Task10'un istedigi sozlesme (roller, terfi/fencing, anahtar yasami,
+format surumleri, kilit sirasi, atomik replace, commit dayaniklilik
+sirasi, slot-save oncesi cokme, yedek/geri yukleme) `REVIEW_FINDINGS`
+icinde dagilmis ve test dosyalarina gomuluydu; operatorun tek yerden
+okuyacagi bir belge yoktu.
+
+**Icerik (11 madde)**
+1. Dosya tabanli replikasyonun consensus/otomatik failover OLMADIGI acik
+   ifadesi.
+2. Rol tablosu (`vrrNone`/`vrrPrimary`/`vrrStandby` x `Running`) ve
+   zorunlu salt-okunur davranis; `RequireWritable`, kalici `mode`,
+   `FReplApplying` kapsami; R-57 STOP sozlesmesi.
+3. PROMOTE akisi, tek-slot sarti, monoton epoch, `H.Epoch < S.Epoch`
+   reddi; eski birincilin hala yazabilmesi siniri.
+4. ChangeLog AES-256-CTR+HMAC-SHA256 ve `.vrgp` transport anahtari
+   (`VDBREPL-TRANSPORT-v1`), `VDBREPL_FLAG_ENC`, anahtar yasam dongusu
+   (rotasyon yok, kayip = kurtarilamaz, TOFU `SourceDbId`).
+5. v1/v2 RED / v3 KABUL, 384 bayt kimlik bagli baslik, GENBREAK.
+6. Iki kilit (`_db.lock`, `<slot>.slot.lock`), sahiplik, bayat devralma,
+   "iki kilit ayni anda tutulmaz -> deadlock yok" kurali.
+7. `ReplTempName` + `VDbFlushStream` + `ReplReplaceFile`
+   (Win `MoveFileEx REPLACE_EXISTING|WRITE_THROUGH`, POSIX `rename`) +
+   `VDbFlushDir`; hedef ya eski ya yeni tam dosya.
+8. `ReplEnsureDurableLog` ve commit -> dayanikli gunluk -> ship sirasi.
+9. Grup uygulandi/slot yazilmadan cokme: idempotent tekrar uygulama,
+   at-least-once gunluk tekrari.
+10. Yedek unsurlari (DB+WAL, `.slot`, `mode`, `bases/`), rutin yedek,
+    geri yukleme adimlari, dogrulama.
+11. Bilinen sinirlar tablosu.
+
+**Kanit**
+- Icerikteki her davranis guncel kaynakta karsiligiyla eslesti
+  (`VDbReplV3.pas`, `VDbBackendV3.pas`, `VDbChangeLog.pas`); test
+  sayilari (98 kontrol, 11+8 kapi) R-59 kosusuyla ayni.
+- Bu bir dokumantasyon kalemidir; kirmizi/yesil test dongusu gerektirmez
+  (davranis degismedi).
+
+**Kalan sinir**
+- Belge davranisi tarif eder; yeni ozellik eklenirse ilgili madde ve
+  `repl_v3` kontrolu birlikte guncellenmelidir. Dokumanla kod arasinda
+  otomatik tutarlilik kapisi yoktur (bilincli: Task10 dokumantasyon
+  istedi, kod-kapi eslestirmesi istemedi).
+
+**Guven:** yuksek (her madde kaynakla eslesti)
 

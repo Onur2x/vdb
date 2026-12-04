@@ -1,0 +1,341 @@
+# Dosya Tabanlı Replikasyon — Operasyon ve Uyumluluk
+
+Bu belge SKILL18 Task 10'un istedigi operasyonel ve uyumluluk
+dokumantasyonunu saglar. Amac iddia degil, **kosan kanitla eslesen
+sozlesme**dir: her davranis `VDbReplV3.pas` icinde bir cagri noktasina,
+`tests/repl_v3/repl_v3.lpr` icinde bir kontrole baglanir. Bu belge
+production sertifikasi, FIPS dogrulamasi veya "hazir" iddiasi icermez.
+
+Ilgili belgeler: `docs/engineering/BACKUP_RESTORE.md` (yedek/WAL),
+`docs/architecture/CRYPTO_ADR.md` (kripto kararlari),
+`docs/engineering/WAL_RECOVERY_AUDIT.md` (gunluk kurtarma).
+
+Kanit ozeti: `tests/repl_v3/repl_v3.lpr` bugun **98 kontrol** kosar ve
+`tests/run_gates.sh` icinde kayitlidir; hedefli 11 kapi + genis regresyon
+8 kapi (repl_v3 dahil) Windows fpc 3.2.4 ve WSL fpc 3.2.2'de PASS'tir.
+
+---
+
+## 1. Temel sinir: dosya tabanli replikasyon konsensus degildir
+
+Replikasyon bir **dizin** uzerinden calisir (yerel disk, ag paylasimi,
+rsync benzeri kopyalama). `TCP akisi, TLS tasima, lider secimi, quorum ve
+otomatik failover YOKTUR.` Bu sistem:
+
+- **otomatik failover yapmaz**; terfi (`PROMOTE`) operatorun acik
+  kararidir.
+- **split-brain'i ag protokoluyle engellemez**; yalniz kalici devir
+  (epoch) sayaci ve rol dosyasi ile eski birincilin isini zorlastirir.
+- **consensus tabanli bir kume degildir**; "azami bir yazilabilir dugum"
+  garantisi operasyon disiplinine baglidir.
+
+Ikincil dugum varsayilan olarak **salt-okunur**'dur, ancak bu bir yazilim
+kilidi degil rol sozlesmesidir; asagidaki bolum bunun nasil zorlandigini
+anlatir.
+
+---
+
+## 2. Roller ve zorunlu salt-okunur davranis
+
+Rol modeli `TVdbReplRole = (vrrNone, vrrPrimary, vrrStandby)` ve her
+slotun `Running: Boolean` alanidir (`VDbReplV3.pas`, `TVdbReplSlotInfo`).
+
+| Durum | Rol | Running | Yazma |
+|---|---|---|---|
+| Replikasyon kapali | `vrrNone` | False | serbest |
+| Birincil calisiyor | `vrrPrimary` | True | serbest |
+| Ikincil calisiyor | `vrrStandby` | True | **RED** (`EVdbBackendV3: replikasyon standby`) |
+| Ikincil `STOP` edilmis | `vrrStandby` | False | **RED** (salt-okunur kalir) |
+| Birincil `STOP` edilmis | `vrrNone` | False | serbest |
+
+Zorlama noktalari:
+
+- `TVdbBackendV3.RequireWritable` her kullanici kaynakli yazma yolunda
+  cagrilir (`Put`, `Delete`, batch, DDL, checkpoint vb.); rol `vrrStandby`
+  ise istisna firlatir.
+- Kalici rol dosyasi `<db>.repl/mode` (`WritePolicy`) backend acilisinda
+  okunur; yani `STOP` sonrasi yeniden acilan bir ikincil hala salt-okunurdur.
+- Ic replikasyon uygulamasi `ReplSuspendLog(True)` + `FReplApplying`
+  ozel kapsami uzerinden gecer; kullanici yazma yolu bu kapsami taklit
+  edemez.
+
+**R-57 sozlesmesi:** `STOP REPLICATION` bir ikincili sessizce yazilabilir
+yapmaz. Ikincide rol `vrrStandby` korunur (`Running=False`), yazmak icin
+acikca `PROMOTE` gerekir. Birincide rol `vrrNone` olur (yazma zaten
+serbestti).
+
+---
+
+## 3. Terfi (PROMOTE) ve fencing sinirlari
+
+`VdbReplPromote(ABe, msg)`:
+
+1. `_db.lock` alinir (bkz. §6).
+2. Rol atanmis **tam olarak bir** slot aranir; `n=0` veya `n>1` ->
+   terfi REDDEDILIR (belirsizlik sessizce cozulmez).
+3. Yalniz `vrrStandby` terfi eder.
+4. `S.Epoch := S.Epoch + 1`, rol `vrrPrimary`, `Running=True`.
+5. `SaveSlot` + `WritePolicy(primary, epoch)` kalici yazilir; ikisi de
+   atomiktir (§7).
+6. `ReplEnsureDurableLog` cagrilir (§8).
+
+Fencing kurallari:
+
+- Uygulama tarafinda `H.Epoch < S.Epoch` olan bir grup **REDDEDILIR**
+  (`eski replikasyon devri`). Yani eski bir birincilin geciken gruplari
+  yeni birincile sizamaz.
+- Yeni bir birincil `MaxEpoch(mevcut slotlar) + 1` alir; devir monoton
+  artar.
+- `STOP` ve `PROMOTE` ayni `_db.lock` uzerinde serilesir; es zamanli iki
+  terfi tek bir kazanana indirgenir.
+
+**Sinirlar (durust):**
+
+- Epoch bir **devir sayacidir**, dagitik bir fencing token servisi
+  degildir. Eski birincil hala calisiyorsa ve ag/disk erisimi varsa,
+  yeni sahibin devrini gormeden yazmaya devam edebilir. Bunu yalnizca
+  operatorun eski dugumu durdurmasi engeller.
+- Terfi otomatik degildir; hicbir zaman "birincil oldu" sinyaliyle
+  kendiliginden tetiklenmez.
+- `Epoch` slot basina ve rol dosyasinda tutulur; slot dosyasi silinirse
+  devir gecmisi kaybolur (bkz. §10, yedek zorunlulugu).
+
+---
+
+## 4. Sifreleme ve anahtar yasam dongusu
+
+### 4.1 ChangeLog
+
+- Sifreli modda gunluk kayitlari **AES-256-CTR + HMAC-SHA256** ile
+  korunur (`VDbCryptoCore`; RPL-01).
+- Anahtar backend'in `FKey` alanidir; `ReplLogKey` bunu disari verir.
+- Anahtar yoksa sifreli gunluk acilmaz; duz metin sizintisi testte canary
+  ile denetlenir (`g1`, `g9`).
+
+### 4.2 `.vrgp` tasima gruplari
+
+- Tasima anahtari gunluk anahtarindan turetilir:
+  `ReplTransportKeyOf`, `HMAC-SHA256(master, "VDBREPL-TRANSPORT-v1")`.
+  Gunluk anahtari 64 bayttan uzunsa once SHA-256 ile kisaltilir.
+- Sifreleme **ayri bir surum degil**, `VDBREPL_FLAG_ENC` bayragidir.
+  Baslik `VDBREPL_FLAG_ENC` ile isaretlenir; MAC 384 baytlik basligin
+  tamamini ve sifreli govdeyi kapsar.
+- Bozulma veya yanlis anahtar **fail-closed** davranir: grup reddedilir,
+  veri uygulanmaz (`g11`, `g12`).
+
+### 4.3 Anahtar yasam dongusu
+
+| Olay | Davranis |
+|---|---|
+| Anahtar saglama | `VDB_USER_CRYPTO_DLL` ortam degiskeni / backend yapilandirmasi; RPL-11 ile korunur |
+| Anahtar rotasyonu | **Desteklenmez**: eski gruplar eski anahtarla sifreli kalir; rotasyon icin slot yeniden kurulmalidir |
+| Anahtar kaybi | Veri kurtarilamaz (AES anahtari yoksa sifreli gunluk/gruplar acilmaz) |
+| Anahtar sizintisi | Tum sifreli gunluk ve tasima dosyalari aciga cikar; anahtar guvenli saklanmalidir |
+| Ikincil kimlik | TOFU: `SourceDbId` ilk basarili grupta ogrenilir, sonra her grup ayni `DbId`'yi tasimalidir |
+
+**Sinir:** Bu bir KMS/HKM degildir; anahtar saklama, erisim denetimi ve
+rotasyon operasyonun sorumlulugundadir. FIPS/validated mode iddia
+edilmez (bkz. `CRYPTO_ADR.md`).
+
+---
+
+## 5. Format surumleri ve eski uyumluluk politikasi
+
+| Surum | Durum | Baslik | Aciklama |
+|---|---|---|---|
+| v1 (`VDBREPL_VER=1`) | **RED** | 64 bayt | sifresiz eski tasima |
+| v2 (`VDBREPL_VER_ENC=2`) | **RED** | 64 bayt | sifreli eski tasima |
+| v3 (`VDBREPL_VER_ID=3`) | **KABUL** | 384 bayt | DbId + slot adi + IdCrc bagli |
+
+- v3 basligi: cekirdek 64 bayt (magic/surum/seq/ts/kind/flags/gen/boyut/
+  base adi/CRC/nonce/tag/DataCrc) + kimlik blogu (`DbId` @64, slot adi
+  @80, uzunluk @72, `IdCrc` @76). Kimlik blogu baslik MAC'ine dahildir.
+- v1/v2 dosyalari **acik hatayla** reddedilir:
+  `tasima dosyasi eski surum (kimlik bagli degil); slot yeniden kurulmali`.
+  Sessizce kabul edilmez.
+- Baska `DbId` -> `baska veritabanina ait (kimlik uyusmuyor)`; baska slot
+  -> `baska slota ait: <ad>`. Ikincil kendi `DbId`'siyle degil, slotun
+  ogrendigi `SourceDbId` ile karsilastirir.
+- Dosya adi `g-<20 haneli seq>.vrgp`; taban imaji `<slot>/bases/` altinda.
+- `VDBREPL_FLAG_GENBREAK`: nesil kopmasi isareti. Tasinmissa otomatik
+  uygulama REDDEDILIR; taban elle `RESTORE` edilmelidir.
+
+**Uyumluluk politikasi:** v3 tek gecerli formattir; eski tasima dosyalari
+icin geriye donuk okuyucu **yoktur**. Yukseltme = slotun yeniden
+kurulmasi (yeni taban + yeni slot dosyasi). Bu bilincli bir kirilma
+tercihidir: kimlik baglanmamis gruplarin sessizce kabulu split-brain ve
+capraz-DB karisikligina yol acabilirdi.
+
+---
+
+## 6. Kilit sahipligi ve kilit sirasi
+
+Iki kilit turu vardir; ikisi de **dizin tabanli** (`CreateDir` atomiktir).
+
+| Kilit | Yol | Korudugu islemler |
+|---|---|---|
+| DB kilidi | `<db>.repl/_db.lock` | `START`, `STOP`, `PROMOTE` |
+| Slot kilidi | `<db>.repl/<slot>.slot.lock` | `CREATE`, `PUMP` (ship/apply), slot yazimi |
+
+Kurallar:
+
+- **Kilit sirasi yoktur cunku hicbir kod yolu iki kilidi ayni anda
+  tutmaz.** DB kilitli islemler (`START/STOP/PROMOTE`) slot kilidini
+  almaz; `PUMP` yalniz slot kilidini alir. Bu yuzden kilit hiyerarsisi
+  kaynakli deadlock olusamaz. Yeni kod eklerken iki kilidi ic ice almak
+  yasaktir; gerekiyorsa once DB, sonra slot sirasi belgelenmelidir.
+- Sahip dosyasi `owner.txt` (PID + zaman + host) yalnizca teshis icindir;
+  kilidin kendisi dizindir.
+- Zaman asiminda (`VDBREPL_LOCK_MS`) bir kez **bayat kilit devralma**
+  denenir: sahip ayni host'ta ve PID olu ise kilit `.stale.*` adina
+  tasinir ve birakilir; canli PID veya farkli host -> devralinmaz,
+  zaman asimi hatasi doner.
+- `PUMP` kilit altinda slotu **yeniden okur**; bu arada bir `STOP` veya
+  baska `PUMP` araya giremez. `SaveSlot` basarisizsa `PUMP` acik hatayla
+  durur (RPL-06), konum ilerlemis gibi gosterilmez.
+
+**Sinir:** Dizin kilidi ag dosya sistemlerinde (NFS/SMB) her zaman
+guvenilir atomiklik sunmayabilir; paylasilan tasima dizinlerinde kilit
+semantigi icin dosya sisteminin `mkdir` atomikligi dogrulanmalidir.
+
+---
+
+## 7. Atomik dosya degisimi (platform basina)
+
+Tum kalici yazimlar ayni deseni kullanir
+(`SaveSlot`, `WritePolicy`, `WriteGroupFile`, `CopyFileAtomic`):
+
+1. Benzersiz gecici ad: `<hedef>.<pid>.<sayac>.tmp` (`ReplTempName`).
+2. Gecici dosyaya yaz + `VDbFlushStream` (**fsync**: veri diske inmeden
+   donmez).
+3. `ReplReplaceFile(tmp, dst)`:
+   - **Windows:** `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING or
+     MOVEFILE_WRITE_THROUGH)`.
+   - **POSIX:** `rename(2)`.
+4. `VDbFlushDir` ile dizin girdisi de senkronlanir (POSIX'te rename
+   sonrasi dizin fsync'i olmadan cokme eski adi gosterebilir).
+5. Herhangi bir adim basarisizsa **yalniz gecici dosya** silinir; hedef
+   dosya dokunulmaz.
+
+**Garanti:** Hedef her zaman **ya eski ya yeni tam dosyadir**; yarim
+yazilmis hedef gozlenmez (RPL-05/RPL-07). Gecici dosya ve hedef ayni
+dosya sistemi uzerinde olmalidir; `rename` farkli birimler arasi tasimaz.
+
+**Sinir:** `WRITE_THROUGH`/fsync donanim onbellegini garanti eder ama
+disk firmware'inin kendi hata davranisi ve ag dosya sistemi semantigi
+bu belgenin kapsami disindadir.
+
+---
+
+## 8. ChangeLog / DB commit dayaniklilik sirasi
+
+`ReplEnsureDurableLog` (`VDbBackendV3`) replikasyon acikken zorunlu
+kilidir:
+
+- `FDurableChangeLog := True`, `FDurableOnFlush := True`,
+  `FLog.SyncGroups := True`.
+- Cagri noktalari: `VdbReplStart` (yalniz birincil) ve `VdbReplPromote`.
+
+Siralama sozlesmesi:
+
+1. Kullanici islemi DB sayfalarini degistirir.
+2. Gunluk kaydi **dayanikli** yazilir (sync).
+3. Commit tamamlanir; ancak ondan sonra `PUMP`/`ShipOnce` grubu tasima
+   dizinine yazar.
+
+Yani birincilde commit edilmis bir degisiklik, tasima dosyasina henuz
+yazilmamis olsa bile gunlukte dayaniklidir; yeniden baslatmada `PUMP`
+onu gonderir. Degisim gunlugu silinirse (operator mudahalesi) aradaki
+gruplar yoktur ve `PUMP` bosluk gorunce **DURUR, atlamaz**.
+
+Ayrintili WAL cerceve semantigi icin `WAL_RECOVERY_AUDIT.md` ve
+`BACKUP_RESTORE.md` §2'ye bakiniz.
+
+---
+
+## 9. Grup uygulandi, slot kaydedilmeden cokme
+
+Ikincilde `PUMP` akisi (`VDbReplPump` -> `ApplyOnce`):
+
+1. Gruplar kesintisiz onek olarak okunur.
+2. Veri grubu: `ApplyRawGroup` **tek batch/transaction** icinde uygulanir
+   (hata -> `AbortBatch`, kismi uygulama olmaz).
+3. Basariliysa `ReplAppendGroup` ile ikincilin kendi gunlugune yazilir.
+4. `S.LastSeq`/`S.LastTsMs` **bellekte** ilerler.
+5. En sonda `SaveSlot` ile konum kalici yazilir.
+
+**Cokme senaryosu (grup uygulandi, `SaveSlot` olmadan):** slot dosyasi
+eski `last_seq`'i gosterir. Yeniden `PUMP` ayni grubu tekrar okur ve
+tekrar uygular.
+
+- `PUT`/`DELETE` islemleri **idempotent** oldugu icin veri sonucu aynidir.
+- `ReplAppendGroup` her seferinde yeni bir yerel seq alir; bu nedenle
+  ikincilin gunlugunde ayni mantiksal grup **birden fazla** kez
+  gorunebilir (en-az-bir-kez / at-least-once semantigi).
+- Grup uygulanirken ikincil cokmusse `AbortBatch` ile yarim durum
+  birakilmaz; bir sonraki `PUMP` temiz baslar.
+
+**Sinir:** Bu tasarim tam olarak-bir-kez (exactly-once) degildir; veri
+idempotent oldugu icin tutarlidir, fakat gunluk tekrarlari kabul edilir.
+Taban `RESTORE` sirasinda `LastSeq=0` ise taban uygulanir; aksi halde
+taban bir checkpoint isaretidir.
+
+---
+
+## 10. Yedekleme ve geri yukleme proseduru
+
+### 10.1 Zorunlu unsurlar
+
+Bir replikasyon kurulumunun tam yedegi **ucunu birlikte** icermelidir:
+
+1. Veritabani dosyasi (ve WAL/ChangeLog'u) — bkz. `BACKUP_RESTORE.md`.
+2. `<db>.repl/<slot>.slot` — rol, epoch, `source_db_id`, `last_seq`.
+3. `<db>.repl/mode` — kalici rol/epoch politikasi.
+
+Slot dosyasi veya `mode` atlanirsa, geri yuklenen ikincil yanlis devirle
+acilabilir ya da yanlis rol okuyabilir. Tasima dizinindeki `bases/` altinda
+taban imaji varsa o da yedeklenmelidir.
+
+### 10.2 Rutin yedek
+
+- Veritabani **kapaliyken** dosya kopyasi en guvenli yoldur; acikken
+  saglanan tutarli yedek icin projenin yedek API'si/kapisi kullanilir
+  (`backup_restore` kapisi, B0-B24).
+- Sifreli kurulumda **anahtar yedegi ayri ve guvenli** tutulur; anahtarsiz
+  yedek acilamaz.
+
+### 10.3 Geri yukleme
+
+1. Veritabani dosyasini + ChangeLog'u yerine koy.
+2. `.repl/<slot>.slot` ve `.repl/mode` dosyalarini geri koy.
+3. Ikincil ise: `PROMOTE` **yapmadan** ac; rol dosyasi salt-okunur
+   baslatir. Yazmak gerekiyorsa acik `PROMOTE` calistir.
+4. Birincil ise: `START REPLICATION` ile slotu yeniden etkinlestir;
+   `Epoch` monoton artar.
+5. `GENBREAK` isaretli ya da taban gerektiren bir durumda otomatik
+   uygulama reddedilir; taban imajini elle `RESTORE` et, sonra `PUMP`
+   calistir.
+
+### 10.4 Dogrulama
+
+Geri yukleme sonrasi `Verify` ve `repl_v3` kapisinin ilgili kontrolleri
+calistirilmalidir. "Basarili kopya" tek basina kanit degildir; okunabilir
+ve dogrulanabilir olmasi gerekir.
+
+---
+
+## 11. Bilinen sinirlar (ozet)
+
+| Konu | Sinir |
+|---|---|
+| Failover | Otomatik degil; operator karari gerekir |
+| Split-brain | Ag protokoluyle engellenmez; disiplin + epoch |
+| Anahtar rotasyonu | Desteklenmez; slot yeniden kurulur |
+| Eski format | v1/v2 okunmaz; yeniden kurulum gerekir |
+| Tam olarak-bir-kez | Yok; idempotent en-az-bir-kez |
+| Paylasilan FS kilidi | `mkdir` atomikligine baglidir |
+| Reparse/symlink | Yol boyunca reddedilir (R-59); TOCTOU teorik penceresi kalir |
+| Production statu | Sertifikasyon/iddia yok |
+
+Bu belge bir davranis sozlesmesidir; yeni bir ozellik eklerken ilgili
+maddeyi ve `tests/repl_v3/repl_v3.lpr` kontrolunu birlikte guncelleyin.
