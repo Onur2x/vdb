@@ -75,7 +75,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-28 | **P0** | `ApplySegment` BATCHEND yazmiyor: arsivden/PITR ile uygulanan kayitlar yeniden acilista kirpiliyor | **DUZELTILDI** (once CALISTIRILARAK DOGRULANDI) |
 | R-29 | P1 | `MaybeRotateWal` rotasyonu ana dosya yazimindan once, arsiv kalici olmadan `.wal` kirpiliyor | DUZELTILDI |
 | R-30 | P1 | Basarisiz `CommitBatch` WAL kayitlarini silmiyor: geri alinan islem `ReplayWAL` ile geri geliyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
-| R-31 | P1 | `FinalizeInPlaceWrite` `SyncWrite=False` iken fsync'siz undo commit ediyor | STATIK |
+| R-31 | P1 | `FinalizeInPlaceWrite` `SyncWrite=False` iken fsync'siz undo commit ediyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-32 | P1 | `RestoreFrom`/`Reopen` `DetectFormat` atliyor; baslik/CRC/`FDataStart` dogrulanmiyor | STATIK |
 | R-33 | P2 | `FWalLSN` kalici degil, her acilista 1'den basliyor | STATIK |
 | R-34 | P2 | `.wal` ilk olusturulurken dizin girdisi fsync edilmiyor | STATIK |
@@ -1356,11 +1356,11 @@ incelenmemistir.
 
 ### 13.16 Sirada ne var
 
-1. **Calistirmali kanit bekleyen STATIK bulgular:** R-31, R-32,
+1. **Calistirmali kanit bekleyen STATIK bulgular:** R-32,
    R-35, R-36 (VDbCore); R-40, R-41, R-43 (VDbPageStore kilit); R-47, R-49,
    R-50, R-51, R-52 (VDbPageStore yedek/onbellek). Her biri icin `proof_rel`'e
    kirmizi kontrol yaz, sonra duzelt, sonra tam kapi paketi.
-   (R-27, R-29 ve R-30 bu turda DUZELTILDI; kanitlari ilgili bolumlerde.)
+   (R-27, R-29, R-30 ve R-31 bu turda DUZELTILDI; kanitlari ilgili bolumlerde.)
 2. **R-27 (parser `IsRecursive` sifirlanmasi) DUZELTILDI.** Parser bayragi
    artik tum CTE listesine tasiyor; `RECURSIVE` olmadan kendine basvuran
    CTE `ecSyntaxError` ile reddediliyor (SM27). Kanit: `13.11b`.
@@ -1570,19 +1570,64 @@ basarisiz olmasi saglanir; kontroller `setup-base`, `setup-big`, `setup-del`,
 
 ### 13.18.4 R-31 - `FinalizeInPlaceWrite` `SyncWrite=False` iken fsync'siz undo commit ediyor (P1)
 
-**Durum:** STATIK
+**Durum:** DUZELTILDI (once CALISTIRILARAK DOGRULANDI)
 
-**Dosya/satir**
-- `VDbCore.pas:2490-2501` - `else FDirty := True;` -> `VDbUndoCommit` -> `VDbUndoDelete`
+**Dosya/satir (ilk bulgu)**
+- `VDbCore.pas:2533-2562` - `FinalizeInPlaceWrite`: `if FSyncWrite` ise
+  `VDbFlushStream(FS)`; degilse yalniz `FDirty := True;`. Her iki halde de
+  hemen `VDbUndoCommit` -> `VDbUndoDelete`; `RotateWalAfterCommit` yalniz
+  `FSyncWrite` dalinda.
+- `VDbCore.pas:1557` - yerinde yazim yalniz `FInBatch and
+  (FPending.Count > 1)` + bos span kosulunda devreye girer.
+- `VDbCore.pas:4736-4739` - batch sonunda `FUsedInPlace` ise
+  `FinalizeInPlaceWrite`; batch'in sadece-ekleme dali ise `SyncWrite'a
+  BAKMADAN` fsync eder (P-DUR).
 
 **Mekanizma ve etki**
-Yerinde yazimda `SyncWrite=False` dalinda `VDbFlushStream(FS)` atlanip undo
-commit edilip siliniyor. Crash sonrasi ana dosyada yarim yerinde yazim
-(CRC uyusmaz) kalir, undo yok; `Recover` o noktadan sonrasini da keser.
+`SyncWrite=False` iken cok satirli batch yerinde yazim yolunu secerse ana
+dosya fsync EDILMEDEN undo commit edilip siliniyordu. Crash halinde ana
+dosyada yarim/CRC'siz yerinde yazim kalir, geri alacak undo yoktur; `Recover`
+yirtik kuyrugu keser ve onceki saglam veri de sessizce kaybolur. Ayni
+`SyncWrite=False` batch'in append yolunda ise fsync kosulsuz yapildigi icin
+tutarsizlik yalniz yerinde yazim dalindaydi.
 
-**Oneri**
-Undo commit'ten once en az `VDbFlushStream(FS)`; ya da `SyncWrite=False`
-iken in-place yolu hic kullanilmasin.
+**Duzeltme**
+`FinalizeInPlaceWrite` artik ana dosyayi kosulsuz fsync eder; undo commit ve
+`RotateWalAfterCommit` bu fsync'ten sonra gelir. Yerinde yazim optimizasyonu
+(boş span yeniden kullanimi) korunur; bedeli `SyncWrite=False` batch basina
+bir fsync'tir ve toplu commit zaten dayanikli olmak zorundadir.
+- `VDbCore.pas:2541-2558` - R-31 aciklama yorumu; `VDbFlushStream(FS)` 2548,
+  `FDirty := False` 2549, `FSyncWriteLast` 2550, `VDbUndoCommit` 2551-2552,
+  `VDbUndoDelete` 2553, `RotateWalAfterCommit` 2558.
+- `VDbSync.pas:14-16` - `TVdbFlushStreamHook` tipi + `VdbFlushStreamHook`
+  degiskeni (test/kapi kancasi; uretimde nil).
+- `VDbSync.pas:553-554` - `VDbFlushStream` fsync'ten once kancayi cagirir;
+  kancasiz davranis degismez.
+- `tests/wal_crash/kv_wal_matrix.lpr:596-701` - K11: `TStreamProbe` (596-618)
+  fsync edilen akislarin boyutlarini toplar; `FileSizeNoOpen` (155) ana dosya
+  TVDb tarafindan acik tutulurken `FindFirst` ile boyut verir.
+  `K11_SyncWriteOffBatchDurable` (620-701) once `SyncWrite=True` ile bos span
+  ve INPLACE basligi kurar, sonra `SyncWrite=False` ile cok satirli batch
+  commit eder ve fsync boyutlari arasinda ana dosya boyutunu arar
+  (`k11/main-fsync`), undo'nun silindigini (`k11/undo-removed`), veriyi
+  (`k11/values`) ve yeniden acilisi (`k11/reopen`) dogrular.
+- `tests/wal_crash/kv_wal_matrix.lpr:720` - K11 main'e eklendi.
+
+**Kanit (kirmizi -> yesil)**
+
+| Kosum | Sonuc |
+|---|---|
+| Eski HEAD `fdaa839`, ayni K11 + yalniz gozlem kancasi (`build\r31_old\tree\red_r31.out`) | **68 PASS / 1 FAIL** - `k11/main-fsync`: fsync boyutlari `[20,8160,8184,8204]`, db boyutu `4344` (yalniz undo fsync edilmis) |
+| Yeni kod, Windows FPC 3.2.4 i386 | **69 PASS / 0 FAIL, RESULT: PASS** |
+| Yeni kod, Linux fpc 3.2.2 ObjFPC (`build\s9\linux_r31.out`) | **69 PASS / 0 FAIL, RESULT: PASS, RC=0** |
+| Windows hedefli 10 kapi (`kv_wal`, `wal_crash`, `wal_recovery`, `backup_restore`, `crash_points`, `multi_writer`, `wal_limit`, `repl_security`, `repl_v3`, `disk_index_crash`) | **10/10 PASS** |
+
+**Kalan sinir (kapsam disi)**
+- fsync'in yapildigi kanca ile gozlenir; gercek guc kesintisi simule edilmez
+  (kirmizi kanit, fsync edilen akis kumesinin ana dosyayi icermedigini
+  gosterir).
+- `SyncWrite=False` iken cok satirli batch'te bir fsync bedeli vardir; tekil
+  append yazimlarinda ek fsync yoktur, grup commit davranisi degismez.
 
 ### 13.18.5 R-32 - `RestoreFrom`/`Reopen` `DetectFormat` atliyor (P1)
 

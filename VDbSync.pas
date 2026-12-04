@@ -7,6 +7,13 @@ interface
 uses
   Classes;
 
+// R-31: test/kapi kancasi. Uretimde nil. fsync'in HANGI akis icin ve o
+// anda hangi boyutta yapildigini bildirir; boylece "ana dosya fsync edildi
+// mi, yoksa yalniz undo akisi mi" ayirt edilebilir.
+type
+  TVdbFlushStreamHook = procedure(S: THandleStream; ASize: Int64) of object;
+var
+  VdbFlushStreamHook: TVdbFlushStreamHook;
 procedure VDbFlushStream(S: THandleStream);
 // Dizin girdisini (dosya olusturma/rename/silme) kalici hale getirir.
 // F2-1: ONCEDEN hatalar TAMAMEN YUTULUYORDU (Unix'te FpOpen ve
@@ -542,6 +549,9 @@ end;
 procedure VDbFlushStream(S: THandleStream);
 begin
   if S = nil then Exit;
+  // R-31: gozlem kancasi (uretimde nil).
+  if Assigned(VdbFlushStreamHook) then
+    VdbFlushStreamHook(S, S.Size);
   {$IFDEF WINDOWS}
   if not Windows.FlushFileBuffers(S.Handle) then
     RaiseLastOSError;

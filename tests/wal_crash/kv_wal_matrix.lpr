@@ -19,6 +19,7 @@ program kv_wal_matrix;
    K8  replay sonrasi kalicilik: yeniden acilista veri yerinde
    K9  WAL arsivleme sirasi / WAL-only yazimlarin arsivlenmemesi
    K10 basarisiz CommitBatch .wal'a yazdigi kayitlari geri almali
+   K11 SyncWrite=False batch yerinde yazimda da ana dosyayi fsync etmeli
 
   Cikis kodu = FAIL sayisi. }
 
@@ -145,6 +146,22 @@ begin
     Result := S.Size;
   finally
     S.Free;
+  end;
+end;
+
+{ R-31: acik veritabani dosyasinin boyutu. Windows'ta TVDb ana dosyayi
+  paylasima kapali tutar; ikinci tutamac acilamaz, bu yuzden dizin
+  kaydindan (tutamac gerektirmeyen) boyut okunur. }
+function FileSizeNoOpen(const AFile: string): Int64;
+var
+  sr: TSearchRec;
+begin
+  Result := -1;
+  if FindFirst(AFile, faAnyFile, sr) = 0 then
+  try
+    Result := sr.Size;
+  finally
+    FindClose(sr);
   end;
 end;
 
@@ -570,6 +587,119 @@ begin
   end;
 end;
 
+{ R-31: SyncWrite=False iken yerinde yazim yapan bir CommitBatch yine de
+  DAYANIKLI olmali (P-DUR). Eski kod ana dosyayi fsync etmeden undo'yu
+  commit edip siliyordu; crash halinde yarim yerinde yazim geri alinamazdi.
+  Ana dosya fsync'i VDbFlushStream uzerinden olculur: kanca yalnizca undo
+  akisini gorurse (kucuk boyut) test KIRMIZI, ana dosyayi da gorurse YESIL. }
+type
+  TStreamProbe = class
+  public
+    Sizes: TStringList;
+    constructor Create;
+    destructor Destroy; override;
+    procedure Flush(S: THandleStream; ASize: Int64);
+  end;
+
+constructor TStreamProbe.Create;
+begin
+  Sizes := TStringList.Create;
+end;
+
+destructor TStreamProbe.Destroy;
+begin
+  Sizes.Free;
+  inherited;
+end;
+
+procedure TStreamProbe.Flush(S: THandleStream; ASize: Int64);
+begin
+  Sizes.Add(IntToStr(ASize));
+end;
+
+procedure K11_SyncWriteOffBatchDurable;
+var
+  dir, dbPath, undoPath, v: string;
+  Db: TVDb;
+  big: TBytes;
+  probe: TStreamProbe;
+begin
+  dir := FreshDir('k11');
+  dbPath := IncludeTrailingPathDelimiter(dir) + 'veritabani.odb';
+  undoPath := dbPath + '.undo';
+  if FileExists(undoPath) then DeleteFile(undoPath);
+  Db := TVDb.Create;
+  try
+    Db.Open(dir);
+    Db.WALEnabled := False;
+    Db.SyncWrite := True;
+
+    { Olu bolge: buyuk deger yaz, sil. }
+    SetLength(big, 4096);
+    FillChar(big[0], Length(big), Ord('x'));
+    Db.Put(7, big);
+    Chk('k11/setup-big', HasKey(Db, 7, v), 'Put(7) basarisiz');
+    Chk('k11/setup-del', Db.Delete(7), 'Delete(7) basarisiz');
+
+    { Ilk batch INPLACE baslik bayragini bir kez yazar; olcum ikinci
+      batch'te temiz kalsin. }
+    Db.BeginBatch;
+    try
+      Db.Put(8, BytesOf('a'));
+      Db.Put(9, BytesOf('b'));
+      Db.CommitBatch;
+    finally
+      if Db.InBatch then Db.AbortBatch;
+    end;
+    Chk('k11/setup-inplace',
+      HasKey(Db, 8, v) and (v = 'a') and HasKey(Db, 9, v) and (v = 'b'),
+      'kurulum batch verisi yanlis');
+
+    { Asil olcum: SyncWrite kapali yerinde yazim batch'i. }
+    Db.SyncWrite := False;
+    probe := TStreamProbe.Create;
+    try
+      VdbFlushStreamHook := probe.Flush;
+      Db.BeginBatch;
+      try
+        Db.Put(10, BytesOf('c'));
+        Db.Put(11, BytesOf('d'));
+        Db.CommitBatch;
+      finally
+        if Db.InBatch then Db.AbortBatch;
+      end;
+    finally
+      VdbFlushStreamHook := nil;
+    end;
+    try
+      Chk('k11/main-fsync', probe.Sizes.IndexOf(
+        IntToStr(FileSizeNoOpen(dbPath))) >= 0,
+        'fsync boyutlari=[' + probe.Sizes.CommaText + '] db boyutu=' +
+        IntToStr(FileSizeNoOpen(dbPath)) +
+        ' (ana dosya fsync edilmemis olabilir)');
+    finally
+      probe.Free;
+    end;
+    Chk('k11/undo-removed', not FileExists(undoPath), '.undo kaldi');
+    Chk('k11/values',
+      HasKey(Db, 10, v) and (v = 'c') and HasKey(Db, 11, v) and (v = 'd'),
+      'batch verisi okunamadi');
+  finally
+    Db.Free;
+  end;
+
+  { Yeniden acilista veri yerinde (WAL kapali). }
+  Db := TVDb.Create;
+  try
+    Db.Open(dir);
+    Chk('k11/reopen',
+      HasKey(Db, 10, v) and (v = 'c') and HasKey(Db, 11, v) and (v = 'd'),
+      'yeniden acilista veri yok');
+  finally
+    Db.Free;
+  end;
+end;
+
 { --------------------------------- main ----------------------------------- }
 
 begin
@@ -587,6 +717,7 @@ begin
     K9_WalArchiveOrder;
     K9_WalOnlyDoesNotRotate;
     K10_FailedCommitWal;
+    K11_SyncWriteOffBatchDurable;
   except
     on E: Exception do
     begin

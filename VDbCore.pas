@@ -2539,27 +2539,23 @@ begin
   ClearDeferredInPlace;
   UpdateDirtyBlockCrcs;
   // Yerinde yazim + footer CRC guncellemeleri ayni fsync ile kalici olur.
-  // SyncWrite=False ise kullanici dayanikliliktan vazgecmistir; ana dosya
-  // fsync edilmez, yalniz undo commit isareti yazilir.
-  if FSyncWrite then
-  begin
-    VDbFlushStream(FS);
-    FDirty := False;
-    FSyncWriteLast := GetTickCount64;
-  end
-  else
-    FDirty := True;
+  // R-31 DUZELTME: bu yol yalnizca CommitBatch icinden ulasilir ve toplu
+  // commit, SyncWrite=False olsa bile DAYANIKLI olmak zorundadir (P-DUR;
+  // batch'in sadece-ekleme dali da SyncWrite'a bakmadan fsync eder).
+  // Onceden SyncWrite=False iken ana dosya fsync EDILMEDEN undo commit
+  // edilip siliniyordu: crash halinde yarim yerinde yazim geri alinamaz,
+  // Recover yirtik kuyrugu keser ve islem sessizce kaybolurdu.
+  VDbFlushStream(FS);
+  FDirty := False;
+  FSyncWriteLast := GetTickCount64;
   if not VDbUndoCommit(FPath) then
     raise EVDbException.Create(ecIOError, 'VDb: undo commit isareti yazilamadi');
   VDbUndoDelete(VDbUndoPath(FPath));
   FUsedInPlace := False;
   FUndoMarkerWritten := False;
   FlushDeadQueue;
-  { R-29: yalniz ana dosya GERCEKTEN fsync edildiyse (FSyncWrite) .wal
-    arsivlenir. FSyncWrite=False ise ana dosya kalici degildir; .wal'i
-    kirpmak crash halinde kaydi kaybederdi. }
-  if FSyncWrite then
-    RotateWalAfterCommit;
+  { R-29: ana dosya gercekten fsync edildi; .wal arsivlenip kirpilabilir. }
+  RotateWalAfterCommit;
 end;
 
 function TVDb.FindPending(Key: QWord; out Op: TPendOp): Boolean;
