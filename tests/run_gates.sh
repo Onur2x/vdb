@@ -144,6 +144,7 @@ build_gate crypto_kat    "$ROOT/tests/crypto_kat/kat_runner.lpr"
 build_gate wal_crash     "$ROOT/tests/wal_crash/wal_crash_matrix.lpr"
 build_gate kv_wal        "$ROOT/tests/wal_crash/kv_wal_matrix.lpr"
 build_gate backup_restore "$ROOT/tests/backup_restore/backup_restore.lpr"
+build_gate incremental_trunk "$ROOT/tests/incremental_trunk/incremental_trunk.lpr"
 build_gate page_integrity "$ROOT/tests/page_integrity/page_integrity.lpr"
 build_gate btree_integrity "$ROOT/tests/btree_integrity/btree_integrity.lpr"
 build_gate perf_baseline  "$ROOT/tests/perf_baseline/perf_baseline.lpr"
@@ -315,6 +316,7 @@ run_gate crypto_kat     "$WORK/crypto_kat"     kat_runner "$ROOT/tests/crypto_ka
 run_gate wal_crash      "$WORK/wal_crash"      wal_crash_matrix
 run_gate kv_wal         "$WORK/kv_wal"         kv_wal_matrix
 run_gate backup_restore "$WORK/backup_restore" backup_restore
+run_gate incremental_trunk "$WORK/incremental_trunk" incremental_trunk
 run_gate page_integrity "$WORK/page_integrity" page_integrity
 run_gate btree_integrity "$WORK/btree_integrity" btree_integrity
 run_gate perf_baseline  "$WORK/perf_baseline"  perf_baseline

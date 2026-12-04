@@ -5620,8 +5620,12 @@ begin
             raise EVdbPageStore.Create(Format(
               'artimli kopya: sayfa %d okunamadi', [pno]));
           try
-            { Taban LSN'inden sonra degismediyse tabandaki kopya gecerlidir. }
-            if PageHdr(P)^.LSN > bm.Lsn then
+            { R-47: freelist trunk sayfalari VDbPage basligi tasimaz; 20. bayt
+              LSN degil, ilk girdi (serbest sayfa numarasi) / ikinci girdidir.
+              LSN karsilastirmasi burada anlamsizdir ve cogu kez 0'dir; eski
+              kod degismis trunk imajini kopyalamiyor, hedefte tabanin eski
+              heap imaji kaliyordu. Trunk sayfalarini kosulsuz kopyala. }
+            if IsTrunkImage(P) or (PageHdr(P)^.LSN > bm.Lsn) then
             begin
               fs.Position := OffsetOf(pno);
               if FEncrypted then

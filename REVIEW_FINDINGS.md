@@ -91,7 +91,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-44 | P2 | `AcquireDataWrite` `EnsureFileIdentity`/`RefreshIfStaleForce` sirasini atliyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-45 | P3 | `GenRefEnsure` kilitsiz tembel baslatma (cift init) | STATIK |
 | R-46 | P3 | `LoadMeta` `>=`, `SaveMeta` `>`: esit LSN'de sayfa sayisi geri gidebilir | STATIK, guven dusuk |
-| R-47 | P1 | Artimli yedekte freelist trunk sayfasi LSN gibi okunuyor: degismis trunk kopyalanmiyor | STATIK |
+| R-47 | P1 | Artimli yedekte freelist trunk sayfasi LSN gibi okunuyor: degismis trunk kopyalanmiyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-48 | P2 | `InstallPage` `FPageCount`'u `GrowTo`'dan once yayinliyor: hata halinde yazilmamis sayfa sayilir | STATIK |
 | R-49 | P2 | `Close` kilidi alamasa da `.gen` dosyasini siliyor: nesil sayaci ikiye bolunuyor | STATIK |
 | R-50 | P2 | Yedek kopyalari capraz-surec anlik goruntu kilidi tutmuyor: karisik sayfa imaji | STATIK |
@@ -2549,17 +2549,24 @@ Iki tarafta ayni karsilastirma; esitlikte daha buyuk `FPageCount` kazanmali.
 
 ### 13.18.20 R-47 - Artimli yedekte freelist trunk sayfasi LSN gibi okunuyor (P1)
 
-**Durum:** STATIK
+**Durum:** DUZELTILDI (once CALISTIRILARAK DOGRULANDI)
 
 **Dosya/satir**
-- `VDbPageStore.pas:5524` - `if PageHdr(P)^.LSN > bm.Lsn then`
-- `VDbPageStore.pas:3525-3528` - dosyanin kendi yorumu: trunk basligi 16 bayt, girdiler 16'dan baslar; 20. bayt LSN degildir
+- `VDbPageStore.pas:5624` (eski) - `if PageHdr(P)^.LSN > bm.Lsn then`
+- `VDbPageStore.pas:117-120` - trunk bicimi: magic(0) + next(4) + count(8) +
+  selfNo(12) + girdiler(16...); 20. bayt LSN degil, ikinci LongWord (ilk
+  girdi 16'da, ikinci girdi 20'de)
+- `VDbPage.pas:54-66` - `PageHdr(P)^.LSN` gercek VDbPage basliginda offset 20
+- `VDbPageStore.pas:3634-3642` - `IsTrunkImage` zaten mevcut
+- Duzeltme `VDbPageStore.pas:5624-5628` -
+  `if IsTrunkImage(P) or (PageHdr(P)^.LSN > bm.Lsn) then`
 
 **Mekanizma**
-`GetRawPage` freelist trunk sayfalarini da dondurur. Trunk biciminde 20. bayt
-ikinci girdidir, LSN alani yoktur; karsilastirma `IsTrunkImage(P)` /
-`IsVdbPageImage(P)` korumasi olmadan yapiliyor. Trunk sayaci 0/1 iken bu bayt
-genellikle 0'dir, `0 > bm.Lsn` yanlis olur.
+`GetRawPage` freelist trunk sayfalarini da dondurur. Trunk biciminde LSN alani
+yoktur; `PageHdr(P)^.LSN` orada ikinci girdiyi (serbest sayfa numarasini)
+okur. Trunk sayaci 0/1 iken bu deger genellikle 0'dir, `0 > bm.Lsn` yanlis
+olur ve degismis trunk sayfasi kopyalanmaz. Karsilastirma `IsTrunkImage(P)`
+korumasi olmadan yapiliyordu.
 
 **Etki**
 Artimli yedek yeni meta sayfasini (`FFreeTrunk`/`FFreeCount`) yazar ama eski
@@ -2571,11 +2578,46 @@ sifirlayabilir - sessiz veri kaybi. Tam yedek etkilenmez.
 LSN=L'de taban yedek al; bir sayfayi `FreePage` ile serbest birak (trunk
 degisir); artimli yedek al; hedef imajdaki trunk tabandan gelir.
 
-**Oneri**
-`if IsTrunkImage(P) or (PageHdr(P)^.LSN > bm.Lsn) then` - trunk sayfalarini
-kosulsuz kopyala veya ayri revizyon/CRC karsilastirmasi kullan.
+**Duzeltme**
+Trunk sayfalari LSN karsilastirmasina sokulmadan kosulsuz kopyalanir. Trunk
+imaji her zaman guncel imajdir; LSN alani olmadigi icin "tabandan sonra
+degisti mi" sorusu anlamsizdir. Kosulsuz kopya sifreli yolda da ayni zarfi
+uretir (mevcut sifreleme dali degismedi).
 
-**Guven:** yuksek
+**Test**
+`tests/incremental_trunk/incremental_trunk.lpr` (K0-K9):
+- K0-K3: depo ac, 4 heap sayfasi tahsis et, taban yedek al
+- K4-K5: son sayfayi `FreePage` ile serbest birak; trunk = o sayfa
+- K6: artimli yedek al
+- K7: taban imajda sayfa HALA heap imaji (senaryo gercekten degisiklik uretti)
+- K8: hedef imajda sayfa TRUNK imaji (`$31544656`)
+- K9: hedef trunk sayfasi kaynaktaki trunk imajiyla bayt bayt ayni
+
+`tests/run_gates.sh`: `build_gate`/`run_gate incremental_trunk` kayitlari
+eklendi. Hedefli R-47 kosusu `build/s9/r47_gates.sh`: backup_restore 31 PASS,
+incremental_trunk 10 PASS, freelist 32 PASS, freelist_repro PASS;
+`KOSAN KAPI: 4`, `SONUC: PASS`.
+
+**Kanit**
+| Kosu | Sonuc |
+| Eski HEAD Windows (i386, Delphi modu) | 8 PASS, 2 FAIL - K8 `hedef_magic=$00015056`, K9 |
+| Eski HEAD Linux (fpc 3.2.2) | 8 PASS, 2 FAIL - ayni K8/K9 |
+| Yeni Windows | 10 PASS, 0 FAIL |
+| Yeni Linux | 10 PASS, 0 FAIL, RC=0 |
+
+Eski kodda `K6 kopyalanan=0`, yeni kodda `kopyalanan=1`: degisen trunk
+sayfasi artik kopyalaniyor.
+
+**Kalan sinir**
+- Yalniz trunk sayfalari ele alindi; baska ham bicimli sayfa turu yok (meta
+  sayfasi normal VDbPage bicimindedir).
+- Sifreli artimli yedekte trunk kopyalama yolu ayni dallanmadan gecer; bu
+  bulgu icin ayri sifreli kapi kosulmadi.
+- `VerifyBackupImage` freelist zincirinin meta ile tutarliligini ayrica
+  denetlemez; bu duzeltme kopyalama tarafini kapatir, dogrulama tarafi ayri
+  iyilestirme adayidir.
+
+**Guven:** yuksek (once kirmizi, sonra yesil)
 
 ### 13.18.21 R-48 - `InstallPage` `FPageCount`'u `GrowTo`'dan once yayinliyor (P2)
 
