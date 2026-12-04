@@ -228,6 +228,9 @@ build_gate lock_release_fail "$ROOT/tests/lock_release_fail/lock_release_fail.lp
 # rezervasyon hatasi sonrasi okuma kapsaminin (rd=1) ve paylasimli kilidin
 # korundugunu, basarili yazma sonrasi da paylasimli kilide donuldugunu olcer.
 build_gate read_scope_upgrade "$ROOT/tests/read_scope_upgrade/read_scope_upgrade.lpr"
+# R-51: paylasimli kilit geri alinamazsa okuma derinligi 0'a cekilip acik
+# hata verilmeli; kapsam kilitsiz acik kalmamali.
+build_gate read_depth_restore "$ROOT/tests/read_depth_restore/read_depth_restore.lpr"
 
 # R-43: FHoldDepth sahiplik bilmiyordu; rezervasyonu tutan thread disindaki
 # thread'ler de "kilit gerekmez" kisa yolundan gecip paylasimli kilidi
@@ -373,6 +376,7 @@ run_gate gate_idle_lock  "$WORK/gate_idle_lock"  gate_idle_lock
 run_gate lock_upgrade_fail "$WORK/lock_upgrade_fail" lock_upgrade_fail
 run_gate lock_release_fail "$WORK/lock_release_fail" lock_release_fail
 run_gate read_scope_upgrade "$WORK/read_scope_upgrade" read_scope_upgrade
+run_gate read_depth_restore "$WORK/read_depth_restore" read_depth_restore "$WORK/run_read_depth_restore"
 run_gate read_hold_owner "$WORK/read_hold_owner" read_hold_owner
 run_gate datawrite_identity "$WORK/datawrite_identity" datawrite_identity
 run_gate close_gen_delete "$WORK/close_gen_delete" close_gen_delete "$WORK/run_close_gen_delete"

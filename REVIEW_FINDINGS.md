@@ -95,7 +95,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-48 | P2 | `InstallPage` `FPageCount`'u `GrowTo`'dan once yayinliyor: hata halinde yazilmamis sayfa sayilir | STATIK |
 | R-49 | P2 | `Close` kilidi alamasa da `.gen` dosyasini siliyor: nesil sayaci ikiye bolunuyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-50 | P2 | Yedek kopyalari capraz-surec anlik goruntu kilidi tutmuyor: karisik sayfa imaji | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
-| R-51 | P2 | `EndIoWrite`/`ReleaseWrite` paylasimli kilidi geri alamazsa `FReadDepth` pozitif kaliyor | STATIK |
+| R-51 | P2 | `EndIoWrite`/`ReleaseWrite` paylasimli kilidi geri alamazsa `FReadDepth` pozitif kaliyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-52 | P2 | `TryPrefetched` `CheckReadImage`'i atliyor: bozuk/torn sayfa onbellege giriyor | STATIK |
 | R-53 | P0 | Ölü süreçten kalan replikasyon kilidi kalıcı kesinti (kilit devralınmıyor) | DÜZELTİLDİ, kırmızı→yeşil |
 | R-54 | P1 | `CollectGroupFiles` her PUMP'ta tüm taşıma dizinini yeniden tarıyor: O(N²) verim düşüşü | DÜZELTİLDİ, kırmızı→yeşil |
@@ -1356,10 +1356,10 @@ incelenmemistir.
 
 ### 13.16 Sirada ne var
 
-1. **Calistirmali kanit bekleyen STATIK bulgular:** R-48, R-51, R-52
+1. **Calistirmali kanit bekleyen STATIK bulgular:** R-48, R-52
    (VDbPageStore yedek/onbellek). Her biri icin `proof_rel`'e
    kirmizi kontrol yaz, sonra duzelt, sonra tam kapi paketi.
-   (R-27, R-29, R-30, R-31, R-32, R-33, R-34, R-35, R-36, R-37, R-38, R-39, R-40, R-41, R-42, R-43, R-44, R-47, R-49 ve R-50 bu turda DUZELTILDI; kanitlari ilgili bolumlerde. R-36 ek olarak Linux konumsal okuma yarisi pread ile kapatildi, bkz. 13.18.9 "Ek (R-36b)".)
+   (R-27, R-29, R-30, R-31, R-32, R-33, R-34, R-35, R-36, R-37, R-38, R-39, R-40, R-41, R-42, R-43, R-44, R-47, R-49, R-50 ve R-51 bu turda DUZELTILDI; kanitlari ilgili bolumlerde. R-36 ek olarak Linux konumsal okuma yarisi pread ile kapatildi, bkz. 13.18.9 "Ek (R-36b)".)
 2. **R-27 (parser `IsRecursive` sifirlanmasi) DUZELTILDI.** Parser bayragi
    artik tum CTE listesine tasiyor; `RECURSIVE` olmadan kendine basvuran
    CTE `ecSyntaxError` ile reddediliyor (SM27). Kanit: `13.11b`.
@@ -2805,23 +2805,91 @@ oldu.
 
 ### 13.18.24 R-51 - Paylasimli kilit geri alinamazsa `FReadDepth` pozitif kaliyor (P2)
 
-**Durum:** STATIK
+**Durum:** DUZELTILDI (once CALISTIRILARAK DOGRULANDI)
 
 **Dosya/satir**
-- `VDbPageStore.pas:2127-2131` - `if (FReadDepth > 0) ... then FLockedShared := TakeSharedLock;` sonucu denetlenmiyor
-- ayni desen: `2724-2733` (`ReleaseWrite`), `2971-2980` (`ReleaseDataWrite`)
+- `VDbPageStore.pas:1852-1862` - yeni `FailSharedLockLost` (kapsami kapatir + acik hata)
+- `VDbPageStore.pas:534` - sinif bildirimi (private)
+- `VDbPageStore.pas:2208-2217` - `EndIoWrite` (`eiw`)
+- `VDbPageStore.pas:2824-2833` - `ReleaseWrite` (`rw`)
+- `VDbPageStore.pas:3128-3138` - `ReleaseDataWrite` (`rdw`)
+- `VDbPageStore.pas:3052-3066` - `AcquireDataWrite` LockExclusive except (`adw`, istisna atmaz)
+- `VDbPageStore.pas:3082-3093` - `AcquireDataWrite` kimlik/tazeleme except (`adw2`, istisna atmaz)
+- `VDbPageStore.pas:2084-2093` - `RefreshUnderExclusive` (`rux`, istisna atmaz)
 
-**Mekanizma ve etki**
+**Mekanizma ve etki (duzeltme oncesi)**
 `TakeSharedLock` basarisiz olursa `FLockedShared` False kalir ama `FReadDepth`
-pozitif kalir; sonraki `AcquireRead` (`2551-2555`) yalniz sayaci artirip cikar
-ve kilidin elde olup olmadigini denetlemez. Oturum kendini kilitli sanirken
-isletim sistemi kilidi yoktur; POSIX'te kilitsiz/torn sayfa okumaya yol acar.
+pozitif kalir; sonraki `AcquireRead` "ic ice" hizli yolundan yalniz sayaci
+artirip cikiyor ve kilidin elde olup olmadigini denetlemiyordu. Oturum kendini
+kilitli sanarken isletim sistemi kilidi yoktu; baska bir surec tam kilitle
+commit/checkpoint yaparken oturum kilitsiz okuyor, POSIX'te torn sayfa
+okuyabiliyordu. `ReleaseWrite`/`ReleaseDataWrite` R-41 ile hatayi yutmayi
+birakmisti ama kapsami kapatmiyordu; `EndIoWrite`, `AcquireDataWrite` kurtarma
+dallari ve `RefreshUnderExclusive` sonucu hic denetlemiyordu.
 
-**Oneri**
-Kilit geri alinamazsa `FReadDepth := 0` yap ve acik "veritabani mesgul"
-hatasi ver; `FReadDepth > 0` ile `FLockedShared = False` durumu olusmamali.
+**Duzeltme**
+Tek bir yardimci eklendi: `FailSharedLockLost(ATag)` -> `FReadDepth := 0;
+FReadMark := ''; NoteL(ATag + ':sh-yok');` ve acik `EVdbPageStore`
+"veritabani mesgul: paylasimli kilit %d ms icinde geri alinamadi" hatasi.
+`EndIoWrite`, `ReleaseWrite`, `ReleaseDataWrite` bunu cagirir; boylece
+`FReadDepth > 0` ile `FLockedShared = False` durumu olusamaz ve kapanmis
+kapsamda `ReleaseRead` zararsiz no-op olur (`FReadDepth <= 0` -> erken cikis).
 
-**Guven:** orta
+Asil hatayi maskelememek icin istisna atan uc kurtarma noktasi
+(`AcquireDataWrite` iki except dali, `RefreshUnderExclusive` finally'si) yeni
+istisna atmaz; yalniz `FReadDepth := 0` + `FReadMark := ''` yapar ve ozgun
+istisnayi `raise` ile yukari tasir. Bir sonraki `AcquireRead` kilidi yeniden
+almak zorunda kalir.
+
+Not: `FReadDepth` burada "kilit sahipligi" degil "acik okuma kapsami"dir
+(R-41 karari). R-51 sonrasi kilit kaybinda kapsam kapatildigi icin
+`tests/lock_release_fail` LD8/LW8 beklentisi `rd=1` yerine `rd=0` oldu; bu
+gevsetme degil SIKILASTIRMADIR (kilitsiz acik kapsam artik kabul edilmiyor).
+
+**Test**
+`tests/read_depth_restore/read_depth_restore.lpr` (23 kontrol). Rezervasyon
+(`AcquireWriteHold`) bilincli olarak KULLANILMAZ: v3.22 kisa yolu rezervasyon
+varken paylasimli kilidi almaz, o zaman "baska surec tam kilidi alamaz" olcumu
+anlamsizlasirdi. `OnAfterWriteUnlock` kancasi tam kilit birakildigi anda taze
+handle ile TAM kilit alir; boylece paylasimli kilidin geri alinmasi kesin
+basarisiz olur.
+- A (ReleaseDataWrite) / B (ReleaseWrite): okuma kapsami acik (rd=1) ->
+  Release istisna atar, mesaj "mesgul" -> kanca gercekten EX aldi ->
+  `DebugReadDepth = 0` -> kanca tutarken yeni `AcquireRead` reddedilir ->
+  kanca birakilinca taze handle EX alir (sizinti yok) -> kapanmis kapsamda
+  `ReleaseRead` zararsiz, rd=0 -> yeniden `AcquireRead` rd=1 -> kapsam
+  acikken taze handle EX alamaz.
+- C (yanlis pozitif): kanca yokken `ReleaseWrite` basarili, rd=1 korunur,
+  `ReleaseRead` sonrasi rd=0.
+
+**Kanit tablosu**
+
+| Kosum | Sonuc |
+|---|---|
+| Duzeltme oncesi (HEAD `ffb911d`), Windows | 19 PASS, **4 FAIL** (A5, A6, B5, B6; rd=1 kaliyor) |
+| Duzeltme oncesi, Linux (fpc 3.2.2) | 19 PASS, **4 FAIL** (ayni dort kontrol) |
+| Duzeltilmis, Windows (Delphi modu, fpc 3.2.4) | **23 PASS, 0 FAIL** |
+| Duzeltilmis, Linux (ObjFPC, fpc 3.2.2) | **23 PASS, 0 FAIL**, RC=0 |
+| `tests/lock_release_fail` (R-41 kapisi, yeni beklenti) | **30 PASS, 0 FAIL** |
+| Hedefli kapilar (`build/s9/r51_gates.sh`) | read_depth_restore 23P, lock_release_fail 30P, read_scope_upgrade 38P, read_hold_owner 11P, gate_idle_lock 14P, datawrite_identity 6P, checkpoint_view_consistency 34P; **SONUC: PASS** |
+| Genis regresyon (`build/s9/r51_reg.sh`) | single_file 35P, maint_lock 19P, backup_restore 31P, incremental_trunk 10P, close_gen_delete 9P, copy_read_lock 26P, failed_delete_consistency 56P, repl_v3 82P; **SONUC: PASS** |
+
+Loglar: `build/s9/rdr/run_green.log`, `build/s9/rdr_red/run_red.log`,
+`build/s9/r51_linux_green.log`, `build/s9/r51_linux_red.log`,
+`build/s9/r51_gates.log`, `build/s9/r51_reg.log`. Kirmizi kanit
+`build/s9/VDbPageStore.r51_red.pas` (= `git show HEAD:VDbPageStore.pas`) ile
+alindi; duzeltilmis dosya `build/s9/VDbPageStore.r51_fixed.pas`.
+
+**Kalan sinir**
+- `AcquireDataWrite` ve `RefreshUnderExclusive` kurtarma dallarinda asil hata
+  korunur; kapsam kapatildigi icin cagiran taraf yeniden denemek zorundadir.
+- `EnsureIoWrite` private oldugundan kapi, ayni yardimciyi kullanan public
+  yollari (`ReleaseWrite`, `ReleaseDataWrite`) olcer; `EndIoWrite` cagrisi kod
+  olarak dogrulandi (`2216`), ayri bir test yolu eklenmedi.
+- Fail-closed kapsam kapatma, acik bir okuma isleminin ortasinda olusursa o
+  islem yeniden `AcquireRead` yapmalidir; sozlesme bu yonde netlestirildi.
+
+**Guven:** yuksek (her iki platformda red -> green reproduksiyon)
 
 ### 13.18.25 R-52 - `TryPrefetched` sayfa imaji dogrulamasini atliyor (P2)
 

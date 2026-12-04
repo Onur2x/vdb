@@ -252,7 +252,10 @@ begin
       'istisna YOK (eski davranis: hata yutuldu)');
   end;
 
-  Chk(P + '8 okuma kapsami korundu', B.DebugReadDepth = 1,
+  { R-51: fail-closed sonrasi okuma kapsami KAPATILIR (eskiden 1 kaliyordu,
+    oturum kilitsiz okumaya devam ediyordu). Bu beklenti R-51 ile
+    SIKILASTIRILDI; gevsetilmedi. }
+  Chk(P + '8 okuma kapsami fail-closed kapatildi (R-51)', B.DebugReadDepth = 0,
     'rd=' + IntToStr(B.DebugReadDepth));
 
   sh := False;

@@ -526,6 +526,12 @@ type
     procedure SaveMeta;
     { v3.16: kilit gecisleri. }
     function TakeSharedLock: Boolean;
+    { R-51: paylasimli kilit geri ALINAMADI. Fail-closed: kapanmamis okuma
+      kapsami da kapatilir (FReadDepth := 0) ve acik "veritabani mesgul"
+      hatasi atilir. Boylece `FReadDepth > 0` ile `FLockedShared = False`
+      durumu KALICI olarak olusamaz; sonraki AcquireRead kilidi "ic ice"
+      sanip sayaci artirip kilitsiz okumaya devam edemez. }
+    procedure FailSharedLockLost(const ATag: string);
     procedure LockExclusive;
     { v3.18: `.gen` uzerindeki YAZAR REZERVASYONU (bekleme politikasi
       LockExclusive ile ayni: FBusyMs boyunca 1 ms'de bir yokla). }
@@ -1839,6 +1845,20 @@ begin
   until GetTickCount64 - t0 >= QWord(FBusyMs);
 end;
 
+{ R-51: bakin bildirim. Kilit geri alinamadi -> oturum artik kilitli
+  DEGIL. Okuma kapsami sifirlanir; cagiran yol istisnayi yukari tasir.
+  `ReleaseRead` FReadDepth = 0 gorunce 'rr:bos' ile zararsiz cikar, yani
+  sifirlama kilit defterini bozmaz. }
+procedure TVDbPageStore.FailSharedLockLost(const ATag: string);
+begin
+  FReadDepth := 0;
+  FReadMark := '';
+  NoteL(ATag + ':sh-yok');
+  raise EVdbPageStore.Create(Format(
+    'veritabani mesgul: paylasimli kilit %d ms icinde geri alinamadi ' +
+    '(baska bir surec tam kilitli): %s', [FBusyMs, FPath]));
+end;
+
 { Tam (yazma) kilidini alir; alinamazsa FBusyMs sonunda ACIK hata verir.
   Yoklama 1 ms: yazar okuyucudan DAHA SIK dener (bkz. TakeSharedLock). }
 procedure TVDbPageStore.LockExclusive;
@@ -2060,6 +2080,17 @@ begin
     begin
       FLockedShared := TakeSharedLock;
       FLocked := FLockedShared;
+      { R-51: geri alma basarisizsa okuma kapsami kapatilir. Buradan
+        istisna atmak (finally icinde) tazeleme sirasinda olusan asil
+        hatayi maskelerdi; kapsam kapali kaldigi icin sonraki AcquireRead
+        kilidi YENIDEN almak zorunda kalir ve gerekirse fail-closed hata
+        verir. }
+      if not FLockedShared then
+      begin
+        FReadDepth := 0;
+        FReadMark := '';
+        NoteL('rux:sh-yok');
+      end;
     end;
     NoteL('rux:bitti');
   end;
@@ -2172,8 +2203,17 @@ begin
   { Islem kapsamli paylasimli kilide geri don. }
   if (FReadDepth > 0) and (FStream <> nil) then
   begin
+    { R-51: geri alma sonucu ARTIK denetlenir. Eskiden
+      `FLockedShared := TakeSharedLock` sonucu yutuluyordu; kilit
+      alinamazsa FReadDepth pozitif kalirken ne OS kilidi ne de defter
+      sahipligi vardi. Sonraki AcquireRead "ic ice" sanip sayaci artirip
+      cikiyor, oturum kilitsiz okuyordu (POSIX'te torn sayfa). Fail-closed:
+      okuma kapsami kapatilir ve acik hata verilir (bkz. FailSharedLockLost). }
+    if Assigned(FOnAfterWriteUnlock) then FOnAfterWriteUnlock(Self);
     FLockedShared := TakeSharedLock;
     FLocked := FLockedShared;
+    if not FLockedShared then
+      FailSharedLockLost('eiw');
   end;
   NoteL('eiw:bitti');
 end;
@@ -2780,19 +2820,16 @@ begin
         denenir; basarisizlik artik YUTULMAZ. Eskiden kilit alinamazsa
         istisna atilmiyor, FLockedShared/FLocked bayat kaliyor ve oturum
         kilitsiz okumaya devam ediyordu (kilit sessizce kayboluyordu).
-        Defter "kilit yok" olarak tutarli birakilir: FLocked* False kalir;
-        FReadDepth kapanmamis OKUMA KAPSAMINI gosterir (kilit sahipligi
-        degil; bkz. AcquireRead'in FHoldDepth yolu). }
+        R-51: basarisizlikta okuma kapsami da KAPATILIR (FReadDepth := 0).
+        R-41 bunu bilincli olarak yapmiyordu ("kapsam kilit sahipligi
+        degil"); ama kilit yokken acik kapsam GUVENLI bir durum degil: sonraki
+        AcquireRead nest hizli yolundan gecip kilitsiz okuma yapiyordu.
+        Defter "kilit yok" olarak tutarli birakilir. }
       if Assigned(FOnAfterWriteUnlock) then FOnAfterWriteUnlock(Self);
       FLockedShared := TakeSharedLock;
       FLocked := FLockedShared;
       if not FLockedShared then
-      begin
-        NoteL('rw:sh-yok');
-        raise EVdbPageStore.Create(Format(
-          'veritabani mesgul: paylasimli kilit %d ms icinde geri alinamadi ' +
-          '(baska bir surec tam kilitli): %s', [FBusyMs, FPath]));
-      end;
+        FailSharedLockLost('rw');
     end;
     NoteL('rw:bitti');
   finally
@@ -3007,9 +3044,11 @@ begin
     Trace('dataw:ex');
     { R-40: LockExclusive mesgulde istisna atarsa paylasimli kilit yukarida
       birakilmis, FReadDepth ise hala okuyucu sahipligini gosteriyor olurdu;
-      sonraki ReleaseRead derinlik>0 sanip kilidi hic birakmaz ve okumalar
+      sonraki ReleaseRead derinlik>0 sanip kilidi hic birakamaz ve okumalar
       kilitsiz kalirdi. Kurtarma dalinda paylasimli kilidi geri al, boylece
-      defter ile OS durumu ayrismasin; istisnayi yukari tasi. }
+      defter ile OS durumu ayrismasin; istisnayi yukari tasi.
+      R-51: geri alma da basarisiz olursa kapsam KAPATILIR; burada yeni
+      istisna atilmaz cunku asil nedeni (mesgul/kimlik hatasi) maskelerdi. }
     try
       LockExclusive;
     except
@@ -3017,6 +3056,12 @@ begin
       begin
         FLockedShared := TakeSharedLock;
         FLocked := FLockedShared;
+        if not FLockedShared then
+        begin
+          FReadDepth := 0;
+          FReadMark := '';
+          NoteL('adw:sh-yok');
+        end;
       end;
       raise;
     end;
@@ -3034,10 +3079,18 @@ begin
       VDbUnlockStream(FStream);
       FLockedExcl := False;
       FLocked := False;
+      { R-51: kimlik/tazeleme hatasindan sonra paylasimli kilide donus de
+        basarisiz olabilir; o durumda kapsam kapatilir (asil hata maskelenmez). }
       if FReadDepth > 0 then
       begin
         FLockedShared := TakeSharedLock;
         FLocked := FLockedShared;
+        if not FLockedShared then
+        begin
+          FReadDepth := 0;
+          FReadMark := '';
+          NoteL('adw2:sh-yok');
+        end;
       end;
       raise;
     end;
@@ -3075,17 +3128,13 @@ begin
     begin
       { R-41: bkz. ReleaseWrite. Sabit 5000 ms yerine FBusyMs; geri
         alinamazsa kilit defteri "kilit yok" kalir ve fail-closed istisna
-        atilir (eskiden hata yutuluyor, kilit sessizce kayboluyordu). }
+        atilir (eskiden hata yutuluyor, kilit sessizce kayboluyordu).
+        R-51: basarisizlikta okuma kapsami da kapatilir. }
       if Assigned(FOnAfterWriteUnlock) then FOnAfterWriteUnlock(Self);
       FLockedShared := TakeSharedLock;
       FLocked := FLockedShared;
       if not FLockedShared then
-      begin
-        NoteL('rdw:sh-yok');
-        raise EVdbPageStore.Create(Format(
-          'veritabani mesgul: paylasimli kilit %d ms icinde geri alinamadi ' +
-          '(baska bir surec tam kilitli): %s', [FBusyMs, FPath]));
-      end;
+        FailSharedLockLost('rdw');
     end;
     NoteL('rdw:bitti');
   finally
