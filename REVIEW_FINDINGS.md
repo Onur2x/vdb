@@ -88,7 +88,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-41 | P2 | `ReleaseWrite`/`ReleaseDataWrite` sabit 5000 ms, hatayi yutuyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-42 | P3 | `AcquireWrite` yukseltme kurtarma dali olu kod | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-43 | P2 | `FHoldDepth` sahiplik bilmiyor (thread'ler birbirinin rezervasyonunu sayiyor) | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
-| R-44 | P2 | `AcquireDataWrite` `EnsureFileIdentity`/`RefreshIfStaleForce` sirasini atliyor | STATIK |
+| R-44 | P2 | `AcquireDataWrite` `EnsureFileIdentity`/`RefreshIfStaleForce` sirasini atliyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-45 | P3 | `GenRefEnsure` kilitsiz tembel baslatma (cift init) | STATIK |
 | R-46 | P3 | `LoadMeta` `>=`, `SaveMeta` `>`: esit LSN'de sayfa sayisi geri gidebilir | STATIK, guven dusuk |
 | R-47 | P1 | Artimli yedekte freelist trunk sayfasi LSN gibi okunuyor: degismis trunk kopyalanmiyor | STATIK |
@@ -2450,23 +2450,74 @@ kilidinin sessizce atlanmasini kapatir.
 
 ### 13.18.17 R-44 - `AcquireDataWrite` `EnsureFileIdentity`/`RefreshIfStaleForce` sirasini atliyor (P2)
 
-**Durum:** STATIK
+**Durum:** DUZELTILDI (once CALISTIRILARAK DOGRULANDI)
 
 **Ikinci okuma ile bagimsiz olarak dogrulandi:** `VDbPageStore.pas` 3001-6016
 araligini inceleyen ikinci gecis de ayni kusuru buldu (2026-12-02, ayri ajan,
 ayni kod yolu) - bkz. R-47 ile ayni rapor turu.
 
-**Dosya/satir**
+**Ilk bulgu (eski satirlar)**
 - `VDbPageStore.pas:2923-2925` - `LockExclusive` sonrasi dogrudan
   `RefreshIfStaleForce` (kimlik denetimi yok)
-- Karsilastir: `AcquireWrite`/`AcquireRead`/`AcquireWriteHold` ayni yerde
-  `EnsureFileIdentity` cagiriyor
+- Karsilastir: `AcquireWrite` (~2529), `AcquireRead` (~2626),
+  `AcquireWriteHold` (~2838) ayni yerde once `EnsureFileIdentity` cagiriyor
 
-**Etki**
-UNIX'te unlink edilmis inode'a yazim: sessiz veri kaybi.
+**Mekanizma ve etki**
+Yol baska bir surecte degistirilmisse (VACUUM/Compact/Restore/Rekey ya da
+UNIX'te dosya `unlink` edilip ayni yola yeni bir inode konmasi) depo
+handle'i ESKI inode'u tutmaya devam eder. `AcquireDataWrite` kimlik denetimi
+yapmadan `RefreshIfStaleForce` cagirinca tazeleme eski inode'u okur ve
+ardindan gelen yazimlar da eski inode'a gider. Cagiran "yazdim" sanir; veri
+artik yolun gosterdigi dosyada degildir = **sessiz veri kaybi**. Diger uc
+yol bu yuzden once `EnsureFileIdentity` ile yolu dogruluyor.
 
-**Oneri**
-Diger yollarla ayni sirayi uygula.
+**Duzeltme**
+- `VDbPageStore.pas:3014-3032`: tam kilit alindiktan sonraki blokta sira
+  diger yollarla ayni yapildi - once `EnsureFileIdentity` (`3020`), sonra
+  `RefreshIfStaleForce` (`3021`). Kimlik degismisse istisna atilir.
+- Hata dalinda kilit geri alinir: `VDbUnlockStream` + `FLockedExcl/FLocked`
+  temizligi; `FReadDepth > 0` ise paylasimli kilide donulur (`3022-3031`).
+  Boylece fail-closed davranis sizan tam kilit birakmaz.
+- Cagiranlar (`VDbBackendV3`, `VDbPageEngine`) degismedi; davranis yalniz
+  store icinde duzeltildi.
+
+**Test**
+Yeni kapi `tests/datawrite_identity/datawrite_identity.lpr` (build + run
+kaydi `tests/run_gates.sh`). Iki bolum:
+- **A) Saglik** (`RunHealth`, `:133`): normal depoda `OpenEx` -> `N0`,
+  `AcquireDataWrite` -> `N1`, `AllocPage`/`Release`/`Flush` -> `N2`/`N3`,
+  `ReleaseDataWrite` -> `N4`, `Close` -> `N5`. Yeni denetim saglikli oturumu
+  yanlis reddetmemeli.
+- **B) Kimlik degisimi** (`RunIdentity`, `:191`, yalniz `{$IFNDEF WINDOWS}`):
+  depo acilir (`V0`), dosya dizin disina tasinir (`V1`), ayni yola 4096 baytlik
+  isaret dosyasi = yeni inode konur (`V2`), `AcquireDataWrite` **istisna
+  atmali** ve mesajda "degistirildi" gecmeli (`V3`), tam kilit sizmamis
+  olmali (`V4`), `CloseNoFlush` ile temiz kapanis (`V5`), eski inode'daki
+  kilit de birakilmis (`V6`). Windows'ta gercek kimlik degisimi mumkun
+  degildir (handle'lar `FILE_SHARE_DELETE` istemez), bu yuzden B senaryosu
+  UNIX'e kosulludur; kirmizi->yesil kanitin cekirdegi Linux kosusudur.
+  Yaris/Sleep yok; tasima ve isaret yazimi deterministik.
+
+**Kanit**
+
+| Ortam | Sonuc |
+|---|---|
+| Once (HEAD `e0acbe8` kodu, Linux) | **12 PASS, 1 FAIL** - V3 FAIL: `yazildi=True tasinmis_boy=270336 once=4096` (yazim tasinmis inode'a gitti) |
+| Yeni, Linux fpc 3.2.2 ObjFPC (`/tmp/vdb_r44`) | **13 PASS, 0 FAIL**, RC=0 |
+| Yeni, Windows FPC 3.2.4 Delphi | **6 PASS, 0 FAIL** (B bolumu Windows-only disi) |
+| Yeni, Windows ObjFPC (`-MObjFPC -Scghi`) | **6 PASS, 0 FAIL** |
+| Hedefli 10 kapi (`build/gates_r44`) | 10/10 PASS (`KOSAN KAPI: 10`, `SONUC: PASS`) |
+| Kilit kapilari (7) | maint_lock 19P, gate_idle_lock 14P, lock_upgrade_fail 12P, lock_release_fail 30P, read_scope_upgrade 38P, read_hold_owner 11P, datawrite_identity 6P; `LOCKGATE FAILS=0` |
+
+Kirmizi kanit gercek HEAD koduyla alindi: `git show HEAD:VDbPageStore.pas`
+duzeltilmis dosyanin uzerine kopyalandi (`git diff --stat` bos), test
+derlenip kosuldu, ardindan duzeltilmis dosya geri konup yesil teyit edildi.
+
+**Kalan sinir**
+- `EnsureIoWrite` (`VDbPageStore.pas:2127-2147`) hala kimlik denetimi
+  yapmiyor; bu ayri bir bulgu adayidir (bu duzeltmenin kapsami disinda).
+- `RefreshUnderExclusive` (`2020-2026`) korumasiz `LockExclusive` cagiriyor;
+  R-40'in kalan siniri olarak kayitli.
 
 ### 13.18.18 R-45 - `GenRefEnsure` kilitsiz tembel baslatma (P3)
 

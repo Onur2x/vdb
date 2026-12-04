@@ -233,6 +233,12 @@ build_gate read_scope_upgrade "$ROOT/tests/read_scope_upgrade/read_scope_upgrade
 # almiyordu. Kapi, ayri thread rezervasyon tutarken ana thread'in okuma
 # yaptigini ve taze bir handle'in TAM kilit alamadigini olcer.
 build_gate read_hold_owner "$ROOT/tests/read_hold_owner/read_hold_owner.lpr"
+
+# R-44: AcquireDataWrite tam kilitten sonra dosya kimligini denetlemiyordu;
+# yol baska dosyaya bakarken (tasinmis/unlink edilmis inode) yazim sessizce
+# eski inode'a gidiyordu. Kapi, Unix'te dosya tasinip ayni yola yeni inode
+# konunca AcquireDataWrite'in fail-closed hata verdigini olcer.
+build_gate datawrite_identity "$ROOT/tests/datawrite_identity/datawrite_identity.lpr"
 build_gate limits          "$ROOT/tests/limits/limits_gate.lpr"
 build_gate sql_memory      "$ROOT/tests/sql_memory/sql_memory.lpr"
 build_gate cache_pressure  "$ROOT/tests/cache_pressure/cache_pressure.lpr"
@@ -359,6 +365,7 @@ run_gate lock_upgrade_fail "$WORK/lock_upgrade_fail" lock_upgrade_fail
 run_gate lock_release_fail "$WORK/lock_release_fail" lock_release_fail
 run_gate read_scope_upgrade "$WORK/read_scope_upgrade" read_scope_upgrade
 run_gate read_hold_owner "$WORK/read_hold_owner" read_hold_owner
+run_gate datawrite_identity "$WORK/datawrite_identity" datawrite_identity
 run_gate checkpoint_view_consistency "$WORK/checkpoint_view_consistency" checkpoint_view_consistency
 run_gate repl_security "$WORK/repl_security" repl_security
 run_gate failed_delete_consistency "$WORK/failed_delete_consistency" failed_delete_consistency

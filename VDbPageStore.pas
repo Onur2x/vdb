@@ -3012,6 +3012,12 @@ begin
     FLockedExcl := True;
     FLocked := True;
     try
+      { R-44: tam kilitten sonra once kimlik denetimi. Yol baska bir surecte
+        degistirilmisse (VACUUM/Compact/Restore/Rekey ya da unlink edilmis
+        inode) RefreshIfStaleForce eski inode'u tazeler ve yazim sessizce
+        kaybolurdu. AcquireWrite/AcquireRead/AcquireWriteHold ile ayni sira:
+        once EnsureFileIdentity, sonra RefreshIfStaleForce. }
+      EnsureFileIdentity;
       RefreshIfStaleForce;
     except
       VDbUnlockStream(FStream);
