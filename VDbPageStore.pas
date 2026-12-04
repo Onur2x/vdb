@@ -333,6 +333,12 @@ type
         VERI kilidi (FStream tam kilit) yalniz commit penceresinde alinir.
         Boylece uzun bir islem okuyuculari BLOKLAMAZ, yazarlari bloklar. }
       FHoldDepth: Integer;
+      { R-43: rezervasyonu KURAN is parcacigi (0 = yok). Derinlik sayaci
+        surec ici tum thread'leri kapsar; sahiplik etiketi, "rezervasyon
+        bizde oldugu icin kilit/tazeleme gerekmez" iddiasini YALNIZ o
+        thread'e tanir (bkz. AcquireRead). Baska thread'in acik islemi
+        varken okuma yolu normal (paylasimli kilit + tazeleme) yoldan gecer. }
+      FHoldOwner: TThreadID;
       { Rezervasyon su an `.gen` handle'i uzerinde tutuluyor mu? }
       FReserved: Boolean;
       { v3.18: iyimser yazma islemi acikken okuma yolu tazeleme yapmaz
@@ -1041,6 +1047,18 @@ begin
   {$ENDIF}
 end;
 
+{ R-43: rezervasyon sahipligi icin gecerli is parcacigi kimligi.
+  Windows'ta cekirdek kimligi, Unix'te TThread kimligi (VDbXPrims ile ayni
+  desen). Yalniz "bu rezervasyon bu thread'in mi?" sorusunu yanitlar. }
+function VdbPageStoreThreadId: TThreadID;
+begin
+  {$IFDEF WINDOWS}
+  Result := GetCurrentThreadId;
+  {$ELSE}
+  Result := TThread.CurrentThread.ThreadID;
+  {$ENDIF}
+end;
+
 { C-2: yeni DB kimligi. Surec ici sayac + rastgele + saat + PID karisimi;
   ayni saniyede olusturulan iki veritabani bile farkli kimlik alir. }
 var
@@ -1407,6 +1425,8 @@ begin
   FLedgerHeadN := 0;
   { B-05: rezervasyon derinligi de nesne olusturulurken sifirdir. }
   FHoldDepth := 0;
+  { R-43: sahiplik etiketi de sifir. }
+  FHoldOwner := 0;
   FLockedShared := False;
   FLockedExcl := False;
   FStage := 'yeni';
@@ -2574,14 +2594,18 @@ begin
       NoteL('ar:nest');
       Exit;
     end;
-    { v3.22: yazar rezervasyonu BIZDEYKEN (FHoldDepth > 0) baska bir surec
-      commit EDEMEZ: rezervasyon, yazarlarin tam kilit/checkpoint/truncate
-      yolunun onunde durur. Onbellek de rezervasyon aninda tazelenmisti
-      (bkz. AcquireWriteHold). Bu yuzden anahtar basina paylasimli kilit
-      (olculen 0,96 us) ve tazelik yoklamasi gereksizdir.
+    { v3.22: yazar rezervasyonu BU THREAD'DEYKEN (FHoldDepth > 0 ve sahibi
+      bu thread) baska bir surec commit EDEMEZ: rezervasyon, yazarlarin tam
+      kilit/checkpoint/truncate yolunun onunde durur. Onbellek de rezervasyon
+      aninda tazelenmisti (bkz. AcquireWriteHold). Bu yuzden anahtar basina
+      paylasimli kilit (olculen 0,96 us) ve tazelik yoklamasi gereksizdir.
       KILIT ALINMADIGI icin FLockedShared False kalir; ReleaseRead yalniz
-      sayaci dusurur. }
-    if FHoldDepth > 0 then
+      sayaci dusurur.
+      R-43: rezervasyon BASKA bir thread'deyse bu kisa yol KULLANILMAZ.
+      Derinlik sayaci surec ici ortaktir; baska thread'in actigi islem bu
+      thread'in onbellegini "taze" yapmaz ve o thread commit ederken bu
+      okuma kilitsiz kalmamalidir (surec ici koruma yok). }
+    if (FHoldDepth > 0) and (FHoldOwner = VdbPageStoreThreadId) then
     begin
       if FReadDepth = 0 then
         FReadMark := 'ar:hold st=' + FStage;
@@ -2795,6 +2819,8 @@ begin
     if FExclusiveAccess then
     begin
       FHoldDepth := 1;
+      { R-43: rezervasyonu kuran thread etiketlenir. }
+      FHoldOwner := VdbPageStoreThreadId;
       Exit;
     end;
     if FGenStream = nil then
@@ -2817,6 +2843,8 @@ begin
         { B-05: derinlik YALNIZ rezervasyon basariyla kurulduktan sonra
           artar; artirma ile rezervasyon 1:1 kalir. }
         FHoldDepth := 1;
+        { R-43: rezervasyonu KURAN thread sahibi olarak etiketlenir. }
+        FHoldOwner := VdbPageStoreThreadId;
         gotHold := True;
       finally
         { Istisna FHoldDepth := 1 oncesine duserse rezervasyon sizmaz. }
@@ -2847,6 +2875,9 @@ begin
     if FHoldDepth <= 0 then Exit;
     Dec(FHoldDepth);
     if FHoldDepth > 0 then Exit;
+    { R-43: rezervasyon tamamen birakildi; sahiplik etiketi de temizlenir.
+      (FExclusiveAccess yolunda da tek derinlik vardir.) }
+    FHoldOwner := 0;
     if FExclusiveAccess then Exit;
     if FReserved then
     begin
@@ -2882,6 +2913,8 @@ begin
     if FExclusiveAccess then
     begin
       FHoldDepth := 1;
+      { R-43: rezervasyonu kuran thread etiketlenir. }
+      FHoldOwner := VdbPageStoreThreadId;
       Exit(True);
     end;
     if FGenStream = nil then Exit;
@@ -2897,6 +2930,8 @@ begin
         RefreshUnderExclusive;
       { B-05: derinlik YALNIZ rezervasyon kurulduktan sonra artar. }
       FHoldDepth := 1;
+      { R-43: rezervasyonu KURAN thread sahibi olarak etiketlenir. }
+      FHoldOwner := VdbPageStoreThreadId;
       Result := True;
       gotHold := True;
     finally
@@ -3408,6 +3443,7 @@ begin
         halde yeniden acilan ayni nesnede FHoldDepth > 0 gorulup
         rezervasyon ALINMADAN yazma yoluna girilir (sayac sizintisi). }
       FHoldDepth := 0;
+      FHoldOwner := 0;
     end;
   finally
     DropCache;
@@ -3434,6 +3470,8 @@ begin
   FDataWriteDepth := 0;  { P-184 }
   { B-05: bkz. Close - kapanistan sonra derinlik sifir olmali. }
   FHoldDepth := 0;
+  { R-43: sahiplik etiketi de kapanista temizlenir. }
+  FHoldOwner := 0;
   FMetaDirty := False;
   DropCache;
   FreeIndexClear;

@@ -87,7 +87,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-40 | P1 | `AcquireDataWrite` kilit yukseltmesi `try` disinda: busy'de kilit sessizce kayboluyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-41 | P2 | `ReleaseWrite`/`ReleaseDataWrite` sabit 5000 ms, hatayi yutuyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-42 | P3 | `AcquireWrite` yukseltme kurtarma dali olu kod | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
-| R-43 | P2 | `FHoldDepth` sahiplik bilmiyor (thread'ler birbirinin rezervasyonunu sayiyor) | STATIK |
+| R-43 | P2 | `FHoldDepth` sahiplik bilmiyor (thread'ler birbirinin rezervasyonunu sayiyor) | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-44 | P2 | `AcquireDataWrite` `EnsureFileIdentity`/`RefreshIfStaleForce` sirasini atliyor | STATIK |
 | R-45 | P3 | `GenRefEnsure` kilitsiz tembel baslatma (cift init) | STATIK |
 | R-46 | P3 | `LoadMeta` `>=`, `SaveMeta` `>`: esit LSN'de sayfa sayisi geri gidebilir | STATIK, guven dusuk |
@@ -1356,11 +1356,10 @@ incelenmemistir.
 
 ### 13.16 Sirada ne var
 
-1. **Calistirmali kanit bekleyen STATIK bulgular:** R-43
-   (VDbPageStore kilit); R-47, R-49,
+1. **Calistirmali kanit bekleyen STATIK bulgular:** R-47, R-49,
    R-50, R-51, R-52 (VDbPageStore yedek/onbellek). Her biri icin `proof_rel`'e
    kirmizi kontrol yaz, sonra duzelt, sonra tam kapi paketi.
-   (R-27, R-29, R-30, R-31, R-32, R-33, R-34, R-35, R-36, R-37, R-38, R-39, R-40, R-41 ve R-42 bu turda DUZELTILDI; kanitlari ilgili bolumlerde. R-36 ek olarak Linux konumsal okuma yarisi pread ile kapatildi, bkz. 13.18.9 "Ek (R-36b)".)
+   (R-27, R-29, R-30, R-31, R-32, R-33, R-34, R-35, R-36, R-37, R-38, R-39, R-40, R-41, R-42 ve R-43 bu turda DUZELTILDI; kanitlari ilgili bolumlerde. R-36 ek olarak Linux konumsal okuma yarisi pread ile kapatildi, bkz. 13.18.9 "Ek (R-36b)".)
 2. **R-27 (parser `IsRecursive` sifirlanmasi) DUZELTILDI.** Parser bayragi
    artik tum CTE listesine tasiyor; `RECURSIVE` olmadan kendine basvuran
    CTE `ecSyntaxError` ile reddediliyor (SM27). Kanit: `13.11b`.
@@ -2367,19 +2366,87 @@ sonrasi, run blogu ayni sekilde).
 
 ### 13.18.16 R-43 - `FHoldDepth` sahiplik bilmiyor (P2)
 
-**Durum:** STATIK
+**Durum:** DUZELTILDI (once CALISTIRILARAK DOGRULANDI)
 
-**Dosya/satir**
-- `VDbPageStore.pas:2837-2841`, `2762-2766`, `2564-2571`
+**Ilk bulgu (eski satirlar)**
+- `VDbPageStore.pas:2837-2841` (`AcquireRead` kisa yolu: `if FHoldDepth > 0`),
+  `2762-2766` (`FHoldDepth := 1` tek bayrak), `2564-2571`
 
-**Etki**
-Ayni surecte iki thread birbirinin rezervasyonunu "kendi" sayar;
-`AcquireRead` kisa yolu kilit almadan doner. Rezervasyon yalniz surecler
-arasi gecerli oldugu icin surec ici koruma yoktur.
+**Mekanizma ve etki**
+`FHoldDepth`, "bu oturumda yazar rezervasyonu var, o yuzden kilidi tekrar
+almaya gerek yok" iddiasini temsil eden bir derinlik sayacidir; kime ait
+oldugunu tutmaz. Derinlik surec ici tum thread'leri kapsadigi icin
+rezervasyonu tutan thread'den baska bir thread `AcquireRead` cagirdiginda
+da kisa yola girer ve **paylasimli kilidi hic almaz**. Rezervasyonun
+kendisi (`VDbLockGenReserve`, `.gen` offset) yalniz surecler arasi
+serilestirme sagladigi icin surec ici es zamanli erisim korumasiz kalir:
+yabanci thread'in okumasi kilitsiz calisir, ayni anda baska bir surec tam
+kilit alabilir ve okunan sayfalar/sayfa onbellegi yarisi olusur.
 
-**Oneri**
-Rezervasyonu thread kimligiyle etiketle; kisa yolu yalniz sahip thread
-kullansin.
+**Duzeltme**
+- **Sahiplik etiketi:** `VDbPageStore.pas:341` `FHoldOwner: TThreadID;`
+  alani eklendi; `FHoldDepth > 0` artik "kilit gerekmez" demek icin tek
+  basina yetmiyor, sahip thread de dogrulaniyor.
+- **Thread kimligi:** `VDbPageStore.pas:1053` `VdbPageStoreThreadId`
+  (`WINDOWS` dalinda `GetCurrentThreadId`, digerinde
+  `TThread.CurrentThread.ThreadID`; `VDbXPrims.CurrentThreadID` 925-934
+  deseninin aynisi).
+- **Okuma kisa yolu:** `VDbPageStore.pas:2608`
+  `if (FHoldDepth > 0) and (FHoldOwner = VdbPageStoreThreadId) then`.
+  Yabanci thread artik normal yola duser: `TakeSharedLock` +
+  `EnsureFileIdentity` + `RefreshIfStale` ve kilit gercekten elde
+  edilemezse fail-closed istisna.
+- **Etiketleme:** `AcquireWriteHold` `2823` ve `2847`, `TryAcquireWriteHold`
+  `2917` ve `2934` (hem `FExclusiveAccess` hem rezervasyon dali),
+  `ReleaseWriteHold` `2880` derinlik sifira inince temizler; constructor
+  `1429`, `Close` `3446`, `CloseNoFlush` `3474` sifirlar.
+- Cagiranlar (`VDbBackendV3`, `VDbPageEngine`) degismedi; davranis yalniz
+  store icinde duzeltildi.
+
+**Test**
+Yeni kapi `tests/read_hold_owner/read_hold_owner.lpr` (build + run kaydi
+`tests/run_gates.sh`). Ayri bir thread (`THoldThread`, `:137`) gercek
+`AcquireWriteHold` alir ve bekler; ana thread bu sirada okuma yapar
+(`:219` HO3 `rd=1`) ve taze bir handle ile **tam kilit almayi dener**
+(`:223` HO4: `TryLock(..., False)` basarisiz olmali). Kontroller: HO0
+acilis, HO1 rezervasyon, HO2 derinlik=1, HO2b sahip thread kisa yolu
+(okurken=1, sonra=0), HO3 yabanci okuma kapsami, HO4/HO4b kilit gercekten
+paylasimli (Windows'ta `LockBookProbe`), HO5 okuma kapaninca taze handle
+tam kilidi alir, HO6 thread hatasiz indi, HO7 derinlik=0, HO8 kapanistan
+sonra temiz. `BUSY_MS = 500`, `TEvent` tabanli iki yonlu el sIkIsma;
+Sleep/yeniden deneme yok.
+
+**Kanit**
+
+| Ortam | Sonuc |
+|---|---|
+| Once (HEAD `ff9a5a7` kodu) | **9 PASS, 2 FAIL** — HO4 `alindi=True`, HO4b `defter=False` |
+| Yeni, Windows FPC 3.2.4 Delphi | **11 PASS, 0 FAIL** (HO4b dahil) |
+| Yeni, Linux fpc 3.2.2 ObjFPC (`/tmp/vdb_r43`) | **10 PASS, 0 FAIL**, RC=0 (HO4b Windows-only) |
+| Yeni, Windows ObjFPC (`-MObjFPC -Scghi`) | **11 PASS, 0 FAIL** |
+| Hedefli 10 kapi (`build/gates_r43`) | 10/10 PASS (`KOSAN KAPI: 10`, `SONUC: PASS`) |
+| Kilit kapilari | maint_lock 19P, gate_idle_lock 14P, lock_upgrade_fail 12P, lock_release_fail 30P, read_scope_upgrade 38P, read_hold_owner 11P; `LOCKGATE FAILS=0` |
+
+Kirmizi kanit gercek HEAD koduyla alindi: `git show HEAD:VDbPageStore.pas`
+duzeltilmis dosyanin uzerine kopyalandi (`git diff --stat` bos), test
+derlenip kosuldu, ardindan duzeltilmis dosya geri konup yesil teyit
+edildi.
+
+**Kalan sinir**
+Yalniz **okuma** kisa yolu sahiplige baglandi. **Yazma** tarafinda
+rezervasyon hala surec ici paylasilir: `AcquireWrite` ~2469
+`if FHoldDepth = 0 then LockReserve` ve `AcquireWriteHold`'in
+`FHoldDepth > 0` dalinda `Inc(FHoldDepth)` ile nesting yapar; yani baska
+thread'in rezervasyonunu "bizde" sayar. Bu bilincli olarak degistirilmedi:
+Fix 9o tasarimi surec ici es zamanli islemleri destekler ve her commit
+`AcquireDataWrite -> LockExclusive -> RefreshIfStaleForce` ile zorunlu tam
+tazeleme yaptigi icin sayfa duzeyinde kayip olusmaz;
+`ReleaseWrite`/`ReleaseDataWrite`'in `(FHoldDepth = 0) and FReserved`
+kosulu da baska thread'in rezervasyonunu erken birakmaz. Sonuc: `~2468`
+civarindaki "FHoldDepth > 0 ise rezervasyon zaten BIZDE" yorumu yazma
+yolu icin hala yanilticidir. Store duzeyinde thread'ler arasi es zamanli
+okuma/yazma icin ek motor kapisi yoktur; bu duzeltme yalnizca okuma
+kilidinin sessizce atlanmasini kapatir.
 
 ### 13.18.17 R-44 - `AcquireDataWrite` `EnsureFileIdentity`/`RefreshIfStaleForce` sirasini atliyor (P2)
 

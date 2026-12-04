@@ -227,6 +227,12 @@ build_gate lock_release_fail "$ROOT/tests/lock_release_fail/lock_release_fail.lp
 # rezervasyon hatasi sonrasi okuma kapsaminin (rd=1) ve paylasimli kilidin
 # korundugunu, basarili yazma sonrasi da paylasimli kilide donuldugunu olcer.
 build_gate read_scope_upgrade "$ROOT/tests/read_scope_upgrade/read_scope_upgrade.lpr"
+
+# R-43: FHoldDepth sahiplik bilmiyordu; rezervasyonu tutan thread disindaki
+# thread'ler de "kilit gerekmez" kisa yolundan gecip paylasimli kilidi
+# almiyordu. Kapi, ayri thread rezervasyon tutarken ana thread'in okuma
+# yaptigini ve taze bir handle'in TAM kilit alamadigini olcer.
+build_gate read_hold_owner "$ROOT/tests/read_hold_owner/read_hold_owner.lpr"
 build_gate limits          "$ROOT/tests/limits/limits_gate.lpr"
 build_gate sql_memory      "$ROOT/tests/sql_memory/sql_memory.lpr"
 build_gate cache_pressure  "$ROOT/tests/cache_pressure/cache_pressure.lpr"
@@ -352,6 +358,7 @@ run_gate gate_idle_lock  "$WORK/gate_idle_lock"  gate_idle_lock
 run_gate lock_upgrade_fail "$WORK/lock_upgrade_fail" lock_upgrade_fail
 run_gate lock_release_fail "$WORK/lock_release_fail" lock_release_fail
 run_gate read_scope_upgrade "$WORK/read_scope_upgrade" read_scope_upgrade
+run_gate read_hold_owner "$WORK/read_hold_owner" read_hold_owner
 run_gate checkpoint_view_consistency "$WORK/checkpoint_view_consistency" checkpoint_view_consistency
 run_gate repl_security "$WORK/repl_security" repl_security
 run_gate failed_delete_consistency "$WORK/failed_delete_consistency" failed_delete_consistency
