@@ -3368,7 +3368,7 @@ end;
 
 procedure TVDbPageStore.Close;
 var
-  keepExcl: Boolean;
+  keepExcl, flushOk: Boolean;
   genPath: string;
 begin
   if FStream = nil then Exit;
@@ -3390,6 +3390,12 @@ begin
     degismez (v3.32 aynen). }
   if keepExcl and HasDiskIdxSidecar(FPath) then
     keepExcl := False;
+  { R-49: `.gen` yalnizca flush GERCEKTEN basariliysa silinir. Eski kod
+    keepExcl'i AcquireWrite/Flush'tan once hesaplayip hata yolunda da
+    siliyordu; POSIX'te baska surecin acik `.gen` inode'u unlink edilir,
+    nesil sayaci ikiye bolunur ve RefreshIfStaleForce yabanci commit'leri
+    goremez. }
+  flushOk := False;
   genPath := FPath + '.gen';
   try
     try
@@ -3401,9 +3407,14 @@ begin
           Flush(True);
           { v3.1: onceden ayrilmis parcayi kirp: dosya boyu = mantiksal boy. }
           TrimToLogical;
+          flushOk := True;
         finally
           FWriteDepth := 0;
           FDataWriteDepth := 0;  { P-184 }
+          { R-49: flush/kilic basarisizsa `.gen` SILINMEZ; ayrica tam kilidi
+            birakmadan once keepExcl'i dusur (asagidaki kosul da bunu ister). }
+          if not flushOk then
+            keepExcl := False;
           if not keepExcl then
           begin
             if FLockedExcl then VDbUnlockStream(FStream);
@@ -3429,7 +3440,7 @@ begin
         dolayisiyla acik handle birakip yarim kalan bir `.gen` olusmaz.
         Silinemezse (izin/antivirus) yalnizca eski davranisa donulur:
         dosya kalir, dogruluk bozulmaz. }
-      if keepExcl and (genPath <> '') then
+      if keepExcl and flushOk and FLockedExcl and (genPath <> '') then
       begin
         try
           if FileExists(genPath) then SysUtils.DeleteFile(genPath);

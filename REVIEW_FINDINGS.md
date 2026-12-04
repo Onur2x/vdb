@@ -93,7 +93,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-46 | P3 | `LoadMeta` `>=`, `SaveMeta` `>`: esit LSN'de sayfa sayisi geri gidebilir | STATIK, guven dusuk |
 | R-47 | P1 | Artimli yedekte freelist trunk sayfasi LSN gibi okunuyor: degismis trunk kopyalanmiyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-48 | P2 | `InstallPage` `FPageCount`'u `GrowTo`'dan once yayinliyor: hata halinde yazilmamis sayfa sayilir | STATIK |
-| R-49 | P2 | `Close` kilidi alamasa da `.gen` dosyasini siliyor: nesil sayaci ikiye bolunuyor | STATIK |
+| R-49 | P2 | `Close` kilidi alamasa da `.gen` dosyasini siliyor: nesil sayaci ikiye bolunuyor | DUZELTILDI (once CALISTIRILARAK DOGRULANDI) |
 | R-50 | P2 | Yedek kopyalari capraz-surec anlik goruntu kilidi tutmuyor: karisik sayfa imaji | STATIK |
 | R-51 | P2 | `EndIoWrite`/`ReleaseWrite` paylasimli kilidi geri alamazsa `FReadDepth` pozitif kaliyor | STATIK |
 | R-52 | P2 | `TryPrefetched` `CheckReadImage`'i atliyor: bozuk/torn sayfa onbellege giriyor | STATIK |
@@ -1356,10 +1356,10 @@ incelenmemistir.
 
 ### 13.16 Sirada ne var
 
-1. **Calistirmali kanit bekleyen STATIK bulgular:** R-47, R-49,
-   R-50, R-51, R-52 (VDbPageStore yedek/onbellek). Her biri icin `proof_rel`'e
+1. **Calistirmali kanit bekleyen STATIK bulgular:** R-50, R-51, R-52
+   (VDbPageStore yedek/onbellek). Her biri icin `proof_rel`'e
    kirmizi kontrol yaz, sonra duzelt, sonra tam kapi paketi.
-   (R-27, R-29, R-30, R-31, R-32, R-33, R-34, R-35, R-36, R-37, R-38, R-39, R-40, R-41, R-42 ve R-43 bu turda DUZELTILDI; kanitlari ilgili bolumlerde. R-36 ek olarak Linux konumsal okuma yarisi pread ile kapatildi, bkz. 13.18.9 "Ek (R-36b)".)
+   (R-27, R-29, R-30, R-31, R-32, R-33, R-34, R-35, R-36, R-37, R-38, R-39, R-40, R-41, R-42, R-43, R-44, R-47 ve R-49 bu turda DUZELTILDI; kanitlari ilgili bolumlerde. R-36 ek olarak Linux konumsal okuma yarisi pread ile kapatildi, bkz. 13.18.9 "Ek (R-36b)".)
 2. **R-27 (parser `IsRecursive` sifirlanmasi) DUZELTILDI.** Parser bayragi
    artik tum CTE listesine tasiyor; `RECURSIVE` olmadan kendine basvuran
    CTE `ecSyntaxError` ile reddediliyor (SM27). Kanit: `13.11b`.
@@ -2642,26 +2642,65 @@ sonra `FPageCount := NewCount` ata; istisnada geri al.
 
 ### 13.18.22 R-49 - `Close` kilidi alamasa da `.gen` dosyasini siliyor (P2)
 
-**Durum:** STATIK
+**Durum:** DUZELTILDI (once CALISTIRILARAK DOGRULANDI)
 
 **Dosya/satir**
-- `VDbPageStore.pas:3302-3304` - `AcquireWrite; try Flush(True);` (try disinda)
-- `VDbPageStore.pas:3318-3342` - outer `finally` icinde kosulsuz `DeleteFile(.gen)`, ozellikle 3335-3338
-- `VDbPageStore.pas:3339-3341` - silme hatasi yutuluyor
+- Eski kod: `VDbPageStore.pas:3377` (`keepExcl` erken hesaplaniyordu), `3399-3403`
+  (`AcquireWrite` / `Flush(True)` / `TrimToLogical`), `3432-3439` (kosulsuz
+  `.gen` silme; silme hatasi yutuluyordu).
+- Duzeltme: `VDbPageStore.pas:3371` (`flushOk`), `3393-3398`, `3410`,
+  `3414-3417`, `3443`.
 
 **Mekanizma ve etki**
-Silme, `AcquireWrite` veya `Flush(True)` istisna atsa da calisir; `keepExcl`
-hata sonrasi yeniden hesaplanmaz. Kodun kendi gerekcesi "tam kilit HALA
+Silme, `AcquireWrite` veya `Flush(True)` istisna atsa da calisiyordu; `keepExcl`
+hata sonrasi yeniden hesaplanmiyordu. Kodun kendi gerekcesi "tam kilit HALA
 bizdeyken" silmektir, oysa `AcquireWrite` basarisizsa `FLockedExcl` False'tur.
 POSIX'te baska surecin acik `.gen` inode'u unlink edilir; yeni oturumlar yeni
 `.gen` olusturur, nesil sayaci ikiye bolunur ve `RefreshIfStaleForce` yabanci
 commit'leri goremez - yazarlar birbirinin onayli sayfalarini ezebilir.
 
-**Oneri**
-Silmeyi yalniz `keepExcl and FLockedExcl` ve `Flush`/`TrimToLogical` basarili
-oldugunda yap; hata yolunda `keepExcl := False`.
+**Duzeltme**
+`flushOk := False` silme kararindan once kurulur; yalniz `Flush(True)` ve
+`TrimToLogical` ikisi de basarili olunca `flushOk := True` olur. Ic `finally`
+hata yolunda `keepExcl := False` yapar; silme kosulu
+`keepExcl and flushOk and FLockedExcl and (genPath <> '')` olur. Boylece
+flush/kilic hatasinda `.gen` korunur, saglikli kapanista eski davranis
+(tek dosya modunda silme) aynen surer.
 
-**Guven:** orta
+**Test**
+`tests/close_gen_delete/close_gen_delete.lpr` (G0-G7):
+- G0/G0b: depo acilir, `.gen` vardir.
+- G1: `OnWriteFault` tum yazmalari reddeder; `Close` istisna atar
+  (`EVDbException: disk yazma hatasi: konum 4096, 4096 bayt`).
+- G2: hata sonrasi `.gen` HALA vardir (eski kodda silinmisti).
+- G3: ayni depo yeniden acilabilir.
+- G4-G7: fault yokken saglikli `Close` istisna atmaz, `.gen` silinir,
+  `.odb` yerinde kalir.
+Test argumansiz da guvenlidir: calisma dizini `GetCurrentDir +
+'close_gen_delete_data'` alt dizinine duser; `Wipe` bos/kok dizini reddeder.
+
+**Kanit (red -> green)**
+
+| Kosul | Sonuc |
+|---|---|
+| Eski HEAD, Windows Delphi modu | 8 PASS, 1 FAIL (G2 `boy=-1`) |
+| Eski HEAD, Linux fpc 3.2.2 | 8 PASS, 1 FAIL (G2 `boy=-1`) |
+| Duzeltilmis, Windows Delphi modu | 9 PASS, 0 FAIL |
+| Duzeltilmis, Linux fpc 3.2.2 | 9 PASS, 0 FAIL, RC=0 |
+| Hedefli 5 kapi | single_file 35P, maint_lock 19P, gate_idle_lock 14P, datawrite_identity 6P, close_gen_delete 9P; `KOSAN KAPI: 5`, `SONUC: PASS` |
+
+Loglar: `build/s9/r49_win_red.log`, `build/s9/r49_linux_red.log`,
+`build/s9/r49_win_green.log`, `build/s9/r49_linux_green.log`,
+`build/s9/r49_gates.log`. Kirmizi/yesil kaynak yedekleri:
+`build/s9/VDbPageStore.r49_head.pas`, `build/s9/VDbPageStore.r49_fixed.pas`.
+
+**Kalan sinir**
+- Duzeltme, `Close` icindeki `.gen` silmesini kapsar; `.gen` dosyasinin
+  `CloseNoFlush` veya destructor yollarindaki davranisi ayri ele alinmadi.
+- `GenRefOthers` ayni surec icindeki acik depolari korur; capraz surec
+  korumasi yine tam kilit + `FLockedExcl` kosuluna dayanir.
+
+**Guven:** yuksek (her iki platformda red -> green reproduksiyon)
 
 ### 13.18.23 R-50 - Yedek kopyalari capraz-surec anlik goruntu kilidi tutmuyor (P2)
 
