@@ -106,6 +106,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-59 | P2 | Tasima dizinindeki reparse/symlink (junction) noktalari denetlenmiyordu: okuma/yazma/restore tasima agacinin disina cikabiliyordu | DÜZELTİLDİ (kanonik icerme + baglanti reddi, kırmızı→yeşil, iki platform) |
 | R-60 | P3 | SKILL18 Task10 operasyonel dokumantasyonu ayri belge olarak yoktu | TAMAMLANDI (`docs/engineering/REPLICATION_OPERATIONS.md`) |
 | R-61 | P3 | SKILL18 Part D-3: replikasyon gecikme (lag) metrikleri ve saglik tanisi yoktu | EKLENDI (`VdbReplHealth`, kırmızı→yeşil, iki platform) |
+| R-62 | P2 | Tasima dizini ve kaynak ChangeLog sonsuz buyuyordu; budama ikincilin kalici konumuna (ack) bagli degildi | EKLENDI (`VdbReplPrune` + imzali ack + `VdbLogPruneToSeq`, kırmızı→yeşil, iki platform) |
 
 ---
 
@@ -3657,4 +3658,103 @@ kaynak `_fixed` ile geri yuklendi (`fc /b` temiz).
   kirpildiktan sonra "mevcut aralik" olarak okunmalidir.
 
 **Guven:** yuksek (iki platformda kirmizi→yesil; kapilar yesil)
+
+---
+
+### 14.12 R-62 - SKILL18 Part D-4: saklama (retention) ack'e bagli degildi (P2) - EKLENDI
+
+**Durum:** EKLENDI (kirmizi→yesil, iki platform)
+
+**Dosya/satir**
+- `VDbChangeLog.pas` - `PruneCore` (ortak cekirdek), `Prune`,
+  `PruneToSeq`, `VdbLogPruneToSeq`
+- `VDbReplV3.pas` - `TVdbReplPruneResult`, ack yardimcilari
+  (`ReplFileSize`, `ReplHexOf`, `AckMacInput`, `AckMacOf`, `AckPathOf`,
+  `WriteAck`, `ReadAck`), `IVdbReplHost.ReplEnsureLogBase`,
+  `VdbReplPrune`, standby START/PUMP ack yazimi
+- `VDbBackendV3.pas` - `ReplEnsureLogBase`
+- `tests/repl_v3/repl_v3.lpr` - J grubu (j0a..j8f)
+- `docs/engineering/REPLICATION_OPERATIONS.md` - §12
+
+**Mekanizma ve etki (ekleme oncesi)**
+Tasima dizinindeki `g-*.vrgp` grup dosyalari ve kaynak ChangeLog
+sonsuza kadar buyuyordu. Var olan budama (`VdbLogPruneAt`) yalniz
+ZAMANA bagliydi; "ikincil bu gruplari gercekten uyguladi mi" sorusuna
+bagli bir saklama kurali yoktu. Operator elle dosya silerse, henuz
+uygulanmamis bir grubu silip ikincili sessizce kalici olarak geride
+birakabilirdi (veri kaybi riski).
+
+**Duzeltme**
+- `VdbLogPruneToSeq(db, MinSeq, KeepBases, ...)`: yalniz `MinSeq`'ten
+  KUCUK gruplardan olusan ONEK segmentleri silinir. `keepFrom` =
+  `max(en yeni taban seq, MinSeq)`; sonra `KeepBases` taban-tabani
+  kurali uygulanir. En yeni segment asla silinmez; `MinSeq<=0` ->
+  `False` + `gecersiz ack siniri`. `Prune` davranisi degismedi
+  (`PruneCore(CutoffMs, 0, ...)`).
+- Ack dosyasi `<slotDir>/ack`: `vdb.repl.ack=1`, `slot`, `source_db_id`,
+  `seq`, `mac`. `mac = HMAC-SHA256(tkey, "VDBREPL-ACK-v1|<slot>|<dbid>|<seq>")`
+  (hex). Atomik yazim (temp + `ReplReplaceFile` + `VdbFlushDir`).
+  Ikincil START'ta ve her basarili PUMP'ta `SaveSlot` basarisindan
+  SONRA yazar; yazilamazsa PUMP sonucu degismez, mesaja
+  `[UYARI: ack yazilamadi: ...]` eklenir.
+- `VdbReplPrune(db, R, msg)`: YALNIZ etkin birincil slotta. Slot kilidi
+  + yeniden okuma, tasima dizini reparse reddi, ack dogrulama
+  (`ReadAck`: surum, slot, `source_db_id`, `seq>=0`, MAC), ack'i
+  `LastSeq`'e kirpma, `LastSeq >= logMax` degilse
+  `tasinmamis grup var ... once PUMP` reddi, sonra `ReplEnsureLogBase`
+  ile taze taban. Tasimada en kucuk seq (taban isareti) ve `seq>=ack`
+  korunur; `bases/` dokunulmaz. Gunlukte `VdbLogPruneToSeq(ack,1)`.
+  Ack yok/gecersizse HICBIR SEY silinmez (guvenli varsayilan).
+- SQL yuzeyi YOKTUR: `PRUNE` anahtar sozcugu parser'a eklenmedi;
+  budama yalniz API seviyesindedir (bilincli, belgede acikca yazili).
+
+**Test (J grubu)**
+- j0a birincil start; j0b ship; j0c ikincil start; j0d apply;
+  j0e ack yazildi (`seq=41`).
+- j1 bozuk MAC -> red (`ack imzasi gecersiz`); j1b grup sayisi
+  degismedi (once=41 sonra=41).
+- j2 ack yok -> red; dosya silinmedi.
+- j3a/b yeniden tasindi/uygulandi; j3c ack=56; j3d budama basarili
+  (54 grup); j3e `DroppedGroups=54`; j3f ack siniri korunur
+  (ack=56, min=1).
+- j4a taban isareti (min seq) korunur; j4b `bases/` dizini korunur.
+- j5a/b budama sonrasi replikasyon calisir; j5c veri ayni (`'j60'`).
+- j6 ikincil budama reddi (`birincil`).
+- j7a ack yolu junction; j7b budama reddi (`baglanti`).
+- j8a taban seq=1; j8a2 ikinci taban seq=12; j8b 8 segment;
+  j8c `VdbLogPruneToSeq(lp,20,1)` -> 2 segment silindi; j8d 8->6;
+  j8e son seq=32 (`lastWritten` ile esit); j8f sifir sinir reddi.
+
+**Kanit (kirmizi→yesil)**
+
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows yesil | 139 PASS, 0 FAIL, 0 NOTRUN | `build/s9/repl/run_j_green2.log` |
+| Windows kirmizi 1 (iki birim red) | 114 PASS, 1 FAIL (`j0e_ack_yazildi`) | fail-fast: `if ackSeq<1 then Exit` nedeniyle j1-j8 kosmadi |
+| Windows kirmizi 2 (yalniz ChangeLog red) | 137 PASS, 2 FAIL (`j8c_seq_budandi`, `j8f_sifir_sinir_red`) | `build/s9/repl/run_j_red2.log` |
+| Linux yesil (fpc 3.2.2) | 139 PASS, 0 FAIL | `/tmp/vdb_rpl02b_r62green_OURg9r/run.log` |
+| Linux kirmizi 1 | 114 PASS, 1 FAIL (`j0e`) | `/tmp/vdb_rpl02b_r62red_l5TY1i/run.log` |
+| Linux kirmizi 2 | 137 PASS, 2 FAIL | `/tmp/vdb_rpl02b_r62red2_N3nD7t/run.log` |
+| Linux yesil 2 (restore sonrasi) | 139 PASS, 0 FAIL | `/tmp/vdb_rpl02b_r62green2_zg3x8w/run.log` |
+| Hedefli kapilar | 11/11 PASS | `build/s9/r62_gates.log` |
+| Regresyon kapilari | 8/8 PASS (repl_v3 139) | `build/s9/r62_reg.log` |
+
+Kirmizi kopya HEAD `a222a23` + sozlesmeyi koruyan stub'lar
+(`VdbReplPrune` ack kontrolsuz siler, `VdbLogPruneToSeq` no-op);
+kaynak `_fixed` ile geri yuklendi (`fc /b` temiz). Yedekler:
+`build/s9/VDbReplV3.pas.r62_fixed.pas`,
+`build/s9/VDbChangeLog.pas.r62_fixed.pas`.
+
+**Kalan sinir**
+- SQL yuzeyi yok; budama yalniz API (`VdbReplPrune`).
+- Otomatik/zamanlanmis budama yoktur; operator acikca cagirir.
+- Tek etkin slot vardir: ack tek ikincilin konumudur. Cok ikincil icin
+  en kucuk ack gerekir (bu surumde yok).
+- Sifresiz DB'de `tkey` bostur: ack butunlugu degil, "guvenilir kanal"
+  varsayimi gecerlidir (belgede yazili).
+- Yeni/re-seed ikincil, budanmis onek yuzunden acik bosluk hatasi alir;
+  sessiz atlama yoktur, yeniden tohumlama gerekir.
+- Budama geri alinamaz; silinen segmentler/taban imajlari kurtarilamaz.
+
+**Guven:** yuksek (iki platformda kirmizi→yesil; 11+8 kapi yesil)
 

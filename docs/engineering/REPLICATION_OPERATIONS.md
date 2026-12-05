@@ -366,7 +366,84 @@ Sinirlar:
 
 ---
 
-## 12. Bilinen sinirlar (ozet)
+## 12. Ack'e bagli saklama (retention) budamasi (R-62)
+
+Tasima dizini (`<dest>/<slot>/g-<seq>.vrgp`) ve kaynak ChangeLog sonsuz
+buyumesin diye **ikincilin kalici konumuna (ack)** bagli bir budama vardir.
+Budama OTOMATIK DEGILDIR: operator acikca cagirir.
+
+### 12.1 Ack dosyasi
+
+Ikincil, `SaveSlot` basarili olduktan sonra `<dest>/<slot>/ack` dosyasini
+atomik olarak yazar (gecici dosya + `MoveFileEx`/`rename` + dizin fsync):
+
+```
+vdb.repl.ack=1
+slot=<slot adi>
+source_db_id=<birincil DbId>
+seq=<uygulanan son seq>
+mac=<hex HMAC-SHA256>
+```
+
+`mac = HMAC-SHA256(tkey, "VDBREPL-ACK-v1|<slot>|<dbid>|<seq>")`, `tkey`
+tasima gruplarinda kullanilan anahtardan (`VDBREPL-TRANSPORT-v1`) turetilir.
+Ack, **kalici slot konumundan SONRA** yazilir: once yazmak, slot dosyasi
+kaydedilemezse birincile "uygulandi" yalani soylerdi. Ack yazilamazsa PUMP
+sonucu degismez; mesaja `[UYARI: ack yazilamadi: ...]` eklenir ve budama
+guvenli tarafta kalir (ack yok = silme yok).
+
+### 12.2 `VdbReplPrune` — API-seviyesi sinir
+
+Budama **yalniz API'den** cagrilir:
+
+```pascal
+VdbReplPrune(db, Result, Msg)  // TVdbReplPruneResult
+```
+
+SQL yuzeyi YOKTUR: `PRUNE` anahtar sozcugu lexer/parser/dispatch degisikligi
+gerektirir; bu surumde eklenmedi. Bir SQL komutu beklemeyin.
+
+Onkosullar (hepsi saglanmazsa **hicbir sey silinmez**, `Msg` nedeni soyler):
+
+1. Etkin slot **birincil** olmali (ikincil budama yapamaz).
+2. Slot kilidi alinir ve slot kilit altinda yeniden okunur.
+3. Tasima dizini mevcut ve reparse/symlink degil (R-59).
+4. `ack` var, surum `1`, slot ve `source_db_id` eslesiyor, MAC gecerli,
+   `seq >= 1`. Bozuk/eksik/imzasiz ack → RED.
+5. `ack.seq` slotun `LastSeq`'ine kirpilir (ileri bir ack kabul edilmez).
+6. `LastSeq >= logMax` olmali: tasinmamis grup varken budama reddedilir
+   ("tasinmamis grup var ... once PUMP").
+7. Budamadan once TAZE taban imaji alinir (`ReplEnsureLogBase`: checkpoint +
+   BASE kaydi), boylece silinen onek bir tabanla kapsanir ve PITR zinciri
+   kirilmaz.
+
+Silme kurallari:
+
+- Tasima dizini: en kucuk seq (taban isareti) ve `seq >= ack` olan her grup
+  korunur; yalniz aradaki `minSeq < seq < ackSeq` dosyalari silinir.
+  `bases/` dizinine **dokunulmaz**.
+- Kaynak ChangeLog: `VdbLogPruneToSeq(path, ackSeq, KeepBases=1, ...)`.
+  `keepFrom = max(en yeni taban seq, ackSeq)`, sonra `KeepBases` taban-tabani
+  kurali; yalniz ONEK segmentler silinir, en yeni segment her zaman korunur.
+
+### 12.3 Sonuclari ve operasyonel uyarilar
+
+- Zaten ack'lemis bir ikincil budamadan sonra normal calismaya devam eder.
+- **Yeni ya da yeniden kurulan (re-seed) bir ikincil** budanmis bir onegin
+  altindan baslayamaz: PUMP acik bir bosluk hatasi verir ("sirada bosluk",
+  "slot yeniden kurulmali"). Sessiz atlama YOKTUR; ikincil yeniden
+  tohumlanmalidir (yeni taban + `START REPLICATION ... STANDBY`).
+- Sifreli olmayan veritabaninda `tkey` bostur; MAC o durumda butunluk
+  garantisi degil, "tasima yolu guvenilir kanal" varsayimidir. Guvenilmeyen
+  bir dizinde sifreleme kullanin.
+- `ack` dosyasi elle duzenlenirse MAC tutmaz ve budama reddedilir; budama
+  icin ack'i elle "ileri sarmak" mumkun degildir (anahtar gerekir).
+- Budama geri alinamaz; silinen grup dosyalari yedekten gelmedikce geri
+  gelmez. Once `VdbReplHealth` ile gecikmeyi, sonra yedegi dogrulayin.
+
+---
+
+## 13. Bilinen sinirlar (ozet)
 
 | Konu | Sinir |
 |---|---|
@@ -378,6 +455,8 @@ Sinirlar:
 | Paylasilan FS kilidi | `mkdir` atomikligine baglidir |
 | Reparse/symlink | Yol boyunca reddedilir (R-59); TOCTOU teorik penceresi kalir |
 | Gecikme tanisi | Esik/alarm yok; DOS zaman cozunurlugu; uygulama zamani saklanmaz (R-61) |
+| Saklama/budama | Ack'e bagli ve YALNIZ API (`VdbReplPrune`); SQL yuzeyi yok; geri alinamaz (R-62) |
+| Sifresiz DB'de ack | Bos HMAC anahtari = butunluk degil, guvenilir kanal varsayimi (R-62) |
 | Production statu | Sertifikasyon/iddia yok |
 
 Bu belge bir davranis sozlesmesidir; yeni bir ozellik eklerken ilgili

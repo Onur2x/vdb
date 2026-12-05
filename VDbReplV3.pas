@@ -128,6 +128,17 @@ type
     NewestGroupAgeMs: Int64;  // -1 = tasima dosyasi yok / bilinmiyor
   end;
 
+  { R-62: ack'e bagli budama sonucu. Sayilar GERCEK silmeden gelir; kismi
+    silme olabilir (basarisizlikta AMsg nedeni soyler, sayilar yapilani
+    gosterir). AckSeq = budamaya esas alinan (sinirlanmis) ikincil konumu. }
+  TVdbReplPruneResult = record
+    AckSeq: Int64;
+    DroppedGroups: Integer;    // tasima dizininden silinen grup dosyasi
+    DroppedSegments: Integer;  // kaynak degisim gunlugunden silinen segment
+    DroppedBaseFiles: Integer;
+    BytesFreed: Int64;
+  end;
+
   { Backend'in replikasyon icin SAGLADIGI ozel yetenek. IVdbBackend'e metot
     EKLENMEZ; yalnizca bu unit'in ihtiyac duydugu anahtar/rol/durabilite
     kontrolleri bu arayuzle alinir. }
@@ -138,6 +149,9 @@ type
       grup basligindaki DbId ile karsilastirilir. }
     function ReplDbId: QWord;
     procedure ReplEnsureDurableLog;
+    { R-62: budama oncesi TAZE taban alir (checkpoint + base imaji). Boylece
+      budanan onek bir tabanla KAPSANIR; PITR zinciri kirilmaz. }
+    procedure ReplEnsureLogBase;
     procedure ReplSetApply(AValue: Boolean);
     procedure ReplSetRole(ARole: TVdbReplRole; AEpoch: QWord);
     procedure ReplGetRole(out ARole: TVdbReplRole; out AEpoch: QWord);
@@ -163,6 +177,13 @@ function VdbReplStatus(ABe: IVdbBackend; out AInfo: TVdbReplSlotInfo): Boolean;
   raporlanacak slot yok ya da tasima yolu guvenlik denetiminden gecmedi
   (AMsg nedeni soyler). Basariliysa AInfo doldurulur ve State yorumlanir. }
 function VdbReplHealth(ABe: IVdbBackend; out AInfo: TVdbReplHealth;
+  out AMsg: string): Boolean;
+{ R-62: ACK'E BAGLI BUDAMA. Yalniz etkin BIRINCIL slotta, ikincilin imzali
+  konum bildirimi (ack) dogrulandiktan sonra calisir; ack yok/gecersizse
+  HICBIR SEY silinmez. Tasima dizininde en kucuk seq (taban isareti) ve
+  ack'ten yeni her grup korunur; kaynak gunlukte en yeni taban korunur.
+  Otomatik degildir: operator acikca cagirir (REPLICATION_OPERATIONS.md). }
+function VdbReplPrune(ABe: IVdbBackend; out AResult: TVdbReplPruneResult;
   out AMsg: string): Boolean;
 { v3: bu veritabaninin replikasyon kimligi (0 = alinamadi). Bagli tasimada
   grup basligi bu degerle karsilastirilir. }
@@ -291,6 +312,205 @@ begin
   else
     master := VDbSha256(ALogKey);
   Result := VDbHmacSha256(master, ReplLabel('VDBREPL-TRANSPORT-v1'));
+end;
+
+{ --- R-62: ikincil konum bildirimi (ack) --------------------------------- }
+
+function ReplRejectReparse(const APath: string; out AErr: string): Boolean; forward;
+
+function ReplFileSize(const APath: string): Int64;
+var
+  f: TFileStream;
+begin
+  Result := 0;
+  try
+    f := TFileStream.Create(APath, fmOpenRead or fmShareDenyNone);
+    try
+      Result := f.Size;
+    finally
+      f.Free;
+    end;
+  except
+    Result := 0;
+  end;
+end;
+
+function ReplHexOf(const B: TBytes): string;
+const
+  HEX: array[0..15] of Char = '0123456789abcdef';
+var
+  i: Integer;
+begin
+  SetLength(Result, Length(B) * 2);
+  for i := 0 to High(B) do
+  begin
+    Result[i * 2 + 1] := HEX[B[i] shr 4];
+    Result[i * 2 + 2] := HEX[B[i] and $0F];
+  end;
+end;
+
+{ Alanlar '|' ile ayrilir; slot adi [A-Za-z0-9_-] oldugundan ayirici
+  belirsizligi yoktur, seq/dbid sayisaldir. }
+function AckMacInput(const ASlot: string; ADbId: QWord; ASeq: Int64): TBytes;
+begin
+  Result := ReplLabel('VDBREPL-ACK-v1|' + ASlot + '|' +
+    UIntToStr(ADbId) + '|' + IntToStr(ASeq));
+end;
+
+function AckMacOf(const AKey: TBytes; const ASlot: string; ADbId: QWord;
+  ASeq: Int64): string;
+begin
+  Result := ReplHexOf(VDbHmacSha256(AKey, AckMacInput(ASlot, ADbId, ASeq)));
+end;
+
+function AckPathOf(const ASlotDir: string): string;
+begin
+  Result := IncludeTrailingPathDelimiter(ASlotDir) + 'ack';
+end;
+
+{ Ikincil, KALICI olarak uyguladigi konumu birincile imzali bildirir.
+  Birincil budamayi yalniz bu dosyaya guvenerek yapar.
+  Anahtar yoksa (sifresiz DB) bos anahtar kullanilir: o durumda tasima
+  yolu zaten "guvenilir kanal" varsayimidir; belge bunu acikca soyler. }
+function WriteAck(ABe: IVdbBackend; const S: TVdbReplSlotInfo;
+  ASeq: Int64; out AErr: string): Boolean;
+var
+  dir, dst, tmp, txt: string;
+  f: TFileStream;
+  key: TBytes;
+begin
+  Result := False;
+  AErr := '';
+  if S.Dest = '' then
+  begin
+    AErr := 'ack: tasima dizini bos';
+    Exit;
+  end;
+  dir := IncludeTrailingPathDelimiter(S.Dest) + S.Name;
+  ForceDirectories(dir);
+  dst := AckPathOf(dir);
+  key := ReplTransportKeyOf(ReplLogKeyOf(ABe));
+  txt := 'vdb.repl.ack=1' + LineEnding +
+    'slot=' + S.Name + LineEnding +
+    'source_db_id=' + UIntToStr(S.SourceDbId) + LineEnding +
+    'seq=' + IntToStr(ASeq) + LineEnding +
+    'mac=' + AckMacOf(key, S.Name, S.SourceDbId, ASeq) + LineEnding;
+  tmp := ReplTempName(dst);
+  try
+    f := TFileStream.Create(tmp, fmCreate);
+    try
+      f.WriteBuffer(txt[1], Length(txt));
+      VDbFlushStream(f);
+    finally
+      f.Free;
+    end;
+  except
+    on E: Exception do
+    begin
+      SysUtils.DeleteFile(tmp);
+      AErr := 'ack yazilamadi: ' + E.Message;
+      Exit;
+    end;
+  end;
+  Result := ReplReplaceFile(tmp, dst);
+  if Result then
+    VDbFlushDir(dir)
+  else
+  begin
+    SysUtils.DeleteFile(tmp);
+    AErr := 'ack yerine konulamadi: ' + dst;
+  end;
+end;
+
+{ Birincil tarafi: ack'i OKUR ve DOGRULAR. Herhangi bir uyusmazlik acik
+  hatadir; cagiran (VdbReplPrune) bu durumda HICBIR SEY silmez. }
+function ReadAck(const ASlotDir, ASlot: string; AExpectedDbId: QWord;
+  const AKey: TBytes; out ASeq: Int64; out AErr: string): Boolean;
+var
+  L: TStringList;
+  i, p: Integer;
+  k, v, ver, mac, expMac: string;
+  dbid: QWord;
+  haveSeq: Boolean;
+begin
+  Result := False;
+  ASeq := 0;
+  AErr := '';
+  if not ReplRejectReparse(AckPathOf(ASlotDir), AErr) then Exit;
+  if not FileExists(AckPathOf(ASlotDir)) then
+  begin
+    AErr := 'ack yok: ikincil henuz konum bildirmedi';
+    Exit;
+  end;
+  ver := '';
+  mac := '';
+  dbid := 0;
+  haveSeq := False;
+  L := TStringList.Create;
+  try
+    try
+      L.LoadFromFile(AckPathOf(ASlotDir));
+    except
+      on E: Exception do
+      begin
+        AErr := 'ack okunamadi: ' + E.Message;
+        Exit;
+      end;
+    end;
+    for i := 0 to L.Count - 1 do
+    begin
+      p := Pos('=', L[i]);
+      if p <= 1 then Continue;
+      k := Copy(L[i], 1, p - 1);
+      v := Copy(L[i], p + 1, Length(L[i]) - p);
+      if k = 'vdb.repl.ack' then ver := v
+      else if k = 'slot' then
+      begin
+        if v <> ASlot then
+        begin
+          AErr := 'ack slot uyusmuyor: ' + v;
+          Exit;
+        end;
+      end
+      else if k = 'source_db_id' then dbid := StrToQWordDef(v, 0)
+      else if k = 'seq' then
+      begin
+        ASeq := StrToInt64Def(v, -1);
+        haveSeq := True;
+      end
+      else if k = 'mac' then mac := v;
+    end;
+  finally
+    L.Free;
+  end;
+  if ver <> '1' then
+  begin
+    AErr := 'ack surumu desteklenmiyor: ' + ver;
+    Exit;
+  end;
+  if AExpectedDbId = 0 then
+  begin
+    AErr := 'birincil veritabani kimligi yok';
+    Exit;
+  end;
+  if dbid <> AExpectedDbId then
+  begin
+    AErr := 'ack kaynak kimligi uyusmuyor (beklenen ' +
+      UIntToStr(AExpectedDbId) + ', gelen ' + UIntToStr(dbid) + ')';
+    Exit;
+  end;
+  if (not haveSeq) or (ASeq < 0) then
+  begin
+    AErr := 'ack seq gecersiz';
+    Exit;
+  end;
+  expMac := AckMacOf(AKey, ASlot, dbid, ASeq);
+  if LowerCase(mac) <> expMac then
+  begin
+    AErr := 'ack imzasi gecersiz';
+    Exit;
+  end;
+  Result := True;
 end;
 
 function ReplHostName: string;
@@ -1887,6 +2107,12 @@ begin
     end;
     if host <> nil then
       host.ReplSetRole(S.Role, S.Epoch);
+    { R-62: ikincil KALICI konumunu hemen bildirir; birincil budamayi ancak
+      bu imzali bildirim dogruysa yapar. Yazilamazsa baslatma yine de surer,
+      uyari gorunur ve budama guvenli tarafta kalir (ack yok = silme yok). }
+    if not AIsPrimary then
+      if not WriteAck(ABe, S, S.LastSeq, other) then
+        AMsg := AMsg + ' [UYARI: ack yazilamadi: ' + other + ']';
     if AIsPrimary then
       AMsg := Format('PRIMARY replikasyon basladi (slot: %s, dest: %s, konum: %d, devir: %d)',
         [AName, ADest, S.LastSeq, S.Epoch])
@@ -2042,7 +2268,7 @@ function VdbReplPump(ABe: IVdbBackend; out ACount: Int64;
   out ABaseInstalled: Boolean; out AMsg: string): Boolean;
 var
   S: TVdbReplSlotInfo;
-  p, err, lk, lkErr: string;
+  p, err, lk, lkErr, ackWarn: string;
   n: Int64;
 begin
   ACount := 0;
@@ -2086,17 +2312,23 @@ begin
       AMsg := 'slot konumu kaydedilemedi; PUMP BASARISIZ: ' + p;
       Exit(False);
     end;
+    { R-62: ack, KALICI slot konumundan SONRA yazilir. Once yazmak, slot
+      dosyasi kaydedilemezse birincile "uygulandi" yalani soylerdi. }
+    ackWarn := '';
+    if (S.Role = vrrStandby) and ((n > 0) or (err <> '')) then
+      if not WriteAck(ABe, S, S.LastSeq, lkErr) then
+        ackWarn := ' [UYARI: ack yazilamadi: ' + lkErr + ']';
     if err <> '' then
     begin
-      AMsg := err;
+      AMsg := err + ackWarn;
       Exit(False);
     end;
     if S.Role = vrrPrimary then
       AMsg := Format('PUMP: %d grup tasindi (slot: %s, konum: %d)',
-        [n, S.Name, S.LastSeq])
+        [n, S.Name, S.LastSeq]) + ackWarn
     else
       AMsg := Format('PUMP: %d grup uygulandi (slot: %s, konum: %d)',
-        [n, S.Name, S.LastSeq]);
+        [n, S.Name, S.LastSeq]) + ackWarn;
     Result := True;
   finally
     ReplLockRelease(lk);
@@ -2310,6 +2542,194 @@ begin
   else
     AInfo.State := vhsCurrent;
   Result := True;
+end;
+
+{ --- R-62: ack'e bagli budama -------------------------------------------- }
+
+function VdbReplPrune(ABe: IVdbBackend; out AResult: TVdbReplPruneResult;
+  out AMsg: string): Boolean;
+var
+  S: TVdbReplSlotInfo;
+  p, lk, lkErr, dir, err: string;
+  tkey: TBytes;
+  ackSeq, minSeq, seq, size: Int64;
+  sr: TSearchRec;
+  names: TStringList;
+  i: Integer;
+  pr: TVdbLogPruneResult;
+  host: IVdbReplHost;
+  rd: TVdbLogReader;
+  logMin, logMax: Int64;
+begin
+  AResult.AckSeq := 0;
+  AResult.DroppedGroups := 0;
+  AResult.DroppedSegments := 0;
+  AResult.DroppedBaseFiles := 0;
+  AResult.BytesFreed := 0;
+  AMsg := '';
+  Result := False;
+  if not ABe.ReplSupported then
+  begin
+    AMsg := 'PRUNE: degisim gunlugu yok: ' + ABe.LogStatus;
+    Exit;
+  end;
+  if not ActiveSlot(ABe, S, p, AMsg) then
+  begin
+    AMsg := 'PRUNE: ' + AMsg;
+    Exit;
+  end;
+  if S.Role <> vrrPrimary then
+  begin
+    AMsg := 'PRUNE: yalnizca birincil budama yapar (bu dugum: ' +
+      RoleToStr(S.Role) + ')';
+    Exit;
+  end;
+  if S.Dest = '' then
+  begin
+    AMsg := 'PRUNE: tasima dizini bos';
+    Exit;
+  end;
+  lk := SlotLockDir(ABe, S.Name);
+  if not ReplLockAcquire(lk, lkErr) then
+  begin
+    AMsg := 'PRUNE: ' + lkErr;
+    Exit;
+  end;
+  try
+    { Kilit altinda yeniden oku: baska bir PUMP/STOP araya giremez. }
+    if not ActiveSlot(ABe, S, p, AMsg) then
+    begin
+      AMsg := 'PRUNE: ' + AMsg;
+      Exit;
+    end;
+    if S.Role <> vrrPrimary then
+    begin
+      AMsg := 'PRUNE: slot degisti; yalnizca birincil budama yapar';
+      Exit;
+    end;
+    dir := IncludeTrailingPathDelimiter(S.Dest) + S.Name;
+    if not DirectoryExists(dir) then
+    begin
+      AMsg := 'PRUNE: tasima dizini yok: ' + dir;
+      Exit;
+    end;
+    if not ReplRejectReparse(dir, err) then
+    begin
+      AMsg := 'PRUNE: ' + err;
+      Exit;
+    end;
+    tkey := ReplTransportKeyOf(ReplLogKeyOf(ABe));
+    if not ReadAck(dir, S.Name, VdbReplDbId(ABe), tkey, ackSeq, err) then
+    begin
+      AMsg := 'PRUNE REDDEDILDI: ' + err;
+      Exit;
+    end;
+    if ackSeq < 1 then
+    begin
+      AMsg := 'PRUNE REDDEDILDI: ack henuz ilerlemedi (seq ' +
+        IntToStr(ackSeq) + ')';
+      Exit;
+    end;
+    { Slot konumundan ileri bir ack (bozuk/elle yazilmis) kabul edilmez. }
+    if ackSeq > S.LastSeq then
+      ackSeq := S.LastSeq;
+    AResult.AckSeq := ackSeq;
+    host := ReplHostOf(ABe);
+
+    { Kaynak gunluk budanacaksa IKI onkosul:
+      (a) birincil konumu gunlugun UCUNDA olmali; aksi halde tasinmamis
+          gruplar budanip standby'a ulasamazdi,
+      (b) budamadan once TAZE taban alinir; silinen onek bir tabanla
+          kapsanir (PITR zinciri kirilmaz). }
+    if host <> nil then
+    begin
+      rd := TVdbLogReader.Create(ABe.FilePath, ReplLogKeyOf(ABe));
+      try
+        if not rd.SeqRange(logMin, logMax) then
+        begin
+          AMsg := 'PRUNE REDDEDILDI: kaynak gunluk okunamadi';
+          Exit;
+        end;
+      finally
+        rd.Free;
+      end;
+      if S.LastSeq < logMax then
+      begin
+        AMsg := Format('PRUNE REDDEDILDI: tasinmamis grup var ' +
+          '(konum %d, gunluk ucu %d); once PUMP', [S.LastSeq, logMax]);
+        Exit;
+      end;
+      host.ReplEnsureLogBase;
+    end;
+
+    { Tasima dizini: EN KUCUK seq (taban isareti) ve ack'ten yeni her sey
+      korunur. Ack'in altindaki ara gruplar zaten uygulanmistir; en kucuk
+      dosya yeni ikincilin baslangic noktasidir. bases/ dizinine
+      DOKUNULMAZ. }
+    names := TStringList.Create;
+    try
+      minSeq := -1;
+      if SysUtils.FindFirst(IncludeTrailingPathDelimiter(dir) + 'g-*.vrgp',
+        faAnyFile, sr) = 0 then
+      begin
+        try
+          repeat
+            if (sr.Attr and faDirectory) = 0 then
+            begin
+              seq := FileNameSeq(sr.Name);
+              if seq >= 0 then
+              begin
+                if (minSeq < 0) or (seq < minSeq) then
+                  minSeq := seq;
+                names.Add(sr.Name);
+              end;
+            end;
+          until SysUtils.FindNext(sr) <> 0;
+        finally
+          SysUtils.FindClose(sr);
+        end;
+      end;
+      for i := 0 to names.Count - 1 do
+      begin
+        seq := FileNameSeq(names[i]);
+        if (minSeq >= 0) and (seq > minSeq) and (seq < ackSeq) then
+        begin
+          p := IncludeTrailingPathDelimiter(dir) + names[i];
+          size := ReplFileSize(p);
+          if not SysUtils.DeleteFile(p) then
+          begin
+            AMsg := Format('PRUNE: grup silinemedi: %s (tasima %d, gunluk %d silindi)',
+              [names[i], AResult.DroppedGroups, AResult.DroppedSegments]);
+            Exit;
+          end;
+          Inc(AResult.DroppedGroups);
+          if size > 0 then
+            Inc(AResult.BytesFreed, size);
+        end;
+      end;
+    finally
+      names.Free;
+    end;
+
+    { Kaynak gunluk: en yeni taban ve ack'ten yeni her grup korunur. }
+    if not VdbLogPruneToSeq(ABe.FilePath, ackSeq, 1, pr, err,
+      ReplLogKeyOf(ABe)) then
+    begin
+      AMsg := Format('PRUNE: tasima budandi (%d grup); kaynak gunluk budanamadi: %s',
+        [AResult.DroppedGroups, err]);
+      Exit;
+    end;
+    AResult.DroppedSegments := pr.DroppedSegments;
+    AResult.DroppedBaseFiles := pr.DroppedBaseFiles;
+    Inc(AResult.BytesFreed, pr.BytesFreed);
+    AMsg := Format('PRUNE: ack %d; tasima %d grup, gunluk %d segment, ' +
+      '%d taban imaji, %d bayt serbest',
+      [AResult.AckSeq, AResult.DroppedGroups, AResult.DroppedSegments,
+       AResult.DroppedBaseFiles, AResult.BytesFreed]);
+    Result := True;
+  finally
+    ReplLockRelease(lk);
+  end;
 end;
 
 end.

@@ -261,6 +261,10 @@ type
     { v3.7: bir segmentin ozeti (budama karari icin). }
     function SegSpan(const APath: string; out AMaxSeq, AMaxTs,
       ABytes: Int64; out ANames: TVdbLogBaseNameArray): Boolean;
+    { R-62: ortak budama cekirdegi. Iki kural ayni ONEK guvenlik
+      denetimlerini paylasir; yalniz sinir secimi farklidir. }
+    function PruneCore(CutoffMs, MinSeq: Int64; KeepBases: Integer;
+      out AR: TVdbLogPruneResult; out AErr: string): Boolean;
   public
     constructor Create(const ADbPath: string; const AKey: TBytes = nil);
     destructor Destroy; override;
@@ -301,6 +305,13 @@ type
       Donus False: AErr'de neden; kismi silme olmus olabilir (AR dolu). }
     function Prune(CutoffMs: Int64; KeepBases: Integer;
       out AR: TVdbLogPruneResult; out AErr: string): Boolean;
+    { R-62: REPLIKASYON ACK'INE BAGLI budama. Yalniz MinSeq'ten KUCUK
+      gruplar (ve onlari kapsayan onek segmentleri) silinir. En yeni taban
+      yine korunur: keepFrom = max(en yeni taban seq, MinSeq). Boylece
+      PITR/taban zinciri bozulmaz ve zaten uygulanmis (ack'lenmis) veri
+      budanir. MinSeq <= 0 ise hicbir sey silinmez. }
+    function PruneToSeq(MinSeq: Int64; KeepBases: Integer;
+      out AR: TVdbLogPruneResult; out AErr: string): Boolean;
   end;
 
 function VdbLogNowMs: Int64;
@@ -314,7 +325,12 @@ function VdbLogPruneAt(const ADbPath: string; CutoffMs: Int64;
   out AErr: string; const AKey: TBytes = nil): Boolean;
 function VdbLogPrune(const ADbPath: string; KeepDays, KeepBases: Integer;
   out AR: TVdbLogPruneResult; out AErr: string;
-  const AKey: TBytes = nil): Boolean;{ SQL 'AS OF TIMESTAMP' metnini gunluk zamanina (UTC unix ms) cevirir.
+  const AKey: TBytes = nil): Boolean;
+{ R-62: ack'e bagli budama. Yalniz AMinSeq'ten KUCUK gruplar silinir;
+  en yeni taban ve daha yeni her sey korunur. AMinSeq <= 0 -> False. }
+function VdbLogPruneToSeq(const ADbPath: string; AMinSeq: Int64;
+  KeepBases: Integer; out AR: TVdbLogPruneResult;
+  out AErr: string; const AKey: TBytes = nil): Boolean;{ SQL 'AS OF TIMESTAMP' metnini gunluk zamanina (UTC unix ms) cevirir.
   Kabul: 'YYYY-MM-DD' | 'YYYY-MM-DD HH:MM' | 'YYYY-MM-DD HH:MM:SS[.mmm]'
   Ayirici olarak 'T' de olabilir, sonda 'Z' yok sayilir. }
 function VdbLogParseTimestamp(const S: string; out Ms: Int64): Boolean;
@@ -2425,7 +2441,7 @@ begin
   end;
 end;
 
-function TVdbLogReader.Prune(CutoffMs: Int64; KeepBases: Integer;
+function TVdbLogReader.PruneCore(CutoffMs, MinSeq: Int64; KeepBases: Integer;
   out AR: TVdbLogPruneResult; out AErr: string): Boolean;
 var
   bases: TVdbLogBaseArray;
@@ -2452,6 +2468,10 @@ begin
   keepFrom := bases[0].Seq;
   for i := 1 to High(bases) do
     if bases[i].Seq > keepFrom then keepFrom := bases[i].Seq;
+  { R-62: replikasyon ack siniri. Ack'lenmis en buyuk sira budanabilir;
+    bu sinirin ALTINDAKI gruplar zaten standby tarafindan uygulanmistir.
+    MinSeq <= 0 = ack kurali kapali (eski zaman budamasi). }
+  if MinSeq > keepFrom then keepFrom := MinSeq;
   { "En az KeepBases taban imaji" kurali daha ESKI bir sinir koyar: bu,
     zaman kurali ne derse desin o tabanin kapsadigi gecmisi KORUR
     (yani iki kuraldan HANGISI DAHA UZUN tutuyorsa o kazanir). }
@@ -2506,6 +2526,26 @@ begin
   Result := True;
 end;
 
+function TVdbLogReader.Prune(CutoffMs: Int64; KeepBases: Integer;
+  out AR: TVdbLogPruneResult; out AErr: string): Boolean;
+begin
+  Result := PruneCore(CutoffMs, 0, KeepBases, AR, AErr);
+end;
+
+function TVdbLogReader.PruneToSeq(MinSeq: Int64; KeepBases: Integer;
+  out AR: TVdbLogPruneResult; out AErr: string): Boolean;
+begin
+  if MinSeq <= 0 then
+  begin
+    AR.DroppedSegments := 0;
+    AR.DroppedBaseFiles := 0;
+    AR.BytesFreed := 0;
+    AErr := 'gecersiz ack siniri';
+    Exit(False);
+  end;
+  Result := PruneCore(0, MinSeq, KeepBases, AR, AErr);
+end;
+
 function VdbLogPruneAt(const ADbPath: string; CutoffMs: Int64;
   KeepBases: Integer; out AR: TVdbLogPruneResult;
   out AErr: string; const AKey: TBytes): Boolean;
@@ -2531,6 +2571,20 @@ begin
   else
     cut := 0;
   Result := VdbLogPruneAt(ADbPath, cut, KeepBases, AR, AErr, AKey);
+end;
+
+function VdbLogPruneToSeq(const ADbPath: string; AMinSeq: Int64;
+  KeepBases: Integer; out AR: TVdbLogPruneResult;
+  out AErr: string; const AKey: TBytes): Boolean;
+var
+  r: TVdbLogReader;
+begin
+  r := TVdbLogReader.Create(ADbPath, AKey);
+  try
+    Result := r.PruneToSeq(AMinSeq, KeepBases, AR, AErr);
+  finally
+    r.Free;
+  end;
 end;
 
 initialization

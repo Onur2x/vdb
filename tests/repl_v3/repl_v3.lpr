@@ -57,6 +57,18 @@ begin
   Flush(Output);
 end;
 
+{ Windows junction/symlink veya Unix symlink: hedefe INMEDEN yalniz
+  baglanti kaydini kaldirmak gerekir; aksi halde WipeDir hedef agaci
+  siler ya da baglanti hic silinmez (sonraki kosu "dosya var" ile duser). }
+function IsLinkAttr(A: Integer): Boolean;
+begin
+{$IFDEF WINDOWS}
+  Result := (A and $400) <> 0;
+{$ELSE}
+  Result := (A and faSymLink) <> 0;
+{$ENDIF}
+end;
+
 procedure WipeDir(const ADir: string);
 var
   sr: TSearchRec;
@@ -70,7 +82,18 @@ begin
       if (sr.Name <> '.') and (sr.Name <> '..') then
       begin
         if (sr.Attr and faDirectory) <> 0 then
-          WipeDir(d + sr.Name)
+        begin
+          if IsLinkAttr(sr.Attr) then
+          begin
+            {$IFDEF WINDOWS}
+            RemoveDir(d + sr.Name);
+            {$ELSE}
+            fpUnlink(d + sr.Name);
+            {$ENDIF}
+          end
+          else
+            WipeDir(d + sr.Name);
+        end
         else
           SysUtils.DeleteFile(d + sr.Name);
       end;
@@ -1766,6 +1789,304 @@ begin
   end;
 end;
 
+{ --- J: ack'e bagli budama (R-62) --------------------------------------- }
+
+function AckSeqIn(const APath: string): Int64;
+var
+  L: TStringList;
+  i, p: Integer;
+begin
+  Result := -1;
+  if not FileExists(APath) then Exit;
+  L := TStringList.Create;
+  try
+    L.LoadFromFile(APath);
+    for i := 0 to L.Count - 1 do
+    begin
+      p := Pos('=', L[i]);
+      if p > 1 then
+        if Copy(L[i], 1, p - 1) = 'seq' then
+          Result := StrToInt64Def(Copy(L[i], p + 1, Length(L[i]) - p), -1);
+    end;
+  finally
+    L.Free;
+  end;
+end;
+
+function AckTextIn(const APath: string): string;
+var
+  L: TStringList;
+begin
+  Result := '';
+  if not FileExists(APath) then Exit;
+  L := TStringList.Create;
+  try
+    L.LoadFromFile(APath);
+    Result := L.Text;
+  finally
+    L.Free;
+  end;
+end;
+
+{ Her grup dosyasinin seq'i >= AKeep  YA DA en kucuk seq (taban isareti). }
+function GroupsRespectAck(const ADir: string; AKeep, AMinSeq: Int64): Boolean;
+var
+  g: TStringList;
+  i: Integer;
+  s: Int64;
+begin
+  Result := False;
+  g := ListGroups(ADir);
+  try
+    if g.Count = 0 then Exit;
+    for i := 0 to g.Count - 1 do
+    begin
+      s := SeqOfName(g[i]);
+      if (s < AKeep) and (s <> AMinSeq) then Exit;
+    end;
+    Result := True;
+  finally
+    g.Free;
+  end;
+end;
+
+procedure RunJ;
+var
+  dir, pdb, sdb, ship, ackPath, ackGood, ackReal, dis, msg, txt, v: string;
+  bp, bs: IVdbBackend;
+  ok, baseInst: Boolean;
+  total, ackSeq, minSeq, beforeCount: Int64;
+  i, before: Integer;
+  g: TStringList;
+  data: TBytes;
+  pr: TVdbReplPruneResult;
+  lp: string;
+  w: TVdbChangeLog;
+  r: TVdbLogReader;
+  seqDone, tsDone, lastSeq, baseSeq2: Int64;
+  lastWritten: Int64;
+  lsn: LongWord;
+  segBefore, segAfter: Integer;
+  lOk: Boolean;
+  lpr: TVdbLogPruneResult;
+begin
+  dir := GRoot + 'j';
+  WipeDir(dir);
+  ForceDirectories(dir);
+  pdb := dir + PathDelim + 'p.odb';
+  sdb := dir + PathDelim + 's.odb';
+  ship := dir + PathDelim + 'ship';
+  ackPath := IncludeTrailingPathDelimiter(ship) + SLOT + PathDelim + 'ack';
+  ackGood := ackPath + '.good';
+  ackReal := ackPath + '.real';
+  dis := dir + PathDelim + 'dis';
+  bp := nil;
+  bs := nil;
+  try
+    bp := OpenPlain(pdb, 0);
+    (bp as TVdbBackendV3).EnableChangeLog(True);
+    for i := 1 to 40 do
+    begin
+      bp.Put(9000 + i, BytesOf(Format('j%d', [i])));
+      bp.Flush;
+    end;
+    ok := VdbReplStart(bp, True, SLOT, ship, msg);
+    Chk('j0a_primary_start', ok, msg);
+    if not ok then Exit;
+    ok := PumpAll(bp, 30, total, baseInst, msg);
+    Chk('j0b_primary_ship', ok and (total >= 1),
+      Format('shipped=%d err=%s', [total, msg]));
+    if not ok then Exit;
+
+    bs := OpenPlain(sdb, 0);
+    (bs as TVdbBackendV3).EnableChangeLog(True);
+    ok := VdbReplStart(bs, False, SLOT, ship, msg);
+    Chk('j0c_standby_start', ok, msg);
+    if not ok then Exit;
+    ok := PumpAll(bs, 40, total, baseInst, msg);
+    Chk('j0d_standby_apply', ok, msg);
+    if not ok then Exit;
+
+    { j0: ikincil KALICI konumunu imzali bildirdi mi? }
+    ackSeq := AckSeqIn(ackPath);
+    Chk('j0e_ack_yazildi', (ackSeq >= 1) and FileExists(ackPath),
+      Format('ack seq=%d', [ackSeq]));
+    if ackSeq < 1 then Exit;
+
+    { j1: imzasi bozuk ack budamayi ENGELLEMELI; hicbir grup silinmez. }
+    txt := AckTextIn(ackPath);
+    WriteWhole(ackGood, BytesOf(txt));
+    g := ListGroups(IncludeTrailingPathDelimiter(ship) + SLOT);
+    try
+      before := g.Count;
+    finally
+      g.Free;
+    end;
+    { mac degerini 64 sifirla degistir: imza artik tutmaz. }
+    txt := StringReplace(txt, 'mac=' + Copy(txt, Pos('mac=', txt) + 4, 64),
+      'mac=' + StringOfChar('0', 64), []);
+    WriteWhole(ackPath, BytesOf(txt));
+    ok := VdbReplPrune(bp, pr, msg);
+    Chk('j1_bozuk_imza_red',
+      (not ok) and (Pos('imza', msg) > 0), msg);
+    g := ListGroups(IncludeTrailingPathDelimiter(ship) + SLOT);
+    try
+      beforeCount := g.Count;
+    finally
+      g.Free;
+    end;
+    Chk('j1b_grup_sayisi_degismedi', beforeCount = before,
+      Format('once=%d sonra=%d', [before, beforeCount]));
+
+    { j2: ack YOKSA budama reddedilir (dosya silinmez, yeniden adlandirilir). }
+    WriteWhole(ackPath, BytesOf(AckTextIn(ackGood)));
+    RenameFile(ackPath, ackPath + '.bak');
+    ok := VdbReplPrune(bp, pr, msg);
+    Chk('j2_ack_yok_red', (not ok) and (Pos('ack', msg) > 0), msg);
+    RenameFile(ackPath + '.bak', ackPath);
+
+    { j3: gecerli ack ile yalniz ack'in ALTINDAKI ara gruplar silinir. }
+    for i := 41 to 55 do
+    begin
+      bp.Put(9000 + i, BytesOf(Format('j%d', [i])));
+      bp.Flush;
+    end;
+    ok := PumpAll(bp, 30, total, baseInst, msg);
+    Chk('j3a_yeniden_tasindi', ok, msg);
+    if not ok then Exit;
+    ok := PumpAll(bs, 40, total, baseInst, msg);
+    Chk('j3b_yeniden_uygulandi', ok, msg);
+    if not ok then Exit;
+
+    g := ListGroups(IncludeTrailingPathDelimiter(ship) + SLOT);
+    try
+      before := g.Count;
+      if g.Count > 0 then minSeq := SeqOfName(g[0]) else minSeq := -1;
+    finally
+      g.Free;
+    end;
+    ackSeq := AckSeqIn(ackPath);
+    Chk('j3c_ack_ilerledi', ackSeq >= 1, Format('ack=%d', [ackSeq]));
+    ok := VdbReplPrune(bp, pr, msg);
+    Chk('j3d_budama_basarili', ok, msg);
+    if not ok then Exit;
+    Chk('j3e_grup_silindi', pr.DroppedGroups > 0,
+      Format('silinen=%d', [pr.DroppedGroups]));
+    Chk('j3f_ack_siniri_korunur', GroupsRespectAck(
+      IncludeTrailingPathDelimiter(ship) + SLOT, ackSeq, minSeq),
+      Format('ack=%d min=%d', [ackSeq, minSeq]));
+
+    { j4: taban imaji ve en kucuk seq (taban isareti) KORUNUR. }
+    Chk('j4a_taban_isareti_korunur',
+      FileExists(GroupPath(IncludeTrailingPathDelimiter(ship) + SLOT, minSeq)),
+      GroupPath(IncludeTrailingPathDelimiter(ship) + SLOT, minSeq));
+    ok := DirectoryExists(IncludeTrailingPathDelimiter(ship) + SLOT +
+      PathDelim + 'bases');
+    Chk('j4b_taban_dizini_korunur', ok,
+      IncludeTrailingPathDelimiter(ship) + SLOT + PathDelim + 'bases');
+
+    { j5: budamadan SONRA replikasyon calismaya devam eder. }
+    for i := 56 to 60 do
+    begin
+      bp.Put(9000 + i, BytesOf(Format('j%d', [i])));
+      bp.Flush;
+    end;
+    ok := PumpAll(bp, 30, total, baseInst, msg);
+    Chk('j5a_budama_sonrasi_tasindi', ok, msg);
+    if not ok then Exit;
+    ok := PumpAll(bs, 40, total, baseInst, msg);
+    Chk('j5b_budama_sonrasi_uygulandi', ok, msg);
+    if not ok then Exit;
+    data := nil;
+    ok := bs.Get(9060, data);
+    if ok then v := StrOf(data) else v := '';
+    Chk('j5c_veri_ayni', ok and (v = 'j60'), v);
+
+    { j6: ikincil budama YAPAMAZ. }
+    ok := VdbReplPrune(bs, pr, msg);
+    Chk('j6_ikincil_budama_red',
+      (not ok) and (Pos('birincil', msg) > 0), msg);
+
+    { j7: ack yolu bir baglanti ise budama reddedilir. }
+    WriteWhole(ackPath, BytesOf(AckTextIn(ackGood)));
+    ForceDirectories(dis);
+    RenameFile(ackPath, ackReal);
+    ok := MakeDirLink(ackPath, dis);
+    Chk('j7a_baglanti_olusturuldu', ok, ackPath);
+    if ok then
+    begin
+      ok := VdbReplPrune(bp, pr, msg);
+      Chk('j7b_baglantida_budama_red',
+        (not ok) and (Pos('baglanti', msg) > 0), msg);
+    end
+    else
+      Chk('j7b_baglantida_budama_red', False, 'baglanti kurulamadi');
+
+    { j8: kaynak gunluk seq budamasi. Gercek segment silinmesini gormek
+      icin kucuk SegMax ile ZORUNLU rotasyon uretilir; VdbReplPrune ayni
+      cekirdegi (VdbLogPruneToSeq) cagirir. }
+    lp := dir + PathDelim + 'log.odb';
+    w := TVdbChangeLog.Create;
+    try
+      w.Open(lp, True);
+      w.SegMax := 1024;
+      baseSeq2 := w.WriteBase(1, 1024, 1, 0, 'taban.vdb');
+      Chk('j8a_taban_yazildi', baseSeq2 >= 1,
+        Format('base seq=%d', [baseSeq2]));
+      { Ilk 10 grup. }
+      for i := 1 to 10 do
+      begin
+        w.BeginGroup;
+        w.AddPut(1, i, nil, BytesOf(Format('payload-%030d', [i])));
+        w.EndGroup(1, seqDone, tsDone);
+      end;
+      { IKINCI taban: KeepBases=1 en yeni tabani korur, bu yuzden seq
+        budamasinin gercekten silmesi icin daha yeni bir taban SART. }
+      baseSeq2 := w.WriteBase(2, 2048, 2, 0, 'taban2.vdb');
+      Chk('j8a2_ikinci_taban', baseSeq2 > seqDone,
+        Format('base2 seq=%d (son grup %d)', [baseSeq2, seqDone]));
+      for i := 11 to 30 do
+      begin
+        w.BeginGroup;
+        w.AddPut(1, i, nil, BytesOf(Format('payload-%030d', [i])));
+        w.EndGroup(1, seqDone, tsDone);
+      end;
+      lastWritten := seqDone;
+      w.Close;
+    finally
+      w.Free;
+    end;
+    r := TVdbLogReader.Create(lp, nil);
+    try
+      segBefore := r.SegmentCount;
+    finally
+      r.Free;
+    end;
+    Chk('j8b_cok_segment', segBefore >= 2, Format('segment=%d', [segBefore]));
+    ok := VdbLogPruneToSeq(lp, 20, 1, lpr, msg, nil);
+    Chk('j8c_seq_budandi', ok and (lpr.DroppedSegments > 0),
+      Format('ok=%s segment=%d err=%s',
+        [BoolToStr(ok, True), lpr.DroppedSegments, msg]));
+    r := TVdbLogReader.Create(lp, nil);
+    try
+      segAfter := r.SegmentCount;
+      lOk := r.LastState(lastSeq, lsn);
+    finally
+      r.Free;
+    end;
+    Chk('j8d_segment_azaldi', segAfter = segBefore - lpr.DroppedSegments,
+      Format('once=%d sonra=%d silinen=%d', [segBefore, segAfter,
+        lpr.DroppedSegments]));
+    Chk('j8e_yeni_grup_korunur', lOk and (lastSeq = lastWritten),
+      Format('son seq=%d beklenen=%d', [lastSeq, lastWritten]));
+    ok := VdbLogPruneToSeq(lp, 0, 1, lpr, msg, nil);
+    Chk('j8f_sifir_sinir_red', not ok, msg);
+  finally
+    bs := nil;
+    bp := nil;
+  end;
+end;
+
 { --- cocuk surec modlari -------------------------------------------------- }
 
 procedure ChildPump;
@@ -1861,6 +2182,8 @@ begin
   RunH;
   WriteLn('BILGI grup I: gecikme/saglik tanisi (R-61)');
   RunI;
+  WriteLn('BILGI grup J: ack''e bagli budama (R-62)');
+  RunJ;
 
   WriteLn('SONUC: ', GPass, ' PASS, ', GFail, ' FAIL, ', GNotRun, ' NOTRUN');
   if GFail > 0 then

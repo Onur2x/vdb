@@ -805,6 +805,7 @@ type
     { v3: tasima grubu basligina yazilan veritabani kimligi. }
     function ReplDbId: QWord;
     procedure ReplEnsureDurableLog;
+    procedure ReplEnsureLogBase;
     procedure ReplSetApply(AValue: Boolean);
     procedure ReplSetRole(ARole: TVdbReplRole; AEpoch: QWord);
     procedure ReplGetRole(out ARole: TVdbReplRole; out AEpoch: QWord);
@@ -7072,6 +7073,13 @@ begin
   FDurableOnFlush := True;
   if FLog <> nil then
     FLog.SyncGroups := True;
+end;
+
+procedure TVdbBackendV3.ReplEnsureLogBase;
+begin
+  { R-62: ack'e bagli budama oncesi taze taban. Cagiran, acik islem
+    olmadigini garanti eder (budama operasyonel bir bakim adimidir). }
+  EnsureLogBase(0, 'replikasyon budama tabani');
 end;
 
 procedure TVdbBackendV3.ReplSetApply(AValue: Boolean);
