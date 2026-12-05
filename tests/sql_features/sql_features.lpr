@@ -585,6 +585,58 @@ begin
   CloseAll;
 end;
 
+{ SF14 (BUG-A/BUG-B): ANALYZE istatistik paketi.
+  - avg_row_len TUM kolonlari kapsamali (yalniz kolon 0 degil).
+  - min/max degeri '|', ';', ':' veya ',' icerse de TBLSTATS paketi
+    bozulmamali; SHOW STATS TABLE degeri aynen dondurmeli. }
+procedure CaseAnalyzeStats;
+var
+  r: TSqlResult;
+  i, vRow, avg: Integer;
+begin
+  OpenFresh('anlstats');
+
+  { BUG-A: kolon 0 kisa (1), digerleri uzun (10 + 100). Tek satir, yani
+    avg_row_len = tum kolon uzunluklarinin toplami olmali. Eski kod yalniz
+    kolon 0'i sayip 1 veriyordu. }
+  Sq.Exec('CREATE TABLE wide (a TEXT, b TEXT, c TEXT)');
+  Sq.Exec('INSERT INTO wide (a, b, c) VALUES (''x'', ''' +
+    StringOfChar('y', 10) + ''', ''' + StringOfChar('z', 100) + ''')');
+  Chk('SF14 ANALYZE wide calisti', TryExec(Sq, 'ANALYZE wide', err), err);
+  r := Sq.Exec('SHOW STATS TABLE wide');
+  avg := StrToIntDef(r.Rows[0][2], -1);
+  Chk('SF14 avg_row_len tum kolonlari kapsar', avg >= 50,
+    'avg=' + IntToStr(avg));
+
+  { BUG-B: min/max icinde tum ayraclar. Paket bozulursa distinct/min/max
+    kayar; eski kodda distinct 0, min/max bos donuyordu. }
+  Sq.Exec('CREATE TABLE inj (id INTEGER PRIMARY KEY, v TEXT)');
+  Sq.Exec('INSERT INTO inj (id, v) VALUES (1, ''a|b;c:d,e'')');
+  Chk('SF14 ANALYZE inj calisti', TryExec(Sq, 'ANALYZE inj', err), err);
+  r := Sq.Exec('SHOW STATS TABLE inj');
+  Chk('SF14 SHOW STATS TABLE 8 alan', Length(r.Fields) = 8,
+    'alan=' + IntToStr(Length(r.Fields)));
+  Chk('SF14 SHOW STATS TABLE satir sayisi', Length(r.Rows) >= 3,
+    'satir=' + IntToStr(Length(r.Rows)));
+  vRow := -1;
+  for i := 0 to High(r.Rows) do
+    if r.Rows[i][0] = 'v' then vRow := i;
+  Chk('SF14 SHOW STATS TABLE v kolonu var', vRow >= 0,
+    'vRow=' + IntToStr(vRow));
+  if vRow >= 0 then
+  begin
+    Chk('SF14 min ayrac bozulmaz', r.Rows[vRow][6] = 'a|b;c:d,e',
+      'min=' + r.Rows[vRow][6]);
+    Chk('SF14 max ayrac bozulmaz', r.Rows[vRow][7] = 'a|b;c:d,e',
+      'max=' + r.Rows[vRow][7]);
+    Chk('SF14 distinct bozulmaz', r.Rows[vRow][4] = '1',
+      'distinct=' + r.Rows[vRow][4]);
+    Chk('SF14 nulls bozulmaz', r.Rows[vRow][5] = '0',
+      'nulls=' + r.Rows[vRow][5]);
+  end;
+  CloseAll;
+end;
+
 begin
   GPass := 0;
   GFail := 0;
@@ -623,6 +675,10 @@ begin
   try CaseShowLocks except
     on E: Exception do begin Inc(GFail);
       WriteLn('FAIL SF13 beklenmeyen hata: ', E.ClassName, ': ', E.Message); end;
+  end;
+  try CaseAnalyzeStats except
+    on E: Exception do begin Inc(GFail);
+      WriteLn('FAIL SF14 beklenmeyen hata: ', E.ClassName, ': ', E.Message); end;
   end;
   WriteLn;
   WriteLn('SONUC: ', GPass, ' PASS, ', GFail, ' FAIL');

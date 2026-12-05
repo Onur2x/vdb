@@ -206,6 +206,25 @@ begin
   Result := string(raw);
 end;
 
+{ BUG-B duzeltme: istatistik alanlarini ayrac-guvenli paketle. Min/max gibi
+  HAM degerler '|', ';', ':' veya ',' icerebilir; dogrudan yazilirsa
+  TBLSTATS satiri bozulur (kolon kaymasi, sahte kolon, okunamayan kayit).
+  Bicim: 'x' + bayt-bayt hex. Hex ciktisi [0-9A-F] oldugundan 'x' oneki
+  benzersizdir; bos deger de ('x') alan olarak korunur. Bu, MCV'nin zaten
+  kullandigi StatsHexEncode ile ayni ilkedir. }
+function StatsPackField(const S: string): string;
+begin
+  Result := 'x' + StatsHexEncode(S);
+end;
+
+function StatsUnpackField(const S: string): string;
+begin
+  if (S <> '') and (S[1] = 'x') then
+    Result := StatsHexDecode(Copy(S, 2, Length(S) - 1))
+  else
+    Result := S;
+end;
+
 function VdbStatsPackMCV(const Values: array of string;
   const Counts: array of Int64): string;
 var
@@ -305,25 +324,30 @@ var
 begin
   Result := True;
   // Kolon istatistiklerini tek string'e paketle: col1:distinct,null,min,max[,mcv];...
+  // BUG-B duzeltme: tablo adi ve min/max ayrac-guvenli (StatsPackField).
+  // Yeni kayit oneki TBLSTATS2; GetTableStats eski TBLSTATS kayitlarini
+  // ham bicimle okumaya devam eder (geriye uyum).
   colStats := '';
   for i := 0 to High(ColNames) do
   begin
     if colStats <> '' then colStats := colStats + ';';
     one := Format('%s:%s,%s,%s,%s',
-      [ColNames[i], ColDistinct[i], ColNulls[i], ColMins[i], ColMaxs[i]]);
+      [StatsPackField(ColNames[i]), ColDistinct[i], ColNulls[i],
+       StatsPackField(ColMins[i]), StatsPackField(ColMaxs[i])]);
     if (i <= High(ColMCVs)) and (ColMCVs[i] <> '') then
       one := one + ',' + ColMCVs[i];
     colStats := colStats + one;
   end;
   // Format: TableName|RowCount|AvgRowLen|IndexCount|LastAnalyze|ColStats
-  GTableStats.Add(Format('TBLSTATS:%s|%d|%d|%d|%d|%s',
-    [TableName, RowCount, AvgRowLen, IndexCount, VdbTickMs, colStats]));
+  GTableStats.Add(Format('TBLSTATS2:%s|%d|%d|%d|%d|%s',
+    [StatsPackField(TableName), RowCount, AvgRowLen, IndexCount, VdbTickMs, colStats]));
 end;
 
 function GetTableStats(const TableName: string; out S: TVDbTableStats): Boolean;
 var
   i, j, k, nMcv: Integer;
-  ts: string;
+  ts, tblName: string;
+  v2: Boolean;
   parts, colParts, statParts: TStringList;
   mcvTmp: array[0..63] of TVDbMCVEntry;
 begin
@@ -338,18 +362,26 @@ begin
   for i := GTableStats.Count - 1 downto 0 do
   begin
     ts := GTableStats[i];
-    if ts.StartsWith('TBLSTATS:') then
+    if ts.StartsWith('TBLSTATS2:') or ts.StartsWith('TBLSTATS:') then
     begin
-      ts := Copy(ts, 10, Length(ts) - 9);
+      v2 := ts.StartsWith('TBLSTATS2:');
+      if v2 then
+        ts := Copy(ts, 11, Length(ts) - 10)
+      else
+        ts := Copy(ts, 10, Length(ts) - 9);
       parts := TStringList.Create;
       try
         parts.Delimiter := '|';
         parts.DelimitedText := ts;
         if parts.Count >= 6 then
         begin
-          if SameText(parts[0], TableName) then
+          if v2 then
+            tblName := StatsUnpackField(parts[0])
+          else
+            tblName := parts[0];
+          if SameText(tblName, TableName) then
           begin
-            S.TableName := parts[0];
+            S.TableName := tblName;
             S.RowCount := StrToIntDef(parts[1], 0);
             S.AvgRowLen := StrToIntDef(parts[2], 0);
             S.IndexCount := StrToIntDef(parts[3], 0);
@@ -370,7 +402,10 @@ begin
                   statParts.DelimitedText := colParts[j];
                   if statParts.Count >= 2 then
                   begin
-                    S.ColStats[j].ColName := statParts[0];
+                    if v2 then
+                      S.ColStats[j].ColName := StatsUnpackField(statParts[0])
+                    else
+                      S.ColStats[j].ColName := statParts[0];
                     statParts.Delimiter := ',';
                     statParts.DelimitedText := statParts[1];
                     // R-15: paket bicimi "distinct,null,min,max" = 4 alan.
@@ -380,8 +415,16 @@ begin
                     begin
                       S.ColStats[j].DistinctCount := StrToIntDef(statParts[0], 0);
                       S.ColStats[j].NullCount := StrToIntDef(statParts[1], 0);
-                      S.ColStats[j].MinVal := statParts[2];
-                      S.ColStats[j].MaxVal := statParts[3];
+                      if v2 then
+                      begin
+                        S.ColStats[j].MinVal := StatsUnpackField(statParts[2]);
+                        S.ColStats[j].MaxVal := StatsUnpackField(statParts[3]);
+                      end
+                      else
+                      begin
+                        S.ColStats[j].MinVal := statParts[2];
+                        S.ColStats[j].MaxVal := statParts[3];
+                      end;
                       SetLength(S.ColStats[j].MCV, 0);
                       if statParts.Count >= 5 then
                       begin
@@ -427,6 +470,15 @@ begin
     for i := 0 to GTableStats.Count - 1 do
     begin
       ts := GTableStats[i];
+      if ts.StartsWith('TBLSTATS2:') then
+      begin
+        ts := Copy(ts, 11, Length(ts) - 10);
+        p := Pos('|', ts);
+        if p < 1 then Continue;
+        nm := StatsUnpackField(Copy(ts, 1, p - 1));
+        if nm <> '' then seen.Add(nm);
+        Continue;
+      end;
       if not ts.StartsWith('TBLSTATS:') then Continue;
       ts := Copy(ts, 10, Length(ts) - 9);
       p := Pos('|', ts);

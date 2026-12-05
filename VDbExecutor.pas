@@ -24788,7 +24788,7 @@ var
   rowCount: Integer;
   idxCount: Integer;
   avgRowLen: Integer;
-  i, j: Integer;
+  i, j, k: Integer;
   totalLen: Int64;
   colNames, colDistinct, colNulls, colMins, colMaxs, colMCVs: array of string;
   distinctCounts, nullCounts: array of Int64;
@@ -24858,7 +24858,12 @@ begin
   totalLen := 0;
   for i := 0 to rowCount - 1 do
   begin
-    totalLen := totalLen + Length(rows[i][0]);
+    { BUG-A duzeltme: ortalama satir uzunlugu TUM kolonlari kapsar. Eski
+      kod yalnizca kolon 0'i topluyordu (cok kolonlu tabloda avg_row_len
+      cok kucuk cikiyordu) ve Length(rows[i]) = 0 ise tasiyordu. }
+    if i < Length(rows) then
+      for k := 0 to High(rows[i]) do
+        totalLen := totalLen + Length(rows[i][k]);
   end;
   if rowCount > 0 then
     avgRowLen := totalLen div rowCount

@@ -111,6 +111,8 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-64 | P3 | Yol/sayfa duzeyinde salt-okunur teshis yuzeyi yoktu (`SHOW WAL`/`PAGE`/`HOTSPOTS`) | EKLENDI (dosya yolu/sayfa icerigi sizmayan ozet, kırmızı→yeşil, iki platform) |
 | R-65 | P3 | Birlestirilmis salt-okunur saglik ozeti ve olgusal oneri yuzeyi yoktu (`SHOW HEALTH`/`ADVISE`) | EKLENDI (esik/alarm yok, arac islem yapmaz; kırmızı→yeşil, iki platform) |
 | R-06 | P3 | Kilit teshisi yalniz dahili debug kancalarindaydi; SQL'den okunamayan kilit derinligi/bakim kilidi bekleme suresi (`SHOW LOCKS`) | EKLENDI (IVdbDiagHost + salt okunur `SHOW LOCKS`; kırmızı→yeşil, iki platform) |
+| R-66 | P3 | `ANALYZE` ortalama satir uzunlugunu (`avg_row_len`) yalnizca ilk kolondan hesapliyordu; cok kolonlu tabloda deger cok kucuk cikiyordu | DÜZELTİLDİ (tum kolonlar + satir siniri kontrolu; kırmızı→yeşil, iki platform) |
+| R-67 | P2 | `TBLSTATS` istatistik paketi min/max'i HAM yaziyordu; deger `\|`, `;`, `:` veya `,` icerince kayit bozuluyor, CBO seciciligi ve `SHOW STATS TABLE` yanlis oluyordu | DÜZELTİLDİ (ayrac-guvenli `TBLSTATS2` paket + eski kayitlarla geriye uyum; kırmızı→yeşil, iki platform) |
 
 ---
 
@@ -4094,4 +4096,89 @@ yuklendi (`fc /b` temiz). Yedekler: `build/s9/VDbAst.pas.r06_fixed.pas`,
 - Esik/alarm/otomatik mudahale yoktur (R-61/R-65 ilkesiyle ayni).
 
 **Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil)
+
+---
+
+### 14.17 R-66/R-67 - ANALYZE istatistiklerinde iki gercek hata (P3/P2) - DUZELTILDI
+
+**Durum:** DUZELTILDI (kirmizi→yesil, iki platform). Derin kod incelemesinde
+bulundu; R-06 tesliminin ardindan yapilan satir satir taramada cikti.
+
+**Dosya/satir**
+- `VDbExecutor.pas` - `ExecAnalyze` (ortalama satir uzunlugu dongusu)
+- `VDbMonitor.pas` - `StatsPackField` / `StatsUnpackField` (yeni);
+  `RecordTableStats`, `GetTableStats`, `AnalyzedTableCount`
+- `tests/sql_features/sql_features.lpr` - `CaseAnalyzeStats` (SF14, 10 kontrol);
+  baseline 79 -> 89 PASS
+
+**R-66 (P3): avg_row_len yalniz ilk kolonu olcuyordu**
+`ExecAnalyze`, `rows[i]` TUM kolon degerlerini icerdigi halde toplama
+`Length(rows[i][0])` ile yalnizca 0. kolonu sayiyordu. Cok kolonlu
+tabloda `avg_row_len` gercekten cok kucuk cikiyordu (SF14: 111 yerine 1).
+Ayrica `Length(rows[i]) = 0` olan satirda `rows[i][0]` tasma riski vardi
+(ayni dosyada 24904'te baska bir dongude bu kontrol VARDI, burada YOKTU).
+**Etki:** yalniz `SHOW STATS TABLE` ciktisi (CBO bu alani kullanmiyor);
+veri bozulmasi yok, yanlis metrik.
+
+**R-67 (P2): istatistik paketinde ayrac kacisi yoktu**
+`RecordTableStats` kolon istatistigini
+`colname:distinct,null,min,max[,mcv]` ve kaydi `TBLSTATS:ad|rows|avg|idx|ts|cols`
+bicimiyle `|` `;` `:` `,` ayraclariyla paketliyordu. Min/max HAM yazildigi
+icin degeri bu karakterlerden birini icerdiginde paket bozuluyordu:
+- `|` -> TBLSTATS satiri bolunur, kayit okunamaz;
+- `,` -> distinct/null/min/max alan kaymasi;
+- `;` -> sahte kolon satirlari;
+- `:` -> kolon adi bozulur.
+Sonuc: CBO secicilik tahmini ve `SHOW STATS TABLE` yanlislasir. MCV
+tarafi zaten guvenliydi (`VdbStatsPackMCV` degerleri bayt-bayt hex yazar);
+yalniz min/max (ve tablo/kolon adi) kacissizdi.
+
+**Duzeltme**
+- `StatsPackField` = `'x'` + bayt-bayt hex; `StatsUnpackField` cozer.
+  Hex ciktisi `[0-9A-F]` oldugundan `x` oneki benzersizdir; bos deger de
+  (`'x'`) alan olarak korunur (bos alan kaymasi da onlenir).
+- Yeni kayit oneki **`TBLSTATS2:`**; tablo adi, kolon adi, min ve max
+  paketli yazilir. Distinct/null sayisal, MCV zaten hex.
+- **Geriye uyum:** `GetTableStats` ve `AnalyzedTableCount` hem
+  `TBLSTATS2:` (coz) hem eski `TBLSTATS:` (ham oku) kayitlarini kabul
+  eder; eski istatistik dosyalari CALISMAYA DEVAM EDER. Eski kayitlarin
+  zaten bozulmus satirlari geri getirilemez (veri kaybi yok; yeniden
+  `ANALYZE` ile duzelir).
+
+**Test (SF14 - 10 kontrol)**
+- `wide (a,b,c)` tek satir ('x', 10×y, 100×z): `ANALYZE` -> `SHOW STATS
+  TABLE wide` -> `avg_row_len >= 50` (eski kod 1 verirdi).
+- `inj (id, v)`, `v = 'a|b;c:d,e'`: `ANALYZE` -> `SHOW STATS TABLE inj`
+  -> 8 alan, satir var, `v` kolonu var, `min`/`max` degeri AYNEN
+  `'a|b;c:d,e'`, `distinct = 1`, `nulls = 0` (eski kodda min/max bos,
+  distinct 0).
+
+**Kanit (kirmizi→yesil)**
+
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows yesil | 89 PASS, 0 FAIL | `build/s9/sqlf/run_sf14_green.log` |
+| Windows kirmizi (HEAD, iki bug) | 85 PASS, 4 FAIL (`avg=1`; min/max bos; distinct=0) | `build/s9/sqlf/run_sf14_red.log` |
+| Windows yesil 2 (restore sonrasi) | 89 PASS, 0 FAIL | `build/s9/sqlf/run_sf14_green2.log` |
+| Linux yesil (fpc 3.2.2) | 89 PASS, 0 FAIL | `/tmp/vdb_sqlf_sf14green_VQnBrh/run.log` |
+| Linux kirmizi | 85 PASS, 4 FAIL | `/tmp/vdb_sqlf_sf14red_OLPgNq/run.log` |
+| Linux yesil 2 (restore sonrasi) | 89 PASS, 0 FAIL | `/tmp/vdb_sqlf_sf14green2_SXUBGp/run.log` |
+| Hedefli kapilar | 11/11 PASS | `build/s9/r62_gates.log` |
+| Regresyon kapilari | 9/9 PASS (repl_v3 139, sql_features 89) | `build/s9/r62_reg.log` |
+
+Kirmizi kopya HEAD `997cb63` kaynaklaridir; kaynak `_fixed` ile geri
+yuklendi (`fc /b` temiz). Yedekler:
+`build/s9/VDbExecutor.pas.sf14_fixed.pas`,
+`VDbMonitor.pas.sf14_fixed.pas`, `sql_features.lpr.sf14_fixed.lpr`;
+kirmizi: `build/s9/*.sf14_red.pas`.
+
+**Kalan sinir**
+- Eski `TBLSTATS:` kayitlarinda min/max HAM okunmaya devam eder; ayrac
+  iceren eski degerler icin bozulma surer (yeniden `ANALYZE` gerekir).
+- `avg_row_len` yalniz metrik amaclidir; CBO kullanmaz.
+- `StatsHexEncode` bayt-bayt calisir (AnsiString/UTF-8 baytlari); bu,
+  MCV'nin zaten kullandigi kodlamayla aynidir.
+
+**Guven:** yuksek (iki platformda kirmizi→yesil; 4 tam olarak iki buga
+karsilik geldi; 11+9 kapi yesil)
 
