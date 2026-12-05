@@ -158,6 +158,9 @@ leading column only; remaining predicates are checked per row.
 ANALYZE customer;
 EXPLAIN SELECT * FROM customer WHERE id = 5;
 EXPLAIN ANALYZE SELECT * FROM customer WHERE age > 30;
+-- R-63: machine-readable plan (a single JSON row); "EXPLAIN (FORMAT JSON)" is NOT supported
+EXPLAIN FORMAT JSON SELECT * FROM customer WHERE age > 30;
+EXPLAIN ANALYZE FORMAT JSON SELECT COUNT(*) FROM customer;
 SHOW STATS;
 SHOW SLOW QUERIES;
 ```

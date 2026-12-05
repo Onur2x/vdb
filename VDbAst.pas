@@ -630,6 +630,10 @@ type
   public
     Inner: TSqlStmtNode;   // aciklanacak cumle (sahiplik devralir)
     Analyze: Boolean;      // EXPLAIN ANALYZE: yurut + sureyi olc
+    { R-63: EXPLAIN FORMAT JSON. Cikti YINE tek "QUERY PLAN" alanidir; deger
+      tek satir JSON'dur. Plan satirlari AYNEN (verbatim) tasinir; bu surumde
+      uydurma maliyet agaci/dugum hiyerarsisi URETILMEZ. }
+    FormatJson: Boolean;
     constructor Create;
     destructor Destroy; override;
   end;
@@ -2059,6 +2063,7 @@ begin
   inherited Create;
   Inner := nil;
   Analyze := False;
+  FormatJson := False;
 end;
 
 destructor TSqlExplainStmt.Destroy;

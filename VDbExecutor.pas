@@ -24245,6 +24245,9 @@ var
   pt2: TPartTargets;
   // R-13 Full: bu plan PK/indeks yolu mu? (pruning yalniz Seq Scan'da uygulanir)
   nonSeqPath: Boolean;
+  // R-63: FORMAT JSON icin ANALYZE sayilari (yalniz Analyze=True iken dolar;
+  // aksi halde JSON'da null yazilir — uydurma deger YOK).
+  actualRows, execMs: Integer;
 
   function SeqEst(RowCount: Int64): TVdbCostEstimate;
   begin
@@ -24258,6 +24261,65 @@ var
   begin
     SetLength(plan, Length(plan) + 1);
     plan[High(plan)] := L;
+  end;
+
+  { R-63: JSON dizesi kacisi. Plan satirlari VERBATIM tasinir; dugum
+    agaci/cost uydurulmaz. Alan adi 'QUERY PLAN' kalir (tek satir). }
+  function JsonQ(const S: string): string;
+  var
+    k: Integer;
+    c: Char;
+  begin
+    Result := '"';
+    for k := 1 to Length(S) do
+    begin
+      c := S[k];
+      case c of
+        '"': Result := Result + '\' + '"';
+        '\': Result := Result + '\' + '\';
+        #8: Result := Result + '\b';
+        #9: Result := Result + '\t';
+        #10: Result := Result + '\n';
+        #12: Result := Result + '\f';
+        #13: Result := Result + '\r';
+      else
+        if c < ' ' then
+          Result := Result + '\u' + IntToHex(Ord(c), 4)
+        else
+          Result := Result + c;
+      end;
+    end;
+    Result := Result + '"';
+  end;
+
+  function BuildJson: string;
+  var
+    k: Integer;
+    ar, ms: string;
+  begin
+    if Stmt.Analyze then
+    begin
+      ar := IntToStr(actualRows);
+      ms := IntToStr(execMs);
+    end
+    else
+    begin
+      ar := 'null';
+      ms := 'null';
+    end;
+    Result := '{"format":"vdb-explain-1","analyze":';
+    if Stmt.Analyze then
+      Result := Result + 'true'
+    else
+      Result := Result + 'false';
+    Result := Result + ',"plan":[';
+    for k := 0 to High(plan) do
+    begin
+      if k > 0 then Result := Result + ',';
+      Result := Result + JsonQ(plan[k]);
+    end;
+    Result := Result + '],"actual_rows":' + ar +
+      ',"execution_ms":' + ms + '}';
   end;
 
   // WHERE icinde PK kolonuna karsilastirma var mi? (Nokta aramasi yolu)
@@ -24674,8 +24736,24 @@ begin
     t0 := VdbTickMs;
     innerR := Execute(Stmt.Inner);
     i := Integer(VdbTickMs - t0);
+    execMs := i;
+    actualRows := Length(innerR.Rows);
     Add('Actual Rows: ' + IntToStr(Length(innerR.Rows)));
     Add('Execution Time: ' + IntToStr(i) + ' ms');
+  end;
+
+  { R-63: FORMAT JSON — tek satir, tek hucre. Duz metin plan ciktisi
+    (asagidaki yol) DEGISMEZ. }
+  if Stmt.FormatJson then
+  begin
+    SetLength(Res.Fields, 1);
+    Res.Fields[0] := 'QUERY PLAN';
+    SetLength(Res.Rows, 1);
+    SetLength(Res.Rows[0], 1);
+    Res.Rows[0][0] := BuildJson;
+    Res.Affected := 1;
+    Res.Msg := '1 plan satiri (JSON)';
+    Exit;
   end;
 
   SetLength(Res.Fields, 1);

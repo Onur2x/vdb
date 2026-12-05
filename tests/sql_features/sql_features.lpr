@@ -266,6 +266,79 @@ begin
   CloseAll;
 end;
 
+{ 10: R-63 EXPLAIN FORMAT JSON - tek satir JSON plan. }
+procedure CaseExplainJson;
+var
+  r, rp: TSqlResult;
+  ok: Boolean;
+  j, plainFirst: string;
+begin
+  OpenFresh('ej');
+  Sq.Exec('CREATE TABLE q (id INTEGER PRIMARY KEY, v TEXT)');
+  Sq.Exec('INSERT INTO q (id, v) VALUES (1, ''a'')');
+  Sq.Exec('INSERT INTO q (id, v) VALUES (2, ''a'')');
+  Sq.Exec('INSERT INTO q (id, v) VALUES (3, ''b'')');
+
+  ok := TryExec(Sq,
+    'EXPLAIN FORMAT JSON SELECT id FROM q WHERE v = ''a'' ORDER BY id', err);
+  Chk('SF10 EXPLAIN FORMAT JSON calisti', ok, err);
+  if not ok then
+  begin
+    CloseAll;
+    Exit;
+  end;
+  r := Sq.Exec('EXPLAIN FORMAT JSON SELECT id FROM q WHERE v = ''a'' ORDER BY id');
+  Chk('SF10 JSON tek satir tek hucre',
+    (Length(r.Rows) = 1) and (Length(r.Rows[0]) = 1),
+    Format('satir=%d hucre=%d', [Length(r.Rows),
+      Length(r.Rows[0])]));
+  if (Length(r.Rows) <> 1) or (Length(r.Rows[0]) <> 1) then
+  begin
+    CloseAll;
+    Exit;
+  end;
+  j := Trim(r.Rows[0][0]);
+  Chk('SF10 alan adi QUERY PLAN', Trim(r.Fields[0]) = 'QUERY PLAN',
+    r.Fields[0]);
+  Chk('SF10 JSON onek dogru',
+    Pos('{"format":"vdb-explain-1","analyze":false', j) = 1,
+    Copy(j, 1, 60));
+  Chk('SF10 JSON ANALYZE kapali -> actual_rows null',
+    Pos('"actual_rows":null', j) > 0);
+  Chk('SF10 JSON ANALYZE kapali -> execution_ms null',
+    Pos('"execution_ms":null', j) > 0);
+
+  { Plan satirlari VERBATIM: duz metin EXPLAIN'in ilk satiri JSON plan
+    dizisinde aynen bulunmali (uydurma dugum agaci/cost yok). }
+  rp := Sq.Exec('EXPLAIN SELECT id FROM q WHERE v = ''a'' ORDER BY id');
+  plainFirst := Trim(rp.Rows[0][0]);
+  Chk('SF10 plan satirlari verbatim',
+    (Length(plainFirst) > 0) and
+    (Pos('"' + plainFirst + '"', j) > 0),
+    plainFirst);
+
+  ok := TryExec(Sq,
+    'EXPLAIN ANALYZE FORMAT JSON SELECT COUNT(*) FROM q', err);
+  Chk('SF10 EXPLAIN ANALYZE FORMAT JSON calisti', ok, err);
+  if ok then
+  begin
+    r := Sq.Exec('EXPLAIN ANALYZE FORMAT JSON SELECT COUNT(*) FROM q');
+    j := Trim(r.Rows[0][0]);
+    Chk('SF10 JSON analyze:true', Pos('"analyze":true', j) > 0, Copy(j, 1, 60));
+    Chk('SF10 ANALYZE actual_rows dolu (null degil)',
+      (Pos('"actual_rows":null', j) = 0) and (Pos('"actual_rows":', j) > 0));
+    Chk('SF10 ANALYZE execution_ms dolu (null degil)',
+      (Pos('"execution_ms":null', j) = 0) and (Pos('"execution_ms":', j) > 0));
+  end;
+
+  Chk('SF10 EXPLAIN FORMAT XML kontrollu hata',
+    not TryExec(Sq, 'EXPLAIN FORMAT XML SELECT id FROM q', err),
+    err);
+  Chk('SF10 duz EXPLAIN hala metin (JSON degil)',
+    Pos('{', Trim(Sq.Exec('EXPLAIN SELECT id FROM q').Rows[0][0])) <> 1);
+  CloseAll;
+end;
+
 begin
   GPass := 0;
   GFail := 0;
@@ -288,6 +361,10 @@ begin
   try CaseAlterTable except
     on E: Exception do begin Inc(GFail);
       WriteLn('FAIL SF9 beklenmeyen hata: ', E.ClassName, ': ', E.Message); end;
+  end;
+  try CaseExplainJson except
+    on E: Exception do begin Inc(GFail);
+      WriteLn('FAIL SF10 beklenmeyen hata: ', E.ClassName, ': ', E.Message); end;
   end;
   WriteLn;
   WriteLn('SONUC: ', GPass, ' PASS, ', GFail, ' FAIL');

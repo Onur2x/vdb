@@ -5251,7 +5251,7 @@ function TVDbParser.ParseEx(const ASql: string;
                            const AParams: array of string;
                            const AParamNulls: TNulArr): TSqlStmtNode;
 var
-  T, U, U2: string;
+  T, U, U2, T2: string;
   i: Integer;
   idxStmt: TSqlCreateIndexStmt;
   savePos, saveIdx: Integer;   // R-18: CREATE/DROP ROLE ayrimi icin
@@ -5353,6 +5353,19 @@ begin
       begin
         NextToken(T);
         expStmt.Analyze := True;
+      end;
+      { R-63: FORMAT JSON (ANALYZE'dan sonra, ic cumleden once).
+        "EXPLAIN (FORMAT JSON)" sozdizimi DESTEKLENMEZ; destek
+        EXPLAIN [ANALYZE] FORMAT JSON <cumle> bicimidir. }
+      if PeekToken = 'FORMAT' then
+      begin
+        NextToken(T);
+        NextToken(T2);
+        if UpperCase(T2) <> 'JSON' then
+          raise EVDbException.CreateFmt(ecSyntaxError,
+            'EXPLAIN FORMAT yalniz JSON destekler, "%s" bulundu (%s)',
+            [T2, CurPos]);
+        expStmt.FormatJson := True;
       end;
       // ic cumle: SELECT / WITH / INSERT / UPDATE / DELETE
       ExpectToken(T); U := UpperCase(T);

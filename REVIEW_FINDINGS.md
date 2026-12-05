@@ -107,6 +107,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-60 | P3 | SKILL18 Task10 operasyonel dokumantasyonu ayri belge olarak yoktu | TAMAMLANDI (`docs/engineering/REPLICATION_OPERATIONS.md`) |
 | R-61 | P3 | SKILL18 Part D-3: replikasyon gecikme (lag) metrikleri ve saglik tanisi yoktu | EKLENDI (`VdbReplHealth`, kırmızı→yeşil, iki platform) |
 | R-62 | P2 | Tasima dizini ve kaynak ChangeLog sonsuz buyuyordu; budama ikincilin kalici konumuna (ack) bagli degildi | EKLENDI (`VdbReplPrune` + imzali ack + `VdbLogPruneToSeq`, kırmızı→yeşil, iki platform) |
+| R-63 | P3 | `EXPLAIN` yalniz metin plan donduruyordu; makine okunur (JSON) cikti yoktu | EKLENDI (`EXPLAIN [ANALYZE] FORMAT JSON`, kırmızı→yeşil, iki platform) |
 
 ---
 
@@ -3757,4 +3758,81 @@ kaynak `_fixed` ile geri yuklendi (`fc /b` temiz). Yedekler:
 - Budama geri alinamaz; silinen segmentler/taban imajlari kurtarilamaz.
 
 **Guven:** yuksek (iki platformda kirmizi→yesil; 11+8 kapi yesil)
+
+---
+
+### 14.13 R-63 - EXPLAIN FORMAT JSON yoktu (P3) - EKLENDI
+
+**Durum:** EKLENDI (kirmizi→yesil, iki platform)
+
+**Dosya/satir**
+- `VDbAst.pas` - `TSqlExplainStmt.FormatJson: Boolean` (alan + ctor)
+- `VDbParser.pas` - `ParseEx` EXPLAIN dali, `ANALYZE` sonrasi `FORMAT JSON`
+  ayristirma; JSON disi format -> kontrollu `ecSyntaxError`
+- `VDbExecutor.pas` - `ExecExplain` icinde `JsonQ`/`BuildJson` ve
+  `FormatJson` JSON cikis dali; `Analyze` sayilari (`actualRows`, `execMs`)
+- `tests/sql_features/sql_features.lpr` - `CaseExplainJson` (SF10, 13 kontrol)
+- `kullanim.md` / `usage.md` - `EXPLAIN [ANALYZE] FORMAT JSON` ornekleri
+- `build/s9/r4546_reg.sh` - `sql_features` regresyon kapisi (8 -> 9)
+
+**Mekanizma ve etki (ekleme oncesi)**
+`EXPLAIN` yalniz insan-okur metin plan donduruyordu (`Res.Fields[0] =
+'QUERY PLAN'`, satir basina bir plan satiri). Bir uygulama/AI ajaninin plani
+programatik okumasi icin yapisal bir bicim yoktu; ciktiyi metin ayristirmak
+gerekiyordu. `EXPLAIN [ANALYZE] ...` kabul ediliyordu ama `FORMAT` sozcugu
+parser'da taninmiyordu (`EXPLAIN sonrasi SELECT/INSERT/UPDATE/DELETE
+bekleniyor, "FORMAT" bulundu`).
+
+**Duzeltme**
+- Sozdizimi: `EXPLAIN [ANALYZE] FORMAT JSON <ic cumle>`. Duz
+  `EXPLAIN (FORMAT JSON)` (PostgreSQL parantez bicimi) **DESTEKLENMEZ**;
+  bu bilincli bir sinirdir ve belgede acikca yazilidir. JSON disi bir
+  `FORMAT <x>` kontrollu sozdizimi hatasi verir, sessiz yutma yoktur.
+- Cikti: tek satir / tek hucre JSON:
+  `{"format":"vdb-explain-1","analyze":<bool>,"plan":["..."],`
+  `"actual_rows":<n|null>,"execution_ms":<n|null>}`.
+  `plan` satirlari duz metin planin VERBATIM (aynen) dizisidir; uydurma
+  maliyet/dugum agaci URETILMEZ. Alan adi `QUERY PLAN` kalir.
+- `ANALYZE` kapaliyken `actual_rows`/`execution_ms` = `null` (uydurma
+  sayi yok); `ANALYZE` acikken gercek satir sayisi ve olculen sure yazilir.
+- `JsonQ` yerel yardimcisi JSON kacisi yapar (`"`, `\`, kontrol karakterleri
+  `\uXXXX`); plan metnindeki tirnaklar gecerli JSON'da kacirilir.
+
+**Test (SF10 - 13 kontrol)**
+- `EXPLAIN FORMAT JSON ...` calisir; cikti tek satir tek hucre; alan adi
+  `QUERY PLAN`; onek `{"format":"vdb-explain-1","analyze":false`.
+- ANALYZE kapali: `actual_rows:null`, `execution_ms:null`.
+- Plan satirlari verbatim: duz `EXPLAIN`in ilk satiri JSON `plan` dizisinde
+  aynen bulunur.
+- `EXPLAIN ANALYZE FORMAT JSON SELECT COUNT(*) ...`: `analyze:true`,
+  `actual_rows`/`execution_ms` null degil.
+- `EXPLAIN FORMAT XML ...` kontrollu hata (reddedilir).
+- Duz `EXPLAIN SELECT ...` hala metin (JSON degil) - regresyon korunur.
+
+**Kanit (kirmizi→yesil)**
+
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows yesil | 45 PASS, 0 FAIL | `build/s9/sqlf/run_green.log` |
+| Windows kirmizi (HEAD, FORMAT yok) | 32 PASS, 1 FAIL (`SF10 ... "FORMAT" bulundu`) | `build/s9/sqlf/run_red.log` |
+| Linux yesil (fpc 3.2.2) | 45 PASS, 0 FAIL | `/tmp/vdb_sqlf_r63green_6H2ien/run.log` |
+| Linux kirmizi | 32 PASS, 1 FAIL | `/tmp/vdb_sqlf_r63red_X1T7Yy/run.log` |
+| Linux yesil 2 (restore sonrasi) | 45 PASS, 0 FAIL | `/tmp/vdb_sqlf_r63green2_QLiPBb/run.log` |
+| Hedefli kapilar | 11/11 PASS | `build/s9/r62_gates.log` |
+| Regresyon kapilari | 9/9 PASS (repl_v3 139, sql_features 45) | `build/s9/r62_reg.log` |
+
+Kirmizi kopya HEAD `833cca9` kaynaklaridir (FormatJson alani/JSON dali yok);
+kaynak `_fixed` ile geri yuklendi (`fc /b` temiz). Yedekler:
+`build/s9/VDbAst.pas.r63_fixed.pas`, `VDbParser.pas.r63_fixed.pas`,
+`VDbExecutor.pas.r63_fixed.pas`; kirmizi: `build/s9/*.r63_red.pas`.
+
+**Kalan sinir**
+- `plan` yalniz var olan metin plan satirlarinin verbatim dizisidir; gercek
+  bir maliyet/dugum hiyerarsi modeli (agac) yoktur.
+- Yalniz `FORMAT JSON` vardir; `XML`/`YAML` yok. Parantezli
+  `EXPLAIN (FORMAT JSON)` desteklenmez.
+- `actual_rows`/`execution_ms` yalniz `ANALYZE` acikken doludur; `Analyze`
+  olmadan plan calistirilmaz (mevcut F-20 davranisi korunur).
+
+**Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil)
 

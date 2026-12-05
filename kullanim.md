@@ -160,6 +160,9 @@ leading kolona göre daraltılır, kalan koşullar satır üzerinde doğrulanır
 ANALYZE musteri;
 EXPLAIN SELECT * FROM musteri WHERE id = 5;
 EXPLAIN ANALYZE SELECT * FROM musteri WHERE yas > 30;
+-- R-63: makine okunur plan (tek satir JSON); "EXPLAIN (FORMAT JSON)" YOK
+EXPLAIN FORMAT JSON SELECT * FROM musteri WHERE yas > 30;
+EXPLAIN ANALYZE FORMAT JSON SELECT COUNT(*) FROM musteri;
 SHOW STATS;
 SHOW SLOW QUERIES;
 ```
