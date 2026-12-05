@@ -854,7 +854,9 @@ type
     // R-24 (2026-10-13): SHOW STATS / SHOW STATS TABLE t
     admShowStats,
     // R-64: salt-okunur teshis yuzeyleri (dosya yolu/sayfa icerigi sizmaz)
-    admShowWal, admShowPage, admShowHotspots
+    admShowWal, admShowPage, admShowHotspots,
+    // R-65: salt-okunur saglik ozeti ve oneriler; esik/alarm YOKTUR
+    admShowHealth, admAdvise
   );
 
   TSqlAdminStmt = class(TSqlStmtNode)

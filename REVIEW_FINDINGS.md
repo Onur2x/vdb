@@ -108,6 +108,8 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-61 | P3 | SKILL18 Part D-3: replikasyon gecikme (lag) metrikleri ve saglik tanisi yoktu | EKLENDI (`VdbReplHealth`, kırmızı→yeşil, iki platform) |
 | R-62 | P2 | Tasima dizini ve kaynak ChangeLog sonsuz buyuyordu; budama ikincilin kalici konumuna (ack) bagli degildi | EKLENDI (`VdbReplPrune` + imzali ack + `VdbLogPruneToSeq`, kırmızı→yeşil, iki platform) |
 | R-63 | P3 | `EXPLAIN` yalniz metin plan donduruyordu; makine okunur (JSON) cikti yoktu | EKLENDI (`EXPLAIN [ANALYZE] FORMAT JSON`, kırmızı→yeşil, iki platform) |
+| R-64 | P3 | Yol/sayfa duzeyinde salt-okunur teshis yuzeyi yoktu (`SHOW WAL`/`PAGE`/`HOTSPOTS`) | EKLENDI (dosya yolu/sayfa icerigi sizmayan ozet, kırmızı→yeşil, iki platform) |
+| R-65 | P3 | Birlestirilmis salt-okunur saglik ozeti ve olgusal oneri yuzeyi yoktu (`SHOW HEALTH`/`ADVISE`) | EKLENDI (esik/alarm yok, arac islem yapmaz; kırmızı→yeşil, iki platform) |
 | R-64 | P3 | `SHOW WAL`/`SHOW PAGE`/`SHOW HOTSPOTS` teshis yuzeyleri yoktu; operator icin yalniz elle dosya/istatistik taramasi vardi | EKLENDI (salt okunur, dosya yolu/sayfa icerigi sizdirmaz; kırmızı→yeşil, iki platform) |
 
 ---
@@ -3917,6 +3919,78 @@ Kirmizi kopya HEAD `47d5838` kaynaklaridir (yeni komutlar yok); kaynak
   arka uclarda `cache_supported=False` gorulur.
 - `SHOW PAGE` "sayfa" adini tasir ama sayfa icerigi degil, sayfa/onbellek
   sayaclarini verir.
+
+**Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil)
+
+---
+
+### 14.15 R-65 - SHOW HEALTH / ADVISE yoktu (P3) - EKLENDI
+
+**Durum:** EKLENDI (kirmizi→yesil, iki platform)
+
+**Dosya/satir**
+- `VDbAst.pas` - `TAdminKind` sonuna `admShowHealth`, `admAdvise`
+- `VDbParser.pas` - `ParseAdmin` basinda `ADVISE` dali; SHOW blogunda
+  `HEALTH` dali; ortak SHOW hata mesajina `HEALTH`; `ParseEx`te
+  `ADVISE` yonlendirmesi
+- `VDbExecutor.pas` - `ExecShowHealth`, `ExecAdvise` (+ bildirim ve dispatch)
+- `tests/sql_features/sql_features.lpr` - `CaseShowHealth` (SF12, 11 kontrol)
+- `kullanim.md` / `usage.md` - `SHOW HEALTH;` / `ADVISE;` ornekleri (TR/EN)
+
+**Mekanizma ve etki (ekleme oncesi)**
+Operator sagligi anlamak icin `SHOW WAL`, `SHOW PAGE`, `SHOW HOTSPOTS`,
+ayri replikasyon komutlari ve sayaclari tek tek topluyordu; "birlesik
+durum nedir, ne yapmaliyim" sorusuna tek yuzeyde cevap yoktu.
+
+**Duzeltme**
+`SHOW HEALTH` (`metric | value | note`): veri dosyasi/olu bayt, onbellek
+sayaclari (destekleniyorsa), WAL seq araligi/taban sayisi/son budama
+hatasi ve `VdbReplHealth`ten replikasyon durumu (state/role/running/gap/
+yas). Tani alinamazsa `n/a` yazilir, sahte sayi uretilmez.
+
+`ADVISE` (`topic | finding | suggestion`): yalniz OLGUSAL durumlardan
+turetilen oneriler - olu bayt > 0, otomatik sikistirma kapali, son
+budama hatasi, gunluk kapali, replikasyon backlog/stopped/no_transport/
+no_slot/current, onbellek isabet orani. Olumsuz olgu yoksa tek satir
+"belirgin olumsuz olgu yok". **Esik/alarm yoktur; arac hicbir islem
+YAPMAZ** (R-61 karariyla ayni ilke). Dosya yolu/segment adi/sayfa
+icerigi dondurulmez; saglik/hata mesajinda mutlak yol isareti gorulurse
+not `ayrinti gizlendi (yol icerebilir)` olarak kirpilir.
+
+**Test (SF12 - 11 kontrol)**
+- `SHOW HEALTH`: 3 alan, >=8 satir, `repl_state` var, `data_file_bytes`
+  sayisal, `wal_supported` var, hicbir hucrede `.odb`/`:\` yok.
+- `ADVISE`: 3 alan, >=1 satir, tum alanlar dolu, ikinci kosu ayni satir
+  sayisi (salt okunur/idempotent), dosya yolu yok.
+- Kirmizi (HEAD) surumde `SHOW HEALTH` parser'da taninmadigi icin
+  `FAIL SF12 beklenmeyen hata`.
+
+**Kanit (kirmizi→yesil)**
+
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows yesil | 71 PASS, 0 FAIL | `build/s9/sqlf/run_r65_green.log` |
+| Windows kirmizi (HEAD, komutlar yok) | 60 PASS, 1 FAIL (`SF12 ... bekleniyor`) | `build/s9/sqlf/run_r65_red.log` |
+| Windows yesil 2 (restore sonrasi) | 71 PASS, 0 FAIL | `build/s9/sqlf/run_r65_green2.log` |
+| Linux yesil (fpc 3.2.2) | 71 PASS, 0 FAIL | `/tmp/vdb_sqlf_r65green_Sm0VJP/run.log` |
+| Linux kirmizi | 60 PASS, 1 FAIL | `/tmp/vdb_sqlf_r65red_0EEHov/run.log` |
+| Linux yesil 2 (restore sonrasi) | 71 PASS, 0 FAIL | `/tmp/vdb_sqlf_r65green2_voaaUa/run.log` |
+| Hedefli kapilar | 11/11 PASS | `build/s9/r62_gates.log` |
+| Regresyon kapilari | 9/9 PASS (repl_v3 139, sql_features 71) | `build/s9/r62_reg.log` |
+
+Kirmizi kopya HEAD `3abaffc` kaynaklaridir; kaynak `_fixed` ile geri
+yuklendi (`fc /b` temiz). Yedekler: `build/s9/VDbAst.pas.r65_fixed.pas`,
+`VDbParser.pas.r65_fixed.pas`, `VDbExecutor.pas.r65_fixed.pas`,
+`sql_features.lpr.r65_fixed.lpr`; kirmizi: `build/s9/*.r65_red.pas`.
+
+**Kalan sinir**
+- Esik, alarm, otomatik mudahale YOKTUR: sayilar ve olgular verilir,
+  yorum ve karar operatorundur. `ADVISE` hicbir seyi degistirmez.
+- Oneri kumesi bilincli olarak kucuk ve olgusaldir; "en iyi ayar" gibi
+  tavsiyeler uretmez.
+- Replikasyon tanisi R-61 `VdbReplHealth`e baglidir: slot yoksa/okunamazsa
+  `repl_state=n/a` gorulur, bu bir ariza iddiasi degildir.
+- `SHOW PAGE` adi tarihseldir; sayfa icerigi degil sayac ozeti verir.
 
 **Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil)
 

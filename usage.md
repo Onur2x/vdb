@@ -165,6 +165,9 @@ EXPLAIN ANALYZE FORMAT JSON SELECT COUNT(*) FROM customer;
 SHOW WAL;
 SHOW PAGE;
 SHOW HOTSPOTS;
+-- R-65: read-only health summary + advice; NO thresholds/alarms, takes no action
+SHOW HEALTH;
+ADVISE;
 SHOW STATS;
 SHOW SLOW QUERIES;
 ```

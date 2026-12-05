@@ -444,6 +444,86 @@ begin
   CloseAll;
 end;
 
+procedure CaseShowHealth;
+var
+  r1, r2: TSqlResult;
+  i, n1, n2: Integer;
+  filled: Boolean;
+
+  function Val(const AR: TSqlResult; const AMetric: string): string;
+  var
+    k: Integer;
+  begin
+    Result := '<yok>';
+    for k := 0 to High(AR.Rows) do
+      if AR.Rows[k][0] = AMetric then
+        Result := AR.Rows[k][1];
+  end;
+
+  function IsNum(const S: string): Boolean;
+  var
+    d: Double;
+  begin
+    Result := TryStrToFloat(S, d);
+  end;
+
+  function HasLeak(const AR: TSqlResult): Boolean;
+  var
+    k, c: Integer;
+  begin
+    Result := False;
+    for k := 0 to High(AR.Rows) do
+      for c := 0 to High(AR.Rows[k]) do
+        if (Pos('.odb', AR.Rows[k][c]) > 0) or
+           (Pos(':\', AR.Rows[k][c]) > 0) then
+          Result := True;
+  end;
+
+begin
+  OpenFresh('hlth');
+  Sq.Exec('CREATE TABLE hh (id INTEGER PRIMARY KEY, v TEXT)');
+  Be.EnableChangeLog(False);
+  Sq.Exec('INSERT INTO hh (id, v) VALUES (1, ''x'')');
+  Sq.Exec('INSERT INTO hh (id, v) VALUES (2, ''y'')');
+
+  { SHOW HEALTH }
+  r1 := Sq.Exec('SHOW HEALTH');
+  Chk('SF12 SHOW HEALTH alanlari', (Length(r1.Fields) = 3) and
+    (r1.Fields[0] = 'metric') and (r1.Fields[1] = 'value') and
+    (r1.Fields[2] = 'note'),
+    Format('alan=%d', [Length(r1.Fields)]));
+  Chk('SF12 SHOW HEALTH satir var', Length(r1.Rows) >= 8,
+    Format('satir=%d', [Length(r1.Rows)]));
+  Chk('SF12 SHOW HEALTH repl_state var',
+    Val(r1, 'repl_state') <> '<yok>', Val(r1, 'repl_state'));
+  Chk('SF12 SHOW HEALTH data_file_bytes sayisal',
+    IsNum(Val(r1, 'data_file_bytes')), Val(r1, 'data_file_bytes'));
+  Chk('SF12 SHOW HEALTH wal_supported var',
+    Val(r1, 'wal_supported') <> '<yok>', Val(r1, 'wal_supported'));
+  Chk('SF12 SHOW HEALTH yolda dosya yolu yok', not HasLeak(r1));
+
+  { ADVISE: salt okunur; ikinci kosu ayni sayida satir vermeli. }
+  r1 := Sq.Exec('ADVISE');
+  r2 := Sq.Exec('ADVISE');
+  n1 := Length(r1.Rows);
+  n2 := Length(r2.Rows);
+  Chk('SF12 ADVISE alanlari', (Length(r1.Fields) = 3) and
+    (r1.Fields[0] = 'topic') and (r1.Fields[1] = 'finding') and
+    (r1.Fields[2] = 'suggestion'),
+    Format('alan=%d', [Length(r1.Fields)]));
+  Chk('SF12 ADVISE satir var', n1 >= 1, Format('satir=%d', [n1]));
+  filled := n1 >= 1;
+  for i := 0 to High(r1.Rows) do
+    if (Trim(r1.Rows[i][0]) = '') or (Trim(r1.Rows[i][1]) = '') or
+       (Trim(r1.Rows[i][2]) = '') then
+      filled := False;
+  Chk('SF12 ADVISE alanlar dolu', filled);
+  Chk('SF12 ADVISE salt okunur (ayni sonuc)', n1 = n2,
+    Format('birinci=%d ikinci=%d', [n1, n2]));
+  Chk('SF12 ADVISE yolda dosya yolu yok', not HasLeak(r1) and not HasLeak(r2));
+  CloseAll;
+end;
+
 begin
   GPass := 0;
   GFail := 0;
@@ -474,6 +554,10 @@ begin
   try CaseShowDiagnostics except
     on E: Exception do begin Inc(GFail);
       WriteLn('FAIL SF11 beklenmeyen hata: ', E.ClassName, ': ', E.Message); end;
+  end;
+  try CaseShowHealth except
+    on E: Exception do begin Inc(GFail);
+      WriteLn('FAIL SF12 beklenmeyen hata: ', E.ClassName, ': ', E.Message); end;
   end;
   WriteLn;
   WriteLn('SONUC: ', GPass, ' PASS, ', GFail, ' FAIL');

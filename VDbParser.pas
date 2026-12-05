@@ -4674,6 +4674,10 @@ begin
     kismi nesne hata yolunda sizmesin diye tum govde korunur. }
   try
 
+  // ---- R-65: ADVISE (salt okunur oneriler; esik/alarm YOK) ----
+  if Kw1 = 'ADVISE' then
+    Exit(TSqlAdminStmt.Create(admAdvise));
+
   // ---- R-17: STREAMING REPLICATION ----
   // START REPLICATION PRIMARY [DEST 'ship-dir' | TCP PORT n] SLOT 'slot'
   // START REPLICATION STANDBY ['conninfo' | TCP HOST 'h' PORT n] SLOT 'slot'
@@ -4902,6 +4906,8 @@ begin
     if U = 'WAL' then begin NextToken(T); Exit(TSqlAdminStmt.Create(admShowWal)); end;
     if U = 'PAGE' then begin NextToken(T); Exit(TSqlAdminStmt.Create(admShowPage)); end;
     if U = 'HOTSPOTS' then begin NextToken(T); Exit(TSqlAdminStmt.Create(admShowHotspots)); end;
+    // R-65: salt-okunur saglik ozeti (esik/alarm yok).
+    if U = 'HEALTH' then begin NextToken(T); Exit(TSqlAdminStmt.Create(admShowHealth)); end;
     if U = 'CREATE' then
     begin
       NextToken(T); Expect('TABLE');
@@ -4910,7 +4916,7 @@ begin
       Exit(st);
     end;
     raise EVDbException.CreateFmt(ecSyntaxError,
-      '"%s" sonrasi TABLES, DATABASES, INDEXES, PARTITIONS, STATS, WAL, PAGE, HOTSPOTS veya CREATE TABLE bekleniyor', [Kw1]);
+      '"%s" sonrasi TABLES, DATABASES, INDEXES, PARTITIONS, STATS, WAL, PAGE, HOTSPOTS, HEALTH veya CREATE TABLE bekleniyor', [Kw1]);
   end;
 
   // 2026-10-04: DESCRIBE t  /  DESC t   (MySQL/PostgreSQL uyumu)
@@ -5646,6 +5652,8 @@ begin
     ExpectToken(T); Result := ParseAdmin('PUMP', UpperCase(T));
   end
     else if (U = 'SHOW') or (U = 'LIST') then Result := ParseAdmin(U, '')
+    // R-65: ADVISE - salt okunur oneri listesi
+    else if U = 'ADVISE' then Result := ParseAdmin('ADVISE', '')
     // 2026-10-04: DESCRIBE / DESC takma adlari (sema sorgulari)
     else if (U = 'DESCRIBE') or (U = 'DESC') then Result := ParseAdmin(U, '')
   else if U = 'BACKUP'  then Result := ParseAdmin('BACKUP', '')

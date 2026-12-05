@@ -576,6 +576,10 @@ type
     procedure ExecShowWal(Stmt: TSqlAdminStmt; out Res: TSqlResult);
     procedure ExecShowPage(Stmt: TSqlAdminStmt; out Res: TSqlResult);
     procedure ExecShowHotspots(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+    { R-65: salt-okunur saglik ozeti ve oneriler. Esik/alarm YOKTUR; hicbir
+      dosya yazilmaz, rol/anahtar degismez. Yol/sayfa icerigi sizmaz. }
+    procedure ExecShowHealth(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+    procedure ExecAdvise(Stmt: TSqlAdminStmt; out Res: TSqlResult);
     { ORDER BY tek kolon ve bu kolon indeksliyse, satirlar INDeks sirasiyla
       okunur; OFFSET/LIMIT erken uygulanir. "ORDER BY n LIMIT 10" 100.000
       satirlik tabloda ~900 ms yerine ~0 ms surer.
@@ -25774,6 +25778,8 @@ begin
     admShowWal: ExecShowWal(Stmt, Res);
     admShowPage: ExecShowPage(Stmt, Res);
     admShowHotspots: ExecShowHotspots(Stmt, Res);
+    admShowHealth:   ExecShowHealth(Stmt, Res);
+    admAdvise:       ExecAdvise(Stmt, Res);
   else
     Res.Affected := 0; Res.Msg := 'OK';
   end;
@@ -25951,6 +25957,220 @@ begin
     AddRow('wal_span_seqs', 'n/a', 'gunluk yok');
   Res.Affected := Length(Res.Rows);
   Res.Msg := IntToStr(Res.Affected) + ' sicak nokta (yorum operatorun)';
+end;
+
+{ ------------------------------------------------------------
+  R-65: SHOW HEALTH - salt okunur saglik OZETI.
+  Esik/alarm YOKTUR: yalniz gercek olgular raporlanir, yorum
+  operatorundur. Dosya yolu/segment adi/sayfa icerigi dondurulmez;
+  tani alinamazsa sahte sayi URETILMEZ.
+  //---------------------------------------------------------- }
+procedure TVSqlExecutor.ExecShowHealth(Stmt: TSqlAdminStmt;
+  out Res: TSqlResult);
+var
+  cs: TVdbCacheStats;
+  ds, dead, minSeq, maxSeq, minTs, maxTs: Int64;
+  baseCount: Integer;
+  h: TVdbReplHealth;
+  hok: Boolean;
+  hmsg: string;
+
+  procedure AddRow(const N, V, Note: string);
+  begin
+    SetLength(Res.Rows, Length(Res.Rows) + 1);
+    SetLength(Res.Rows[High(Res.Rows)], 3);
+    Res.Rows[High(Res.Rows)][0] := N;
+    Res.Rows[High(Res.Rows)][1] := V;
+    Res.Rows[High(Res.Rows)][2] := Note;
+  end;
+
+  { Yol sizmasin: mutlak yol isareti gorulurse ayrinti gizlenir. }
+  function SafeNote(const S: string): string;
+  begin
+    if (Pos(':\', S) > 0) or (Pos('\\', S) > 0) or
+       (Pos('/mnt/', S) > 0) then
+      Result := 'ayrinti gizlendi (yol icerebilir)'
+    else
+      Result := S;
+  end;
+
+  function RoleText(R: TVdbReplRole): string;
+  begin
+    case R of
+      vrrPrimary: Result := 'primary';
+      vrrStandby: Result := 'standby';
+    else
+      Result := 'none';
+    end;
+  end;
+
+  function StateText(S: TVdbReplHealthState): string;
+  begin
+    case S of
+      vhsStopped: Result := 'stopped';
+      vhsNoTransport: Result := 'no_transport';
+      vhsBacklog: Result := 'backlog';
+      vhsCurrent: Result := 'current';
+    else
+      Result := 'no_slot';
+    end;
+  end;
+
+begin
+  SetLength(Res.Fields, 3);
+  Res.Fields[0] := 'metric';
+  Res.Fields[1] := 'value';
+  Res.Fields[2] := 'note';
+  ds := FT.Backend.GetDataFileSize;
+  dead := FT.Backend.GetDeadBytes;
+  AddRow('data_file_bytes', IntToStr(ds), 'veri dosyasi boyutu');
+  AddRow('dead_bytes', IntToStr(dead), 'olu bayt');
+  cs := FT.Backend.GetCacheStats;
+  if cs.Supported then
+  begin
+    AddRow('cache_supported', 'true', '');
+    AddRow('cache_hits', IntToStr(cs.Hits), '');
+    AddRow('cache_misses', IntToStr(cs.Misses), '');
+    if (cs.Hits + cs.Misses) > 0 then
+      AddRow('cache_hit_ratio',
+        FormatFloat('0.0000', cs.Hits / (cs.Hits + cs.Misses)), '')
+    else
+      AddRow('cache_hit_ratio', 'n/a', 'sayac bos');
+    AddRow('dirty_pages', IntToStr(cs.DirtyPages), '');
+    AddRow('pool_used', IntToStr(cs.PoolUsed), '');
+    AddRow('pool_pages', IntToStr(cs.PoolPages), '');
+  end
+  else
+    AddRow('cache_supported', 'false', 'onbellek desteklenmiyor');
+  if FT.Backend.LogSupported then
+  begin
+    AddRow('wal_supported', 'true', '');
+    if FT.Backend.LogRangeInfo(minSeq, maxSeq, minTs, maxTs, baseCount) then
+    begin
+      AddRow('wal_min_seq', IntToStr(minSeq), '');
+      AddRow('wal_max_seq', IntToStr(maxSeq), '');
+      AddRow('wal_base_count', IntToStr(baseCount), '');
+    end
+    else
+    begin
+      AddRow('wal_min_seq', 'n/a', 'aralik alinamadi');
+      AddRow('wal_max_seq', 'n/a', 'aralik alinamadi');
+      AddRow('wal_base_count', 'n/a', 'aralik alinamadi');
+    end;
+    AddRow('last_prune_error', SafeNote(FT.Backend.LastLogPruneError), '');
+  end
+  else
+  begin
+    AddRow('wal_supported', 'false', 'gunluk kapali');
+    AddRow('wal_min_seq', 'n/a', 'gunluk kapali');
+    AddRow('wal_max_seq', 'n/a', 'gunluk kapali');
+    AddRow('wal_base_count', 'n/a', 'gunluk kapali');
+  end;
+  hok := VdbReplHealth(FT.Backend, h, hmsg);
+  if hok then
+  begin
+    AddRow('repl_state', StateText(h.State), '');
+    AddRow('repl_role', RoleText(h.Role), '');
+    AddRow('repl_running', BoolToStr(h.Running, True), '');
+    AddRow('repl_gap_seqs', IntToStr(h.GapSeqs), '');
+    AddRow('repl_newest_group_age_ms', IntToStr(h.NewestGroupAgeMs), '');
+  end
+  else
+  begin
+    AddRow('repl_state', 'n/a', SafeNote(hmsg));
+    AddRow('repl_role', 'n/a', '');
+    AddRow('repl_running', 'n/a', '');
+    AddRow('repl_gap_seqs', 'n/a', '');
+    AddRow('repl_newest_group_age_ms', 'n/a', '');
+  end;
+  Res.Affected := Length(Res.Rows);
+  Res.Msg := IntToStr(Res.Affected) + ' saglik olcumu (esik yok)';
+end;
+
+{ ------------------------------------------------------------
+  R-65: ADVISE - salt okunur oneriler.
+  Yalniz OLGUSAL durumlardan (sifir/sifir-degil, hata var/yok)
+  turetilir; hicbir islem YAPMAZ, esik/alarm uretmez. Yorum
+  operatorundedir; yol/sayfa icerigi sizmaz.
+  //---------------------------------------------------------- }
+procedure TVSqlExecutor.ExecAdvise(Stmt: TSqlAdminStmt;
+  out Res: TSqlResult);
+var
+  cs: TVdbCacheStats;
+  dead: Int64;
+  h: TVdbReplHealth;
+  hok: Boolean;
+  hmsg, pruneErr: string;
+
+  procedure AddRow(const Topic, Finding, Suggestion: string);
+  begin
+    SetLength(Res.Rows, Length(Res.Rows) + 1);
+    SetLength(Res.Rows[High(Res.Rows)], 3);
+    Res.Rows[High(Res.Rows)][0] := Topic;
+    Res.Rows[High(Res.Rows)][1] := Finding;
+    Res.Rows[High(Res.Rows)][2] := Suggestion;
+  end;
+
+  function SafeNote(const S: string): string;
+  begin
+    if (Pos(':\', S) > 0) or (Pos('\\', S) > 0) or
+       (Pos('/mnt/', S) > 0) then
+      Result := 'ayrinti gizlendi (yol icerebilir)'
+    else
+      Result := S;
+  end;
+
+begin
+  SetLength(Res.Fields, 3);
+  Res.Fields[0] := 'topic';
+  Res.Fields[1] := 'finding';
+  Res.Fields[2] := 'suggestion';
+  dead := FT.Backend.GetDeadBytes;
+  if dead > 0 then
+    AddRow('depolama', 'olu bayt: ' + IntToStr(dead),
+      'VACUUM degerlendirilebilir; arac otomatik islem YAPMAZ');
+  if (dead > 0) and (not FT.Backend.GetAutoCompactEnabled) then
+    AddRow('depolama', 'otomatik sikistirma kapali',
+      'elle VACUUM veya auto-compact acmayi degerlendirin');
+  pruneErr := FT.Backend.LastLogPruneError;
+  if pruneErr <> '' then
+    AddRow('gunluk', 'son budama hatasi: ' + SafeNote(pruneErr),
+      'budama ayarlarini ve ikincil ack''i kontrol edin');
+  if not FT.Backend.LogSupported then
+    AddRow('gunluk', 'degisiklik gunlugu kapali',
+      'PITR/replikasyon gerekiyorsa EnableChangeLog degerlendirilebilir');
+  hok := VdbReplHealth(FT.Backend, h, hmsg);
+  if hok then
+  begin
+    case h.State of
+      vhsBacklog:
+        AddRow('replikasyon', 'ikincil ' + IntToStr(h.GapSeqs) + ' seq geride',
+          'PUMP ve gecikmeyi inceleyin');
+      vhsStopped:
+        AddRow('replikasyon', 'slot durdurulmus',
+          'START REPLICATION ile yeniden baslatin');
+      vhsNoTransport:
+        AddRow('replikasyon', 'tasima yolu yok',
+          'DEST/transport ayarini kontrol edin');
+      vhsCurrent:
+        AddRow('replikasyon', 'ikincil guncel', 'islem gerekmiyor');
+    else
+      AddRow('replikasyon', 'replikasyon yapilandirilmamis',
+        'gerekmiyorsa yok sayin');
+    end;
+  end
+  else
+    AddRow('replikasyon', 'tani alinamadi', SafeNote(hmsg));
+  cs := FT.Backend.GetCacheStats;
+  if cs.Supported and ((cs.Hits + cs.Misses) > 0) then
+    AddRow('onbellek',
+      'isabet orani ' + FormatFloat('0.0000',
+        cs.Hits / (cs.Hits + cs.Misses)),
+      'degerin yorumu operatorundur (esik yok)');
+  if Length(Res.Rows) = 0 then
+    AddRow('genel', 'belirgin olumsuz olgu yok', 'islem gerekmiyor');
+  Res.Affected := Length(Res.Rows);
+  Res.Msg := IntToStr(Res.Affected) + ' oneri (yalniz bilgi)';
 end;
 
 { ------------------------------------------------------------
