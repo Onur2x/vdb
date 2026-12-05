@@ -108,6 +108,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-61 | P3 | SKILL18 Part D-3: replikasyon gecikme (lag) metrikleri ve saglik tanisi yoktu | EKLENDI (`VdbReplHealth`, kırmızı→yeşil, iki platform) |
 | R-62 | P2 | Tasima dizini ve kaynak ChangeLog sonsuz buyuyordu; budama ikincilin kalici konumuna (ack) bagli degildi | EKLENDI (`VdbReplPrune` + imzali ack + `VdbLogPruneToSeq`, kırmızı→yeşil, iki platform) |
 | R-63 | P3 | `EXPLAIN` yalniz metin plan donduruyordu; makine okunur (JSON) cikti yoktu | EKLENDI (`EXPLAIN [ANALYZE] FORMAT JSON`, kırmızı→yeşil, iki platform) |
+| R-64 | P3 | `SHOW WAL`/`SHOW PAGE`/`SHOW HOTSPOTS` teshis yuzeyleri yoktu; operator icin yalniz elle dosya/istatistik taramasi vardi | EKLENDI (salt okunur, dosya yolu/sayfa icerigi sizdirmaz; kırmızı→yeşil, iki platform) |
 
 ---
 
@@ -3833,6 +3834,89 @@ kaynak `_fixed` ile geri yuklendi (`fc /b` temiz). Yedekler:
   `EXPLAIN (FORMAT JSON)` desteklenmez.
 - `actual_rows`/`execution_ms` yalniz `ANALYZE` acikken doludur; `Analyze`
   olmadan plan calistirilmaz (mevcut F-20 davranisi korunur).
+
+**Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil)
+
+---
+
+### 14.14 R-64 - SHOW WAL / SHOW PAGE / SHOW HOTSPOTS yoktu (P3) - EKLENDI
+
+**Durum:** EKLENDI (kirmizi→yesil, iki platform)
+
+**Dosya/satir**
+- `VDbAst.pas` - `TAdminKind`: `admShowWal`, `admShowPage`, `admShowHotspots`
+- `VDbParser.pas` - `ParseAdmin` SHOW blogu: `SHOW WAL`, `SHOW PAGE`,
+  `SHOW HOTSPOTS`; ortak sozdizimi hata mesaji guncellendi
+- `VDbExecutor.pas` - `ExecShowWal`, `ExecShowPage`, `ExecShowHotspots`
+  (bildirim + govde + `ExecAdmin` dispatch)
+- `tests/sql_features/sql_features.lpr` - `CaseShowDiagnostics` (SF11,
+  14 kontrol); baseline 45 -> 60 PASS
+- `kullanim.md` / `usage.md` - `SHOW WAL`/`SHOW PAGE`/`SHOW HOTSPOTS`
+
+**Mekanizma ve etki (ekleme oncesi)**
+Operator, ChangeLog (WAL) araligini, olu bayt/sayfa sayaclarini ve hangi
+kaynaklarin aktif oldugunu yalniz dosya sisteminden ya da `SHOW STATS`
+gibi genel bir listeden elle ayiklayabiliyordu. WAL'in kapsadigi seq
+araligi, taban sayisi ve budama ayarlari icin dogrudan bir SQL yuzeyi
+yoktu.
+
+**Duzeltme**
+Uc SALT OKUNUR teshis yuzeyi eklendi. Hicbiri dosya YOLU, segment dosya
+adi ya da sayfa ICERIGI dondurmez; yalniz sayi/durum verir.
+
+- `SHOW WAL` (`metric|value`): `supported`, `status` (bos ise `ok`),
+  `min_seq`, `max_seq`, `base_count`, `min_ts_ms`, `max_ts_ms`,
+  `prune_enabled`, `prune_keep_days`, `prune_keep_bases`,
+  `last_prune_error`. Gunluk yoksa `supported=0` + durum; sahte sayi
+  uretilmez (`LogRangeInfo` False ise `no_log=1`).
+- `SHOW PAGE` (`metric|value`): `data_file_bytes`, `dead_bytes`,
+  `dead_ratio_pct`, `auto_compact_enabled`, `auto_compact_count` ve
+  onbellek acikken `cache_hits`, `cache_misses`, `cache_hit_ratio`,
+  `pool_pages`, `pool_used`, `dirty_pages`, `flush_count`, `flush_pages`,
+  `flush_last_ms`, `flush_total_ms`; `cache_supported` her zaman yazilir.
+- `SHOW HOTSPOTS` (`metric|value|note`): `cache_miss_ratio`,
+  `dirty_pages`, `pool_used`, `dead_ratio`, `wal_span_seqs`,
+  `wal_base_count`. **Siralama/agirlik iddiasi yoktur, esik/alarm
+  uretmez**; yorum operatorundur. Veri yoksa `n/a` yazilir.
+
+**Test (SF11 - 14 kontrol)**
+- `SHOW WAL`: alanlar `metric|value`; gunluk testte ACIKCA acilir
+  (`Be.EnableChangeLog(False)`), `supported=True`, en az 6 satir,
+  `status` dolu, `min_seq`/`max_seq` sayisal.
+- `SHOW PAGE`: en az 5 satir, `data_file_bytes`/`dead_bytes` sayisal,
+  `cache_supported` alani var.
+- `SHOW HOTSPOTS`: alanlar `metric|value|note`, en az 3 satir, `note`
+  sutunu bos degil.
+- Sizinti taramasi: uc yuzeyin hicbir hucresinde `.odb` ya da `:\`
+  (dosya yolu) yok.
+- `SHOW FOO` kontrollu `ecSyntaxError` verir.
+
+**Kanit (kirmizi→yesil)**
+
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows yesil | 60 PASS, 0 FAIL | `build/s9/sqlf/run_r64_green.log` |
+| Windows kirmizi (HEAD, komutlar yok) | 45 PASS, 1 FAIL (`SF11 ... TABLES, DATABASES, ... bekleniyor`) | `build/s9/sqlf/run_r64_red.log` |
+| Linux yesil (fpc 3.2.2) | 60 PASS, 0 FAIL | `/tmp/vdb_sqlf_r64green_CVoEdK/run.log` |
+| Linux kirmizi | 45 PASS, 1 FAIL | `/tmp/vdb_sqlf_r64red_htQb5G/run.log` |
+| Linux yesil 2 (restore sonrasi) | 60 PASS, 0 FAIL | `/tmp/vdb_sqlf_r64green2_DCOhGx/run.log` |
+| Hedefli kapilar | 11/11 PASS | `build/s9/r62_gates.log` |
+| Regresyon kapilari | 9/9 PASS (repl_v3 139, sql_features 60) | `build/s9/r62_reg.log` |
+
+Kirmizi kopya HEAD `47d5838` kaynaklaridir (yeni komutlar yok); kaynak
+`_fixed` ile geri yuklendi (`fc /b` temiz). Yedekler:
+`build/s9/VDbAst.pas.r64_fixed.pas`, `VDbParser.pas.r64_fixed.pas`,
+`VDbExecutor.pas.r64_fixed.pas`; kirmizi `build/s9/*.r64_red.pas`.
+
+**Kalan sinir**
+- Uc yuzey de SALT OKUNUR ozet verir; sayfa bazli icerik, segment dosya
+  adlari ve yollar bilincli olarak gizlenir (guvenlik).
+- `SHOW HOTSPOTS` bir siralama/onem derecesi uretmez; esik/alarm yoktur
+  (R-61 karariyla ayni ilke).
+- Onbellek sayaclari yalniz motor `Supported` derse yazilir; v2 tarzi
+  arka uclarda `cache_supported=False` gorulur.
+- `SHOW PAGE` "sayfa" adini tasir ama sayfa icerigi degil, sayfa/onbellek
+  sayaclarini verir.
 
 **Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil)
 

@@ -339,6 +339,111 @@ begin
   CloseAll;
 end;
 
+{ 11: R-64 SHOW WAL / SHOW PAGE / SHOW HOTSPOTS - salt okunur teshis. }
+procedure CaseShowDiagnostics;
+var
+  r: TSqlResult;
+  i: Integer;
+  walOK, pageOK, hotOK, leak: Boolean;
+  walRows, pageRows, hotRows: Integer;
+
+  function Show(const ASql: string): TSqlResult;
+  begin
+    Result := Sq.Exec(ASql);
+  end;
+
+  function Val(const AR: TSqlResult; const AMetric: string): string;
+  var
+    k: Integer;
+  begin
+    Result := '<yok>';
+    for k := 0 to High(AR.Rows) do
+      if AR.Rows[k][0] = AMetric then
+        Result := AR.Rows[k][1];
+  end;
+
+  function IsNum(const S: string): Boolean;
+  var
+    d: Double;
+  begin
+    Result := TryStrToFloat(S, d);
+  end;
+
+begin
+  OpenFresh('diag');
+  Sq.Exec('CREATE TABLE h (id INTEGER PRIMARY KEY, v TEXT)');
+  { WAL yolu da kapsansin: degisim gunlugu bu testte ACIKCA acilir
+    (varsayilan opt-in kapalidir). }
+  Be.EnableChangeLog(False);
+  Sq.Exec('INSERT INTO h (id, v) VALUES (1, ''x'')');
+  Sq.Exec('INSERT INTO h (id, v) VALUES (2, ''y'')');
+
+  { SHOW WAL }
+  r := Show('SHOW WAL');
+  walRows := Length(r.Rows);
+  Chk('SF11 SHOW WAL alanlari', (Length(r.Fields) = 2) and
+    (r.Fields[0] = 'metric') and (r.Fields[1] = 'value'),
+    Format('alan=%d', [Length(r.Fields)]));
+  Chk('SF11 SHOW WAL supported', Val(r, 'supported') = 'True',
+    Val(r, 'supported'));
+  Chk('SF11 SHOW WAL satir var', walRows >= 6,
+    Format('satir=%d', [walRows]));
+  Chk('SF11 SHOW WAL status alani', Val(r, 'status') <> '<yok>',
+    Val(r, 'status'));
+  Chk('SF11 SHOW WAL seq araligi sayisal',
+    IsNum(Val(r, 'min_seq')) and IsNum(Val(r, 'max_seq')),
+    Val(r, 'min_seq') + '..' + Val(r, 'max_seq'));
+  walOK := (Pos('.odb', Val(r, 'status')) = 0) and
+    (Pos(':\', Val(r, 'status')) = 0) and
+    (Pos('/d/', Val(r, 'status')) = 0);
+  Chk('SF11 SHOW WAL durumda dosya yolu yok', walOK, Val(r, 'status'));
+
+  { SHOW PAGE }
+  r := Show('SHOW PAGE');
+  pageRows := Length(r.Rows);
+  Chk('SF11 SHOW PAGE satir var', pageRows >= 5,
+    Format('satir=%d', [pageRows]));
+  Chk('SF11 SHOW PAGE data_file_bytes sayisal',
+    IsNum(Val(r, 'data_file_bytes')), Val(r, 'data_file_bytes'));
+  Chk('SF11 SHOW PAGE dead_bytes sayisal',
+    IsNum(Val(r, 'dead_bytes')), Val(r, 'dead_bytes'));
+  Chk('SF11 SHOW PAGE cache_supported alani',
+    Val(r, 'cache_supported') <> '<yok>', Val(r, 'cache_supported'));
+
+  { SHOW HOTSPOTS }
+  r := Show('SHOW HOTSPOTS');
+  hotRows := Length(r.Rows);
+  Chk('SF11 SHOW HOTSPOTS alanlari', (Length(r.Fields) = 3) and
+    (r.Fields[0] = 'metric') and (r.Fields[1] = 'value') and
+    (r.Fields[2] = 'note'), Format('alan=%d', [Length(r.Fields)]));
+  Chk('SF11 SHOW HOTSPOTS satir var', hotRows >= 3,
+    Format('satir=%d', [hotRows]));
+  hotOK := True;
+  for i := 0 to High(r.Rows) do
+    if Trim(r.Rows[i][2]) = '' then hotOK := False;
+  Chk('SF11 SHOW HOTSPOTS note dolu', hotOK);
+
+  { Sizinti taramasi: uc yuzeyin HICBIR hucresinde dosya yolu yok. }
+  leak := False;
+  r := Show('SHOW WAL');
+  for i := 0 to High(r.Rows) do
+    if (Pos('.odb', r.Rows[i][1]) > 0) or (Pos(':\', r.Rows[i][1]) > 0) then
+      leak := True;
+  r := Show('SHOW PAGE');
+  for i := 0 to High(r.Rows) do
+    if (Pos('.odb', r.Rows[i][1]) > 0) or (Pos(':\', r.Rows[i][1]) > 0) then
+      leak := True;
+  r := Show('SHOW HOTSPOTS');
+  for i := 0 to High(r.Rows) do
+    if (Pos('.odb', r.Rows[i][1]) > 0) or (Pos(':\', r.Rows[i][1]) > 0) then
+      leak := True;
+  Chk('SF11 hicbir yuzeyde dosya yolu yok', not leak);
+
+  Chk('SF11 bilinmeyen SHOW kontrollu hata',
+    not TryExec(Sq, 'SHOW FOO', err), err);
+  CloseAll;
+end;
+
 begin
   GPass := 0;
   GFail := 0;
@@ -365,6 +470,10 @@ begin
   try CaseExplainJson except
     on E: Exception do begin Inc(GFail);
       WriteLn('FAIL SF10 beklenmeyen hata: ', E.ClassName, ': ', E.Message); end;
+  end;
+  try CaseShowDiagnostics except
+    on E: Exception do begin Inc(GFail);
+      WriteLn('FAIL SF11 beklenmeyen hata: ', E.ClassName, ': ', E.Message); end;
   end;
   WriteLn;
   WriteLn('SONUC: ', GPass, ' PASS, ', GFail, ' FAIL');

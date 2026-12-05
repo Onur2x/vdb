@@ -852,7 +852,9 @@ type
     // R-13 Full: SHOW PARTITIONS t
     admShowPartitions,
     // R-24 (2026-10-13): SHOW STATS / SHOW STATS TABLE t
-    admShowStats
+    admShowStats,
+    // R-64: salt-okunur teshis yuzeyleri (dosya yolu/sayfa icerigi sizmaz)
+    admShowWal, admShowPage, admShowHotspots
   );
 
   TSqlAdminStmt = class(TSqlStmtNode)

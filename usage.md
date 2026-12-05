@@ -161,6 +161,10 @@ EXPLAIN ANALYZE SELECT * FROM customer WHERE age > 30;
 -- R-63: machine-readable plan (a single JSON row); "EXPLAIN (FORMAT JSON)" is NOT supported
 EXPLAIN FORMAT JSON SELECT * FROM customer WHERE age > 30;
 EXPLAIN ANALYZE FORMAT JSON SELECT COUNT(*) FROM customer;
+-- R-64: read-only diagnostics; no file paths or page contents are returned
+SHOW WAL;
+SHOW PAGE;
+SHOW HOTSPOTS;
 SHOW STATS;
 SHOW SLOW QUERIES;
 ```

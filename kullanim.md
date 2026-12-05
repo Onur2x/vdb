@@ -163,6 +163,10 @@ EXPLAIN ANALYZE SELECT * FROM musteri WHERE yas > 30;
 -- R-63: makine okunur plan (tek satir JSON); "EXPLAIN (FORMAT JSON)" YOK
 EXPLAIN FORMAT JSON SELECT * FROM musteri WHERE yas > 30;
 EXPLAIN ANALYZE FORMAT JSON SELECT COUNT(*) FROM musteri;
+-- R-64: salt okunur teshis; dosya yolu / sayfa icerigi dondurmez
+SHOW WAL;
+SHOW PAGE;
+SHOW HOTSPOTS;
 SHOW STATS;
 SHOW SLOW QUERIES;
 ```

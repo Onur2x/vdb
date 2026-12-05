@@ -571,6 +571,11 @@ type
     procedure ExecShowPartitions(Stmt: TSqlAdminStmt; out Res: TSqlResult);
     { R-24 (2026-10-13): SHOW STATS / SHOW STATS TABLE t yurutmesi. }
     procedure ExecShowStats(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+    { R-64: salt-okunur teshis yuzeyleri. Dosya yolu ve sayfa icerigi
+      DONDURULMEZ; yalniz sayi/durum. Esik/alarm uretmez. }
+    procedure ExecShowWal(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+    procedure ExecShowPage(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+    procedure ExecShowHotspots(Stmt: TSqlAdminStmt; out Res: TSqlResult);
     { ORDER BY tek kolon ve bu kolon indeksliyse, satirlar INDeks sirasiyla
       okunur; OFFSET/LIMIT erken uygulanir. "ORDER BY n LIMIT 10" 100.000
       satirlik tabloda ~900 ms yerine ~0 ms surer.
@@ -25765,9 +25770,187 @@ begin
     admShowPartitions: ExecShowPartitions(Stmt, Res);
     // R-24 (2026-10-13): SHOW STATS / SHOW STATS TABLE t
     admShowStats: ExecShowStats(Stmt, Res);
+    // R-64: salt-okunur teshis yuzeyleri
+    admShowWal: ExecShowWal(Stmt, Res);
+    admShowPage: ExecShowPage(Stmt, Res);
+    admShowHotspots: ExecShowHotspots(Stmt, Res);
   else
     Res.Affected := 0; Res.Msg := 'OK';
   end;
+end;
+
+{ ------------------------------------------------------------
+  R-64: SHOW WAL
+  ChangeLog (WAL) araligi + budama ayarlari. SALT OKUNUR: dosya yolu,
+  segment dosya adi ve kayit icerigi DONDURULMEZ. Gunluk yoksa
+  supported=0 + durum metni; sahte sayi uretilmez.
+  //---------------------------------------------------------- }
+procedure TVSqlExecutor.ExecShowWal(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+var
+  minSeq, maxSeq, minTs, maxTs: Int64;
+  baseCount: Integer;
+  sup: Boolean;
+
+  procedure AddRow(const N, V: string);
+  begin
+    SetLength(Res.Rows, Length(Res.Rows) + 1);
+    SetLength(Res.Rows[High(Res.Rows)], 2);
+    Res.Rows[High(Res.Rows)][0] := N;
+    Res.Rows[High(Res.Rows)][1] := V;
+  end;
+
+begin
+  SetLength(Res.Fields, 2);
+  Res.Fields[0] := 'metric';
+  Res.Fields[1] := 'value';
+  sup := FT.Backend.LogSupported;
+  AddRow('supported', BoolToStr(sup, True));
+  if not sup then
+  begin
+    AddRow('status', 'gunluk desteklenmiyor');
+    Res.Affected := Length(Res.Rows);
+    Res.Msg := 'SHOW WAL: gunluk yok';
+    Exit;
+  end;
+  if FT.Backend.LogStatus = '' then
+    AddRow('status', 'ok')
+  else
+    AddRow('status', FT.Backend.LogStatus);
+  minSeq := 0; maxSeq := 0; minTs := 0; maxTs := 0; baseCount := 0;
+  if FT.Backend.LogRangeInfo(minSeq, maxSeq, minTs, maxTs, baseCount) then
+  begin
+    AddRow('min_seq', IntToStr(minSeq));
+    AddRow('max_seq', IntToStr(maxSeq));
+    AddRow('base_count', IntToStr(baseCount));
+    AddRow('min_ts_ms', IntToStr(minTs));
+    AddRow('max_ts_ms', IntToStr(maxTs));
+  end
+  else
+    AddRow('no_log', '1');
+  AddRow('prune_enabled', BoolToStr(FT.Backend.LogPruneEnabled, True));
+  AddRow('prune_keep_days', IntToStr(FT.Backend.LogPruneKeepDays));
+  AddRow('prune_keep_bases', IntToStr(FT.Backend.LogPruneKeepBases));
+  AddRow('last_prune_error', FT.Backend.LastLogPruneError);
+  Res.Affected := Length(Res.Rows);
+  Res.Msg := IntToStr(Res.Affected) + ' WAL olcumu';
+end;
+
+{ ------------------------------------------------------------
+  R-64: SHOW PAGE
+  Veri dosyasi, olu bayt ve onbellek/sayfa sayaclari. Dosya yolu ve
+  sayfa ICERIGI dondurulmez; yalniz sayisal ozet.
+  //---------------------------------------------------------- }
+procedure TVSqlExecutor.ExecShowPage(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+var
+  cs: TVdbCacheStats;
+  ds, dead: Int64;
+
+  procedure AddRow(const N, V: string);
+  begin
+    SetLength(Res.Rows, Length(Res.Rows) + 1);
+    SetLength(Res.Rows[High(Res.Rows)], 2);
+    Res.Rows[High(Res.Rows)][0] := N;
+    Res.Rows[High(Res.Rows)][1] := V;
+  end;
+
+begin
+  SetLength(Res.Fields, 2);
+  Res.Fields[0] := 'metric';
+  Res.Fields[1] := 'value';
+  ds := FT.Backend.GetDataFileSize;
+  dead := FT.Backend.GetDeadBytes;
+  AddRow('data_file_bytes', IntToStr(ds));
+  AddRow('dead_bytes', IntToStr(dead));
+  if ds > 0 then
+    AddRow('dead_ratio_pct', FormatFloat('0.00', dead * 100.0 / ds))
+  else
+    AddRow('dead_ratio_pct', '0.00');
+  AddRow('auto_compact_enabled',
+    BoolToStr(FT.Backend.GetAutoCompactEnabled, True));
+  AddRow('auto_compact_count', IntToStr(FT.Backend.GetAutoCompactCount));
+  cs := FT.Backend.GetCacheStats;
+  AddRow('cache_supported', BoolToStr(cs.Supported, True));
+  if cs.Supported then
+  begin
+    AddRow('cache_hits', IntToStr(cs.Hits));
+    AddRow('cache_misses', IntToStr(cs.Misses));
+    if (cs.Hits + cs.Misses) > 0 then
+      AddRow('cache_hit_ratio',
+        FormatFloat('0.0000', cs.Hits / (cs.Hits + cs.Misses)))
+    else
+      AddRow('cache_hit_ratio', '0.0000');
+    AddRow('pool_pages', IntToStr(cs.PoolPages));
+    AddRow('pool_used', IntToStr(cs.PoolUsed));
+    AddRow('dirty_pages', IntToStr(cs.DirtyPages));
+    AddRow('flush_count', IntToStr(cs.FlushCount));
+    AddRow('flush_pages', IntToStr(cs.FlushPages));
+    AddRow('flush_last_ms', IntToStr(cs.FlushLastMs));
+    AddRow('flush_total_ms', IntToStr(cs.FlushTotalMs));
+  end;
+  Res.Affected := Length(Res.Rows);
+  Res.Msg := IntToStr(Res.Affected) + ' sayfa olcumu';
+end;
+
+{ ------------------------------------------------------------
+  R-64: SHOW HOTSPOTS
+  En dikkat cekici sayaclari TEK listede, SIRALAMA IDDIASI OLMADAN
+  (rank/agirlik uydurulmaz) ve esik/alarm olmadan raporlar; yorum
+  operatorundur. Uydurma deger yok: veri yoksa 'n/a'.
+  //---------------------------------------------------------- }
+procedure TVSqlExecutor.ExecShowHotspots(Stmt: TSqlAdminStmt;
+  out Res: TSqlResult);
+var
+  cs: TVdbCacheStats;
+  ds, dead, minSeq, maxSeq, minTs, maxTs: Int64;
+  baseCount: Integer;
+
+  procedure AddRow(const N, V, Note: string);
+  begin
+    SetLength(Res.Rows, Length(Res.Rows) + 1);
+    SetLength(Res.Rows[High(Res.Rows)], 3);
+    Res.Rows[High(Res.Rows)][0] := N;
+    Res.Rows[High(Res.Rows)][1] := V;
+    Res.Rows[High(Res.Rows)][2] := Note;
+  end;
+
+begin
+  SetLength(Res.Fields, 3);
+  Res.Fields[0] := 'metric';
+  Res.Fields[1] := 'value';
+  Res.Fields[2] := 'note';
+  { Onbellek: iska orani yuksekse okuma yolu sayfa bulmakta zorlaniyor. }
+  cs := FT.Backend.GetCacheStats;
+  if cs.Supported then
+  begin
+    if (cs.Hits + cs.Misses) > 0 then
+      AddRow('cache_miss_ratio',
+        FormatFloat('0.0000', cs.Misses / (cs.Hits + cs.Misses)),
+        'onbellek iska orani')
+    else
+      AddRow('cache_miss_ratio', 'n/a', 'onbellek sayaci bos');
+    AddRow('dirty_pages', IntToStr(cs.DirtyPages), 'yazilmamis sayfa');
+    AddRow('pool_used', IntToStr(cs.PoolUsed), 'kullanilan havuz sayfasi');
+  end
+  else
+    AddRow('cache_miss_ratio', 'n/a', 'onbellek desteklenmiyor');
+  { Olu alan. }
+  ds := FT.Backend.GetDataFileSize;
+  dead := FT.Backend.GetDeadBytes;
+  if ds > 0 then
+    AddRow('dead_ratio', FormatFloat('0.0000', dead / ds), 'olu bayt orani')
+  else
+    AddRow('dead_ratio', 'n/a', 'veri dosyasi bos');
+  { WAL araligi. }
+  if FT.Backend.LogSupported and
+     FT.Backend.LogRangeInfo(minSeq, maxSeq, minTs, maxTs, baseCount) then
+  begin
+    AddRow('wal_span_seqs', IntToStr(maxSeq - minSeq), 'kapsanan seq araligi');
+    AddRow('wal_base_count', IntToStr(baseCount), 'taban imaj sayisi');
+  end
+  else
+    AddRow('wal_span_seqs', 'n/a', 'gunluk yok');
+  Res.Affected := Length(Res.Rows);
+  Res.Msg := IntToStr(Res.Affected) + ' sicak nokta (yorum operatorun)';
 end;
 
 { ------------------------------------------------------------

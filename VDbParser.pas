@@ -4897,6 +4897,11 @@ begin
       end;
       Exit(st);
     end;
+    // R-64: salt-okunur teshis. Yalniz sayi/durum dondurur; dosya yolu ya da
+    // sayfa icerigi sizdirmaz.
+    if U = 'WAL' then begin NextToken(T); Exit(TSqlAdminStmt.Create(admShowWal)); end;
+    if U = 'PAGE' then begin NextToken(T); Exit(TSqlAdminStmt.Create(admShowPage)); end;
+    if U = 'HOTSPOTS' then begin NextToken(T); Exit(TSqlAdminStmt.Create(admShowHotspots)); end;
     if U = 'CREATE' then
     begin
       NextToken(T); Expect('TABLE');
@@ -4905,7 +4910,7 @@ begin
       Exit(st);
     end;
     raise EVDbException.CreateFmt(ecSyntaxError,
-      '"%s" sonrasi TABLES, DATABASES, INDEXES, PARTITIONS, STATS veya CREATE TABLE bekleniyor', [Kw1]);
+      '"%s" sonrasi TABLES, DATABASES, INDEXES, PARTITIONS, STATS, WAL, PAGE, HOTSPOTS veya CREATE TABLE bekleniyor', [Kw1]);
   end;
 
   // 2026-10-04: DESCRIBE t  /  DESC t   (MySQL/PostgreSQL uyumu)
