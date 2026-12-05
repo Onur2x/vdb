@@ -26217,17 +26217,20 @@ begin
 
   FillChar(li, SizeOf(li), 0);
   dh.DiagLockInfo(li);
-  AddRow('supported', 'True', 'IVdbDiagHost');
+  { R-06: bu degerler KILIT ALINMADAN okunur (bloklamayan tani). Bu yuzden
+    en iyi caba bir anlik goruntudur: baska bir oturum kapiyi o an tutuyorsa
+    da yansiyabilir; okuma ile cikti arasinda kapi birakilabilir. }
+  AddRow('supported', 'True', 'IVdbDiagHost (kilit almadan, en iyi caba)');
   AddRow('lock_depth', IntToStr(li.LockDepth),
-    '0 = islem kilidi yok (normal)');
+    'motor kapisi derinligi; 0 = bos, >0 = su an tutuluyor (herhangi oturum)');
   AddRow('lock_max_depth', IntToStr(li.LockMaxDepth),
-    'gorulmus en yuksek ic ice derinlik');
+    'surec omrunde gorulmus en yuksek ic ice derinlik');
   AddRow('maintenance_lock_ms', IntToStr(li.MaintenanceLockMs),
-    'bakim kilidi bekleme suresi (ms)');
+    'bakim kilidi icin yapilandirilmis zaman asimi (ms); olculen bekleme degil');
   if li.LockDepth > 0 then
-    AddRow('busy', 'True', 'bu baglamda islem kilidi tutuluyor')
+    AddRow('busy', 'True', 'motor kapisi su an tutuluyor (herhangi bir oturum)')
   else
-    AddRow('busy', 'False', 'kilit yok');
+    AddRow('busy', 'False', 'motor kapisi su an bos');
   Res.Affected := Length(Res.Rows);
   Res.Msg := IntToStr(Res.Affected) + ' satir (salt okunur)';
 end;

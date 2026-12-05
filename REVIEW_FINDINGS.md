@@ -4018,7 +4018,7 @@ Kilit durumu yalniz dahili test/teshis kancalarinda vardi
 (`DebugLockDepth`, `DebugLockMaxDepth`, `FMaintenanceLockMs`); bunlar
 somut `TVdbBackendV3` sinifindaydi, `IVdbBackend` arayuzunde DEGILDI.
 Bu yuzden SQL katmani (yalniz `IVdbBackend` goren executor) kilit
-derinligini ya da bakim kilidi bekleme suresini soramazdi. `MetricsText`
+derinligini ya da bakim kilidi zaman asimini soramazdi. `MetricsText`
 de kilit metrigi YAYINLAMAZ (yalniz sayfa/WAL/checkpoint sayaclari).
 
 **Duzeltme**
@@ -4030,12 +4030,19 @@ de kilit metrigi YAYINLAMAZ (yalniz sayfa/WAL/checkpoint sayaclari).
   sayac degistirmez):
   - `supported` = `True`/`False`; desteklenmiyorsa kalanlar `n/a` ve
     not "bu motor kilit teshisini desteklemiyor" (uydurma tablo YOK).
-  - `lock_depth` (0 = islem kilidi yok, normal), `lock_max_depth`
-    (gorulmus en yuksek ic ice derinlik), `maintenance_lock_ms`
-    (bakim kilidi bekleme suresi).
-  - `busy` = `True`/`False` (LockDepth > 0 turetmesi; not aciklar).
+  - `lock_depth` (motor kapisi derinligi: 0 = bos, >0 = su an tutuluyor;
+    **herhangi bir oturum** olabilir cunku `TVdbGate.Depth` paylasilan
+    `FDepth` alanini okur), `lock_max_depth` (surec omrunde gorulmus en
+    yuksek ic ice derinlik), `maintenance_lock_ms` (**yapilandirilmis**
+    bakim kilidi zaman asimi; olculen bekleme DEGIL).
+  - `busy` = `True`/`False` (LockDepth > 0 turetmesi; "motor kapisi su an
+    tutuluyor" diye aciklar, belirli bir oturuma atfetmez).
 - **Esik/alarm yoktur**; sayilar verilir, yorum operatorundur. Dosya
   yolu, segment adi ve sayfa icerigi dondurulmez.
+- Tani komutu kilit tutulurken BLOKLANMASIN diye degerler senkron
+  alinmadan okunur (bilinçli odunlesim). Bu, dosyanin "paylasilan alanlar
+  kritik bolum disinda okunmaz" kuralindan sapan tek noktadir; sonuc en
+  iyi caba bir anlik goruntudur (bkz. Kalan sinir).
 
 **Test (SF13 - 8 kontrol)**
 - `SHOW LOCKS`: 3 alan (`metric|value|note`), >=5 satir,
@@ -4057,6 +4064,8 @@ de kilit metrigi YAYINLAMAZ (yalniz sayfa/WAL/checkpoint sayaclari).
 | Linux yesil (fpc 3.2.2) | 79 PASS, 0 FAIL | `/tmp/vdb_sqlf_r06green_nIz7J8/run.log` |
 | Linux kirmizi | 71 PASS, 1 FAIL | `/tmp/vdb_sqlf_r06red_OPQNfy/run.log` |
 | Linux yesil 2 (restore sonrasi) | 79 PASS, 0 FAIL | `/tmp/vdb_sqlf_r06green2_aOh3OP/run.log` |
+| Windows yesil 3 (metin duzeltmesi sonrasi) | 79 PASS, 0 FAIL | `build/s9/sqlf/run_r06_green3.log` |
+| Linux yesil 3 (metin duzeltmesi sonrasi) | 79 PASS, 0 FAIL | `/tmp/vdb_sqlf_r06green3_MCh7Tr/run.log` |
 | Hedefli kapilar | 11/11 PASS | `build/s9/r62_gates.log` |
 | Regresyon kapilari | 9/9 PASS (repl_v3 139, sql_features 79) | `build/s9/r62_reg.log` |
 
@@ -4067,12 +4076,19 @@ yuklendi (`fc /b` temiz). Yedekler: `build/s9/VDbAst.pas.r06_fixed.pas`,
 `sql_features.lpr.r06_fixed.lpr`; kirmizi: `build/s9/*.r06_red.pas`.
 
 **Kalan sinir**
-- Raporlanan sey yalniz kapi (FEngCs) derinligi ve bakim kilidi bekleme
-  suresidir; satir/sayfa duzeyinde kilit SAHIPLERI listesi YOKTUR
+- Raporlanan sey yalniz motor kapisi (`FEngCs`) derinligi ve bakim kilidi
+  zaman asimidir; satir/sayfa duzeyinde kilit SAHIPLERI listesi YOKTUR
   (kilidi tutan is parcacigi/sorgu kimligi izlenmiyor).
-- `busy` bir TURETMEDIR: yalniz `LockDepth > 0`. Baska bir is parcaciginin
-  kilidi bu oturumun derinliginde gorunmez (kilit sayaci is parcacigi
-  kapsamlidir).
+- `lock_depth` PAYLASILAN `FDepth` alanindan okunur: degeri, o an kapinin
+  sahibi olan HERHANGI bir oturuma ait olabilir (yalniz bu oturum degil).
+  `busy` bu yuzden "bu oturum kilitli" degil "motor kapisi su an dolu"
+  demektir; belirli bir oturuma atfedilemez.
+- Okuma senkronsuzdur (bloklamayan tani icin bilincli). Aligned 32-bit
+  okuma pratikte atomiktir ama bellek sirasi garantisi yoktur: deger en
+  iyi caba bir anlik goruntudur; okuma ile cikti arasinda kapi birakilip
+  alinabilir. `lock_max_depth` surec omru boyunca monoton artar, sifirlanmaz.
+- `maintenance_lock_ms` bir YAPILANDIRMA degeridir (varsayilan 3000 ms);
+  gerceklesen bekleme suresini olcmez.
 - Farkli motorlar `IVdbDiagHost` uygulamazsa `supported=False` + `n/a`
   gorulur; bu bir ariza iddiasi degildir.
 - Esik/alarm/otomatik mudahale yoktur (R-61/R-65 ilkesiyle ayni).

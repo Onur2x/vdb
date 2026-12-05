@@ -84,14 +84,16 @@ type
     opsiyonel arayuzu destekleyen motorlarda GERCEK sayilari raporlar.
     Desteklenmiyorsa 'n/a' yazilir - uydurma kilit tablosu URETILMEZ. }
   TVdbDiagLockInfo = record
-    LockDepth: Integer;        // su anki ic ice giris derinligi (0 = islem disi)
-    LockMaxDepth: Integer;     // gorulmus en yuksek derinlik
-    MaintenanceLockMs: Integer; // bakim kilidi bekleme suresi (ms)
+    LockDepth: Integer;        // motor kapisi derinligi (0 = bos; herhangi oturum)
+    LockMaxDepth: Integer;     // surec omrunde gorulmus en yuksek derinlik
+    MaintenanceLockMs: Integer; // bakim kilidi zaman asimi (yapilandirma, ms)
   end;
 
   IVdbDiagHost = interface
     ['{A3D6F1B8-2C74-4E9A-8B31-5F0C2E7D9146}']
-    { Salt okunur; kilit ALMAZ, yazmaz. }
+    { Salt okunur. KILIT ALMAZ, yazmaz. Boylece tanili bir kilit tutulurken
+      bile bloklanmaz; karsiliginda deger en iyi caba bir anlik goruntudur
+      (paylasilan derinlik alani senkron alinmadan okunur). }
     procedure DiagLockInfo(out AInfo: TVdbDiagLockInfo);
   end;
 
