@@ -168,6 +168,8 @@ SHOW HOTSPOTS;
 -- R-65: read-only health summary + advice; NO thresholds/alarms, takes no action
 SHOW HEALTH;
 ADVISE;
+-- R-06: read-only lock diagnostics (IVdbDiagHost); acquires no locks
+SHOW LOCKS;
 SHOW STATS;
 SHOW SLOW QUERIES;
 ```

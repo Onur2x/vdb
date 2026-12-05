@@ -4908,6 +4908,8 @@ begin
     if U = 'HOTSPOTS' then begin NextToken(T); Exit(TSqlAdminStmt.Create(admShowHotspots)); end;
     // R-65: salt-okunur saglik ozeti (esik/alarm yok).
     if U = 'HEALTH' then begin NextToken(T); Exit(TSqlAdminStmt.Create(admShowHealth)); end;
+    { R-06: SHOW LOCKS - salt-okunur kilit teshisi. }
+    if U = 'LOCKS' then begin NextToken(T); Exit(TSqlAdminStmt.Create(admShowLocks)); end;
     if U = 'CREATE' then
     begin
       NextToken(T); Expect('TABLE');
@@ -4916,7 +4918,7 @@ begin
       Exit(st);
     end;
     raise EVDbException.CreateFmt(ecSyntaxError,
-      '"%s" sonrasi TABLES, DATABASES, INDEXES, PARTITIONS, STATS, WAL, PAGE, HOTSPOTS, HEALTH veya CREATE TABLE bekleniyor', [Kw1]);
+      '"%s" sonrasi TABLES, DATABASES, INDEXES, PARTITIONS, STATS, WAL, PAGE, HOTSPOTS, HEALTH, LOCKS veya CREATE TABLE bekleniyor', [Kw1]);
   end;
 
   // 2026-10-04: DESCRIBE t  /  DESC t   (MySQL/PostgreSQL uyumu)

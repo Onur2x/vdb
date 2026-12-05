@@ -580,6 +580,9 @@ type
       dosya yazilmaz, rol/anahtar degismez. Yol/sayfa icerigi sizmaz. }
     procedure ExecShowHealth(Stmt: TSqlAdminStmt; out Res: TSqlResult);
     procedure ExecAdvise(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+    { R-06: SHOW LOCKS - salt-okunur kilit teshisi (IVdbDiagHost). Yalniz
+      gercek sayilar; desteklenmiyorsa 'n/a' + acik sinir. Esik/alarm YOK. }
+    procedure ExecShowLocks(Stmt: TSqlAdminStmt; out Res: TSqlResult);
     { ORDER BY tek kolon ve bu kolon indeksliyse, satirlar INDeks sirasiyla
       okunur; OFFSET/LIMIT erken uygulanir. "ORDER BY n LIMIT 10" 100.000
       satirlik tabloda ~900 ms yerine ~0 ms surer.
@@ -25780,6 +25783,7 @@ begin
     admShowHotspots: ExecShowHotspots(Stmt, Res);
     admShowHealth:   ExecShowHealth(Stmt, Res);
     admAdvise:       ExecAdvise(Stmt, Res);
+    admShowLocks:    ExecShowLocks(Stmt, Res);
   else
     Res.Affected := 0; Res.Msg := 'OK';
   end;
@@ -26171,6 +26175,61 @@ begin
     AddRow('genel', 'belirgin olumsuz olgu yok', 'islem gerekmiyor');
   Res.Affected := Length(Res.Rows);
   Res.Msg := IntToStr(Res.Affected) + ' oneri (yalniz bilgi)';
+end;
+
+{ ------------------------------------------------------------
+  ExecShowLocks (R-06)
+  SHOW LOCKS - salt-okunur kilit teshisi. IVdbDiagHost destekleniyorsa
+  GERCEK derinlik/bekleme sayilari; desteklenmiyorsa 'n/a' (uydurma
+  kilit tablosu URETILMEZ). Esik/alarm yoktur; yorum operatorundur.
+  //---------------------------------------------------------- }
+procedure TVSqlExecutor.ExecShowLocks(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+var
+  dh: IVdbDiagHost;
+  li: TVdbDiagLockInfo;
+
+  procedure AddRow(const N, V, Note: string);
+  begin
+    SetLength(Res.Rows, Length(Res.Rows) + 1);
+    SetLength(Res.Rows[High(Res.Rows)], 3);
+    Res.Rows[High(Res.Rows)][0] := N;
+    Res.Rows[High(Res.Rows)][1] := V;
+    Res.Rows[High(Res.Rows)][2] := Note;
+  end;
+
+begin
+  SetLength(Res.Rows, 0);
+  SetLength(Res.Fields, 3);
+  Res.Fields[0] := 'metric';
+  Res.Fields[1] := 'value';
+  Res.Fields[2] := 'note';
+
+  if not Supports(FT.Backend, IVdbDiagHost, dh) then
+  begin
+    AddRow('supported', 'False', 'bu motor kilit teshisini desteklemiyor');
+    AddRow('lock_depth', 'n/a', 'erisilemiyor');
+    AddRow('lock_max_depth', 'n/a', 'erisilemiyor');
+    AddRow('maintenance_lock_ms', 'n/a', 'erisilemiyor');
+    Res.Affected := Length(Res.Rows);
+    Res.Msg := IntToStr(Res.Affected) + ' satir (kilit bilgisi yok)';
+    Exit;
+  end;
+
+  FillChar(li, SizeOf(li), 0);
+  dh.DiagLockInfo(li);
+  AddRow('supported', 'True', 'IVdbDiagHost');
+  AddRow('lock_depth', IntToStr(li.LockDepth),
+    '0 = islem kilidi yok (normal)');
+  AddRow('lock_max_depth', IntToStr(li.LockMaxDepth),
+    'gorulmus en yuksek ic ice derinlik');
+  AddRow('maintenance_lock_ms', IntToStr(li.MaintenanceLockMs),
+    'bakim kilidi bekleme suresi (ms)');
+  if li.LockDepth > 0 then
+    AddRow('busy', 'True', 'bu baglamda islem kilidi tutuluyor')
+  else
+    AddRow('busy', 'False', 'kilit yok');
+  Res.Affected := Length(Res.Rows);
+  Res.Msg := IntToStr(Res.Affected) + ' satir (salt okunur)';
 end;
 
 { ------------------------------------------------------------

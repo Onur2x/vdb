@@ -212,7 +212,7 @@ type
   end;
 
   TVdbBackendV3 = class(TInterfacedObject, IVDbBackend,
-    IVDbStoreRefreshNotify, IVdbReplHost)
+    IVDbStoreRefreshNotify, IVdbReplHost, IVdbDiagHost)
   private
     type
       TBatchRec = record
@@ -998,6 +998,8 @@ type
     procedure StoreReadEnter;
     procedure StoreReadLeave;
     function DebugLockMaxDepth: Integer;
+    { R-06: kilit teshisi (IVdbDiagHost). Salt okunur; kilit almaz. }
+    procedure DiagLockInfo(out AInfo: TVdbDiagLockInfo);
     { P-150 B-4: YALNIZ testler icin ariza enjeksiyonu. N > 0 ise
       ApplyBatch N yazimi uyguladiktan sonra yapay istisna firlatir;
       0 = kapali (uretim varsayilani). Yarim uygulama geri alma yolunu
@@ -1673,6 +1675,14 @@ end;
 function TVdbBackendV3.DebugLockMaxDepth: Integer;
 begin
   Result := FEngCs.MaxDepth;
+end;
+
+procedure TVdbBackendV3.DiagLockInfo(out AInfo: TVdbDiagLockInfo);
+begin
+  { R-06: yalniz okur; kilit ALMAZ, sayac degistirmez. }
+  AInfo.LockDepth := DebugLockDepth;
+  AInfo.LockMaxDepth := DebugLockMaxDepth;
+  AInfo.MaintenanceLockMs := FMaintenanceLockMs;
 end;
 
 procedure TVdbBackendV3.DebugSetApplyFaultAfter(N: Integer);

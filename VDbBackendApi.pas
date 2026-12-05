@@ -80,6 +80,21 @@ type
     procedure SetFullRefreshHandler(AProc: TVdbFullRefreshProc; AUser: Pointer);
   end;
 
+  { R-06: kilit teshisi. IVdbBackend'e metot EKLENMEZ; SHOW LOCKS yalniz bu
+    opsiyonel arayuzu destekleyen motorlarda GERCEK sayilari raporlar.
+    Desteklenmiyorsa 'n/a' yazilir - uydurma kilit tablosu URETILMEZ. }
+  TVdbDiagLockInfo = record
+    LockDepth: Integer;        // su anki ic ice giris derinligi (0 = islem disi)
+    LockMaxDepth: Integer;     // gorulmus en yuksek derinlik
+    MaintenanceLockMs: Integer; // bakim kilidi bekleme suresi (ms)
+  end;
+
+  IVdbDiagHost = interface
+    ['{A3D6F1B8-2C74-4E9A-8B31-5F0C2E7D9146}']
+    { Salt okunur; kilit ALMAZ, yazmaz. }
+    procedure DiagLockInfo(out AInfo: TVdbDiagLockInfo);
+  end;
+
   { M11: yalnizca temel KV islemleri (transaction/WAL/indeks disarida). }
   IVDbKvStore = interface
     ['{6D8B2E71-4C1A-4F6E-9E3B-7A5C0D2F1A44}']

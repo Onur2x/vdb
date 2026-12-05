@@ -170,6 +170,8 @@ SHOW HOTSPOTS;
 -- R-65: salt okunur saglik ozeti + oneriler; ESIK/ALARM YOK, islem YAPMAZ
 SHOW HEALTH;
 ADVISE;
+-- R-06: salt okunur kilit teshisi (IVdbDiagHost); kilit ALMAZ
+SHOW LOCKS;
 SHOW STATS;
 SHOW SLOW QUERIES;
 ```

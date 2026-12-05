@@ -524,6 +524,67 @@ begin
   CloseAll;
 end;
 
+{ SF13 (R-06): SHOW LOCKS - salt-okunur kilit teshisi. Gercek sayilar
+  IVdbDiagHost'tan gelir; uydurma kilit tablosu yoktur. }
+procedure CaseShowLocks;
+var
+  r: TSqlResult;
+  i: Integer;
+  depthOK, filled, leak: Boolean;
+
+  function Val(const AR: TSqlResult; const AMetric: string): string;
+  var
+    k: Integer;
+  begin
+    Result := '<yok>';
+    for k := 0 to High(AR.Rows) do
+      if AR.Rows[k][0] = AMetric then
+        Result := AR.Rows[k][1];
+  end;
+
+  function IsInt(const S: string): Boolean;
+  var
+    v: Integer;
+  begin
+    Result := TryStrToInt(S, v);
+  end;
+
+begin
+  OpenFresh('locks');
+  Sq.Exec('CREATE TABLE lk (id INTEGER PRIMARY KEY, v TEXT)');
+  Sq.Exec('INSERT INTO lk (id, v) VALUES (1, ''z'')');
+
+  r := Sq.Exec('SHOW LOCKS');
+  Chk('SF13 SHOW LOCKS alanlari', (Length(r.Fields) = 3) and
+    (r.Fields[0] = 'metric') and (r.Fields[1] = 'value') and
+    (r.Fields[2] = 'note'), Format('alan=%d', [Length(r.Fields)]));
+  Chk('SF13 SHOW LOCKS satir var', Length(r.Rows) >= 5,
+    Format('satir=%d', [Length(r.Rows)]));
+  Chk('SF13 SHOW LOCKS destekleniyor', Val(r, 'supported') = 'True',
+    Val(r, 'supported'));
+  depthOK := IsInt(Val(r, 'lock_depth')) and IsInt(Val(r, 'lock_max_depth')) and
+    IsInt(Val(r, 'maintenance_lock_ms'));
+  Chk('SF13 SHOW LOCKS sayisal alanlar', depthOK,
+    Val(r, 'lock_depth') + '/' + Val(r, 'lock_max_depth') + '/' +
+    Val(r, 'maintenance_lock_ms'));
+  Chk('SF13 SHOW LOCKS islem disi depth=0', Val(r, 'lock_depth') = '0',
+    Val(r, 'lock_depth'));
+  filled := True;
+  for i := 0 to High(r.Rows) do
+    if (Trim(r.Rows[i][0]) = '') or (Trim(r.Rows[i][2]) = '') then
+      filled := False;
+  Chk('SF13 SHOW LOCKS alanlar dolu', filled);
+  leak := False;
+  for i := 0 to High(r.Rows) do
+    if (Pos('.odb', r.Rows[i][1]) > 0) or (Pos(':\', r.Rows[i][1]) > 0) or
+       (Pos('.odb', r.Rows[i][2]) > 0) or (Pos(':\', r.Rows[i][2]) > 0) then
+      leak := True;
+  Chk('SF13 SHOW LOCKS yolda dosya yolu yok', not leak);
+  Chk('SF13 bilinmeyen SHOW hala kontrollu hata',
+    not TryExec(Sq, 'SHOW NOPE', err), err);
+  CloseAll;
+end;
+
 begin
   GPass := 0;
   GFail := 0;
@@ -558,6 +619,10 @@ begin
   try CaseShowHealth except
     on E: Exception do begin Inc(GFail);
       WriteLn('FAIL SF12 beklenmeyen hata: ', E.ClassName, ': ', E.Message); end;
+  end;
+  try CaseShowLocks except
+    on E: Exception do begin Inc(GFail);
+      WriteLn('FAIL SF13 beklenmeyen hata: ', E.ClassName, ': ', E.Message); end;
   end;
   WriteLn;
   WriteLn('SONUC: ', GPass, ' PASS, ', GFail, ' FAIL');

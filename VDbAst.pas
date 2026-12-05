@@ -856,7 +856,9 @@ type
     // R-64: salt-okunur teshis yuzeyleri (dosya yolu/sayfa icerigi sizmaz)
     admShowWal, admShowPage, admShowHotspots,
     // R-65: salt-okunur saglik ozeti ve oneriler; esik/alarm YOKTUR
-    admShowHealth, admAdvise
+    admShowHealth, admAdvise,
+    { R-06: SHOW LOCKS - salt-okunur kilit teshisi. Esik/alarm YOK. }
+    admShowLocks
   );
 
   TSqlAdminStmt = class(TSqlStmtNode)

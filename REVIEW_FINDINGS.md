@@ -110,7 +110,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-63 | P3 | `EXPLAIN` yalniz metin plan donduruyordu; makine okunur (JSON) cikti yoktu | EKLENDI (`EXPLAIN [ANALYZE] FORMAT JSON`, kırmızı→yeşil, iki platform) |
 | R-64 | P3 | Yol/sayfa duzeyinde salt-okunur teshis yuzeyi yoktu (`SHOW WAL`/`PAGE`/`HOTSPOTS`) | EKLENDI (dosya yolu/sayfa icerigi sizmayan ozet, kırmızı→yeşil, iki platform) |
 | R-65 | P3 | Birlestirilmis salt-okunur saglik ozeti ve olgusal oneri yuzeyi yoktu (`SHOW HEALTH`/`ADVISE`) | EKLENDI (esik/alarm yok, arac islem yapmaz; kırmızı→yeşil, iki platform) |
-| R-64 | P3 | `SHOW WAL`/`SHOW PAGE`/`SHOW HOTSPOTS` teshis yuzeyleri yoktu; operator icin yalniz elle dosya/istatistik taramasi vardi | EKLENDI (salt okunur, dosya yolu/sayfa icerigi sizdirmaz; kırmızı→yeşil, iki platform) |
+| R-06 | P3 | Kilit teshisi yalniz dahili debug kancalarindaydi; SQL'den okunamayan kilit derinligi/bakim kilidi bekleme suresi (`SHOW LOCKS`) | EKLENDI (IVdbDiagHost + salt okunur `SHOW LOCKS`; kırmızı→yeşil, iki platform) |
 
 ---
 
@@ -3991,6 +3991,91 @@ yuklendi (`fc /b` temiz). Yedekler: `build/s9/VDbAst.pas.r65_fixed.pas`,
 - Replikasyon tanisi R-61 `VdbReplHealth`e baglidir: slot yoksa/okunamazsa
   `repl_state=n/a` gorulur, bu bir ariza iddiasi degildir.
 - `SHOW PAGE` adi tarihseldir; sayfa icerigi degil sayac ozeti verir.
+
+**Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil)
+
+---
+
+### 14.16 R-06 - Kilit teshisi SQL'den okunamiyordu (P3) - EKLENDI
+
+**Durum:** EKLENDI (kirmizi→yesil, iki platform)
+
+**Dosya/satir**
+- `VDbBackendApi.pas` - yeni opsiyonel arayuz `IVdbDiagHost` +
+  `TVdbDiagLockInfo` (LockDepth, LockMaxDepth, MaintenanceLockMs)
+- `VDbBackendV3.pas` - `TVdbBackendV3` arayuz listesine `IVdbDiagHost`;
+  `DiagLockInfo` uygulamasi (`DebugLockDepth`/`DebugLockMaxDepth`/
+  `FMaintenanceLockMs` uzerinden, yalniz okur)
+- `VDbAst.pas` - `TAdminKind` sonuna `admShowLocks`
+- `VDbParser.pas` - `ParseAdmin` SHOW blogunda `LOCKS` dali; ortak SHOW
+  hata mesajina `LOCKS`
+- `VDbExecutor.pas` - `ExecShowLocks` (bildirim + govde + dispatch)
+- `tests/sql_features/sql_features.lpr` - `CaseShowLocks` (SF13, 8 kontrol)
+- `kullanim.md` / `usage.md` - `SHOW LOCKS;` ornegi (TR/EN)
+
+**Mekanizma ve etki (ekleme oncesi)**
+Kilit durumu yalniz dahili test/teshis kancalarinda vardi
+(`DebugLockDepth`, `DebugLockMaxDepth`, `FMaintenanceLockMs`); bunlar
+somut `TVdbBackendV3` sinifindaydi, `IVdbBackend` arayuzunde DEGILDI.
+Bu yuzden SQL katmani (yalniz `IVdbBackend` goren executor) kilit
+derinligini ya da bakim kilidi bekleme suresini soramazdi. `MetricsText`
+de kilit metrigi YAYINLAMAZ (yalniz sayfa/WAL/checkpoint sayaclari).
+
+**Duzeltme**
+- `IVdbBackend` arayuzune metot EKLENMEDI. Yeni opsiyonel arayuz
+  `IVdbDiagHost` tanimlandi; `TVdbBackendV3` onu uygular. Executor
+  `Supports(FT.Backend, IVdbDiagHost, dh)` ile alir (R-61/R-62'de
+  `IVdbReplHost` icin kullanilan desenin aynisi).
+- `SHOW LOCKS` (`metric | value | note`, SALT OKUNUR; kilit ALMAZ,
+  sayac degistirmez):
+  - `supported` = `True`/`False`; desteklenmiyorsa kalanlar `n/a` ve
+    not "bu motor kilit teshisini desteklemiyor" (uydurma tablo YOK).
+  - `lock_depth` (0 = islem kilidi yok, normal), `lock_max_depth`
+    (gorulmus en yuksek ic ice derinlik), `maintenance_lock_ms`
+    (bakim kilidi bekleme suresi).
+  - `busy` = `True`/`False` (LockDepth > 0 turetmesi; not aciklar).
+- **Esik/alarm yoktur**; sayilar verilir, yorum operatorundur. Dosya
+  yolu, segment adi ve sayfa icerigi dondurulmez.
+
+**Test (SF13 - 8 kontrol)**
+- `SHOW LOCKS`: 3 alan (`metric|value|note`), >=5 satir,
+  `supported=True`, `lock_depth`/`lock_max_depth`/`maintenance_lock_ms`
+  sayisal, islem disi `lock_depth=0`, alanlar dolu, hicbir hucrede
+  `.odb`/`:\` yok.
+- `SHOW NOPE` hala kontrollu `ecSyntaxError` verir (mesaj `LOCKS` ile
+  guncellendi, davranis bozulmadi).
+- Kirmizi (HEAD) surumde `SHOW LOCKS` parser'da taninmadigi icin
+  `FAIL SF13 beklenmeyen hata`.
+
+**Kanit (kirmizi→yesil)**
+
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows yesil | 79 PASS, 0 FAIL | `build/s9/sqlf/run_r06_green.log` |
+| Windows kirmizi (HEAD, komut yok) | 71 PASS, 1 FAIL (`SF13 ... bekleniyor`) | `build/s9/sqlf/run_r06_red.log` |
+| Windows yesil 2 (restore sonrasi) | 79 PASS, 0 FAIL | `build/s9/sqlf/run_r06_green2.log` |
+| Linux yesil (fpc 3.2.2) | 79 PASS, 0 FAIL | `/tmp/vdb_sqlf_r06green_nIz7J8/run.log` |
+| Linux kirmizi | 71 PASS, 1 FAIL | `/tmp/vdb_sqlf_r06red_OPQNfy/run.log` |
+| Linux yesil 2 (restore sonrasi) | 79 PASS, 0 FAIL | `/tmp/vdb_sqlf_r06green2_aOh3OP/run.log` |
+| Hedefli kapilar | 11/11 PASS | `build/s9/r62_gates.log` |
+| Regresyon kapilari | 9/9 PASS (repl_v3 139, sql_features 79) | `build/s9/r62_reg.log` |
+
+Kirmizi kopya HEAD `6ae5a0d` kaynaklaridir; kaynak `_fixed` ile geri
+yuklendi (`fc /b` temiz). Yedekler: `build/s9/VDbAst.pas.r06_fixed.pas`,
+`VDbParser.pas.r06_fixed.pas`, `VDbExecutor.pas.r06_fixed.pas`,
+`VDbBackendApi.pas.r06_fixed.pas`, `VDbBackendV3.pas.r06_fixed.pas`,
+`sql_features.lpr.r06_fixed.lpr`; kirmizi: `build/s9/*.r06_red.pas`.
+
+**Kalan sinir**
+- Raporlanan sey yalniz kapi (FEngCs) derinligi ve bakim kilidi bekleme
+  suresidir; satir/sayfa duzeyinde kilit SAHIPLERI listesi YOKTUR
+  (kilidi tutan is parcacigi/sorgu kimligi izlenmiyor).
+- `busy` bir TURETMEDIR: yalniz `LockDepth > 0`. Baska bir is parcaciginin
+  kilidi bu oturumun derinliginde gorunmez (kilit sayaci is parcacigi
+  kapsamlidir).
+- Farkli motorlar `IVdbDiagHost` uygulamazsa `supported=False` + `n/a`
+  gorulur; bu bir ariza iddiasi degildir.
+- Esik/alarm/otomatik mudahale yoktur (R-61/R-65 ilkesiyle ayni).
 
 **Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil)
 
