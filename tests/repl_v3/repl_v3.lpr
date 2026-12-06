@@ -2462,6 +2462,148 @@ begin
   end;
 end;
 
+{ SK19-03: sifreli gunluk nonce'i CSPRNG'den gelmeli (zaman/tick/Random
+  degil) ve sayac tasmasi REDDEDILMELI (sarma = nonce tekrari = CTR
+  gizliligi kirilmasi). Kaynak hatasi fail-closed: gunluk acilmaz, duz
+  metin fallback YOK. }
+procedure RunM;
+var
+  dir, db, db2, rep, hit: string;
+  be: TVdbBackendV3;
+  rd: TVdbLogReader;
+  mn, mx0, mx1, mx2: Int64;
+  ok, encErr: Boolean;
+  need: TBytes;
+begin
+  dir := GRoot + 'm';
+  WipeDir(dir);
+  ForceDirectories(dir);
+  db := dir + PathDelim + 'm.odb';
+  db2 := dir + PathDelim + 'm2.odb';
+  need := BytesOf(CANARY);
+  be := nil;
+  rd := nil;
+  VdbLogDebugFailNonceRandom := False;
+  VdbLogDebugNonceCounter := 0;
+  try
+    { m1 (kontrol): sifreli gunluk normal calisiyor. }
+    be := OpenEnc(db, 0);
+    try
+      be.EnableChangeLog(True);
+      be.Put(9101, BytesOf('m-bir'));
+      be.Flush;
+    finally
+      FreeAndNil(be);
+    end;
+    rd := TVdbLogReader.Create(db, GKey);
+    try
+      ok := rd.SeqRange(mn, mx0);
+    finally
+      FreeAndNil(rd);
+    end;
+    Chk('m1_sifreli_gunluk_yazildi', ok and (mx0 >= 1),
+      Format('max=%d', [mx0]));
+
+    { m2/m3 (ASIL KANIT): sayac tukendiginde sifreli yazim REDDEDILMELI.
+      Eski kodda Inc sarmasi sessizce 0'a donup ILK nonce'u tekrar
+      kullaniyordu (test bu yuzden kirmizi). }
+    VdbLogDebugNonceCounter := High(QWord);
+    be := OpenEnc(db, 0);
+    encErr := False;
+    rep := '';
+    try
+      be.EnableChangeLog(True);
+      be.Put(9102, BytesOf('m-tasma'));
+      be.Flush;
+    except
+      on E: Exception do
+      begin
+        encErr := True;
+        rep := E.ClassName + ': ' + E.Message;
+      end;
+    end;
+    VdbLogDebugNonceCounter := 0;
+    FreeAndNil(be);
+    Chk('m2_sayac_tasmasi_reddedildi',
+      encErr and (Pos('nonce sayaci', rep) > 0), rep);
+
+    rd := TVdbLogReader.Create(db, GKey);
+    try
+      ok := rd.SeqRange(mn, mx1);
+    finally
+      FreeAndNil(rd);
+    end;
+    Chk('m3_tasma_sonrasi_gunluk_degismedi', ok and (mx1 = mx0),
+      Format('once=%d sonra=%d', [mx0, mx1]));
+
+    { m4 (restart): tasma denemesinden sonra gunluk hala kullanilabilir. }
+    be := OpenEnc(db, 0);
+    try
+      be.EnableChangeLog(True);
+      be.Put(9103, BytesOf(CANARY));
+      be.Flush;
+    finally
+      FreeAndNil(be);
+    end;
+    rd := TVdbLogReader.Create(db, GKey);
+    try
+      ok := rd.SeqRange(mn, mx2);
+    finally
+      FreeAndNil(rd);
+    end;
+    Chk('m4_tasma_sonrasi_normal_yazim', ok and (mx2 > mx1),
+      Format('once=%d sonra=%d', [mx1, mx2]));
+    ok := DirContainsBytes(VdbLogDirOf(db), need, hit);
+    Chk('m5_gunlukte_canary_yok', not ok, 'hit=' + hit);
+
+    { m6/m7: CSPRNG hatasi FAIL-CLOSED olmali; duz metin gunluk YAZILMAMALI. }
+    VdbLogDebugFailNonceRandom := True;
+    be := OpenEnc(db2, 0);
+    encErr := False;
+    rep := '';
+    try
+      be.EnableChangeLog(True);
+    except
+      on E: Exception do
+      begin
+        encErr := True;
+        rep := E.ClassName + ': ' + E.Message;
+      end;
+    end;
+    VdbLogDebugFailNonceRandom := False;
+    FreeAndNil(be);
+    Chk('m6_csprng_hatasi_fail_closed',
+      encErr and ((Pos('CSPRNG', rep) > 0) or (Pos('nonce', rep) > 0)), rep);
+    ok := DirectoryExists(VdbLogDirOf(db2)) and
+      DirContainsBytes(VdbLogDirOf(db2), need, hit);
+    Chk('m7_csprng_hatasinda_duz_metin_gunluk_yok', not ok, 'hit=' + hit);
+
+    { m8/m9: kaynak geri gelince yeni backend ile yeniden acilir ve sifreli
+      yazar (fail-closed kalici bir bozulma degil). }
+    be := OpenEnc(db2, 0);
+    ok := True;
+    rep := '';
+    try
+      be.EnableChangeLog(True);
+      be.Put(9201, BytesOf('m-csprng-sonra'));
+      be.Flush;
+    except
+      on E: Exception do
+      begin
+        ok := False;
+        rep := E.ClassName + ': ' + E.Message;
+      end;
+    end;
+    FreeAndNil(be);
+    Chk('m8_csprng_sonrasi_yeniden_acilis', ok, rep);
+    ok := DirContainsBytes(VdbLogDirOf(db2), need, hit);
+    Chk('m9_yeniden_acilista_canary_yok', not ok, 'hit=' + hit);
+  finally
+    VdbLogDebugFailNonceRandom := False;
+    VdbLogDebugNonceCounter := 0;
+  end;
+end;
+
 { --- cocuk surec modlari -------------------------------------------------- }
 procedure ChildPump;
 var
@@ -2562,6 +2704,8 @@ begin
   RunK;
   WriteLn('BILGI grup L: SK19-04 .vrgp taban adi MAC kapsami');
   RunL;
+  WriteLn('BILGI grup M: SK19-03 sifreli gunluk nonce CSPRNG + sayac tasmasi');
+  RunM;
 
   WriteLn('SONUC: ', GPass, ' PASS, ', GFail, ' FAIL, ', GNotRun, ' NOTRUN');
   if GFail > 0 then

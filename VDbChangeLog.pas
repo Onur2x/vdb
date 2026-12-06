@@ -46,7 +46,7 @@ interface
 
 uses
   SysUtils, Classes, Generics.Collections, DateUtils, VDbCrc32, VDbSync,
-  VDbCryptoCore
+  VDbCryptoTypes, VDbCryptoRandom, VDbCryptoCore
   {$IFDEF WINDOWS}, Windows{$ENDIF}
   {$IFDEF UNIX}, BaseUnix{$ENDIF}
   , SyncObjs;
@@ -341,6 +341,15 @@ function VdbLogFormatTimestamp(Ms: Int64): string;
   yerel UTC farki (yaz saati dahil) uygulanir. }
 function VdbLogWallMsToUtcMs(WallMs: Int64): Int64;
 
+{ SK19-03: YALNIZ TEST kancalari. Uretimde False/0 kalir.
+  VdbLogDebugFailNonceRandom: sifreli gunluk acilisinda CSPRNG cagrisi
+    basarisiz sayilir -> gunluk fail-closed kapanir (duz metin fallback YOK).
+  VdbLogDebugNonceCounter: 0 degilse sifreli acilista nonce sayaci bu
+    degerle baslar -> sayac tasmasi reddi sinanir. }
+var
+  VdbLogDebugFailNonceRandom: Boolean;
+  VdbLogDebugNonceCounter: QWord;
+
 { REPLIKASYON: ham grup baytlarini kayitlara cozer (END atilir; taban
   kaydi cozulmez -> False). Basarida True. }
 function VdbLogDecodeGroup(const AData: TBytes;
@@ -539,6 +548,13 @@ procedure LogNonce(var C: TVdbLogCrypto; out N: TBytes);
 var
   ctr: QWord;
 begin
+  { SK19-03: sayac tasmasi REDDEDILIR. Sarmayi sessizce kabul etmek ayni
+    salt altinda nonce'u TEKRARLARDI (CTR'de anahtar akisi yeniden kullanimi
+    -> gizlilik kirilir). Fail-closed: sifreli gunluk yazimi durur; duz metin
+    fallback YOK. }
+  if C.NonceCounter = High(QWord) then
+    raise EVdbChangeLog.Create(
+      'degisim gunlugu: nonce sayaci tukendi (sifreli yazim durduruldu)');
   SetLength(N, VDBLOG_ENC_NONCE);
   Inc(C.NonceCounter);
   ctr := C.NonceCounter;
@@ -841,7 +857,7 @@ procedure TVdbChangeLog.Open(const ADbPath: string; ACreate: Boolean;
 var
   lastSeq: Int64;
   lastGen, lastSeg: LongWord;
-  hdr, tmpKey: TBytes;
+  hdr, tmpKey, saltBytes: TBytes;
   segCrypto: TVdbLogCrypto;
   segFlags: LongWord;
   segKeyId: QWord;
@@ -857,10 +873,39 @@ begin
   LogDerive(FKey, FCrypto);
   if FCrypto.Encrypted then
   begin
-    Randomize;
-    FCrypto.NonceSalt := QWord(VdbLogNowMs) xor QWord(GetTickCount64) xor
-      (QWord(Random(MaxInt)) shl 21) xor QWord(Random(MaxInt));
+    { SK19-03: nonce salt'i CSPRNG'DEN gelir (Windows CryptoAPI /
+      /dev/urandom; provider varsa onun CSPRNG'si). ONCEDEN zaman +
+      GetTickCount64 + Random(MaxInt) karisimiydi: kriptografik degildi ve
+      ayni saat tikinde acilan iki surec AYNI salt'i (ve sayac 0'dan
+      basladigi icin AYNI nonce'lari) uretebiliyordu -> CTR gizliligi
+      kirilirdi. Kaynak hatasi FAIL-CLOSED: gunluk acilmaz (FError) ve
+      duz metin fallback YAPILMAZ. On-disk bicim DEGISMEDI (nonce yine
+      16 bayt: salt 8 + sayac 8), bu yuzden surum yukseltmesi gerekmez. }
+    if VdbLogDebugFailNonceRandom then
+    begin
+      FError := 'nonce salt uretilemedi (CSPRNG): test enjeksiyonu';
+      Exit;
+    end;
+    saltBytes := nil;
+    try
+      VDbCryptoOsRandomBytes(saltBytes, 8);
+    except
+      on E: Exception do
+      begin
+        FError := 'nonce salt uretilemedi (CSPRNG): ' + E.Message;
+        Exit;
+      end;
+    end;
+    if Length(saltBytes) <> 8 then
+    begin
+      FError := 'nonce salt uretilemedi (CSPRNG): eksik bayt';
+      Exit;
+    end;
+    FCrypto.NonceSalt := ReadU64(saltBytes, 0);
     FCrypto.NonceCounter := 0;
+    { Yalniz test: sayac tasmasi reddini sinamak icin baslangic degeri. }
+    if VdbLogDebugNonceCounter <> 0 then
+      FCrypto.NonceCounter := VdbLogDebugNonceCounter;
   end;
   if not DirectoryExists(FDir) then
   begin

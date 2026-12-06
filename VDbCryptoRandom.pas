@@ -25,7 +25,8 @@ unit VDbCryptoRandom;
 interface
 
 uses
-  SysUtils, Classes,
+  SysUtils, Classes
+  {$IFDEF MSWINDOWS}, Windows{$ENDIF},
   VDbCryptoTypes, VDbCryptoProvider;
 
 { Rastgele bayt uretir. Etkin provider'in CSPRNG'si tercih edilir

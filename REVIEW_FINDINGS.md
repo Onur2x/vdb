@@ -118,6 +118,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | SK19-01 | KRITIK | Standby yazma izni backend geneli tek Boolean'di; apply thread izin alinca baska oturum standby yasagini asabiliyordu (split-brain) | DÜZELTİLDİ (is parcacigi kapsamli `TVdbGate` izni; kırmızı→yeşil, iki platform; ayrıntı §14.20) |
 | SK19-02 | KRITIK | ChangeLog fsync'i WAL `AwaitDurable`'dan once calisiyordu; WAL'de durabil olmayan commit gunlukte kalici olup hayalet commit uretebiliyordu | DÜZELTİLDİ (durabil gunluk modunda WAL fsync'i ChangeLog oncesi; kırmızı→yeşil, iki platform; ayrıntı §14.21) |
 | SK19-04 | KRITIK | `.vrgp` grubunda taban adi (BaseName) MAC kapsami disindaydi; ayni uzunlukta ad degistirilerek yanlis taban imajina yonlendirme yapilabiliyordu | DÜZELTİLDİ (ad MAC girdisine katildi, surum v4 + v3 reddi, sabit zamanli MAC, fazla bayt reddi; kırmızı→yeşil, iki platform; ayrıntı §14.22) |
+| SK19-03 | KRITIK | Sifreli gunluk AES-CTR nonce salt'i `Randomize`/`Random(MaxInt)` + saat/tick karisimiydi (CSPRNG degil); ayni tikte acilan iki surec ayni nonce'lari uretebiliyordu -> CTR gizliligi kirilirdi | DÜZELTİLDİ (salt OS CSPRNG'den, hata fail-closed; sayac tasmasi reddi; on-disk bicim degismedi; kırmızı→yeşil, iki platform; ayrıntı §14.23) |
 
 ---
 
@@ -4495,6 +4496,96 @@ sabiti; `fc /b` fixed kopyalariyla temiz).
   kurulmalidir (bilincli fail-closed karar).
 
 **Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil)
+
+---
+
+### 14.23 SK19-03 - Sifreli gunluk nonce CSPRNG degildi (KRITIK) - DUZELTILDI
+
+**Durum:** DUZELTILDI (kirmizi→yesil, iki platform)
+
+**Dosya/satir**
+- `VDbChangeLog.pas` - `uses` icine `VDbCryptoTypes, VDbCryptoRandom` eklendi.
+- `VDbChangeLog.pas` - `LogNonce` (~538): sayac `High(QWord)` ise
+  `EVdbChangeLog` firlatilir ('nonce sayaci tukendi (sifreli yazim
+  durduruldu)'). Sarmayi sessizce kabul etmek ayni salt altinda nonce'u
+  TEKRARLARDI.
+- `VDbChangeLog.pas` - `TVdbChangeLog.Open` (~874-905): `Randomize` /
+  `Random(MaxInt)` / `VdbLogNowMs` xor `GetTickCount64` kaldirildi ->
+  `VDbCryptoOsRandomBytes(saltBytes, 8)` + `ReadU64`. Kaynak hatasi /
+  eksik bayt -> `FError := 'nonce salt uretilemedi (CSPRNG): ...'` + `Exit`
+  (gunluk acilmaz; duz metin fallback YOK).
+- `VDbChangeLog.pas` - test kancalari (`VdbLogDebugFailNonceRandom`,
+  `VdbLogDebugNonceCounter`); uretimde False/0.
+- `VDbCryptoRandom.pas` - `uses` duzeltmesi (`{$IFDEF MSWINDOWS}, Windows{$ENDIF}`):
+  bu birim ilk kez derlendiginde `BOOL`/`GetLastError` bulunamiyordu (mevcut
+  gizli derleme hatasi, SK19-03 ile ortaya cikti).
+- `tests/repl_v3/repl_v3.lpr` - yeni grup M (`RunM`, m1..m9).
+
+**Mekanizma ve etki (once)**
+Nonce = salt(8) + sayac(8). Salt `Random(MaxInt)` + saat/tick karisimiydi;
+`Randomize` LCG'yi `Now`/`GetTickCount64` ile tohumlar. Kriptografik
+rastgelelik yoktu. Ayni saat tikinde/ayni tohumla acilan iki surec AYNI
+salt'i ve (sayac 0'dan basladigi icin) AYNI nonce'lari uretebiliyordu -> ayni
+anahtar + ayni nonce = AES-CTR anahtar akisi yeniden kullanimi. Bu, sifreli
+degisim gunlugunun gizliligini tamamen kirar (bilinen acik metin XOR'u
+kolayca geri verir).
+
+**Duzeltme**
+- Salt artik OS CSPRNG'sinden: Windows CryptoAPI (`CryptGenRandom`) /
+  Unix `/dev/urandom` (`VDbCryptoRandom.VDbCryptoOsRandomBytes`; provider
+  secildiyse onun CSPRNG'si). Zaman tabanli LCG fallback YOK.
+- Kaynak hatasi FAIL-CLOSED: gunluk acilmaz (`FError`), sifreli yazim
+  durur; duz metin fallback YAPILMAZ.
+- Sayac `High(QWord)` ise yazim reddedilir (nonce tekrari imkansiz).
+- On-disk bicim DEGISMEDI (nonce yine 16 bayt: salt 8 + sayac 8), bu yuzden
+  surum yukseltmesi/migration gerekmedi; eski dosyalar ayni bicimde okunur.
+
+**Test (grup M, 9 kontrol)**
+- m1 (kontrol) sifreli gunluk normal yazilir.
+- m2 ASIL KANIT: sayac tukendiginde (`High(QWord)`) sifreli yazim
+  'nonce sayaci' hatasiyla REDDEDILIR (eski kodda sarma sessizce gecerdi).
+- m3 tasma denemesinden sonra gunluk degismez (hayalet kayit yok).
+- m4 tasma sonrasi normal yazim devam eder (yeniden acilis).
+- m5 gunluk dizininde canary (duz metin sizinti) yok.
+- m6 ASIL KANIT: CSPRNG hatasi FAIL-CLOSED (gunluk acilmaz, hata yukari).
+- m7 CSPRNG hatasinda duz metin gunluk YAZILMAMIS.
+- m8/m9 kaynak geri gelince yeniden acilir ve sifreli yazar; canary yok.
+
+**Kanit (kirmizi→yesil)**
+
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows yesil | 166 PASS, 0 FAIL | `build/s9/sk19_03_green.log` |
+| Windows kirmizi (HEAD kodu + yeni test) | 163 PASS, 3 FAIL (m2,m3,m6) | `build/s9/sk19_03_red.log` |
+| Windows yesil 2 (restore sonrasi) | 166 PASS, 0 FAIL | `build/s9/sk19_03_green2/repl_v3.run.log` |
+| Linux yesil (fpc 3.2.2) | 166 PASS, 0 FAIL | `/tmp/vdb_rpl03_sk19_03_green_5zuxmz/run.log` |
+| Linux kirmizi | 163 PASS, 3 FAIL (m2,m3,m6) | `/tmp/vdb_rpl03_sk19_03_red4_yEdDnV/run.log` (`build/s9/sk19_03_linux_red.txt`) |
+| Linux yesil 2 (restore sonrasi) | 166 PASS, 0 FAIL | `/tmp/vdb_rpl03_sk19_03_green2_tidlhH/run.log` (`build/s9/sk19_03_linux_green2.txt`) |
+| Hedefli kapilar | 11/11 PASS | `build/s9/r62_gates.log` |
+| Regresyon kapilari | 9/9 PASS (repl_v3 166, sql_features 90) | `build/s9/r62_reg.log` |
+
+Kirmizi mesajlar: `FAIL m2_sayac_tasmasi_reddedildi`,
+`FAIL m3_tasma_sonrasi_gunluk_degismedi - once=2 sonra=3`,
+`FAIL m6_csprng_hatasi_fail_closed`. Yesil m2:
+`EVdbChangeLog: degisim gunlugu: nonce sayaci tukendi (sifreli yazim
+durduruldu)`; m6: `EVdbBackendV3: degisim gunlugu acilamadi: nonce salt
+uretilemedi (CSPRNG): test enjeksiyonu`.
+Yedekler `build/s9/VDbChangeLog.pas.sk19_03_fixed.pas`,
+`build/s9/VDbCryptoRandom.pas.sk19_03_fixed.pas`,
+`build/s9/repl_v3.lpr.sk19_03_fixed.lpr`; kirmizi
+`build/s9/VDbChangeLog.pas.sk19_03_red.pas` (HEAD + yalniz test kancasi
+bildirimleri; `fc /b` uc dosyada temiz).
+
+**Kalan sinir**
+- Bu duzeltme yerel gunluk nonce uretimini duzeltir. Salt artik CSPRNG'den
+  gelir; ayni salt'in iki AYRI MAKINE/surecte tekrar etme olasiligi CSPRNG ciktisina baglidir (8 bayt salt, dogum gunu siniri
+  ~2^32 nonce/salt cifti; pratikte yeterli). Cok yuksek hacimde salt
+  rotasyonu ileride degerlendirilebilir.
+- Sayac tukenmesi (2^64 kayit/salt) pratikte ulasilamaz; yine de fail-closed
+  reddedilir.
+
+**Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil)
+
 
 
 
