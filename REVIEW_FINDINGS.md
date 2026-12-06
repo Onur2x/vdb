@@ -113,6 +113,8 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-06 | P3 | Kilit teshisi yalniz dahili debug kancalarindaydi; SQL'den okunamayan kilit derinligi/bakim kilidi bekleme suresi (`SHOW LOCKS`) | EKLENDI (IVdbDiagHost + salt okunur `SHOW LOCKS`; kırmızı→yeşil, iki platform) |
 | R-66 | P3 | `ANALYZE` ortalama satir uzunlugunu (`avg_row_len`) yalnizca ilk kolondan hesapliyordu; cok kolonlu tabloda deger cok kucuk cikiyordu | DÜZELTİLDİ (tum kolonlar + satir siniri kontrolu; kırmızı→yeşil, iki platform) |
 | R-67 | P2 | `TBLSTATS` istatistik paketi min/max'i HAM yaziyordu; deger `\|`, `;`, `:` veya `,` icerince kayit bozuluyor, CBO seciciligi ve `SHOW STATS TABLE` yanlis oluyordu | DÜZELTİLDİ (ayrac-guvenli `TBLSTATS2` paket + eski kayitlarla geriye uyum; kırmızı→yeşil, iki platform) |
+| R-68 | P3 | Tani yuzeylerinde boolean bicimi tutarsizdi (`SHOW HEALTH` kucuk harf `true/false`, digerleri `True/False`) ve `EXPLAIN ANALYZE` suresi `Integer`e kirpiliyordu (>24 gun tasma) | DÜZELTİLDİ (bicim birlestirildi kırmızı→yeşil iki platform; sure `Int64` — derleme duzeyi, calisma-zamani kirmizi uretilemez) |
+| R-69 | P3 | `SHOW STATS TABLE` min/max gercek veri degerini gosteriyor; maskeleme talebi CBO aralik tahminiyle celisiyor | INCELENDI, DEGISTIRILMEDI (karar: min/max gercek kalir; CBO `StatsOf` bu degerlere bagli. Ayrintı §14.19) |
 
 ---
 
@@ -4181,4 +4183,109 @@ kirmizi: `build/s9/*.sf14_red.pas`.
 
 **Guven:** yuksek (iki platformda kirmizi→yesil; 4 tam olarak iki buga
 karsilik geldi; 11+9 kapi yesil)
+
+---
+
+### 14.18 R-68 - Tani boolean bicimi tutarsizligi + EXPLAIN suresi 32-bit (P3) - DUZELTILDI
+
+**Durum:** DUZELTILDI (boolean bicimi: iki platformda kirmizi→yesil;
+execMs: derleme duzeyi tip duzeltmesi — calisma-zamani kirmizi uretilemez).
+
+**Dosya/satir**
+- `VDbExecutor.pas` - `ExecShowHealth`: `cache_supported` / `wal_supported`
+  degerleri `'true'`/`'false'` yerine `BoolToStr(..., True)` (`True`/`False`)
+- `VDbExecutor.pas` - `ExecExplain`: `execMs` artik `Int64`; sure dogrudan
+  `VdbTickMs - t0` ile atanir (`Integer(...)` kirpmasi kaldirildi)
+- `tests/sql_features/sql_features.lpr` - SF12'ye 1 kontrol eklendi
+  (boolean bicimi `True/False`); baseline 89 -> 90 PASS
+
+**Mekanizma ve etki (duzeltme oncesi)**
+1. `SHOW HEALTH` `cache_supported`/`wal_supported` kucuk harf `true/false`
+   donduruyordu; `SHOW WAL`, `SHOW LOCKS`, `SHOW STATS` ise `BoolToStr(...,
+   True)` ile `True/False` donduruyordu. Kirilma degil, API tutarsizligi;
+   istemciler ayni anlami farkli bicimde goruyordu.
+2. `ExecExplain` ANALYZE suresini `i := Integer(VdbTickMs - t0)` ile 32-bit
+   `Integer`e kirpiyordu. 2^31 ms (~24.8 gun) ustunde deger negatife
+   donebilirdi. Pratikte ulasilmasi zor, ama tip yanlisti.
+
+**Duzeltme**
+- Boolean: `SHOW HEALTH` digerleriyle ayni `BoolToStr(..., True)` bicimini
+  kullanir. Cikti artik tum tani yuzeylerinde `True`/`False`.
+- Sure: `execMs: Int64` ve `execMs := VdbTickMs - t0` (kirpma yok);
+  JSON `execution_ms` ve metin `Execution Time:` ayni 64-bit degeri yazar.
+
+**Test**
+- SF12'ye eklendi: `wal_supported` ve `cache_supported` degerleri tam
+  olarak `'True'` veya `'False'` olmali. HEAD'de deger `true` oldugundan
+  kontrol KIRMIZI; duzeltmede YESIL (SF12 11 -> 12 kontrol, toplam 90).
+- execMs 32-bit tasmasi testte uretilemez (>24 gun gercek sure gerekir);
+  bu nedenle R-68'in sure kismi DERLEME DUZEYI tip duzeltmesi olarak
+  dogrulanir, calisma-zamani kirmizi YOKTUR. Durustce boyle belgelendi.
+
+**Kanit (kirmizi→yesil)**
+
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows yesil | 90 PASS, 0 FAIL | `build/s9/sqlf/run_r68_green.log` |
+| Windows kirmizi (HEAD, `true/true`) | 89 PASS, 1 FAIL (`SF12 ... true/true`) | `build/s9/sqlf/run_r68_red.log` |
+| Windows yesil 2 (restore sonrasi) | 90 PASS, 0 FAIL | `build/s9/sqlf/run_r68_green2.log` |
+| Linux yesil (fpc 3.2.2) | 90 PASS, 0 FAIL | `/tmp/vdb_sqlf_r68green_Y3ZYTY/run.log` |
+| Linux kirmizi | 89 PASS, 1 FAIL (`true/true`) | `/tmp/vdb_sqlf_r68red_Aw2TIj/run.log` |
+| Linux yesil 2 (restore sonrasi) | 90 PASS, 0 FAIL | `/tmp/vdb_sqlf_r68green2_Y9xNKG/run.log` |
+| Hedefli kapilar | 11/11 PASS | `build/s9/r62_gates.log` |
+| Regresyon kapilari | 9/9 PASS (repl_v3 139, sql_features 90) | `build/s9/r62_reg.log` |
+
+Kirmizi kopya HEAD `6bbf862` kaynagidir; kaynak `_fixed` ile geri
+yuklendi (`fc /b` temiz). Yedekler:
+`build/s9/VDbExecutor.pas.r68_fixed.pas`,
+`sql_features.lpr.r68_fixed.lpr`; kirmizi: `build/s9/VDbExecutor.pas.r68_red.pas`.
+
+**Kalan sinir**
+- execMs tip duzeltmesi icin calisma-zamani kirmizi kanit yoktur (yalniz
+  derleyici tipi ve kod incelemesi); >24 gun suren tek sorgu gercekte
+  olculmedi.
+- Boolean bicim degisikligi cikti bicimini degistirir; eski kucuk-harf
+  degerine gore ayristiran istemci varsa etkilenir (SF12 harf buyuklugu
+  kontrol etmiyordu, bu yuzden mevcut testler bozulmadi).
+
+**Guven:** yuksek (boolean: iki platformda kirmizi→yesil; execMs: tip
+duzeltmesi, iki platformda derlenip 90/90 yesil)
+
+---
+
+### 14.19 R-69 - `SHOW STATS TABLE` min/max gorunumu (P3) - DEGISIKLIK YAPILMADI (karar)
+
+**Durum:** INCELENDI, BILINCLI OLARAK DEGISTIRILMEDI (karar kaydi)
+
+**Dosya/satir**
+- `VDbExecutor.pas:24486-24497` - `StatsOf`: CBO aralik seciciligi
+  `ColStats[q].MinVal` / `MaxVal` degerlerini `VDbParseFloat` ile okur.
+- `VDbExecutor.pas:26376-26377` - `SHOW STATS TABLE` bu degerleri dogrudan
+  gorunume yazar.
+
+**Mekanizma**
+`SHOW STATS TABLE` min/max alanlari gercek veri degerlerini gosterir. Bu
+degerler ayni zamanda CBO'nun sayisal aralik tahmininde (indeksli kolon +
+`BETWEEN`/karsilastirma) kullanilir. Kalici istatistikte min/max'i
+maskelemek (veya degistirmek) CBO'nun secicilik tahminini bozar; yani
+teshis gorunumu icin yapilan bir gizleme dogrudan plan kalitesini
+dusurur. Yalniz gorunum katmaninda (`Res.Rows[..][6/7]`) maskeleme teknik
+olarak mumkundur ve CBO'yu etkilemez.
+
+**Karar**
+Kullanici karari: **dokunulmadi** - min/max gercek deger olarak kalir.
+Gerekce: (a) CBO aynen calisir; (b) operatorun teshis icin gordugu
+min/max, plan tahmininde kullanilan degerle aynidir (tutarlilik);
+(c) bu yuzey yalniz `SHOW STATS TABLE` ile acikca istenen bir ciktidir.
+Bu nedenle bu madde icin kod degisikligi ve commit YOKTUR.
+
+**Kalan sinir**
+- `SHOW STATS TABLE` hassas veri degerlerini (min/max) gostermeye devam
+  eder; yetkilendirme/RLS modeli olmadigi icin bu yuzeyi kimin
+  cagirabildigi ayrica ele alinmalidir. Ileride maskeleme gerekirse
+  YALNIZ gorunum katmani degistirilmeli, depolanan istatistik
+  DEGISTIRILMEMELIDIR.
+
+**Guven:** yuksek (CBO bagimliligi kodda dogrulandi; karar kayitli)
+
 

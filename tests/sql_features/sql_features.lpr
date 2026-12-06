@@ -500,6 +500,14 @@ begin
     IsNum(Val(r1, 'data_file_bytes')), Val(r1, 'data_file_bytes'));
   Chk('SF12 SHOW HEALTH wal_supported var',
     Val(r1, 'wal_supported') <> '<yok>', Val(r1, 'wal_supported'));
+  { R-68: boolean bicimi TUM tani yuzeylerinde ayni olmali: True/False.
+    (HEAD'de SHOW HEALTH kucuk harf true/false donuyordu -> kirmizi.) }
+  Chk('SF12 SHOW HEALTH boolean bicimi True/False',
+    ((Val(r1, 'wal_supported') = 'True') or
+     (Val(r1, 'wal_supported') = 'False')) and
+    ((Val(r1, 'cache_supported') = 'True') or
+     (Val(r1, 'cache_supported') = 'False')),
+    Val(r1, 'wal_supported') + '/' + Val(r1, 'cache_supported'));
   Chk('SF12 SHOW HEALTH yolda dosya yolu yok', not HasLeak(r1));
 
   { ADVISE: salt okunur; ikinci kosu ayni sayida satir vermeli. }

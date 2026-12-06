@@ -24259,7 +24259,9 @@ var
   nonSeqPath: Boolean;
   // R-63: FORMAT JSON icin ANALYZE sayilari (yalniz Analyze=True iken dolar;
   // aksi halde JSON'da null yazilir — uydurma deger YOK).
-  actualRows, execMs: Integer;
+  actualRows: Integer;
+  // R-68: execMs 64-bit; 32-bit kirpma >24 gun tasmasina yol aciyordu.
+  execMs: Int64;
 
   function SeqEst(RowCount: Int64): TVdbCostEstimate;
   begin
@@ -24747,11 +24749,10 @@ begin
   begin
     t0 := VdbTickMs;
     innerR := Execute(Stmt.Inner);
-    i := Integer(VdbTickMs - t0);
-    execMs := i;
+    execMs := VdbTickMs - t0;
     actualRows := Length(innerR.Rows);
     Add('Actual Rows: ' + IntToStr(Length(innerR.Rows)));
-    Add('Execution Time: ' + IntToStr(i) + ' ms');
+    Add('Execution Time: ' + IntToStr(execMs) + ' ms');
   end;
 
   { R-63: FORMAT JSON — tek satir, tek hucre. Duz metin plan ciktisi
@@ -26037,7 +26038,7 @@ begin
   cs := FT.Backend.GetCacheStats;
   if cs.Supported then
   begin
-    AddRow('cache_supported', 'true', '');
+    AddRow('cache_supported', BoolToStr(True, True), '');
     AddRow('cache_hits', IntToStr(cs.Hits), '');
     AddRow('cache_misses', IntToStr(cs.Misses), '');
     if (cs.Hits + cs.Misses) > 0 then
@@ -26050,10 +26051,10 @@ begin
     AddRow('pool_pages', IntToStr(cs.PoolPages), '');
   end
   else
-    AddRow('cache_supported', 'false', 'onbellek desteklenmiyor');
+    AddRow('cache_supported', BoolToStr(False, True), 'onbellek desteklenmiyor');
   if FT.Backend.LogSupported then
   begin
-    AddRow('wal_supported', 'true', '');
+    AddRow('wal_supported', BoolToStr(True, True), '');
     if FT.Backend.LogRangeInfo(minSeq, maxSeq, minTs, maxTs, baseCount) then
     begin
       AddRow('wal_min_seq', IntToStr(minSeq), '');
@@ -26070,7 +26071,7 @@ begin
   end
   else
   begin
-    AddRow('wal_supported', 'false', 'gunluk kapali');
+    AddRow('wal_supported', BoolToStr(False, True), 'gunluk kapali');
     AddRow('wal_min_seq', 'n/a', 'gunluk kapali');
     AddRow('wal_max_seq', 'n/a', 'gunluk kapali');
     AddRow('wal_base_count', 'n/a', 'gunluk kapali');
