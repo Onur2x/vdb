@@ -2313,6 +2313,155 @@ begin
   end;
 end;
 
+{ SK19-04: .vrgp BASE grubunda taban imaji ADI da MAC kapsaminda olmali.
+  Aksi halde ayni uzunlukta ad ikamesi MAC'i bozmadan yanlis taban imajina
+  yonlendirme yapar. Testler ReadGroupFile dogrudan cagrilamadigi icin
+  standby baslatma (pump) uzerinden sinanir. }
+procedure RunL;
+var
+  dir, dbP, ship, msg, tdir, baseFile, origName, forgedName: string;
+  bp: IVdbBackend;
+  files: TStringList;
+  orig, t, img: TBytes;
+  nb, i: Integer;
+  n: Int64;
+  bi: Boolean;
+  ok: Boolean;
+
+  function NbOf(const D: TBytes): Integer;
+  begin
+    Result := 0;
+    if Length(D) < VDBREPL_HDR_ID then Exit;
+    Result := Integer(LongWord(D[44]) or (LongWord(D[45]) shl 8) or
+      (LongWord(D[46]) shl 16) or (LongWord(D[47]) shl 24));
+  end;
+
+  function TryStandby(const ATag: string; out AMsg: string): Boolean;
+  var
+    db: string;
+    bs: IVdbBackend;
+    n: Int64;
+    bi: Boolean;
+  begin
+    db := dir + PathDelim + 'l_' + ATag + '.odb';
+    bs := OpenEnc(db, 0);
+    try
+      (bs as TVdbBackendV3).EnableChangeLog(True);
+      Result := VdbReplStart(bs, False, SLOT, ship, AMsg);
+      if Result then
+      begin
+        repeat
+          Result := VdbReplPump(bs, n, bi, AMsg);
+          if not Result then Break;
+        until n = 0;
+      end;
+    finally
+      bs := nil;
+    end;
+  end;
+
+  procedure PutBase(const ABytes: TBytes);
+  begin
+    WriteWhole(tdir + baseFile, ABytes);
+  end;
+
+begin
+  dir := GRoot + 'l';
+  WipeDir(dir);
+  ForceDirectories(dir);
+  dbP := dir + PathDelim + 'lp.odb';
+  ship := dir + PathDelim + 'ship';
+  files := nil;
+  baseFile := '';
+  nb := 0;
+  try
+    bp := OpenEnc(dbP, 0);
+    (bp as TVdbBackendV3).EnableChangeLog(True);
+    for i := 1 to 3 do
+      bp.Put(9000 + i, BytesOf('sk19-04-' + IntToStr(i)));
+    ok := VdbReplStart(bp, True, SLOT, ship, msg);
+    Chk('l0_primary_basladi', ok, msg);
+    repeat
+      ok := VdbReplPump(bp, n, bi, msg);
+      if not ok then Break;
+    until n = 0;
+    bp := nil;
+
+    tdir := IncludeTrailingPathDelimiter(TransportDir(ship, SLOT));
+    files := ListGroups(tdir);
+    for i := 0 to files.Count - 1 do
+    begin
+      t := ReadWhole(tdir + files[i]);
+      if NbOf(t) > 0 then
+      begin
+        baseFile := files[i];
+        orig := t;
+        nb := NbOf(t);
+        Break;
+      end;
+    end;
+    Chk('l1_base_grubu_taban_adi_tasiyor',
+      (baseFile <> '') and (nb > 0),
+      Format('dosya=%s nb=%d', [baseFile, nb]));
+    if baseFile = '' then Exit;
+
+    SetLength(origName, nb);
+    for i := 1 to nb do
+      origName[i] := Chr(orig[Length(orig) - nb + i - 1]);
+
+    { Kontrol: bozulmamis tasima ile standby tabani kurar. }
+    ok := TryStandby('ok', msg);
+    Chk('l2_dogru_taban_kuruluyor', ok, msg);
+
+    { ASIL KANIT: ayni uzunlukta sahte ad + o adla taban imaji kopyasi.
+      Duzeltilmis kodda ad MAC kapsaminda -> 'kimlik dogrulama' hatasi.
+      Eski (HEAD) kodda ad MAC disinda -> kabul edilir. }
+    forgedName := StringOfChar('z', nb);
+    t := Copy(orig, 0, Length(orig));
+    for i := 1 to nb do
+      t[Length(t) - nb + i - 1] := Ord(forgedName[i]);
+    PutBase(t);
+    img := ReadWhole(tdir + 'bases' + PathDelim + origName);
+    WriteWhole(tdir + 'bases' + PathDelim + forgedName, img);
+    ok := TryStandby('forge', msg);
+    Chk('l3_sahte_taban_adi_reddedildi',
+      (not ok) and (Pos('kimlik dogrulama', msg) > 0), msg);
+    PutBase(orig);
+
+    { Ad baytlarindan bir bayt kesik -> reddedilmeli. }
+    t := Copy(orig, 0, Length(orig) - 1);
+    PutBase(t);
+    ok := TryStandby('trunc', msg);
+    Chk('l4_kesik_taban_adi_reddedildi', not ok, msg);
+    PutBase(orig);
+
+    { Sona fazladan bayt -> reddedilmeli. }
+    SetLength(t, Length(orig) + 1);
+    Move(orig[0], t[0], Length(orig));
+    t[Length(orig)] := 0;
+    PutBase(t);
+    ok := TryStandby('extra', msg);
+    Chk('l5_fazla_bayt_reddedildi', not ok, msg);
+    PutBase(orig);
+
+    { Eski (v3) surum dosyasi -> 'eski surum' ile reddedilmeli. }
+    t := Copy(orig, 0, Length(orig));
+    t[4] := VDBREPL_VER_ID_V3;
+    FixHeaderCrc(t);
+    PutBase(t);
+    ok := TryStandby('v3', msg);
+    Chk('l6_v3_surumu_reddedildi',
+      (not ok) and (Pos('eski surum', msg) > 0), msg);
+    PutBase(orig);
+
+    { Duzeltme sonrasi dosya hala gecerli (restore dogrulamasi). }
+    ok := TryStandby('ok2', msg);
+    Chk('l7_onarim_sonrasi_hala_gecerli', ok, msg);
+  finally
+    files.Free;
+  end;
+end;
+
 { --- cocuk surec modlari -------------------------------------------------- }
 procedure ChildPump;
 var
@@ -2411,6 +2560,8 @@ begin
   RunJ;
   WriteLn('BILGI grup K: SK19-02 WAL/ChangeLog durabilite sirasi');
   RunK;
+  WriteLn('BILGI grup L: SK19-04 .vrgp taban adi MAC kapsami');
+  RunL;
 
   WriteLn('SONUC: ', GPass, ' PASS, ', GFail, ' FAIL, ', GNotRun, ' NOTRUN');
   if GFail > 0 then

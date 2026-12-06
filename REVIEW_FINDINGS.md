@@ -117,6 +117,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-69 | P3 | `SHOW STATS TABLE` min/max gercek veri degerini gosteriyor; maskeleme talebi CBO aralik tahminiyle celisiyor | INCELENDI, DEGISTIRILMEDI (karar: min/max gercek kalir; CBO `StatsOf` bu degerlere bagli. Ayrintı §14.19) |
 | SK19-01 | KRITIK | Standby yazma izni backend geneli tek Boolean'di; apply thread izin alinca baska oturum standby yasagini asabiliyordu (split-brain) | DÜZELTİLDİ (is parcacigi kapsamli `TVdbGate` izni; kırmızı→yeşil, iki platform; ayrıntı §14.20) |
 | SK19-02 | KRITIK | ChangeLog fsync'i WAL `AwaitDurable`'dan once calisiyordu; WAL'de durabil olmayan commit gunlukte kalici olup hayalet commit uretebiliyordu | DÜZELTİLDİ (durabil gunluk modunda WAL fsync'i ChangeLog oncesi; kırmızı→yeşil, iki platform; ayrıntı §14.21) |
+| SK19-04 | KRITIK | `.vrgp` grubunda taban adi (BaseName) MAC kapsami disindaydi; ayni uzunlukta ad degistirilerek yanlis taban imajina yonlendirme yapilabiliyordu | DÜZELTİLDİ (ad MAC girdisine katildi, surum v4 + v3 reddi, sabit zamanli MAC, fazla bayt reddi; kırmızı→yeşil, iki platform; ayrıntı §14.22) |
 
 ---
 
@@ -4423,6 +4424,78 @@ Yedekler `build/s9/VDbBackendV3.pas.sk19_02_fixed.pas`,
   azaltir; varsayilan (durabil gunluk kapali) yol etkilenmez.
 
 **Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil)
+
+---
+
+### 14.22 SK19-04 - `.vrgp` MAC taban adini kapsamiyordu (KRITIK) - DUZELTILDI
+
+**Durum:** DUZELTILDI (kirmizi→yesil, iki platform)
+
+**Dosya/satir**
+- `VDbReplV3.pas` - `VDBREPL_VER_ID_V3 = 3` + `VDBREPL_VER_ID = 4`
+  (v4 = taban adi MAC kapsaminda).
+- `VDbReplV3.pas` - `ReplMacEqual` (sabit zamanli, 32 bayt XOR birikimi).
+- `VDbReplV3.pas` - `WriteGroupFile` (~1170): `macIn` artik
+  `VDBREPL_HDR_ID + 16 + dl + nb`; `ABaseName` baytlari da MAC girdisine
+  kopyalanir. Dosya yazim SIRASI degismedi (hdr, nonce, enc, mac, ad).
+- `VDbReplV3.pas` - `ReadGroupFile` (~1190-1425): v3 -> 'eski surum
+  (taban adi MAC kapsami disinda); slot yeniden kurulmali'; sifreli dalda
+  ad baytlari MAC dogrulamasindan ONCE ve `macIn` kurulmadan once okunur;
+  `ReplMacEqual` ile karsilastirma; `S.Position <> S.Size` -> 'tasima
+  dosyasi fazla bayt iceriyor'; `SafeBaseName` yalniz MAC'ten sonra.
+- `tests/repl_v3/repl_v3.lpr` - yeni grup L (`RunL`, l0..l7).
+
+**Mekanizma ve etki (once)**
+MAC girdisi `hdr + nonce + ciphertext` idi; basliktaki `NameLen` (offset 44)
+MAC kapsamindaydi ama taban adinin BAYTLARI degildi ve dosyaya MAC'ten SONRA
+yaziliyordu. Ayni uzunlukta baska bir ad yazmak MAC'i bozmuyordu -> saldirgan
+(veya disk bozulmasi) `.vrgp` BASE grubunu baska bir taban imajina
+yonlendirebiliyordu; standby yanlis imaji restore ederdi.
+
+**Duzeltme**
+- Ad baytlari MAC/AAD girdisine katildi (v4).
+- Surum yukseltildi; v3 dosyalari acikca REDDEDILIR (otomatik migration YOK;
+  slot yeniden kurulmalidir).
+- MAC karsilastirmasi sabit zamanli (`ReplMacEqual`).
+- Fazla bayt ve ad kesigi reddedilir; `SafeBaseName` dogrulamasi yalniz MAC
+  gectikten sonra calisir.
+
+**Test (grup L, 8 kontrol)**
+- l0 primary baslar; l1 BASE grubu taban adi tasir (`nb > 0`).
+- l2 dogru tasima ile standby tabani kurar (kontrol).
+- l3 ASIL KANIT: ayni uzunlukta sahte ad + `bases/<sahte>` imaji ->
+  'kimlik dogrulama basarisiz' (eski kodda KABUL ediliyordu -> FAIL).
+- l4 ad 1 bayt kesik -> red; l5 sona 1 bayt -> red (boyut tutmuyor).
+- l6 ver=3 baslik -> 'eski surum' reddi (eski kodda KABUL -> FAIL).
+- l7 onarim sonrasi dosya yine gecerli.
+
+**Kanit (kirmizi→yesil)**
+
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows yesil | 157 PASS, 0 FAIL | `build/s9/sk19_04_green.log` |
+| Windows kirmizi (HEAD kodu + yeni test) | 155 PASS, 2 FAIL (l3,l6) | `build/s9/sk19_04_red.log` |
+| Windows yesil 2 (restore sonrasi) | 157 PASS, 0 FAIL | `build/s9/sk19_04_green2/repl_v3.run.log` |
+| Linux yesil (fpc 3.2.2) | 157 PASS, 0 FAIL | `/tmp/vdb_rpl03_sk19_04_green_F4HkRF/run.log` |
+| Linux kirmizi | 155 PASS, 2 FAIL (l3,l6) | `/tmp/vdb_rpl03_sk19_04_red_7a3KzZ/run.log` |
+| Linux yesil 2 (restore sonrasi) | 157 PASS, 0 FAIL | `/tmp/vdb_rpl03_sk19_04_green2_qPxaFG/run.log` |
+| Hedefli kapilar | 11/11 PASS | `build/s9/r62_gates.log` |
+| Regresyon kapilari | 9/9 PASS (repl_v3 157, sql_features 90) | `build/s9/r62_reg.log` |
+
+Yedekler `build/s9/VDbReplV3.pas.sk19_04_fixed.pas`,
+`build/s9/repl_v3.lpr.sk19_04_fixed.lpr`; kirmizi
+`build/s9/VDbReplV3.pas.sk19_04_red.pas` (HEAD + yalniz `VDBREPL_VER_ID_V3`
+sabiti; `fc /b` fixed kopyalariyla temiz).
+
+**Kalan sinir**
+- Sifresiz (anahtarsiz) tasima modunda MAC/anahtar yoktur; ad butunlugu
+  kriptografik olarak korunamaz. Orada yalniz boyut/fazla-bayt denetimi ve
+  `SafeBaseName` kurallari gecerlidir.
+- v3 dosyalari icin otomatik donusum yoktur: slot tasima dizini yeniden
+  kurulmalidir (bilincli fail-closed karar).
+
+**Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil)
+
 
 
 

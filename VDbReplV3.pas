@@ -59,7 +59,13 @@ const
     ek olarak kendi IdCrc'si ile korunur; sifreli modda MAC zaten tum
     basligi kapsar. Eski v1/v2 dosyalari KIMLIK TASIMADIGI icin reddedilir
     (slot yeniden kurulur); sessizce kabul etmek baglamayi anlamsiz kilardi. }
-  VDBREPL_VER_ID     = 3;                    // kimlik bagli (DbId + slot)
+  { SK19-04: v3'te taban adi (BaseName) BAYTLARI MAC kapsami disindaydi;
+    yalniz uzunlugu baslikta korunuyordu. Ayni uzunlukta ad ikame edilerek
+    MAC bozulmadan yanlis taban imajina yonlendirilebiliyordu. v4'te ad
+    baytlari MAC/AAD girdisine girer. Eski v3 dosyalari REDDEDILIR (slot
+    yeniden kurulmali); sessiz kabul MAC'in anlamini korumazdi. }
+  VDBREPL_VER_ID_V3  = 3;                    // kimlik bagli (ad MAC kapsami disi)
+  VDBREPL_VER_ID     = 4;                    // kimlik bagli + ad MAC kapsaminda
   VDBREPL_HDR        = 64;                   // v1/v2 cekirdek baslik
   VDBREPL_HDR_ID     = 384;                  // v3: 64 + 320 kimlik blogu
   VDBREPL_ID_OFF     = 64;                   // kimlik blogu baslangici
@@ -1067,6 +1073,26 @@ begin
   Result := StrToInt64Def(Copy(AName, 3, Length(AName) - 7), -1);
 end;
 
+function ReplMacEqual(const A, B: TBytes): Boolean;
+var
+  i: Integer;
+  d: Byte;
+begin
+  { SK19-04: SABIT ZAMANLI MAC karsilastirmasi. `CompareMem` ilk farkli
+    baytta donebilir; etiket karsilastirmasinda zamanlama sizintisi kabul
+    edilmez. Uzunluk esit degilse de dongu sabit 32 adim calisir ve sonuc
+    False doner. }
+  Result := Length(A) = Length(B);
+  d := 0;
+  for i := 0 to 31 do
+  begin
+    if (i < Length(A)) and (i < Length(B)) then
+      d := d or (A[i] xor B[i]);
+  end;
+  if d <> 0 then
+    Result := False;
+end;
+
 function WriteGroupFile(const ADir: string; ASeq, ATsMs: Int64;
   AKind, AFlags, AGen: LongWord; const ABaseName: string;
   const AData: TBytes; const AKey: TBytes; AEpoch: QWord;
@@ -1146,11 +1172,16 @@ begin
       VDbAes256CtrInit(encKey, @nonce[0], ct);
       VDbAes256CtrCrypt(ct, @enc[0], @enc[0], dl);
     end;
-    SetLength(macIn, VDBREPL_HDR_ID + 16 + dl);
+    { SK19-04: taban adi BAYTLARI da MAC girdisine girer. v3'te yalniz
+      uzunlugu (NameLen) kapsamdaydi; ad ayni uzunlukta degistirilerek MAC
+      bozulmadan yanlis taban imajina yonlendirilebiliyordu. }
+    SetLength(macIn, VDBREPL_HDR_ID + 16 + dl + nb);
     Move(hdr[0], macIn[0], VDBREPL_HDR_ID);
     Move(nonce[0], macIn[VDBREPL_HDR_ID], 16);
     if dl > 0 then
       Move(enc[0], macIn[VDBREPL_HDR_ID + 16], dl);
+    if nb > 0 then
+      Move(ABaseName[1], macIn[VDBREPL_HDR_ID + 16 + dl], nb);
     mac := VDbHmacSha256(macKey, macIn);
     if Length(mac) <> 32 then Exit;
   end;
@@ -1198,11 +1229,12 @@ var
   nb, dl, ver, sl: Integer;
   master, encKey, macKey: TBytes;
   ct: TVdbAes256Ctr;
-  encMode: Boolean;
+  encMode, baseRead: Boolean;
 begin
   Result := False;
   AErr := '';
   AData := nil;
+  baseRead := False;
   FillChar(H, SizeOf(H), 0);
   H.BaseName := '';
   H.SlotName := '';
@@ -1232,7 +1264,9 @@ begin
     begin
       { v1/v2 kimlik tasimaz; kabul etmek DB/slot baglamasini anlamsiz
         kilardi. Acik hata + slot yeniden kurulumu dogru yol. }
-      if (ver = VDBREPL_VER) or (ver = VDBREPL_VER_ENC) then
+      if ver = VDBREPL_VER_ID_V3 then
+        AErr := 'tasima dosyasi eski surum (taban adi MAC kapsami disinda); slot yeniden kurulmali'
+      else if (ver = VDBREPL_VER) or (ver = VDBREPL_VER_ENC) then
         AErr := 'tasima dosyasi eski surum (kimlik bagli degil); slot yeniden kurulmali'
       else
         AErr := 'tasima dosyasi surumu desteklenmiyor';
@@ -1356,18 +1390,33 @@ begin
         AErr := 'tasima dosyasi kesik (etiket)';
         Exit;
       end;
+      { SK19-04: taban adi BAYTLARI MAC dogrulamasindan ONCE okunur (MAC
+        girdisinin parcasi oldugu icin). Ad henuz GUVENILMEZ; dogrulama
+        basarili olmadan kullanilmaz (SafeBaseName en sonda calisir). }
+      if nb > 0 then
+      begin
+        SetLength(H.BaseName, nb);
+        if S.Read(H.BaseName[1], nb) <> nb then
+        begin
+          AErr := 'tasima dosyasi kesik (ad)';
+          Exit;
+        end;
+        baseRead := True;
+      end;
       if Length(AKey) <= 64 then
         master := AKey
       else
         master := VDbSha256(AKey);
       macKey := VDbHmacSha256(master, ReplLabel('VDBREPL-MAC-v1'));
-      SetLength(macIn, VDBREPL_HDR_ID + 16 + dl);
+      SetLength(macIn, VDBREPL_HDR_ID + 16 + dl + nb);
       Move(hdr[0], macIn[0], VDBREPL_HDR_ID);
       Move(nonce[0], macIn[VDBREPL_HDR_ID], 16);
       if dl > 0 then
         Move(enc[0], macIn[VDBREPL_HDR_ID + 16], dl);
+      if nb > 0 then
+        Move(H.BaseName[1], macIn[VDBREPL_HDR_ID + 16 + dl], nb);
       mac := VDbHmacSha256(macKey, macIn);
-      if (Length(mac) <> 32) or (not CompareMem(@mac[0], @cdata[0], 32)) then
+      if (Length(mac) <> 32) or (not ReplMacEqual(mac, cdata)) then
       begin
         AErr := 'tasima dosyasi kimlik dogrulama basarisiz (anahtar/bozulma)';
         Exit;
@@ -1406,10 +1455,20 @@ begin
       end;
     if nb > 0 then
     begin
-      SetLength(H.BaseName, nb);
-      if S.Read(H.BaseName[1], nb) <> nb then
+      if not baseRead then
       begin
-        AErr := 'tasima dosyasi kesik (ad)';
+        SetLength(H.BaseName, nb);
+        if S.Read(H.BaseName[1], nb) <> nb then
+        begin
+          AErr := 'tasima dosyasi kesik (ad)';
+          Exit;
+        end;
+      end;
+      { SK19-04: boyut sozlesmesi KESIN. Ad okunduktan sonra akista fazla
+        bayt kalirsa dosya reddedilir (ekleme/uzatma saldirisi). }
+      if S.Position <> S.Size then
+      begin
+        AErr := 'tasima dosyasi fazla bayt iceriyor';
         Exit;
       end;
       if H.Kind = VDBREPL_KIND_BASE then
@@ -1418,6 +1477,11 @@ begin
           AErr := 'guvensiz taban adi: ' + AErr;
           Exit;
         end;
+    end
+    else if S.Position <> S.Size then
+    begin
+      AErr := 'tasima dosyasi fazla bayt iceriyor';
+      Exit;
     end;
     Result := True;
   finally
