@@ -126,6 +126,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | SK19-09 | YÜKSEK | UNIX canlilik denetimi `/proc/<pid>` varligina bakiyordu; /proc olmayan UNIX'te canli surec olu sanilip `ReplTryBreakStaleLock` canli kilidi calabiliyordu (iki yazar). owner.txt'de surec kimligi yoktu, PID yeniden kullanimi ayirt edilemiyordu | DÜZELTİLDİ (POSIX `kill(pid,0)` + EPERM=canli/ESRCH=olu/diger=canli; Linux starttime token'i owner.txt'ye yazilir; yalniz iki token da okunup FARKLIysa devralma; desteklenmeyen platformda otomatik devralma kapali; kırmızı→yeşil, iki platform; ayrıntı §14.28) |
 | SK19-10 | ORTA | `ReplLockAcquire` owner.txt yazimini try/except ile yutup yine de True donuyordu; kilit dizini elde edilip sahiplik kaniti yazilamazsa sahipsiz kilit sonsuza kadar kalabiliyor, kimligi olmayan kilit hicbir zaman guvenle devralinamiyordu | DÜZELTİLDİ (owner once `owner.txt.tmp`'ye yazilir, flush edilir, atomik rename ile `owner.txt` olur; herhangi bir adim basarisizsa acquire False + kilit dizini guvenle geri alinir/erisilemez ada tasinir; `.tmp` tek basina sahiplik sayilmaz; kırmızı→yeşil, iki platform; ayrıntı §14.29) |
 | SK19-11 | YÜKSEK | Epoch disal fencing gibi sunuluyordu; oysa yalniz eski devirli gruplari reddediyordu. Bolunme sirasinda eski birincil yerel yazmaya devam edebiliyor, kanitsiz `PROMOTE` (ve `START ... PRIMARY`) sessizce ikinci birincil uretebiliyordu | DÜZELTİLDİ (kanit zorunlu `VdbReplPromoteFenced`, eski imza her zaman reddediyor, onay `<db>.repl/fence.log`'a yaziliyor, standby'yi `START` ile birincile cevirme reddediliyor; grup T split-brain'in kendiliginden iyilesmedigini kanitliyor; otomatik failover/HA iddiasi yok; ayrıntı §14.30) |
+| SK19-12 | ORTA | `TVdbPageWal.Recover` icindeki yerel `AddTo`, her sayfa icin `pending`/`applied` dizisini bastan sona tarayip ayni sayfayi ariyordu; ayrica `+64`'luk buyume her adimda tum diziyi kopyaliyordu -> 100K sayfada O(N^2) (5.02 milyar karsilastirma, 71 s) | DÜZELTİLDİ (`PageNo -> dizi indeksi` acik adresleme hash'i + geometrik dizi buyumesi; ekleme sirasi ve "son imaj kazanir" davranisi aynen korunur; indeks her commit'te temizlenir; OOM'da kurtarma hicbir sayfa uygulamadan durur, tekrar denenebilir; kırmızı→yeşil, iki platform; ayrıntı §14.31) |
 
 ---
 
@@ -5249,6 +5250,104 @@ dosya geri yuklendi; `fc /b` temiz.
 
 **Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil;
 split-brain siniri testle ve dokumanla ayni sekilde anlatiliyor)
+
+---
+
+### 14.31 SK19-12 - `TVdbPageWal.Recover` sayfa dedup'i O(N^2) idi (ORTA) - DUZELTILDI
+
+**Durum:** DUZELTILDI (iki platformda kirmizi→yesil; hedefli ve regresyon kapilari yesil)
+
+**Dosya/satir**
+- `VDbPageWal.pas`: `Recover` (~satir 1380-1580), yeni
+  `TPendingIndex`/`PendingIndexFind`/`PendingIndexGrow`/`PendingIndexRawPut`/
+  `PendingAddTo` (~satir 360-470), test kancalari `VdbWalDebugDedupProbes`
+  ve `VdbWalDebugIndexFault` (~satir 350-356).
+- `tests/wal_recover_scale/wal_recover_scale.lpr` (yeni, bagimsiz hedef).
+- `build/s9/sk19_wal_run.sh`, `build/s9/linux_wal_scale.sh` (kosucular).
+
+**Mekanizma ve etki (once)**
+`Recover` kayitlari tararken `pending`, commit sinirinda bunlari `applied`
+dizisine tasiyordu. Yerel `AddTo` her eklemede diziyi bastan sona tarayip
+ayni `PageNo`'yu ariyordu (tekillik), ayrica kapasite `n + 64` ile
+buyuyordu. Iki maliyet de sayfa sayisiyla karesel:
+- dedup aramasi: applied'a N benzersiz sayfa eklenirken ~N^2/2 karsilastirma;
+- dizi buyumesi: her +64 adiminda tum dizi kopyalanir.
+
+Olcum (enjekte kancayla, davranis eski): 10K sayfada 52.490.000
+karsilastirma / 790 ms, 100K sayfada 5.024.900.000 karsilastirma /
+71.266 ms (Windows). Linux'ta 100K: 275.308 ms. Bellek zaten sayfa
+imajlarindan geliyordu (~400 MB / 100K).
+
+**Duzeltme**
+- `PageNo -> dizi indeksi` acik adresleme hash tablosu (`Cap` 2'nin
+  kuvveti, `Idx < 0` bos yuva; anahtar 0 = meta sayfa da gecerli oldugu
+  icin ayri dolu isareti sart). Hash `(no * 2654435761) and (Cap-1)`,
+  yuk %75'te ikiye katlanir ve yeniden dagitilir (P-71 buffer hash'iyle
+  ayni desen).
+- `PendingAddTo`: hash'te varsa imaj YERINDE guncellenir (son imaj
+  kazanir), yoksa sayfa dizi SONUNA eklenir. Boylece uygulama sirasi
+  (ilk gorulme sirasi, meta sayfa en sona) degismez; hash yalniz aramayi
+  hizlandirir.
+- Dizi buyumesi geometrik (`64`, sonra `n*2`); icerik/sira ayni.
+- Commit sinirinda `pendingCount := 0` ile birlikte
+  `PendingIndexClear(pendingIdx)` cagrilir; aksi halde eski indeksler
+  yanlis yuvayi gosterirdi.
+- Bellek ayirma hatasi: `PendingIndexGrow` basarisiz olursa istisna
+  yukari cikar. `Apply` dongusu taramadan SONRA oldugu icin kurtarma
+  hicbir sayfa uygulamadan durur (atomik); hata giderilince ayni WAL
+  bastan kurtarilabilir. Kanca uretimde kapali (`Boolean = False`).
+
+**Test (grup yok; ayri hedef `wal_recover_scale`, 27 kontrol)**
+| Kontrol | Ne kanitlar |
+|---|---|
+| w1_10k (7) | 10K benzersiz sayfa: kurtarma, frames, torn-degil, sayi, sira, tam icerik, dedup-probes <= 40*N |
+| w2_100k (7) | ayni set 100K sayfada |
+| w3 (5) | ayni 3 sayfa 4000 kez yazilir: 3 kayit, sira 1,2,3, son imaj marker'i, frames=3 |
+| w4 (3) | rastgele sirada 2000 sayfa havuzundan 2000 frame: bagimsiz dogrusal referansla birebir esitlik |
+| w5 (5) | indeks ayirma hatasi: `EOutOfMemory`, uygulanan sayfa 0, hata sonrasi tekrar kurtarma 500 sayfa artan sirada |
+
+Probes sayaci eski varyantta karsilastirma basina, yeni varyantta hash
+yuva yoklamasi basina artar; esik (40*N) makine hizindan bagimsiz,
+O(N) ile O(N^2) arasindaki farki olcer.
+
+**Kanit:**
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows kirmizi | 25 PASS, 2 FAIL (w1/w2 dedup-probes) | `build/s9/sk19_12_red` |
+| Windows yesil | 27 PASS, 0 FAIL | `build/s9/sk19_12_green` |
+| Windows yesil 2 (restore sonrasi) | 27 PASS, 0 FAIL | `build/s9/sk19_12_green2` |
+| Linux kirmizi (fpc 3.2.2) | 25 PASS, 2 FAIL (birebir ayni) | `build/s9/sk19_12_linux_red.txt` |
+| Linux yesil | 27 PASS, 0 FAIL | `build/s9/sk19_12_linux_green.txt` |
+| Linux yesil 2 (restore sonrasi) | 27 PASS, 0 FAIL | `build/s9/sk19_12_linux_green2.txt` |
+| Hedefli kapilar | 11/11 PASS | `build/s9/r62_gates.log` |
+| Regresyon kapilari | 9/9 PASS (repl_v3 268, sql_features 90) | `build/s9/r62_reg.log` |
+
+Olcum ozeti (probes / sure):
+| Kosu | 10K | 100K |
+|---|---|---|
+| Eski (kirmizi) | 52.490.000 / 790 ms | 5.024.900.000 / 71.266 ms |
+| Yeni (yesil, Windows) | 51.514 / 137 ms | 595.830 / 1.248 ms |
+| Yeni (yesil, Linux) | 51.514 / 209 ms | 595.830 / 2.309 ms |
+
+Kirmizi varyant: `build/s9/sk19_12_red_VDbPageWal.pas` = eski kaynak +
+yalniz iki test kancasi (probes sayaci ve OOM firlatma); davranis eskisi
+gibi. Duzeltilmis dosya `build/s9/sk19_12_fixed_VDbPageWal.pas` geri
+yuklendi; `fc /b` temiz. Test dosyasi kirmizi kosuda da ayniydi.
+
+**Kalan sinir**
+- Hash isareti dizi kapasitesini 2x buyutur; 100K sayfada indeks ~1 MB
+  ek bellek kullanir (sayfa imajlarinin yaninda ihmal edilebilir).
+- Probes/OOM kancalari yalniz test icindir; uretimde sifir/kapali.
+- Olcum esik olarak yalniz karsilastirma sayisini dogrular; mutlak sure
+  icin CI'da makineye bagli bir esik konmadi (yanlis kirilma uretirdi).
+- Davranis esitligi testle (sira, son imaj, rastgele sira, tekrar
+  kurtarma) ve regresyon kapilariyla dogrulandi; disk bicimi degismedi.
+- Kapasite buyumesi sonrasinda `pending`/`applied` dizileri kucultulmez;
+  bu eski davranisla aynidir.
+
+**Guven:** yuksek (iki platformda kirmizi→yesil; karsilastirma sayisi
+O(N^2)'den O(N)'e indi; 11+9 kapi yesil)
+
 
 
 

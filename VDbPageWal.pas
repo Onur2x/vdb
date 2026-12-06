@@ -344,10 +344,143 @@ type
     function FrameBytes: Int64;
   end;
 
+var
+  { SK19-12 test kancalari (yalniz test). Uretimde:
+      VdbWalDebugDedupProbes = 0 ve VdbWalDebugIndexFault = False.
+    Dedup isi: eski dogrusal aramada karsilastirma basina, hash indekste
+    yuva yoklamasi basina artar. Boylece O(N^2) - O(N) farki makine
+    hizindan bagimsiz olculur. }
+  VdbWalDebugDedupProbes: Int64 = 0;
+  { True iken dedup indeksinin buyume adimi EOutOfMemory verir; kurtarmanin
+    hicbir sayfa uygulamadan durdugunu kanitlamak icin. }
+  VdbWalDebugIndexFault: Boolean = False;
+
 implementation
 
 type
   TPendingArray = array of TVdbPageWal.TPending;
+
+  { SK19-12: PageNo -> dizi indeksi eslemesi (acik adresleme, dogrusal
+    sondalama). Idx < 0 bos yuva demektir; anahtar 0 da gecerli bir sayfa
+    numarasidir (meta sayfa), bu yuzden ayri bir "dolu" isareti kullanilir.
+    Diziye EKLEME SIRASI degismez: indeks yalniz aramayi hizlandirir. }
+  TPendingIndex = record
+    Cap: Integer;                  // 2'nin kuvveti; 0 = tablo yok
+    Keys: array of LongWord;
+    Idx: array of Integer;
+  end;
+
+const
+  TPENDING_INDEX_MIN = 1024;
+
+procedure PendingIndexClear(var M: TPendingIndex);
+begin
+  if (M.Cap > 0) and (Length(M.Idx) > 0) then
+    FillChar(M.Idx[0], M.Cap * SizeOf(Integer), $FF);
+end;
+
+function PendingIndexFind(const M: TPendingIndex; ANo: LongWord): Integer;
+var
+  h: LongWord;
+begin
+  Result := -1;
+  if M.Cap = 0 then Exit;
+  h := (ANo * LongWord(2654435761)) and LongWord(M.Cap - 1);
+  while M.Idx[h] >= 0 do
+  begin
+    Inc(VdbWalDebugDedupProbes);
+    if M.Keys[h] = ANo then
+      Exit(M.Idx[h]);
+    h := (h + 1) and LongWord(M.Cap - 1);
+  end;
+  Inc(VdbWalDebugDedupProbes);
+end;
+
+procedure PendingIndexGrow(var M: TPendingIndex);
+var
+  ncap, i: Integer;
+  oldKeys: array of LongWord;
+  oldIdx: array of Integer;
+
+  procedure RawPut(ANo: LongWord; AIdx: Integer);
+  var
+    h: LongWord;
+  begin
+    h := (ANo * LongWord(2654435761)) and LongWord(M.Cap - 1);
+    while M.Idx[h] >= 0 do
+    begin
+      Inc(VdbWalDebugDedupProbes);
+      h := (h + 1) and LongWord(M.Cap - 1);
+    end;
+    Inc(VdbWalDebugDedupProbes);
+    M.Keys[h] := ANo;
+    M.Idx[h] := AIdx;
+  end;
+
+begin
+  { SK19-12 OOM kancasi: indeks ayrilamazsa kurtarma sayfa UYGULAMADAN
+    yukari tasinir (Apply dongusu taramadan sonradir). }
+  if VdbWalDebugIndexFault then
+    raise EOutOfMemory.Create('test: WAL dedup indeksi ayrilamadi');
+  oldKeys := M.Keys;
+  oldIdx := M.Idx;
+  if M.Cap = 0 then
+    ncap := TPENDING_INDEX_MIN
+  else
+    ncap := M.Cap * 2;
+  SetLength(M.Keys, ncap);
+  SetLength(M.Idx, ncap);
+  FillChar(M.Idx[0], ncap * SizeOf(Integer), $FF);
+  M.Cap := ncap;
+  for i := 0 to Length(oldIdx) - 1 do
+    if oldIdx[i] >= 0 then
+      RawPut(oldKeys[i], oldIdx[i]);
+end;
+
+procedure PendingIndexRawPut(var M: TPendingIndex; ANo: LongWord; AIdx: Integer);
+var
+  h: LongWord;
+begin
+  h := (ANo * LongWord(2654435761)) and LongWord(M.Cap - 1);
+  while M.Idx[h] >= 0 do
+  begin
+    Inc(VdbWalDebugDedupProbes);
+    h := (h + 1) and LongWord(M.Cap - 1);
+  end;
+  Inc(VdbWalDebugDedupProbes);
+  M.Keys[h] := ANo;
+  M.Idx[h] := AIdx;
+end;
+
+procedure PendingAddTo(var arr: TPendingArray; var n: Integer;
+  var M: TPendingIndex; ANo: LongWord; const AData: TVDbPageBuf);
+var
+  k: Integer;
+begin
+  { SK19-12: dogrusal tarama yerine hash indeksi. Davranis ayni: ayni sayfa
+    tekrar gelirse son imaj yerinde guncellenir; yeni sayfa sona eklenir. }
+  k := PendingIndexFind(M, ANo);
+  if k >= 0 then
+  begin
+    Move(AData, arr[k].Data, VDB_PAGE_SIZE);
+    Exit;
+  end;
+  if n >= Length(arr) then
+  begin
+    { P-70 benzeri geometrik buyume: +64'luk adim 100K sayfada O(N^2)
+      kopya uretiyordu. Yalniz kapasite degisir; icerik/sira aynidir. }
+    if n = 0 then
+      SetLength(arr, 64)
+    else
+      SetLength(arr, n * 2);
+  end;
+  arr[n].PageNo := ANo;
+  Move(AData, arr[n].Data, VDB_PAGE_SIZE);
+  if (M.Cap = 0) or ((n + 1) * 4 >= M.Cap * 3) then
+    PendingIndexGrow(M);
+  PendingIndexRawPut(M, ANo, n);
+  Inc(n);
+end;
 
 { Iki parca uzerinden tek CRC (baslik + yuk). }
 function WalCrc(const Hdr; HdrLen: Integer; const Payload; PayLen: Integer): LongWord;
@@ -1253,28 +1386,12 @@ var
   expectedLen: LongWord;
   pending: TPendingArray;
   pendingCount: Integer;
+  pendingIdx: TPendingIndex;
   applied: TPendingArray;
   appliedCount: Integer;
+  appliedIdx: TPendingIndex;
   i, j: Integer;
   got: Integer;
-
-  procedure AddTo(var arr: TPendingArray; var n: Integer;
-    ANo: LongWord; const AData: TVDbPageBuf);
-  var
-    k: Integer;
-  begin
-    for k := 0 to n - 1 do
-      if arr[k].PageNo = ANo then
-      begin
-        Move(AData, arr[k].Data, VDB_PAGE_SIZE);
-        Exit;
-      end;
-    if n >= Length(arr) then
-      SetLength(arr, n + 64);
-    arr[n].PageNo := ANo;
-    Move(AData, arr[n].Data, VDB_PAGE_SIZE);
-    Inc(n);
-  end;
 
 begin
   Result := False;
@@ -1284,6 +1401,12 @@ begin
   Stats.Bytes := 0;
   pendingCount := 0;
   appliedCount := 0;
+  pendingIdx.Cap := 0;
+  pendingIdx.Keys := nil;
+  pendingIdx.Idx := nil;
+  appliedIdx.Cap := 0;
+  appliedIdx.Keys := nil;
+  appliedIdx.Idx := nil;
   if FStream = nil then
     raise EVdbWal.Create('WAL acik degil');
   FAtEnd := False;   // P-57: Recover dosyayi tarar; konum son degildir
@@ -1401,14 +1524,15 @@ begin
         Stats.TornTail := True;
         Break;
       end;
-      AddTo(pending, pendingCount, pageNo, payload);
+      PendingAddTo(pending, pendingCount, pendingIdx, pageNo, payload);
     end
     else
     begin
       { Commit: bekleyenleri onaylanmis kumeye tasi. }
       for j := 0 to pendingCount - 1 do
-        AddTo(applied, appliedCount, pending[j].PageNo, pending[j].Data);
+        PendingAddTo(applied, appliedCount, appliedIdx, pending[j].PageNo, pending[j].Data);
       pendingCount := 0;
+      PendingIndexClear(pendingIdx);
       Inc(Stats.Commits);
       FLSN := lsn;
       { SKILL9 (Fix 9g): yalniz COMMIT KAYDI okunan LSN "uygulandi"
@@ -1447,8 +1571,8 @@ begin
       Apply(applied[i].PageNo, @applied[i].Data);
   Stats.Frames := appliedCount;
   { v3.31: uygulanan sayfa numaralari — delta tazeleme icin. Tekillik zaten
-    AddTo'da yapildi; yalnizca numaralari kopyala. Meta sayfa (0) de listede
-    kalir; indesk yenileme onu yok sayar. }
+    PendingAddTo'da (SK19-12: hash indeksi) yapildi; yalnizca numaralari
+    kopyala. Meta sayfa (0) de listede kalir; indesk yenileme onu yok sayar. }
   SetLength(FAppliedPages, appliedCount);
   for i := 0 to appliedCount - 1 do
     FAppliedPages[i] := applied[i].PageNo;
