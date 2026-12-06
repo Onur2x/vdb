@@ -120,6 +120,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | SK19-04 | KRITIK | `.vrgp` grubunda taban adi (BaseName) MAC kapsami disindaydi; ayni uzunlukta ad degistirilerek yanlis taban imajina yonlendirme yapilabiliyordu | DÜZELTİLDİ (ad MAC girdisine katildi, surum v4 + v3 reddi, sabit zamanli MAC, fazla bayt reddi; kırmızı→yeşil, iki platform; ayrıntı §14.22) |
 | SK19-03 | KRITIK | Sifreli gunluk AES-CTR nonce salt'i `Randomize`/`Random(MaxInt)` + saat/tick karisimiydi (CSPRNG degil); ayni tikte acilan iki surec ayni nonce'lari uretebiliyordu -> CTR gizliligi kirilirdi | DÜZELTİLDİ (salt OS CSPRNG'den, hata fail-closed; sayac tasmasi reddi; on-disk bicim degismedi; kırmızı→yeşil, iki platform; ayrıntı §14.23) |
 | SK19-05 | KRITIK | Tasima (`.vrgp`) nonce'u zaman+PID+sayac+tick karisimiydi; CSPRNG yok ve nonce tekrari kontrol edilmiyordu -> ayni anahtar+nonce = AES-CTR anahtar akisi yeniden kullanimi | DÜZELTİLDİ (nonce OS CSPRNG'den, surec ici halka ile tekrar reddi, hata fail-closed; on-disk bicim degismedi; kırmızı→yeşil, iki platform; ayrıntı §14.24) |
+| SK19-07 | YÜKSEK | Bozuk/kesik `<db>.repl\mode` dosyasi sessizce `vrrNone` kabul ediliyordu; standby yazma yasagi kalkip backend yazilabilir acilabiliyordu (fail-open) | DÜZELTİLDİ (politika okumasi uc durumlu yok/gecerli/bozuk; surum 2 + zorunlu alan + yinelenen/bilinmeyen alan reddi + katı sayi dogrulama + CRC; bozukta yazma fail-closed, okuma serbest; kırmızı→yeşil, iki platform; ayrıntı §14.25) |
 
 ---
 
@@ -4665,6 +4666,93 @@ bildirimleri; `fc /b` temiz).
   edilebilir); ancak halka baska sureclerin nonce'larini gormez.
 - Kalici (diskte tutulan) nonce defteri yoktur; yeniden baslatmada halka
   sifirlanir. 16 baytlik CSPRNG nonce'u icin bu pratikte yeterlidir.
+
+**Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil)
+
+### 14.25 SK19-07 - Bozuk rol politikasi fail-open (YUKSEK) - DUZELTILDI
+
+**Durum:** DUZELTILDI (kirmizi→yesil, iki platform)
+
+**Dosya/satir**
+- `VDbReplV3.pas` - yeni `TVdbReplPolicyState = (vrpMissing, vrpValid,
+  vrpCorrupt)`; `VdbReplReadPolicy(...; out AErr): TVdbReplPolicyState`
+  (eskiden `Boolean` idiyordu).
+- `VDbReplV3.pas` - alan dogrulama yardimcilari `PolicyDecStrict`,
+  `PolicyHexStrict`, `PolicyCrcOf` (CRC satir sonundan bagimsiz: yalniz
+  `role=X#10epoch=Y`).
+- `VDbReplV3.pas` - `WritePolicy` surum 2 yazar: `vdb.repl.mode=2`, `role=`,
+  `epoch=`, `crc=%.8x`.
+- `VDbBackendV3.pas` - yeni alanlar `FReplPolicyErr: string`,
+  `FReplPolicyBroken: Boolean`; public `property ReplPolicyError: string`.
+- `VDbBackendV3.pas` - `LoadReplPolicy` `case` ile uc durumlu okuma yapar;
+  `vrpCorrupt` -> `FReplPolicyBroken := True` + neden metni.
+- `VDbBackendV3.pas` - `RequireWritable`: `FReplPolicyBroken and (not
+  AAllowUnusable)` -> yazma ACIK hatayla reddedilir; ABORT/temizlik
+  (`AAllowUnusable`) muaftir.
+- `VDbBackendV3.pas` - `ReplSetRole` bozuk durumu temizler (START/STOP/
+  PROMOTE rolu zaten gecerli v2 olarak yeniden yazar).
+- `tests/repl_v3/repl_v3.lpr` - yeni grup O (`RunO`, o1..o18).
+
+**Mekanizma ve etki (once)**
+`VdbReplReadPolicy` herhangi bir hata/surum/alan eksikliginde `False` donuyor,
+`LoadReplPolicy` ise `FReplRole := vrrNone; FReplEpoch := 0` ile devam ediyordu.
+Bozuk, kesik veya eski bir `mode` dosyasi `vrrNone` gibi okunuyor ve
+`RequireWritable` standby yasagini UYGULAMIYORDU. Gecersiz rol `vrrNone`'a,
+gecersiz epoch `0`'a sessizce dusuyordu; yinelenen alanda SON deger gecerli
+sayiliyordu (saldirgan `role=standby` + `role=none` yazinca yazma acilirdi).
+
+**Duzeltme**
+- Okuma artik UC durumludur: dosya yok = politika hic kurulmamis (eski
+  davranis), dosya gecerli = rol+epoch dogrulanmis, dosya VAR ama BOZUK =
+  backend fail-closed. Bozuk dosya `vrrNone` SAYILMAZ.
+- Politika bicimi surum 2: zorunlu `vdb.repl.mode=2`, `role`, `epoch`, `crc`.
+  Surum 1 ACIKCA reddedilir ("eski surum (yeniden yazilmali)").
+- Yinelenen alan, bilinmeyen alan, eksik zorunlu alan, gecersiz rol
+  (`none|primary|standby` disinda) ve katı olmayan sayi (`-1`, bosluk, harf)
+  REDDEDILIR. CRC uyusmazligi da butunluk hatasi olarak reddedilir.
+- Bozuk durumda okuma serbesttir; yalniz YAZMA reddedilir ve teshis metni
+  `ReplPolicyError` ile gorunur. Acik bir START/STOP/PROMOTE rolu yeniden
+  yazdiginda durum temizlenir (sessiz onarim degil).
+
+**Test (grup O, 18 kontrol)**
+- o1 politika yok -> yazma serbest; o2 gecerli standby -> yazma kapali;
+  o3 gecerli `none` -> yazma serbest.
+- o4 bos dosya, o5 eksik epoch, o6 gecersiz rol, o7 negatif epoch,
+  o8 yinelenen `role`, o9 bilinmeyen surum, o10 CRC uyusmazligi,
+  o11 eski surum 1, o12 bilinmeyen alan, o13 `mode` yolu dizin -> HEPSI
+  yazma reddi + beklenen teshis.
+- o14 bozuk politikada OKUMA serbest; o15 teshis metni dolu.
+- o16 onarim oncesi yazma kapali; o17 START REPLICATION (onarim) baslar;
+  o18 onarim sonrasi yazma serbest ve `ReplPolicyError` bos.
+
+**Kanit (kirmizi→yesil)**
+
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows yesil | 197 PASS, 0 FAIL | `build/s9/sk19_07_green` |
+| Windows kirmizi (HEAD kodu + yeni test) | 186 PASS, 11 FAIL (o4-o13, o15) | `build/s9/sk19_07_red` |
+| Windows yesil 2 (restore sonrasi) | 197 PASS, 0 FAIL | `build/s9/sk19_07_green2` |
+| Linux yesil (fpc 3.2.2) | 197 PASS, 0 FAIL | `build/s9/sk19_07_linux_green.txt` |
+| Linux kirmizi | 186 PASS, 11 FAIL (birebir ayni) | `build/s9/sk19_07_linux_red.txt` |
+| Linux yesil 2 (restore sonrasi) | 197 PASS, 0 FAIL | `build/s9/sk19_07_linux_green2.txt` |
+| Hedefli kapilar | 11/11 PASS | `build/s9/r62_gates.log` |
+| Regresyon kapilari | 9/9 PASS (repl_v3 197, sql_features 90) | `build/s9/r62_reg.log` |
+
+Kirmizi varyant: HEAD `VDbReplV3.pas` + HEAD `VDbBackendV3.pas` (yalniz
+`FReplPolicyErr` alani ve `ReplPolicyError` property'si eklendi, davranis eski)
++ yeni test. Kirmizi mesajlar eski fail-open davranisini gosterir; orn.
+`FAIL o_5_eksik_epoch_reddedildi`, `FAIL o_6_gecersiz_rol_reddedildi`,
+`FAIL o_8_yinelenen_alan_reddedildi`, `FAIL o_15_bozuk_politika_teshis_dolu`.
+Fixed dosyalar geri yuklendi; `fc /b` uc dosyada da temiz.
+
+**Kalan sinir**
+- CRC kriptografik butunluk DEGILDIR (anahtar yok); amaci sessiz bozulmayi
+  fail-closed yapmaktir, saldirgani durdurmak degil. Politikayi degistirme
+  yetkisi zaten dosya sistemi yetkisidir (repl dizini).
+- Politika dosyasina ELLE yazilan surum 2 dosya gecerlidir (CRC acik);
+  bu bilincli: operator dosyayi onarabilmelidir.
+- Bozuk politika yalniz YAZMAYI kapatir; okuma ve ABORT devam eder. Bu
+  fail-closed'in amaciyla uyumludur (veri kaybi riski yaratmaz).
 
 **Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil)
 

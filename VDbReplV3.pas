@@ -209,8 +209,18 @@ function VdbDebugRejectReparse(const APath: string; out AErr: string): Boolean;
   Eski birincil ayni devirle yazamaz; acik ve denetlenebilir tek yol. }
 function VdbReplPromote(ABe: IVdbBackend; out AMsg: string): Boolean;
 { Kalici rol politikasi (<db>.repl\\mode). Backend acilista bunu okur. }
+{ SK19-07: politika okumasi UC DURUMLUDUR ve bozuk dosya SESSIZCE
+  "rol yok" SAYILMAZ.
+    vrpMissing = politika hic kurulmamis (mevcut davranis korunur),
+    vrpValid   = dosya dogrulandi (rol + epoch guvenilir),
+    vrpCorrupt = dosya var ama gecersiz -> cagiran FAIL-CLOSED davranir.
+  Eski surum, yinelenen/bilinmeyen alan, eksik role/epoch, gecersiz rol,
+  bozuk epoch ve CRC uyusmazligi bu durumun sebepleridir. }
+type
+  TVdbReplPolicyState = (vrpMissing, vrpValid, vrpCorrupt);
+
 function VdbReplReadPolicy(const ADbPath: string; out ARole: TVdbReplRole;
-  out AEpoch: QWord): Boolean;
+  out AEpoch: QWord; out AErr: string): TVdbReplPolicyState;
 
 implementation
 
@@ -834,35 +844,210 @@ end;
 function RoleToStr(R: TVdbReplRole): string; forward;
 function StrToRole(const S: string): TVdbReplRole; forward;
 
+{ SK19-07: politika dosyasi alan dogrulama yardimcilari. Hepsi KATI:
+  bosluk/negatif/artik karakter kabul etmez. }
+function PolicyDecStrict(const S: string; out V: QWord): Boolean;
+var
+  i, d: Integer;
+begin
+  Result := False;
+  V := 0;
+  if Length(S) = 0 then Exit;
+  for i := 1 to Length(S) do
+  begin
+    if (S[i] < '0') or (S[i] > '9') then Exit;
+    d := Ord(S[i]) - Ord('0');
+    if V > (High(QWord) - QWord(d)) div 10 then Exit;
+    V := V * 10 + QWord(d);
+  end;
+  Result := True;
+end;
+
+function PolicyHexStrict(const S: string; out V: LongWord): Boolean;
+var
+  i, d: Integer;
+  c: Char;
+begin
+  Result := False;
+  V := 0;
+  if Length(S) <> 8 then Exit;
+  for i := 1 to 8 do
+  begin
+    c := S[i];
+    if (c >= '0') and (c <= '9') then d := Ord(c) - Ord('0')
+    else if (c >= 'a') and (c <= 'f') then d := Ord(c) - Ord('a') + 10
+    else if (c >= 'A') and (c <= 'F') then d := Ord(c) - Ord('A') + 10
+    else Exit;
+    V := (V shl 4) or LongWord(d);
+  end;
+  Result := True;
+end;
+
+{ CRC, ANLAMLI icerik uzerinden hesaplanir (satir sonu ve alan sirasi
+  bagimsiz). Boylece Windows'ta yazilip Linux'ta acilan dosya da gecerli
+  kalir; yalniz rol/epoch degerlerinin bozulmasi yakalanir. CRC kriptografik
+  butunluk degildir (anahtar yok); amac sessiz bozulmayi fail-closed yapmak. }
+function PolicyCrcOf(const ARole, AEpoch: string): LongWord;
+var
+  body: string;
+begin
+  body := 'role=' + ARole + #10 + 'epoch=' + AEpoch;
+  Result := VDbCrc32Of(body[1], Length(body));
+end;
+
 function VdbReplReadPolicy(const ADbPath: string; out ARole: TVdbReplRole;
-  out AEpoch: QWord): Boolean;
+  out AEpoch: QWord; out AErr: string): TVdbReplPolicyState;
 var
   L: TStringList;
   i, p: Integer;
   k, v, f: string;
+  ver, roleS, epochS, crcS: string;
+  haveVer, haveRole, haveEpoch, haveCrc: Boolean;
+  ev: QWord;
+  cv, want: LongWord;
 begin
   ARole := vrrNone;
   AEpoch := 0;
-  Result := False;
+  AErr := '';
+  Result := vrpMissing;
   f := PolicyPathOf(ADbPath);
+  if DirectoryExists(f) then
+  begin
+    AErr := 'politika yolu dizin (dosya degil)';
+    Result := vrpCorrupt;
+    Exit;
+  end;
   if not FileExists(f) then Exit;
   L := TStringList.Create;
   try
     try
       L.LoadFromFile(f);
     except
-      Exit;
+      on E: Exception do
+      begin
+        AErr := 'politika dosyasi okunamadi: ' + E.Message;
+        Exit(vrpCorrupt);
+      end;
     end;
+    haveVer := False;
+    haveRole := False;
+    haveEpoch := False;
+    haveCrc := False;
+    ver := '';
+    roleS := '';
+    epochS := '';
+    crcS := '';
     for i := 0 to L.Count - 1 do
     begin
+      if Trim(L[i]) = '' then Continue;
       p := Pos('=', L[i]);
-      if p <= 1 then Continue;
-      k := Copy(L[i], 1, p - 1);
-      v := Copy(L[i], p + 1, Length(L[i]) - p);
-      if k = 'role' then ARole := StrToRole(v)
-      else if k = 'epoch' then AEpoch := StrToQWordDef(v, 0);
+      if p <= 1 then
+      begin
+        AErr := Format('politika dosyasi bozuk (satir %d)', [i + 1]);
+        Exit(vrpCorrupt);
+      end;
+      k := Trim(Copy(L[i], 1, p - 1));
+      v := Trim(Copy(L[i], p + 1, MaxInt));
+      if k = 'vdb.repl.mode' then
+      begin
+        if haveVer then
+        begin
+          AErr := 'politika dosyasi yinelenen alan: ' + k;
+          Exit(vrpCorrupt);
+        end;
+        haveVer := True;
+        ver := v;
+      end
+      else if k = 'role' then
+      begin
+        if haveRole then
+        begin
+          AErr := 'politika dosyasi yinelenen alan: ' + k;
+          Exit(vrpCorrupt);
+        end;
+        haveRole := True;
+        roleS := v;
+      end
+      else if k = 'epoch' then
+      begin
+        if haveEpoch then
+        begin
+          AErr := 'politika dosyasi yinelenen alan: ' + k;
+          Exit(vrpCorrupt);
+        end;
+        haveEpoch := True;
+        epochS := v;
+      end
+      else if k = 'crc' then
+      begin
+        if haveCrc then
+        begin
+          AErr := 'politika dosyasi yinelenen alan: ' + k;
+          Exit(vrpCorrupt);
+        end;
+        haveCrc := True;
+        crcS := v;
+      end
+      else
+      begin
+        AErr := 'politika dosyasi bilinmeyen alan: ' + k;
+        Exit(vrpCorrupt);
+      end;
     end;
-    Result := True;
+    if not haveVer then
+    begin
+      AErr := 'politika dosyasi eksik alan: vdb.repl.mode';
+      Exit(vrpCorrupt);
+    end;
+    if ver <> '2' then
+    begin
+      if ver = '1' then
+        AErr := 'politika dosyasi eski surum (yeniden yazilmali)'
+      else
+        AErr := 'politika dosyasi surumu desteklenmiyor: ' + ver;
+      Exit(vrpCorrupt);
+    end;
+    if not haveRole then
+    begin
+      AErr := 'politika dosyasi eksik alan: role';
+      Exit(vrpCorrupt);
+    end;
+    if (roleS <> 'none') and (roleS <> 'primary') and (roleS <> 'standby') then
+    begin
+      AErr := 'politika dosyasi gecersiz rol: ' + roleS;
+      Exit(vrpCorrupt);
+    end;
+    if not haveEpoch then
+    begin
+      AErr := 'politika dosyasi eksik alan: epoch';
+      Exit(vrpCorrupt);
+    end;
+    if not PolicyDecStrict(epochS, ev) then
+    begin
+      AErr := 'politika dosyasi gecersiz epoch: ' + epochS;
+      Exit(vrpCorrupt);
+    end;
+    if not haveCrc then
+    begin
+      AErr := 'politika dosyasi eksik alan: crc';
+      Exit(vrpCorrupt);
+    end;
+    if not PolicyHexStrict(crcS, cv) then
+    begin
+      AErr := 'politika dosyasi gecersiz crc: ' + crcS;
+      Exit(vrpCorrupt);
+    end;
+    want := PolicyCrcOf(roleS, epochS);
+    if cv <> want then
+    begin
+      AErr := 'politika dosyasi butunluk hatasi (crc uyusmuyor)';
+      Exit(vrpCorrupt);
+    end;
+    if roleS = 'primary' then ARole := vrrPrimary
+    else if roleS = 'standby' then ARole := vrrStandby
+    else ARole := vrrNone;
+    AEpoch := ev;
+    Result := vrpValid;
   finally
     L.Free;
   end;
@@ -871,15 +1056,22 @@ end;
 function WritePolicy(const ADbPath: string; ARole: TVdbReplRole;
   AEpoch: QWord): Boolean;
 var
-  txt, tmp, dst: string;
+  txt, tmp, dst, roleS, epochS: string;
+  crc: LongWord;
   f: TFileStream;
 begin
   Result := False;
   dst := PolicyPathOf(ADbPath);
   ForceDirectories(ExtractFileDir(dst));
-  txt := 'vdb.repl.mode=1' + LineEnding +
-    'role=' + RoleToStr(ARole) + LineEnding +
-    'epoch=' + UIntToStr(AEpoch) + LineEnding;
+  { SK19-07: surum 2 - zorunlu alanlar + CRC. Eski (surum 1) bicim artik
+    OKUNMAZ: bozuk/eski politika sessizce "rol yok" sayilamaz. }
+  roleS := RoleToStr(ARole);
+  epochS := UIntToStr(AEpoch);
+  crc := PolicyCrcOf(roleS, epochS);
+  txt := 'vdb.repl.mode=2' + LineEnding +
+    'role=' + roleS + LineEnding +
+    'epoch=' + epochS + LineEnding +
+    'crc=' + Format('%.8x', [crc]) + LineEnding;
   tmp := ReplTempName(dst);
   try
     f := TFileStream.Create(tmp, fmCreate);

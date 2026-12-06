@@ -507,6 +507,10 @@ type
         oturum/thread, apply sirasinda yazma iznini DEVRALAMAZ. }
       FReplRole: TVdbReplRole;
       FReplEpoch: QWord;
+      { SK19-07: <db>.repl\mode BOZUKSA rol BILINMEZ; fail-closed olarak
+        yazma reddedilir (okuma serbest kalir). Bos degilse nedenini tasir. }
+      FReplPolicyErr: string;
+      FReplPolicyBroken: Boolean;
       FReplApplyGate: TVdbGate;
       { Sprint 3.12: parti anahtarlarinin GELIS SIRASI. TDictionary
         dolasimi rastgele oldugu icin ApplyBatch sayfalara sicramali
@@ -955,6 +959,9 @@ type
     function GetLastLogPruneError: string;
     { v4: replikasyon }
     function ReplSupported: Boolean;
+    { SK19-07: politika dosyasi bozuksa yazma fail-closed reddedilir;
+      bu ozellik teshis icin nedeni gosterir (bos = sorun yok). }
+    property ReplPolicyError: string read FReplPolicyErr;
     procedure ReplSuspendLog(ASuspend: Boolean);
     function ReplAppendGroup(const ARaw: TBytes; out AErr: string): Boolean;
 
@@ -1771,13 +1778,34 @@ procedure TVdbBackendV3.LoadReplPolicy;
 var
   role: TVdbReplRole;
   ep: QWord;
+  err: string;
+  st: TVdbReplPolicyState;
 begin
   FReplRole := vrrNone;
   FReplEpoch := 0;
-  if VdbReplReadPolicy(FPath, role, ep) then
-  begin
-    FReplRole := role;
-    FReplEpoch := ep;
+  FReplPolicyErr := '';
+  FReplPolicyBroken := False;
+  st := VdbReplReadPolicy(FPath, role, ep, err);
+  case st of
+    vrpMissing:
+      { Politika hic kurulmamis: eski davranis aynen (rol yok). }
+      ;
+    vrpValid:
+      begin
+        FReplRole := role;
+        FReplEpoch := ep;
+      end;
+    vrpCorrupt:
+      begin
+        { SK19-07: BOZUK politika = rol BILINMIYOR. Sessizce vrrNone'a
+          dusurmek standby korumasini tamamen kaldirirdi (fail-open).
+          Bu yuzden yazma fail-closed reddedilir; teshis metni saklanir.
+          Okuma ve ABORT etkilenmez. Acik bir START/STOP/PROMOTE rolu
+          yeniden yazdiginda durum temizlenir (ReplSetRole). }
+        FReplPolicyBroken := True;
+        FReplPolicyErr := err;
+        if FReplPolicyErr = '' then FReplPolicyErr := 'bilinmeyen hata';
+      end;
   end;
 end;
 
@@ -1794,6 +1822,14 @@ begin  { Sprint C (4.2): POISONED motor (kurtarma basarisiz) yazma kabul etmez. 
   if FReadOnly then
     raise EVdbBackendV3.Create(
       'salt-okunur veritabani: yazma yapilamaz (READONLY acilis)');
+  { SK19-07: rol politikasi BOZUKSA rol BILINMIYOR demektir; eskiden rol
+    sessizce vrrNone kaliyor ve standby yasagi UYGULANMIYORDU (fail-open).
+    Simdi yazma fail-closed reddedilir. ABORT/temizlik (AAllowUnusable)
+    muaftir: o yol veriye yazmaz, yarim kumeyi atar. }
+  if FReplPolicyBroken and (not AAllowUnusable) then
+    raise EVdbBackendV3.Create(
+      'replikasyon rol politikasi bozuk: ' + FReplPolicyErr +
+      ' (yazma reddedildi; <db>.repl\mode yeniden yazilmali)');
   { SKILL13: standby rolu BILGI degil, ZORUNLU yazma politikasidir. Yalnizca
     replikasyon uygulayicisi yazabilir; kullanici DML/DDL reddedilir.
     STOP REPLICATION rolu temizler.
@@ -7145,6 +7181,13 @@ procedure TVdbBackendV3.ReplSetRole(ARole: TVdbReplRole; AEpoch: QWord);
 begin
   FReplRole := ARole;
   FReplEpoch := AEpoch;
+  { SK19-07: acik bir rol yazimi (START/STOP/PROMOTE, WritePolicy zaten
+    basariyla tamamlandiktan sonra cagrilir) bozuk politika durumunu
+    temizler; aksi halde dosya duzeltilse bile oturum yazmaya kapanik
+    kalirdi. Sessiz onarim degil: rol dosyasi gecerli v2 olarak YENIDEN
+    yazildi. }
+  FReplPolicyErr := '';
+  FReplPolicyBroken := False;
 end;
 
 procedure TVdbBackendV3.ReplGetRole(out ARole: TVdbReplRole;

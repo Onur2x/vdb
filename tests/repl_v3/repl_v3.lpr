@@ -2747,6 +2747,222 @@ begin
   end;
 end;
 
+{ SK19-07: rol politikasi (<db>.repl\mode) okumasi UC DURUMLU olmali;
+  dosya VAR ama BOZUK ise backend FAIL-CLOSED olmali (eskiden rol sessizce
+  vrrNone'a dusuyor, standby yasagi uygulanmiyordu = fail-open). }
+procedure RunO;
+var
+  dir, db, db2, msg: string;
+  be: IVdbBackend;
+  ok: Boolean;
+  err13: string;
+  broken13: Boolean;
+  vtmp: TBytes;
+
+  function ModePath(const ADb: string): string;
+  begin
+    Result := IncludeTrailingPathDelimiter(VdbReplSlotDir(ADb)) + 'mode';
+  end;
+
+  procedure PutPolicyFile(const ADb, AText: string);
+  var
+    fs: TFileStream;
+  begin
+    ForceDirectories(ExtractFileDir(ModePath(ADb)));
+    fs := TFileStream.Create(ModePath(ADb), fmCreate);
+    try
+      if Length(AText) > 0 then
+        fs.WriteBuffer(AText[1], Length(AText));
+    finally
+      fs.Free;
+    end;
+  end;
+
+  { Surum 2 politika metni (backend'in yazdigi bicimle ayni). }
+  function PolicyText(const ARole, AEpoch: string): string;
+  var
+    body: string;
+    crc: LongWord;
+  begin
+    body := 'role=' + ARole + #10 + 'epoch=' + AEpoch;
+    crc := VDbCrc32Of(body[1], Length(body));
+    Result := 'vdb.repl.mode=2' + LineEnding +
+      'role=' + ARole + LineEnding +
+      'epoch=' + AEpoch + LineEnding +
+      'crc=' + Format('%.8x', [crc]) + LineEnding;
+  end;
+
+  { Acar, yazmayi dener. ABroken = politika hatasi teshis metni dolu mu. }
+  function TryWrite(const ADb: string; out AErr: string;
+    out ABroken: Boolean): Boolean;
+  var
+    b: IVdbBackend;
+  begin
+    Result := False;
+    AErr := '';
+    b := OpenPlain(ADb, 0);
+    try
+      ABroken := (b as TVdbBackendV3).ReplPolicyError <> '';
+      try
+        b.Put(9001, BytesOf('x'));
+        b.Flush;
+        Result := True;
+      except
+        on E: Exception do
+        begin
+          AErr := E.Message;
+          Result := False;
+        end;
+      end;
+    finally
+      b := nil;
+    end;
+  end;
+
+  procedure ExpectBlocked(const ATag, AText, ANeedle: string);
+  var
+    err: string;
+    broken: Boolean;
+  begin
+    PutPolicyFile(db, AText);
+    ok := not TryWrite(db, err, broken);
+    Chk('o_' + ATag, ok and (Pos(ANeedle, err) > 0),
+      'err=' + err);
+  end;
+
+  procedure ExpectAllowed(const ATag, AText: string);
+  var
+    err: string;
+    broken: Boolean;
+  begin
+    PutPolicyFile(db, AText);
+    ok := TryWrite(db, err, broken);
+    Chk('o_' + ATag, ok and (not broken), 'err=' + err);
+  end;
+
+begin
+  dir := GRoot + 'o';
+  WipeDir(dir);
+  ForceDirectories(dir);
+  db := dir + PathDelim + 'p.odb';
+  db2 := dir + PathDelim + 'd.odb';
+
+  { o1: politika dosyasi YOK -> eski davranis aynen (yazma serbest).
+    NOT: burada politika dosyasi OLUSTURULMAZ; WipeDir temiz tutar. }
+  ok := TryWrite(db, err13, broken13);
+  Chk('o_1_politika_yok_yazma_serbest', ok and (not broken13), 'err=' + err13);
+
+  { o2: gecerli standby politikasi -> yazma kapali (regresyon kontrolu). }
+  ExpectBlocked('2_gecerli_standby_yazma_kapali',
+    PolicyText('standby', '1'), 'standby');
+
+  { o3: gecerli "none" (STOP edilmis primary) -> yazma serbest. }
+  ExpectAllowed('3_gecerli_none_yazma_serbest', PolicyText('none', '3'));
+
+  { o4: bos dosya. }
+  ExpectBlocked('4_bos_dosya_reddedildi', '',
+    'politika');
+
+  { o5: kesik dosya (epoch yok). Eski kod role=primary gorup yazmaya
+    IZIN veriyordu. }
+  ExpectBlocked('5_eksik_epoch_reddedildi',
+    'vdb.repl.mode=2' + LineEnding + 'role=primary' + LineEnding,
+    'eksik alan: epoch');
+
+  { o6: gecersiz rol. Eski kod StrToRole -> vrrNone -> yazma serbest. }
+  ExpectBlocked('6_gecersiz_rol_reddedildi',
+    PolicyText('root', '1'), 'gecersiz rol');
+
+  { o7: negatif epoch. }
+  ExpectBlocked('7_negatif_epoch_reddedildi',
+    PolicyText('primary', '-1'), 'gecersiz epoch');
+
+  { o8: yinelenen role. Eski kod SON degeri (none) alip yazmaya izin
+    veriyordu. }
+  ExpectBlocked('8_yinelenen_alan_reddedildi',
+    'vdb.repl.mode=2' + LineEnding + 'role=standby' + LineEnding +
+    'role=none' + LineEnding + 'epoch=1' + LineEnding,
+    'yinelenen');
+
+  { o9: bilinmeyen format surumu. }
+  ExpectBlocked('9_bilinmeyen_surum_reddedildi',
+    'vdb.repl.mode=9' + LineEnding + 'role=primary' + LineEnding +
+    'epoch=1' + LineEnding,
+    'desteklenmiyor');
+
+  { o10: CRC uyusmuyor (rol standby; eski kod standby'i uyguluyordu ama
+    mesaj farkli; yeni kod ACIK bozulma hatasi vermeli). }
+  ExpectBlocked('10_crc_uyusmuyor_reddedildi',
+    'vdb.repl.mode=2' + LineEnding + 'role=standby' + LineEnding +
+    'epoch=1' + LineEnding + 'crc=deadbeef' + LineEnding,
+    'butunluk');
+
+  { o11: eski surum 1 dosyasi (butunluk tasimaz) -> acik red. }
+  ExpectBlocked('11_eski_surum_reddedildi',
+    'vdb.repl.mode=1' + LineEnding + 'role=standby' + LineEnding +
+    'epoch=1' + LineEnding,
+    'eski surum');
+
+  { o12: bilinmeyen alan. }
+  ExpectBlocked('12_bilinmeyen_alan_reddedildi',
+    'vdb.repl.mode=2' + LineEnding + 'role=primary' + LineEnding +
+    'epoch=1' + LineEnding + 'foo=1' + LineEnding,
+    'bilinmeyen alan');
+
+  { o13: mode yolu DIZIN -> dosya yok sayilip fail-open OLMAZ. }
+  ForceDirectories(ModePath(db2));
+  ok := not TryWrite(db2, err13, broken13);
+  Chk('o_13_mode_dizin_reddedildi',
+    ok and (Pos('dizin', err13) > 0) and broken13, 'err=' + err13);
+
+  { o14/o15: bozuk politikada OKUMA serbest, YAZMA kapali. }
+  PutPolicyFile(db, '');
+  be := OpenPlain(db, 0);
+  try
+    ok := be.Get(9001, vtmp) and (Length(vtmp) > 0);
+    Chk('o_14_bozuk_politikada_okuma_serbest', ok, '');
+    Chk('o_15_bozuk_politika_teshis_dolu',
+      (be as TVdbBackendV3).ReplPolicyError <> '',
+      (be as TVdbBackendV3).ReplPolicyError);
+  finally
+    be := nil;
+  end;
+
+  { o16/o17: bozuk politika ACIK bir rol yazimiyla onarilir. }
+  PutPolicyFile(db, 'vdb.repl.mode=2' + LineEnding + 'role=standby' +
+    LineEnding + 'epoch=1' + LineEnding + 'crc=deadbeef' + LineEnding);
+  be := OpenPlain(db, 0);
+  try
+    ok := False;
+    try
+      be.Put(9002, BytesOf('x'));
+      be.Flush;
+    except
+      ok := True;
+    end;
+    Chk('o_16_onarim_oncesi_yazma_kapali', ok,
+      (be as TVdbBackendV3).ReplPolicyError);
+    (be as TVdbBackendV3).EnableChangeLog(True);
+    ok := VdbReplStart(be, True, SLOT, dir + PathDelim + 'ship', msg);
+    Chk('o_17_onarim_basladi', ok, msg);
+    ok := True;
+    try
+      be.Put(9003, BytesOf('y'));
+      be.Flush;
+    except
+      on E: Exception do
+      begin
+        ok := False;
+        msg := E.Message;
+      end;
+    end;
+    Chk('o_18_onarim_sonrasi_yazma_serbest',
+      ok and ((be as TVdbBackendV3).ReplPolicyError = ''), msg);
+  finally
+    be := nil;
+  end;
+end;
+
 { --- cocuk surec modlari -------------------------------------------------- }
 procedure ChildPump;
 var
@@ -2851,6 +3067,8 @@ begin
   RunM;
   WriteLn('BILGI grup N: SK19-05 tasima nonce CSPRNG + tekrar korumasi');
   RunN;
+  WriteLn('BILGI grup O: SK19-07 rol politikasi fail-closed');
+  RunO;
 
   WriteLn('SONUC: ', GPass, ' PASS, ', GFail, ' FAIL, ', GNotRun, ' NOTRUN');
   if GFail > 0 then
