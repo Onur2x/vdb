@@ -2963,6 +2963,164 @@ begin
   end;
 end;
 
+{ --- P: SK19-08 replikasyon runtime saglik/gap -------------------------- }
+
+procedure RunP;
+var
+  dir, pdb, ship, gdb, gship, gsdb, msg, err: string;
+  bp, bs, b2: IVdbBackend;
+  h: TVdbReplHealth;
+  ok, baseInst, commitOk: Boolean;
+  total, gapSeq: Int64;
+  n: Int64;
+  files: TStringList;
+  i: Integer;
+begin
+  dir := GRoot + 'p';
+  WipeDir(dir);
+  ForceDirectories(dir);
+  pdb := dir + PathDelim + 'p.odb';
+  ship := dir + PathDelim + 'ship';
+  gdb := dir + PathDelim + 'g.odb';
+  gsdb := dir + PathDelim + 'gs.odb';
+  gship := dir + PathDelim + 'gship';
+  bp := nil;
+  bs := nil;
+  b2 := nil;
+  try
+    { p0-p2: saglikli birincil 'current' gorunur. }
+    bp := OpenPlain(pdb, 0);
+    (bp as TVdbBackendV3).EnableChangeLog(True);
+    bp.Put(9001, BytesOf('p1'));
+    bp.Flush;
+    ok := VdbReplStart(bp, True, SLOT, ship, msg);
+    Chk('p0_birincil_basladi', ok, msg);
+    if not ok then Exit;
+    ok := PumpAll(bp, 30, total, baseInst, msg);
+    Chk('p1_tasindi', ok, msg);
+    if not ok then Exit;
+    ok := VdbReplHealth(bp, h, msg);
+    Chk('p2_saglikli_birincil',
+      ok and h.Supported and h.Healthy and (h.LogProblem = '') and
+      (not h.GapDetected) and (not h.NeedsReseed) and
+      (h.State = vhsCurrent),
+      Format('state=%d healthy=%d log=%s', [Ord(h.State), Ord(h.Healthy),
+        h.LogProblem]));
+    if not ok then Exit;
+
+    { p3-p5: ChangeLog yazma hatasi -> commit yine tamamlanir (WAL) ama
+      gunluk sagligi DUSER; 'current' raporlanamaz. }
+    (bp as TVdbBackendV3).DebugSetFaultAtLogFinish(True);
+    commitOk := True;
+    msg := '';
+    try
+      bp.Put(9002, BytesOf('p2'));
+      bp.Flush;
+    except
+      on E: Exception do
+      begin
+        commitOk := False;
+        msg := E.Message;
+      end;
+    end;
+    Chk('p3_hata_enjeksiyonu_commit_tamam', commitOk, msg);
+    ok := VdbReplHealth(bp, h, msg);
+    Chk('p4_saglik_bozuk',
+      ok and (not h.Healthy) and (h.LogProblem <> '') and
+      (h.State = vhsDegraded) and (h.State <> vhsCurrent),
+      Format('state=%d healthy=%d log=%s', [Ord(h.State), Ord(h.Healthy),
+        h.LogProblem]));
+    Chk('p5_reseed_gerekli', ok and h.NeedsReseed, '');
+    if not ok then Exit;
+
+    { p6: PUMP sagliksizken guvenli reddedilir (sessiz devam yok). }
+    msg := '';
+    ok := VdbReplPump(bp, n, baseInst, msg);
+    Chk('p6_pump_sagliksiz_red', (not ok) and (Pos('sagliksiz', msg) > 0),
+      msg);
+
+    { p7: yabanci grup ekleme de sagliksizken reddedilir. }
+    err := '';
+    ok := bp.ReplAppendGroup(BytesOf('x'), err);
+    Chk('p7_append_sagliksiz_red', (not ok) and (err <> '') and
+      (Pos('gunluk', err) > 0), err);
+
+    { p8: disk yeniden yazilabilir olunca ACIK yeniden acilis kurtarir.
+      (Gunluk/motor LSN uyusmazligi yeni NESIL KOPMASI tabani yazar; bu
+      sessiz onarim degil, PITR sinirinin acik isaretidir.) }
+    (bp as TVdbBackendV3).DebugSetFaultAtLogFinish(False);
+    bp := nil;
+    bp := OpenPlain(pdb, 0);
+    (bp as TVdbBackendV3).EnableChangeLog(True);
+    ok := VdbReplHealth(bp, h, msg);
+    Chk('p8_yeniden_acilis_saglikli',
+      ok and h.Healthy and (h.LogProblem = '') and (h.State <> vhsDegraded),
+      Format('state=%d healthy=%d log=%s', [Ord(h.State), Ord(h.Healthy),
+        h.LogProblem]));
+    bp := nil;
+
+    { p9-p13: tasima zincirinde BOSLUK -> saglik degraded, reseed gerekli,
+      PUMP reddeder ve sequence ATLANMAZ. }
+    b2 := OpenPlain(gdb, 0);
+    (b2 as TVdbBackendV3).EnableChangeLog(True);
+    for i := 1 to 5 do
+    begin
+      b2.Put(9100 + i, BytesOf(Format('g%d', [i])));
+      b2.Flush;
+    end;
+    ok := VdbReplStart(b2, True, SLOT, gship, msg);
+    Chk('p9_birincil2_basladi', ok, msg);
+    if not ok then Exit;
+    ok := PumpAll(b2, 30, total, baseInst, msg);
+    Chk('p10_tasindi', ok, msg);
+    if not ok then Exit;
+
+    bs := OpenPlain(gsdb, 0);
+    (bs as TVdbBackendV3).EnableChangeLog(True);
+    ok := VdbReplStart(bs, False, SLOT, gship, msg);
+    Chk('p11_ikincil_basladi', ok, msg);
+    if not ok then Exit;
+
+    { Orta grup dosyasini sil: zincirde gercek bir bosluk olusur. }
+    files := ListGroups(TransportDir(gship, SLOT));
+    try
+      gapSeq := 0;
+      if files.Count >= 3 then
+        gapSeq := SeqOfName(files[2]);
+      Chk('p12_bosluk_hazir', gapSeq > 1,
+        Format('dosya=%d eksik=%d', [files.Count, gapSeq]));
+      if gapSeq > 1 then
+        SysUtils.DeleteFile(IncludeTrailingPathDelimiter(
+          TransportDir(gship, SLOT)) + files[2]);
+    finally
+      files.Free;
+    end;
+    if gapSeq <= 1 then Exit;
+
+    ok := VdbReplHealth(bs, h, msg);
+    Chk('p13_bosluk_tanisi',
+      ok and (not h.Healthy) and h.GapDetected and (h.GapAt = gapSeq) and
+      h.NeedsReseed and (h.State = vhsDegraded),
+      Format('state=%d healthy=%d gapat=%d beklenen=%d',
+        [Ord(h.State), Ord(h.Healthy), h.GapAt, gapSeq]));
+
+    msg := '';
+    ok := VdbReplPump(bs, n, baseInst, msg);
+    Chk('p14_pump_bosluk_red', (not ok) and (Pos('bosluk', msg) > 0), msg);
+
+    ok := VdbReplHealth(bs, h, msg);
+    Chk('p15_sequence_atlanmadi',
+      ok and h.GapDetected and (h.LocalSeq < gapSeq) and
+      (h.LocalSeq < h.SourceSeq),
+      Format('yerel=%d eksik=%d kaynak=%d', [h.LocalSeq, gapSeq,
+        h.SourceSeq]));
+  finally
+    b2 := nil;
+    bs := nil;
+    bp := nil;
+  end;
+end;
+
 { --- cocuk surec modlari -------------------------------------------------- }
 procedure ChildPump;
 var
@@ -3069,6 +3227,8 @@ begin
   RunN;
   WriteLn('BILGI grup O: SK19-07 rol politikasi fail-closed');
   RunO;
+  WriteLn('BILGI grup P: SK19-08 replikasyon runtime saglik/gap');
+  RunP;
 
   WriteLn('SONUC: ', GPass, ' PASS, ', GFail, ' FAIL, ', GNotRun, ' NOTRUN');
   if GFail > 0 then

@@ -26021,6 +26021,7 @@ var
       vhsNoTransport: Result := 'no_transport';
       vhsBacklog: Result := 'backlog';
       vhsCurrent: Result := 'current';
+      vhsDegraded: Result := 'degraded';
     else
       Result := 'no_slot';
     end;
@@ -26084,6 +26085,12 @@ begin
     AddRow('repl_running', BoolToStr(h.Running, True), '');
     AddRow('repl_gap_seqs', IntToStr(h.GapSeqs), '');
     AddRow('repl_newest_group_age_ms', IntToStr(h.NewestGroupAgeMs), '');
+    AddRow('repl_healthy', BoolToStr(h.Healthy, True), '');
+    AddRow('repl_supported', BoolToStr(h.Supported, True), '');
+    AddRow('repl_gap_at', IntToStr(h.GapAt), '');
+    AddRow('repl_gap_detected', BoolToStr(h.GapDetected, True), '');
+    AddRow('repl_needs_reseed', BoolToStr(h.NeedsReseed, True), '');
+    AddRow('repl_log_problem', SafeNote(h.LogProblem), '');
   end
   else
   begin
@@ -26092,6 +26099,12 @@ begin
     AddRow('repl_running', 'n/a', '');
     AddRow('repl_gap_seqs', 'n/a', '');
     AddRow('repl_newest_group_age_ms', 'n/a', '');
+    AddRow('repl_healthy', 'n/a', '');
+    AddRow('repl_supported', 'n/a', '');
+    AddRow('repl_gap_at', 'n/a', '');
+    AddRow('repl_gap_detected', 'n/a', '');
+    AddRow('repl_needs_reseed', 'n/a', '');
+    AddRow('repl_log_problem', 'n/a', '');
   end;
   Res.Affected := Length(Res.Rows);
   Res.Msg := IntToStr(Res.Affected) + ' saglik olcumu (esik yok)';
@@ -26164,6 +26177,17 @@ begin
           'DEST/transport ayarini kontrol edin');
       vhsCurrent:
         AddRow('replikasyon', 'ikincil guncel', 'islem gerekmiyor');
+      { SK19-08: gunluk/tasima zinciri SAGLIKSIZ. Bu durumda 'guncel'
+        demek yanlis olur; oneri gercek olgudan uretilir. }
+      vhsDegraded:
+        if h.GapDetected then
+          AddRow('replikasyon',
+            Format('tasima zincirinde bosluk: eksik seq %d', [h.GapAt]),
+            'slot yeniden kurulmali (RESEED); sequence ATLANMAZ')
+        else
+          AddRow('replikasyon',
+            'degisim gunlugu sagliksiz: ' + SafeNote(h.LogProblem),
+            'gunluk/disk durumunu inceleyin; gerekirse yeniden baslatin');
     else
       AddRow('replikasyon', 'replikasyon yapilandirilmamis',
         'gerekmiyorsa yok sayin');

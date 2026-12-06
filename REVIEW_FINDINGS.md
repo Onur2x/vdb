@@ -121,6 +121,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | SK19-03 | KRITIK | Sifreli gunluk AES-CTR nonce salt'i `Randomize`/`Random(MaxInt)` + saat/tick karisimiydi (CSPRNG degil); ayni tikte acilan iki surec ayni nonce'lari uretebiliyordu -> CTR gizliligi kirilirdi | DÜZELTİLDİ (salt OS CSPRNG'den, hata fail-closed; sayac tasmasi reddi; on-disk bicim degismedi; kırmızı→yeşil, iki platform; ayrıntı §14.23) |
 | SK19-05 | KRITIK | Tasima (`.vrgp`) nonce'u zaman+PID+sayac+tick karisimiydi; CSPRNG yok ve nonce tekrari kontrol edilmiyordu -> ayni anahtar+nonce = AES-CTR anahtar akisi yeniden kullanimi | DÜZELTİLDİ (nonce OS CSPRNG'den, surec ici halka ile tekrar reddi, hata fail-closed; on-disk bicim degismedi; kırmızı→yeşil, iki platform; ayrıntı §14.24) |
 | SK19-07 | YÜKSEK | Bozuk/kesik `<db>.repl\mode` dosyasi sessizce `vrrNone` kabul ediliyordu; standby yazma yasagi kalkip backend yazilabilir acilabiliyordu (fail-open) | DÜZELTİLDİ (politika okumasi uc durumlu yok/gecerli/bozuk; surum 2 + zorunlu alan + yinelenen/bilinmeyen alan reddi + katı sayi dogrulama + CRC; bozukta yazma fail-closed, okuma serbest; kırmızı→yeşil, iki platform; ayrıntı §14.25) |
+| SK19-08 | YÜKSEK | `ReplSupported` yalniz `(FLog<>nil) and FLog.Enabled` bakiyordu; `LogFinish` hatasindan (`FLogProblem`) sonra bile saglik `current` raporlanip PUMP/PRUNE calismaya devam edebiliyor, tasima zincirindeki eksik seq, seq-farki hesabinda gizlenebiliyordu | DÜZELTİLDİ (mimari yetenek ile runtime sagligi ayrildi: `Supported`/`Healthy`/`GapDetected`/`NeedsReseed`; yeni `vhsDegraded`; START/PUMP/PRUNE saglik guard'i; `CollectGroupFiles` ile gercek bosluk tespiti, atlama yok; `SHOW HEALTH`/`ADVISE` gercek durum; kırmızı→yeşil, iki platform; ayrıntı §14.26) |
 
 ---
 
@@ -4753,6 +4754,111 @@ Fixed dosyalar geri yuklendi; `fc /b` uc dosyada da temiz.
   bu bilincli: operator dosyayi onarabilmelidir.
 - Bozuk politika yalniz YAZMAYI kapatir; okuma ve ABORT devam eder. Bu
   fail-closed'in amaciyla uyumludur (veri kaybi riski yaratmaz).
+
+**Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil)
+
+### 14.26 SK19-08 - ChangeLog hatasinda replikasyon saglikli gorunuyordu (YUKSEK) - DUZELTILDI
+
+**Durum:** DUZELTILDI (kirmizi→yesil, iki platform)
+
+**Dosya/satir**
+- `VDbReplV3.pas` - `TVdbReplHealthState`'e `vhsDegraded` eklendi;
+  `TVdbReplHealth`'e `Supported`, `Healthy`, `GapAt`, `GapDetected`,
+  `NeedsReseed`, `LogProblem` alanlari eklendi (yalniz calisma-zamani;
+  disk bicimi degismedi).
+- `VDbReplV3.pas` - yeni `ReplRuntimeProblem(ABe): string`; START, PUMP ve
+  PRUNE `ReplSupported` yerine bunu kullanir.
+- `VDbReplV3.pas` - `VdbReplHealth` gercek gunluk sagligini ve tasima
+  zincirindeki bosluklari hesaplar (`CollectGroupFiles`).
+- `VDbBackendV3.pas` - yeni `ReplHealthy: Boolean`; `ReplAppendGroup` saglik
+  guard'i; YALNIZ TEST kancasi `FDebugFaultAtLogFinish` +
+  `DebugSetFaultAtLogFinish` (LogFinish yapay hata uretir).
+- `VDbExecutor.pas` - `SHOW HEALTH`'e `repl_healthy`, `repl_supported`,
+  `repl_gap_at`, `repl_gap_detected`, `repl_needs_reseed`, `repl_log_problem`;
+  `state=degraded`; `ADVISE` icin `vhsDegraded` dali.
+- `tests/repl_v3/repl_v3.lpr` - yeni grup P (`RunP`, p0..p15).
+
+**Mekanizma ve etki (once)**
+`ReplSupported` yalniz `(FLog <> nil) and FLog.Enabled` bakiyordu. `LogFinish`
+basarisiz olunca `FLogProblem` ataniyordu ama nesne "etkin" kaldigi icin
+replikasyon destekli gorunuyordu. `VdbReplHealth` ise yalniz seq farkina
+bakiyordu: gunluk yazimi tamamen bozuk olsa bile `State=vhsCurrent`
+raporlanabiliyordu. Ayrica eksik bir orta grup seq'i (orn. 3,4,6 -> 5 yok)
+fark hesabinda `1` gibi gorunup GIZLENEBILIYORDU. Sonuc: operator eksik
+veriyle replikasyonun guncel oldugunu sanabilirdi.
+
+**Duzeltme**
+- Kavramlar ayrildi: `Supported` (mimari yetenek), `Healthy` (su an
+  saglikli), `GapDetected`/`GapAt` (tasima zincirinde gercek bosluk),
+  `NeedsReseed` (slot ilerleyemez, yeniden kurulmali).
+- `ReplHealthy = (FLog <> nil) and FLog.Enabled and (FLogProblem = '')`.
+  **`FLogSuspended` BILEREK dahil edilmedi**: standby uygulamasinda yerel
+  gunluk mesru olarak askiya alinir; bu bir ariza degildir. Ilk denemede
+  eklenince apply yolu "sagliksiz" gorup 17 testi kirdi (a4,a5,b4,b5,b7,b8,
+  b11,e1,e4,e7,g7,g11,p14).
+- START/PUMP/PRUNE `ReplRuntimeProblem` ile bos olmayan neden dondurur ve
+  guvenli reddeder; `ReplAppendGroup` de saglik guard'i tasir.
+- `VdbReplHealth` gunluk problemi veya bosluk varsa `State := vhsDegraded`;
+  `current`/`backlog`'u ezer (yalniz `no_transport` korunur). `Healthy=False`,
+  `NeedsReseed=True`, `AMsg` nedeni ve eksik seq'i yazar.
+- Bosluk `CollectGroupFiles(dir, S.LastSeq, VDBREPL_BATCH, first, gapAt)` ile
+  bulunur: bu rutin boslukta DURUR, seq ATLAMAZ; `gapAt` ilk eksik seq'tir.
+- `SHOW HEALTH` ve `ADVISE` gercek durumu gosterir; "yeniden kurulmali
+  (RESEED); sequence ATLANMAZ" onerisi uretilir.
+
+**Test (grup P, 16 kontrol)**
+- p0-p2: saglikli birincil, tasima, `State=vhsCurrent`, `Healthy=True`,
+  `LogProblem=''`, `GapDetected=False`.
+- p3-p5: `DebugSetFaultAtLogFinish(True)` sonrasi commit BASARILI olur
+  (commit etkilenmez) ama health `vhsDegraded`, `Healthy=False`,
+  `LogProblem` dolu, `NeedsReseed=True`, `State <> vhsCurrent`.
+- p6-p7: PUMP `'sagliksiz'` ve `ReplAppendGroup` `'gunluk'` ile reddedilir.
+- p8: kanca kapatilir + backend kapatilip yeniden acilir (gercek kurtarma
+  yolu) -> `Healthy=True`, `LogProblem=''`, `State <> vhsDegraded`.
+- p9-p11: ikinci birincil/ikincil kurulumu.
+- p12-p15: tasima dizininde ORTA grup dosyasi silinir -> `GapDetected=True`,
+  `GapAt=eksik seq`, `NeedsReseed=True`, `vhsDegraded`; PUMP `'bosluk'` ile
+  reddedilir; `LocalSeq < GapAt <= SourceSeq` (sequence ATLANMADI).
+
+**Kanit (kirmizi→yesil)**
+
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows yesil | 213 PASS, 0 FAIL | `build/s9/sk19_08_green` |
+| Windows kirmizi (HEAD kodu + yeni test) | 205 PASS, 8 FAIL (p2,p4,p5,p6,p7,p8,p13,p15) | `build/s9/sk19_08_red` |
+| Windows yesil 2 (restore sonrasi) | 213 PASS, 0 FAIL | `build/s9/sk19_08_green2` |
+| Linux yesil (fpc 3.2.2) | 213 PASS, 0 FAIL | `build/s9/sk19_08_linux_green.txt` |
+| Linux kirmizi | 205 PASS, 8 FAIL (birebir ayni) | `build/s9/sk19_08_linux_red.txt` |
+| Linux yesil 2 (restore sonrasi) | 213 PASS, 0 FAIL | `build/s9/sk19_08_linux_green2.txt` |
+| Hedefli kapilar | 11/11 PASS | `build/s9/r62_gates.log` |
+| Regresyon kapilari | 9/9 PASS (repl_v3 213, sql_features 90) | `build/s9/r62_reg.log` |
+
+Kirmizi varyant: HEAD `VDbReplV3.pas` + HEAD `VDbBackendV3.pas`, yalniz
+derleme sembolleri eklenerek (enum `vhsDegraded`, 6 record alani,
+`FDebugFaultAtLogFinish`/`DebugSetFaultAtLogFinish`); eski `VdbReplHealth`
+bu alanlari HESAPLAMAZ (sifir kalir), eski `LogFinish` kancayi yok sayar.
+`VDbExecutor.pas` kirmizi varyantta degistirilmedi: repl_v3 testi Executor'u
+derlemez/kullanmaz, dolayisiyla bu bulgu icin kanit yolu degildir.
+Kirmizi mesajlar eski davranisi gosterir; orn. `FAIL p4_saglik_bozuk -
+state=3 healthy=0 log=` (log problemi teshis edilmiyor, backlog raporlaniyor),
+`FAIL p6_pump_sagliksiz_red - PUMP: 1 grup tasindi`, `FAIL p13_bosluk_tanisi -
+state=3 healthy=0 gapat=0 beklenen=3`. Fixed dosyalar geri yuklendi; `fc /b`
+dort dosyada da temiz.
+
+**Kalan sinir**
+- Hata kancasi `LogFinish` basarisizligini SIMULE eder; gercek disk-dolu /
+  fsync arizasi `FLog.EndGroup`'un `False` donmesiyle ayni yolu izler
+  (mevcut davranis), ancak gercek IO arizasi enjeksiyonu bu grupta yoktur.
+- `FLogProblem` yalniz yeni bir `OpenChangeLog`/backend yeniden acilisiyla
+  temizlenir; `EnableChangeLog` FLog zaten varsa erken cikis yapar. Bu
+  bilinclidir: sorun kendiliginden "duzeldi" sayilmaz.
+- Yeniden acilista LSN uyusmazligi varsa yeni NESIL tabani yazilir; bu acik
+  bir PITR/gunluk zinciri siniridir (p8 bunu gorunur kilar), sessiz veri
+  kaybi degildir.
+- Saglik cagri aninda olculen bir SNAPSHOT'tir; surekli izleme degildir.
+  `vhsDegraded` otomatik reseed YAPMAZ; yalniz acikca raporlar.
+- `NeedsReseed` gunluk problemi durumunda slot calisiyorsa True'dur; operator
+  gunlugu onarip yeniden baslatabilir, bu durumda reseed gerekmeyebilir.
 
 **Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil)
 

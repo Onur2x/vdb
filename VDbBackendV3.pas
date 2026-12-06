@@ -472,6 +472,9 @@ type
       FLogBaseSeq: Int64;
       { v4 replikasyon: uygulama penceresinde yerel gunluge yazim kapali. }
       FLogSuspended: Boolean;
+      { SK19-08: YALNIZ TEST kancasi. True iken LogFinish, EndGroup yerine
+        yapay bir hata uretir (FLogProblem dolar). Uretimde daima False. }
+      FDebugFaultAtLogFinish: Boolean;
       { B/3 devami: LogPut'un guncelleme yolunda satir basina TBytes
         ayirmamak icin nesne omurlu tampon. TVdbChangeLog.AddPut degeri
         ANINDA grup tamponuna kopyalar ve referansi disarida tutmaz;
@@ -959,6 +962,12 @@ type
     function GetLastLogPruneError: string;
     { v4: replikasyon }
     function ReplSupported: Boolean;
+    { SK19-08: ReplSupported "mimari yetenek"tir; ReplHealthy ise gunluk
+      zincirinin SU AN yazilabilir oldugunu soyler (son hata yok, askida
+      degil). START/PUMP/PRUNE ve saglik raporu bunu kullanir. }
+    function ReplHealthy: Boolean;
+    { SK19-08: YALNIZ TEST. LogFinish'te yapay hata uretir. }
+    procedure DebugSetFaultAtLogFinish(AValue: Boolean);
     { SK19-07: politika dosyasi bozuksa yazma fail-closed reddedilir;
       bu ozellik teshis icin nedeni gosterir (bos = sorun yok). }
     property ReplPolicyError: string read FReplPolicyErr;
@@ -1425,6 +1434,15 @@ var
 begin
   if FLogSuspended then Exit;
   if (FLog = nil) or (not FLog.Enabled) or (not FLogInGroup) then Exit;
+  { SK19-08: yalniz TEST. Gercek disk/fsync hatasini taklit eder: yarim grup
+    iptal edilir ve FLogProblem dolar; commit'in kendisi etkilenmez. }
+  if FDebugFaultAtLogFinish then
+  begin
+    FLog.AbortGroup;
+    FLogProblem := 'test enjeksiyonu: gunluk yazilamadi';
+    FLogInGroup := False;
+    Exit;
+  end;
   if not FLog.EndGroup(FEng.Store.LSN, seq, ts) then
   begin
     { Gunluk yazilamadi: VERI kaybi YOK; commit WAL'e yazildi ancak fsync
@@ -7086,6 +7104,21 @@ begin
   Result := (FLog <> nil) and FLog.Enabled;
 end;
 
+function TVdbBackendV3.ReplHealthy: Boolean;
+begin
+  { SK19-08: yetenek var + son hata yok + askida degil. FLogProblem,
+    LogFinish/OpenChangeLog gibi yollarda dolar; kapatip yeniden acmak
+    temizler (EnableChangeLog mevcut nesneyi yeniden kullanir). }
+  { SK19-08: FLogSuspended YALNIZ uygulama sirasinda yerel yazimin
+    gunluge islenmemesi icindir; ariza degildir. Saglik kararinda sayilmaz. }
+  Result := (FLog <> nil) and FLog.Enabled and (FLogProblem = '');
+end;
+
+procedure TVdbBackendV3.DebugSetFaultAtLogFinish(AValue: Boolean);
+begin
+  FDebugFaultAtLogFinish := AValue;
+end;
+
 procedure TVdbBackendV3.ReplSuspendLog(ASuspend: Boolean);
 begin
   if ASuspend then
@@ -7111,6 +7144,14 @@ begin
   begin
     AErr := LogStatus;
     if AErr = '' then AErr := 'degisim gunlugu kapali';
+    Exit;
+  end;
+  { SK19-08: gunluk ACKOlsa bile son yazim/fsync hatasi varsa yabanci grup
+    KABUL EDILMEZ; aksi halde sagliksiz gunluge sessizce yazilmis olurdu. }
+  if not ReplHealthy then
+  begin
+    AErr := LogStatus;
+    if AErr = '' then AErr := 'degisim gunlugu sagliksiz';
     Exit;
   end;
   if BatchOpen then

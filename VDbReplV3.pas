@@ -119,8 +119,11 @@ type
       - Ikincil:  KaynakSeq = tasima dizinindeki en buyuk grup seq'i,
         YerelSeq = uygulanan son seq.
     GapSeqs = KaynakSeq - YerelSeq (0'dan kucuk olamaz). }
+  { SK19-08: vhsDegraded, "slot calisiyor gorunuyor ama gunluk/tasima zinciri
+    SAGLIKLI DEGIL" durumudur. Eski kod yalniz seq farkina bakiyordu; ChangeLog
+    yazimi basarisiz olsa bile State=vhsCurrent raporlanabiliyordu. }
   TVdbReplHealthState = (vhsNoSlot, vhsStopped, vhsNoTransport,
-    vhsBacklog, vhsCurrent);
+    vhsBacklog, vhsCurrent, vhsDegraded);
 
   TVdbReplHealth = record
     Name: string;
@@ -132,6 +135,16 @@ type
     LocalSeq: Int64;          // -1 = bilinmiyor
     GapSeqs: Int64;           // -1 = hesaplanamadi
     NewestGroupAgeMs: Int64;  // -1 = tasima dosyasi yok / bilinmiyor
+    { SK19-08: mimari yetenek ile RUNTIME sagligi ayri alanlardir.
+      Supported = gunluk nesnesi var (ReplSupported). Healthy = simdi
+      yazilabilir/saglikli. GapAt = tasima zincirindeki ilk eksik seq
+      (0 = bosluk yok). NeedsReseed = slot ilerleyemez, yeniden kurulmali. }
+    Supported: Boolean;
+    Healthy: Boolean;
+    GapAt: Int64;
+    GapDetected: Boolean;
+    NeedsReseed: Boolean;
+    LogProblem: string;
   end;
 
   { R-62: ack'e bagli budama sonucu. Sayilar GERCEK silmeden gelir; kismi
@@ -2384,6 +2397,27 @@ begin
     '_db.lock';
 end;
 
+{ SK19-08: runtime saglik kontrolu. Mimari yetenek (ReplSupported) yeterli
+  DEGILDIR: ChangeLog nesnesi acik olsa bile son yazim/fsync basarisiz
+  olabilir (FLogProblem). Bu durumda START/PUMP/PRUNE sessizce devam
+  etmemeli; bos olmayan bir neden dondurulur. }
+function ReplRuntimeProblem(ABe: IVdbBackend): string;
+var
+  s: string;
+begin
+  Result := '';
+  if not ABe.ReplSupported then
+  begin
+    s := ABe.LogStatus;
+    if s = '' then s := 'degisim gunlugu yok';
+    Result := 'degisim gunlugu yok: ' + s;
+    Exit;
+  end;
+  s := ABe.LogStatus;
+  if s <> '' then
+    Result := 'degisim gunlugu sagliksiz: ' + s;
+end;
+
 function VdbReplStart(ABe: IVdbBackend; AIsPrimary: Boolean;
   const AName, ADest: string; out AMsg: string): Boolean;
 var
@@ -2393,11 +2427,13 @@ var
   i: Integer;
   host: IVdbReplHost;
   ep: QWord;
+  rp: string;
 begin
   AMsg := '';
-  if not ABe.ReplSupported then
+  rp := ReplRuntimeProblem(ABe);
+  if rp <> '' then
   begin
-    AMsg := 'REPLICATION: degisim gunlugu yok: ' + ABe.LogStatus;
+    AMsg := 'REPLICATION: ' + rp;
     Exit(False);
   end;
   if not SlotFileName(AName) then
@@ -2635,15 +2671,16 @@ function VdbReplPump(ABe: IVdbBackend; out ACount: Int64;
   out ABaseInstalled: Boolean; out AMsg: string): Boolean;
 var
   S: TVdbReplSlotInfo;
-  p, err, lk, lkErr, ackWarn: string;
+  p, err, lk, lkErr, ackWarn, rp: string;
   n: Int64;
 begin
   ACount := 0;
   ABaseInstalled := False;
   AMsg := '';
-  if not ABe.ReplSupported then
+  rp := ReplRuntimeProblem(ABe);
+  if rp <> '' then
   begin
-    AMsg := 'REPLICATION: degisim gunlugu yok: ' + ABe.LogStatus;
+    AMsg := 'REPLICATION: ' + rp;
     Exit(False);
   end;
   ForceDirectories(VdbReplSlotDir(ABe.FilePath));
@@ -2813,6 +2850,8 @@ var
   rt: Boolean;
   rd: TVdbLogReader;
   minS, maxS, newest, age: Int64;
+  first, gapAt: Int64;
+  files: TStringList;
 begin
   AInfo.Name := '';
   AInfo.Role := vrrNone;
@@ -2823,6 +2862,12 @@ begin
   AInfo.LocalSeq := -1;
   AInfo.GapSeqs := -1;
   AInfo.NewestGroupAgeMs := -1;
+  AInfo.Supported := False;
+  AInfo.Healthy := False;
+  AInfo.GapAt := 0;
+  AInfo.GapDetected := False;
+  AInfo.NeedsReseed := False;
+  AInfo.LogProblem := '';
   AMsg := '';
   Result := False;
 
@@ -2855,6 +2900,11 @@ begin
   AInfo.Running := S.Running;
   AInfo.Epoch := S.Epoch;
   AInfo.LocalSeq := S.LastSeq;
+  { SK19-08: mimari yetenek ve RUNTIME sagligi ayridir. ChangeLog nesnesi
+    acik olsa bile FLogProblem doluysa replikasyon saglikli DEGILDIR. }
+  AInfo.Supported := ABe.ReplSupported;
+  AInfo.LogProblem := ABe.LogStatus;
+  AInfo.Healthy := AInfo.Supported and (AInfo.LogProblem = '');
 
   if not S.Running then
   begin
@@ -2866,6 +2916,7 @@ begin
   if S.Dest = '' then
   begin
     AInfo.State := vhsNoTransport;
+    AInfo.Healthy := False;
     Result := True;
     Exit;
   end;
@@ -2875,6 +2926,7 @@ begin
   begin
     AMsg := err;
     AInfo.State := vhsNoTransport;
+    AInfo.Healthy := False;
     Exit;
   end;
   AInfo.NewestGroupAgeMs := age;
@@ -2902,14 +2954,51 @@ begin
       AInfo.GapSeqs := 0;
   end;
 
+  { SK19-08: tasima zincirindeki GERCEK bosluk (eksik seq) aranir. Seq farki
+    tek basina yetmez: 3,4,6 varsa fark 1 olur ama 5 KAYIPTIR ve sessizce
+    atlanmamalidir. CollectGroupFiles boslukta durur, atlamaz. }
+  files := CollectGroupFiles(dir, S.LastSeq, VDBREPL_BATCH, first, gapAt);
+  try
+    AInfo.GapAt := gapAt;
+    AInfo.GapDetected := gapAt <> 0;
+  finally
+    files.Free;
+  end;
+
   if AInfo.SourceSeq < 0 then
     AInfo.State := vhsNoTransport
+  else if AInfo.GapDetected then
+    AInfo.State := vhsDegraded
   else if AInfo.GapSeqs > 0 then
     AInfo.State := vhsBacklog
   else
     AInfo.State := vhsCurrent;
+
+  { SK19-08: gunluk sorunu "current" raporlanmasini EZER. }
+  if AInfo.LogProblem <> '' then
+  begin
+    if AInfo.State <> vhsNoTransport then
+      AInfo.State := vhsDegraded;
+    AInfo.Healthy := False;
+  end;
+
+  AInfo.Healthy := AInfo.Supported and (AInfo.LogProblem = '') and
+    (not AInfo.GapDetected);
+  AInfo.NeedsReseed := AInfo.GapDetected or
+    ((AInfo.LogProblem <> '') and S.Running);
+
+  if AInfo.LogProblem <> '' then
+    AMsg := 'degisim gunlugu sagliksiz: ' + AInfo.LogProblem;
+  if AInfo.GapDetected then
+  begin
+    if AMsg <> '' then AMsg := AMsg + '; ';
+    AMsg := AMsg + Format(
+      'tasima zincirinde bosluk: eksik seq %d (slot yeniden kurulmali)',
+      [AInfo.GapAt]);
+  end;
   Result := True;
 end;
+
 
 { --- R-62: ack'e bagli budama -------------------------------------------- }
 
@@ -2917,7 +3006,7 @@ function VdbReplPrune(ABe: IVdbBackend; out AResult: TVdbReplPruneResult;
   out AMsg: string): Boolean;
 var
   S: TVdbReplSlotInfo;
-  p, lk, lkErr, dir, err: string;
+  p, lk, lkErr, dir, err, rp: string;
   tkey: TBytes;
   ackSeq, minSeq, seq, size: Int64;
   sr: TSearchRec;
@@ -2935,9 +3024,10 @@ begin
   AResult.BytesFreed := 0;
   AMsg := '';
   Result := False;
-  if not ABe.ReplSupported then
+  rp := ReplRuntimeProblem(ABe);
+  if rp <> '' then
   begin
-    AMsg := 'PRUNE: degisim gunlugu yok: ' + ABe.LogStatus;
+    AMsg := 'PRUNE: ' + rp;
     Exit;
   end;
   if not ActiveSlot(ABe, S, p, AMsg) then
