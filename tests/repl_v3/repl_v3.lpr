@@ -2202,8 +2202,118 @@ begin
   end;
 end;
 
-{ --- cocuk surec modlari -------------------------------------------------- }
+{ SK19-02: WAL fsync'i ChangeLog yazimindan ONCE olmali. WAL fsync
+  basarisiz oldugunda degisim gunlugunde HAYALET GRUP kalmamalidir. }
+procedure RunK;
+var
+  dir, db, rep: string;
+  be: IVdbBackend;
+  tb: TVTableDb;
+  sq: TVSql;
+  res: TSqlResult;
+  lrd: TVdbLogReader;
+  mn, mxBefore, mxAfter, mxAfter2: Int64;
+  n0, n1: Integer;
+  ok, logOk: Boolean;
 
+  function ReadMaxSeq(out AMax: Int64; out AOk: Boolean): Boolean;
+  begin
+    AMax := 0;
+    AOk := False;
+    lrd := TVdbLogReader.Create(db, nil);
+    try
+      AOk := lrd.SeqRange(mn, AMax);
+    finally
+      lrd.Free;
+    end;
+    Result := AOk;
+  end;
+
+begin
+  dir := GRoot + 'k';
+  WipeDir(dir);
+  ForceDirectories(dir);
+  db := dir + PathDelim + 'k.odb';
+  be := nil;
+  tb := nil;
+  sq := nil;
+  mxBefore := 0;
+  mxAfter := 0;
+  mxAfter2 := 0;
+  try
+    be := OpenPlain(db, 0);
+    (be as TVdbBackendV3).EnableChangeLog(True);
+    tb := TVTableDb.CreateBackend(be);
+    tb.Open(dir);
+    sq := TVSql.Create(tb);
+    sq.Exec('CREATE TABLE k (id INT PRIMARY KEY, v INT)');
+    sq.Exec('INSERT INTO k (id, v) VALUES (1, 10)');
+    logOk := ReadMaxSeq(mxBefore, ok);
+    Chk('k1_gunluk_okunuyor', logOk and (mxBefore >= 1),
+      Format('max=%d', [mxBefore]));
+
+    { WAL fsync'i basarisiz olacak sekilde ariza enjekte et. }
+    (be as TVdbBackendV3).DebugSetFaultAtWalFsync(True);
+    ok := True;
+    rep := '';
+    try
+      sq.Exec('INSERT INTO k (id, v) VALUES (2, 20)');
+    except
+      on E: Exception do
+      begin
+        ok := False;
+        rep := E.ClassName + ': ' + E.Message;
+      end;
+    end;
+    (be as TVdbBackendV3).DebugSetFaultAtWalFsync(False);
+    Chk('k2_wal_fsync_hatasi_commit_basarisiz', not ok, rep);
+
+    { KRITIK: gunlukte bu commit icin GRUP OLMAMALI (hayalet commit). }
+    logOk := ReadMaxSeq(mxAfter, ok);
+    Chk('k3_gunlukte_hayalet_grup_yok',
+      logOk and ok and (mxAfter = mxBefore),
+      Format('once=%d sonra=%d', [mxBefore, mxAfter]));
+
+    FreeAndNil(sq);
+    FreeAndNil(tb);
+    be := nil;
+
+    { Yeniden acilis sonrasi da gunlukte hayalet grup olmamali. }
+    be := OpenPlain(db, 0);
+    (be as TVdbBackendV3).EnableChangeLog(True);
+    tb := TVTableDb.CreateBackend(be);
+    tb.Open(dir);
+    sq := TVSql.Create(tb);
+    logOk := ReadMaxSeq(mxAfter2, ok);
+    { Not: kapanis/acilis bir TABAN (base) kaydi ekleyebilir; bu bir veri
+      grubu degildir. Bu yuzden burada yalniz gunlugun OKUNABILIR ve en az
+      onceki seq'i kapsadigi dogrulanir; hayalet VERI grubu icin asil kanit
+      k3'tur (commit hatasindan hemen sonra, kapanis olmadan). }
+    Chk('k4_yeniden_acilista_gunluk_tutarli',
+      logOk and ok and (mxAfter2 >= mxBefore),
+      Format('once=%d sonra=%d', [mxBefore, mxAfter2]));
+
+    { Yerel WAL kurtarma davranisi AYRI konudur: fsync edilmemis commit
+      yeniden acilista gorunebilir. Burada olculen sey gunluk sirasidir. }
+    res := sq.Exec('SELECT COUNT(*) FROM k');
+    n0 := StrToIntDef(Trim(res.Rows[0][0]), -1);
+
+    sq.Exec('INSERT INTO k (id, v) VALUES (3, 30)');
+    logOk := ReadMaxSeq(mxAfter, ok);
+    Chk('k5_yeni_commit_seq_ilerliyor', logOk and ok and (mxAfter > mxBefore),
+      Format('once=%d sonra=%d', [mxBefore, mxAfter]));
+    res := sq.Exec('SELECT COUNT(*) FROM k');
+    n1 := StrToIntDef(Trim(res.Rows[0][0]), -1);
+    Chk('k6_yeni_commit_gorunur', (n0 >= 0) and (n1 = n0 + 1),
+      Format('once=%d sonra=%d', [n0, n1]));
+  finally
+    FreeAndNil(sq);
+    FreeAndNil(tb);
+    be := nil;
+  end;
+end;
+
+{ --- cocuk surec modlari -------------------------------------------------- }
 procedure ChildPump;
 var
   be: IVdbBackend;
@@ -2299,6 +2409,8 @@ begin
   RunI;
   WriteLn('BILGI grup J: ack''e bagli budama (R-62)');
   RunJ;
+  WriteLn('BILGI grup K: SK19-02 WAL/ChangeLog durabilite sirasi');
+  RunK;
 
   WriteLn('SONUC: ', GPass, ' PASS, ', GFail, ' FAIL, ', GNotRun, ' NOTRUN');
   if GFail > 0 then

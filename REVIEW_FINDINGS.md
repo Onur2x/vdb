@@ -116,6 +116,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-68 | P3 | Tani yuzeylerinde boolean bicimi tutarsizdi (`SHOW HEALTH` kucuk harf `true/false`, digerleri `True/False`) ve `EXPLAIN ANALYZE` suresi `Integer`e kirpiliyordu (>24 gun tasma) | DÜZELTİLDİ (bicim birlestirildi kırmızı→yeşil iki platform; sure `Int64` — derleme duzeyi, calisma-zamani kirmizi uretilemez) |
 | R-69 | P3 | `SHOW STATS TABLE` min/max gercek veri degerini gosteriyor; maskeleme talebi CBO aralik tahminiyle celisiyor | INCELENDI, DEGISTIRILMEDI (karar: min/max gercek kalir; CBO `StatsOf` bu degerlere bagli. Ayrintı §14.19) |
 | SK19-01 | KRITIK | Standby yazma izni backend geneli tek Boolean'di; apply thread izin alinca baska oturum standby yasagini asabiliyordu (split-brain) | DÜZELTİLDİ (is parcacigi kapsamli `TVdbGate` izni; kırmızı→yeşil, iki platform; ayrıntı §14.20) |
+| SK19-02 | KRITIK | ChangeLog fsync'i WAL `AwaitDurable`'dan once calisiyordu; WAL'de durabil olmayan commit gunlukte kalici olup hayalet commit uretebiliyordu | DÜZELTİLDİ (durabil gunluk modunda WAL fsync'i ChangeLog oncesi; kırmızı→yeşil, iki platform; ayrıntı §14.21) |
 
 ---
 
@@ -4350,6 +4351,76 @@ Windows kosucusu `build/s9/sk19_repl_run.sh`; kaynak yedekleri
   (disal fencing/lease yok; epoch tek basina yeterli degil).
 - `FReplRole` hala backend genelidir; rol degisimi (PROMOTE/STOP) tum
   oturumlari etkiler - bu kasitlidir.
+
+**Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil)
+
+---
+
+### 14.21 SK19-02 - ChangeLog WAL'den ONCE kalici olabiliyordu (KRITIK) - DUZELTILDI
+
+**Durum:** DUZELTILDI (kirmizi→yesil, iki platform)
+
+**Dosya/satir**
+- `VDbBackendV3.pas` - `CommitBatch`: `FEng.CommitNoSync(syncLsn)` (WAL'e
+  YAZAR, fsync ETMEZ) -> `MergeTagDeltas`/`FDirty:=False` -> `LogFinish`
+  (`FLog.EndGroup`) -> sonunda `FEng.AwaitDurable(syncLsn)`. Duzeltme:
+  `FDurableChangeLog and (syncLsn <> 0)` iken WAL fsync'i `LogFinish`ten
+  ONCE yapilir.
+- `VDbBackendV3.pas` - test kancasi `FDebugFaultAtWalFsync: Boolean` +
+  `DebugSetFaultAtWalFsync` (bildirim + govde); enjeksiyon hem yeni blokta
+  hem dis `AwaitDurable` try blogunda.
+- `tests/repl_v3/repl_v3.lpr` - yeni grup K (`RunK`, k1..k6) + main cagrisi.
+
+**Mekanizma ve etki (once)**
+Durabil degisim gunlugu modunda `TVdbChangeLog.EndGroup` icinde
+`FSyncGroups` -> `VDbFlushStream(FSeg)` ChangeLog fsync'i yapar. Bu,
+`CommitBatch` sonundaki WAL `AwaitDurable` fsync'inden ONCE oluyordu.
+Sonuc: WAL'de durabil OLMAYAN bir commit, degisim gunlugunde kalici
+gorunebiliyordu. Replikasyon/PITR bu grubu yayarsa "hayalet commit"
+olusur (dayanikli olmayan veri kopyaya/taban imajina gecer).
+
+**Duzeltme**
+Durabil gunluk modunda WAL fsync'i (`AwaitDurable`) ChangeLog yazimindan
+ONCE yapilir; basarida `syncLsn := 0` ile sonda TEKRAR beklenmez. Boylece
+degisim gunlugu, WAL durabil olmadan kalici olamaz. Ters yondeki kayip
+(WAL durabil, gunluk eksik) veri kaybi degildir; `FLogProblem` ile
+gorunur. Maliyet: bu modda fsync kapi altinda beklenir (grup commit
+kazanci azalir); durabil gunluk opt-in oldugu icin varsayilan yol
+etkilenmez.
+
+**Test (grup K, 6 kontrol)**
+- k1 gunluk okunuyor, k2 enjekte WAL fsync hatasi commit'i basarisiz
+  kilar (hata yutulmaz; iki hata birlestirilerek yukari tasinir).
+- k3 KRITIK: hatadan hemen sonra gunlukte HAYALET VERI grubu yok.
+- k4 yeniden acilista gunluk tutarli (>= onceki seq; acilis/kapanis TABAN
+  kaydi ekleyebilir, bu veri grubu degildir).
+- k5 yeni commit seq'i ilerler, k6 yeni commit gorunur.
+- Kirmizi (SK19-02 blogu yok) surumde yalniz k3 FAIL.
+
+**Kanit (kirmizi→yesil)**
+
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows yesil | 149 PASS, 0 FAIL | `build/s9/sk19_02_green.log` |
+| Windows kirmizi (blok yok + yeni test) | 148 PASS, 1 FAIL (k3) | `build/s9/sk19_02_red.log` |
+| Windows yesil 2 (restore sonrasi) | 149 PASS, 0 FAIL | `build/s9/sk19_02_green2.log` |
+| Linux yesil (fpc 3.2.2) | 149 PASS, 0 FAIL | `/tmp/vdb_rpl03_sk19_02_green_wzU00C/run.log` |
+| Linux kirmizi | 148 PASS, 1 FAIL (k3) | `/tmp/vdb_rpl03_sk19_02_red_v6tFWh/run.log` |
+| Linux yesil 2 (restore sonrasi) | 149 PASS, 0 FAIL | `/tmp/vdb_rpl03_sk19_02_green2_TXfdJl/run.log` |
+| Hedefli kapilar | 11/11 PASS | `build/s9/r62_gates.log` |
+| Regresyon kapilari | 9/9 PASS (repl_v3 149, sql_features 90) | `build/s9/r62_reg.log` |
+
+Kirmizi mesaj: `FAIL k3_gunlukte_hayalet_grup_yok - once=3 sonra=4`.
+Yedekler `build/s9/VDbBackendV3.pas.sk19_02_fixed.pas`,
+`build/s9/repl_v3.lpr.sk19_02_fixed.lpr`; kirmizi
+`build/s9/VDbBackendV3.pas.sk19_02_red.pas`.
+
+**Kalan sinir**
+- Bu duzeltme yalniz SIRA iliskisini garanti eder. Yerel WAL kurtarma
+  davranisi (fsync edilmemis commit'in yeniden acilista gorunmesi) AYRI
+  konudur ve bu gorevin kapsami disindadir.
+- fsync'in kapi altinda beklenmesi grup commit kazancini bu opt-in modda
+  azaltir; varsayilan (durabil gunluk kapali) yol etkilenmez.
 
 **Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil)
 

@@ -588,6 +588,9 @@ type
       FDebugApplyFaultAfter: Integer;
       { SKILL11: yalniz test ariza enjeksiyonu; uygulama SONRASI hata. }
       FDebugFaultAfterApply: Boolean;
+      { SK19-02: yalniz test ariza enjeksiyonu; WAL fsync (AwaitDurable)
+        aninda hata. ChangeLog/WAL durabilite SIRASINI sinar. }
+      FDebugFaultAtWalFsync: Boolean;
       { P-69: apply sirasinda etiket KOSUCUSU. Toplu INSERT'te ardisik
         satirlar ayni etiketi tasir; satir basina iki sozluk islemi
         (TryGetValue + AddOrSetValue) yerine kosucu sayaci birikir,
@@ -1014,6 +1017,9 @@ type
       CommitBatch'in syncLsn = 0 kurtarma yolunu (RecoverAfterDurabilityFailure)
       dogrular. False = kapali (uretim varsayilani). }
     procedure DebugSetFaultAfterApply(AValue: Boolean);
+    { SK19-02: yalniz test. WAL fsync (AwaitDurable) aninda yapay hata;
+      ChangeLog'un WAL'den ONCE kalici olmadigini dogrular. }
+    procedure DebugSetFaultAtWalFsync(AValue: Boolean);
 
     { Sprint 3.2: checkpoint sonrasi bayt-bayt yedek; geri yukleme dosyayi
       atomik degistirir (eski dosya .bak kalir), WAL/idx temizlenir, motor
@@ -1697,6 +1703,11 @@ end;
 procedure TVdbBackendV3.DebugSetFaultAfterApply(AValue: Boolean);
 begin
   FDebugFaultAfterApply := AValue;
+end;
+
+procedure TVdbBackendV3.DebugSetFaultAtWalFsync(AValue: Boolean);
+begin
+  FDebugFaultAtWalFsync := AValue;
 end;
 
 constructor TVdbBackendV3.Create(const ADbPath: string; ACreate: Boolean;
@@ -4774,6 +4785,22 @@ begin
           sonrasi islenir; basarisiz commit sayaci kirletmez. }
         MergeTagDeltas;
         FDirty := False;
+        { SK19-02: DURABIL gunluk modunda WAL fsync'i ChangeLog yazimindan
+          ONCE yapilir. Boylece degisim gunlugu, WAL durabil olmadan kalici
+          OLAMAZ: "WAL'de olmayan commit" replikasyon/PITR ile yayilmaz
+          (hayalet commit penceresi kapanir). Aksi yondeki kayip (WAL durabil,
+          gunluk eksik) veri kaybi degildir; FLogProblem ile gorunur.
+          Maliyet: bu modda fsync kapi altinda beklenir (grup commit kazanci
+          azalir); durabil gunluk opt-in oldugu icin varsayilan yol etkilenmez. }
+        if FDurableChangeLog and (syncLsn <> 0) then
+        begin
+          if FDebugFaultAtWalFsync then
+            raise EVdbBackendV3.Create(
+              'test: WAL fsync hatasi (enjekte)');
+          FEng.AwaitDurable(syncLsn);
+          durableOk := True;
+          syncLsn := 0;   { WAL zaten durabil; asagida tekrar beklenmez }
+        end;
         { C-6: LogFinish/MaybeCheckpoint istisna atarsa durabilite beklemesi
           ATLANMAMALI. Istisnayi burada yakala; kilitler birakildiktan sonra
           AwaitDurable garanti edilir ve hata yeniden yukseltilir. }
@@ -4834,6 +4861,8 @@ begin
     FEng.Store.Trace('commit:await');
     VDbSyncProbe('cm:await-bekliyor');
     try
+      if FDebugFaultAtWalFsync then
+        raise EVdbBackendV3.Create('test: WAL fsync hatasi (enjekte)');
       FEng.AwaitDurable(syncLsn);
       VDbSyncProbe('cm:await-bitti');
       { SKILL9 (Fix 9u): fsync TAMAM. Bundan sonra olusan istisna veri
