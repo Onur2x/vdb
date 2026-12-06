@@ -115,6 +115,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-67 | P2 | `TBLSTATS` istatistik paketi min/max'i HAM yaziyordu; deger `\|`, `;`, `:` veya `,` icerince kayit bozuluyor, CBO seciciligi ve `SHOW STATS TABLE` yanlis oluyordu | DÜZELTİLDİ (ayrac-guvenli `TBLSTATS2` paket + eski kayitlarla geriye uyum; kırmızı→yeşil, iki platform) |
 | R-68 | P3 | Tani yuzeylerinde boolean bicimi tutarsizdi (`SHOW HEALTH` kucuk harf `true/false`, digerleri `True/False`) ve `EXPLAIN ANALYZE` suresi `Integer`e kirpiliyordu (>24 gun tasma) | DÜZELTİLDİ (bicim birlestirildi kırmızı→yeşil iki platform; sure `Int64` — derleme duzeyi, calisma-zamani kirmizi uretilemez) |
 | R-69 | P3 | `SHOW STATS TABLE` min/max gercek veri degerini gosteriyor; maskeleme talebi CBO aralik tahminiyle celisiyor | INCELENDI, DEGISTIRILMEDI (karar: min/max gercek kalir; CBO `StatsOf` bu degerlere bagli. Ayrintı §14.19) |
+| SK19-01 | KRITIK | Standby yazma izni backend geneli tek Boolean'di; apply thread izin alinca baska oturum standby yasagini asabiliyordu (split-brain) | DÜZELTİLDİ (is parcacigi kapsamli `TVdbGate` izni; kırmızı→yeşil, iki platform; ayrıntı §14.20) |
 
 ---
 
@@ -4287,5 +4288,70 @@ Bu nedenle bu madde icin kod degisikligi ve commit YOKTUR.
   DEGISTIRILMEMELIDIR.
 
 **Guven:** yuksek (CBO bagimliligi kodda dogrulandi; karar kayitli)
+
+---
+
+### 14.20 SK19-01 - Standby yazma izni global Boolean'di (KRITIK) - DUZELTILDI
+
+**Durum:** DUZELTILDI (kirmizi→yesil, iki platform)
+
+**Dosya/satir**
+- `VDbBackendV3.pas` - `FReplApplying: Boolean` alani kaldirildi; yerine
+  `FReplApplyGate: TVdbGate` (is parcacigi kapsamli izin). `InitBackend`
+  olusturur, `Destroy` serbest birakir.
+- `VDbBackendV3.pas` - `RequireWritable`: standby kontrolu artik
+  `FReplApplyGate.HeldByCurrentThread`; `ReplSetApply` kapiyi yalniz
+  cagiran parcacik icin acar/kapatir.
+- `tests/repl_v3/repl_v3.lpr` - grup F'ye `TForeignThread` + f8..f11.
+
+**Mekanizma ve etki (once)**
+`FReplApplying` backend genelinde tek Boolean'di. Replikasyon uygulayici
+parcacik `ReplSetApply(True)` yaptiginda AYNI backend'e bagli baska bir
+kullanici oturumu (ayri thread) `RequireWritable` icindeki
+`not FReplApplying` kontrolunu gecerek standby yazma yasagini asabiliyordu
+-> bolunme (split-brain) riski.
+
+**Duzeltme**
+- `TVdbGate` zaten thread-kapsamli yigin (`VdbGateHeld`/`Depth` threadvar)
+  ve `HeldByCurrentThread` yalniz BU parcacigin kaydina bakar.
+- `ReplSetApply(True)` -> `Enter`; `ReplSetApply(False)` yalniz sahipse
+  `Leave` (baska parcacigin cagrisi sahibin iznini KAPATAMAZ).
+- Exception/abort yollarinda `VDbReplV3` zaten `finally` ile
+  `ReplSetApply(False)` cagirir; kapanista kapi serbest birakilir.
+
+**Test (f8..f11, 4 kontrol)**
+- f8: apply acikken YABANCI thread `Put` -> 'standby' ile reddedilir.
+- f9: apply parcacigi `Put` -> basarili.
+- f10: yabanci thread `ReplSetApply(False)` -> sahibin izni surer.
+- f11: izin birakilinca apply parcacigi da reddedilir.
+- Kirmizi (HEAD) surumde f8 ve f10 FAIL (141 P / 2 F).
+
+**Kanit (kirmizi→yesil)**
+
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows yesil | 143 PASS, 0 FAIL | `build/s9/sk19_01_green.log` |
+| Windows kirmizi (HEAD kodu + yeni test) | 141 PASS, 2 FAIL (f8,f10) | `build/s9/sk19_01_red.log` |
+| Windows yesil 2 (restore sonrasi) | 143 PASS, 0 FAIL | `build/s9/sk19_repl2/repl_v3.run.log` |
+| Linux yesil (fpc 3.2.2) | 143 PASS, 0 FAIL | `/tmp/vdb_rpl03_sk19_01_green_oTYx2o/run.log` |
+| Linux kirmizi | 141 PASS, 2 FAIL | `/tmp/vdb_rpl03_sk19_01_red_ANAF6w/run.log` |
+| Linux yesil 2 (restore sonrasi) | 143 PASS, 0 FAIL | `/tmp/vdb_rpl03_sk19_01_green2_6UiIPw/run.log` |
+| Hedefli kapilar | 11/11 PASS | `build/s9/r62_gates.log` |
+| Regresyon kapilari | 9/9 PASS (repl_v3 143, sql_features 90) | `build/s9/r62_reg.log` |
+
+Windows kosucusu `build/s9/sk19_repl_run.sh`; kaynak yedekleri
+`build/s9/VDbBackendV3.pas.sk19_01_fixed.pas`,
+`build/s9/repl_v3.lpr.sk19_01_fixed.lpr`; kirmizi
+`build/s9/VDbBackendV3.pas.sk19_01_red.pas` (`fc /b` temiz).
+
+**Kalan sinir**
+- Bu, TEK bir backend ornegi icindeki izin kapsamini duzeltir. Ayri
+  SURECLER arasinda bolunme (split-brain) korumasi SK19-11 kapsamindadir
+  (disal fencing/lease yok; epoch tek basina yeterli degil).
+- `FReplRole` hala backend genelidir; rol degisimi (PROMOTE/STOP) tum
+  oturumlari etkiler - bu kasitlidir.
+
+**Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil)
+
 
 

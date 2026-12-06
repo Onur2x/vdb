@@ -500,11 +500,14 @@ type
       FDurableOnFlush: Boolean;
       { SKILL13: replikasyon rolu ZORUNLU yazma politikasidir. Standby iken
         kullanici yazimlari reddedilir; yalnizca replikasyon uygulayicisi
-        (FReplApplying=True) yazabilir. FReplEpoch monoton artan devirdir
-        (fencing): eski devirdeki birincil yazamaz. }
+        yazabilir. FReplEpoch monoton artan devirdir (fencing): eski devirdeki
+        birincil yazamaz.
+        SK19-01: uygulama izni GLOBAL Boolean DEGIL, is parcacigi kapsamli
+        bir kapi (FReplApplyGate). Boylece ayni backend'e bagli BASKA bir
+        oturum/thread, apply sirasinda yazma iznini DEVRALAMAZ. }
       FReplRole: TVdbReplRole;
       FReplEpoch: QWord;
-      FReplApplying: Boolean;
+      FReplApplyGate: TVdbGate;
       { Sprint 3.12: parti anahtarlarinin GELIS SIRASI. TDictionary
         dolasimi rastgele oldugu icin ApplyBatch sayfalara sicramali
         yaziyordu (olculen: 200k toplu yazim 8,0 us/satir; sirali
@@ -1140,6 +1143,8 @@ begin
   FEngCs.OnFirstEnter := StoreReadEnter;
   FEngCs.OnLastLeave := StoreReadLeave;
   FReplayCs := TVdbGate.Create;  { P-184 }
+  { SK19-01: is parcacigi kapsamli replikasyon uygulama izni. }
+  FReplApplyGate := TVdbGate.Create;
   FTagCounts := TDictionary<Integer, Int64>.Create;
   { v3.2: otomatik sikistirma v2 ile AYNI varsayilanlar (KAPALI). }
   FAutoCompactOn := False;
@@ -1199,7 +1204,6 @@ begin
     boylece standby yazma yasagi yeniden acilista da gecerlidir. }
   FReplRole := vrrNone;
   FReplEpoch := 0;
-  FReplApplying := False;
   LoadReplPolicy;
   { v3.32 TEK DOSYA: degisim gunlugu (PITR/replikasyon altyapisi) artik
     OPT-IN. Varsayilan kapali oldugu icin `<db>.gen` dosyasi ve `<db>.log/`
@@ -1780,9 +1784,12 @@ begin  { Sprint C (4.2): POISONED motor (kurtarma basarisiz) yazma kabul etmez. 
     raise EVdbBackendV3.Create(
       'salt-okunur veritabani: yazma yapilamaz (READONLY acilis)');
   { SKILL13: standby rolu BILGI degil, ZORUNLU yazma politikasidir. Yalnizca
-    replikasyon uygulayicisi (FReplApplying) yazabilir; kullanici DML/DDL
-    reddedilir. STOP REPLICATION rolu temizler. }
-  if (FReplRole = vrrStandby) and (not FReplApplying) then
+    replikasyon uygulayicisi yazabilir; kullanici DML/DDL reddedilir.
+    STOP REPLICATION rolu temizler.
+    SK19-01: izin is parcacigi kapsamlidir; BASKA bir oturum/thread, apply
+    sirasinda bu kontrolu gecerek standby korumasini ASAMAZ. }
+  if (FReplRole = vrrStandby) and
+     (not FReplApplyGate.HeldByCurrentThread) then
     raise EVdbBackendV3.Create(
       'replikasyon standby: yazma yapilamaz');
 end;
@@ -1817,6 +1824,7 @@ begin
   FreeAndNil(FSnapMap);
   FreeAndNil(FPendSnap);
   FEngCs.Free;
+  FReplApplyGate.Free;  { SK19-01: kapanista acik izin kalmaz }
   FReplayCs.Free;  { P-184 }
   LogAbort;               // yarim grup yazilmaz
   FreeAndNil(FLog);       // gunluk fsync + kapat
@@ -7094,7 +7102,14 @@ end;
 
 procedure TVdbBackendV3.ReplSetApply(AValue: Boolean);
 begin
-  FReplApplying := AValue;
+  { SK19-01: izin YALNIZ cagiran is parcacigina aittir. Ayni parcacik ic ice
+    cagirirsa kapi yeniden girisli sayaci artirir; False tek kat indirir.
+    BASKA bir parcacik False cagirirsa sahibin izni KAPANMAZ (dokunulmaz);
+    boylece bir kullanici oturumu apply thread'inin iznini iptal edemez. }
+  if AValue then
+    FReplApplyGate.Enter
+  else if FReplApplyGate.HeldByCurrentThread then
+    FReplApplyGate.Leave;
 end;
 
 procedure TVdbBackendV3.ReplSetRole(ARole: TVdbReplRole; AEpoch: QWord);

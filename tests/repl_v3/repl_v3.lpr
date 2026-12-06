@@ -1256,10 +1256,57 @@ begin
   end;
 end;
 
+{ SK19-01: ayni backend'e bagli BASKA bir is parcacigi (oturum) apply
+  sirasinda yazma iznini DEVRALAMAMALI; ayrica baska bir parcacigin
+  ReplSetApply(False) cagrisi apply thread'inin iznini kapatmamali. }
+type
+  TForeignThread = class(TThread)
+  public
+    Be: IVdbBackend;
+    Mode: Integer;      { 0 = yazma dene, 1 = ReplSetApply(False) cagir }
+    Rejected: Boolean;
+    Succeeded: Boolean;
+    Msg: string;
+    procedure Execute; override;
+  end;
+
+procedure TForeignThread.Execute;
+var
+  v: TBytes;
+begin
+  Rejected := False;
+  Succeeded := False;
+  Msg := '';
+  try
+    if Mode = 0 then
+    begin
+      SetLength(v, 3);
+      v[0] := Ord('F'); v[1] := Ord('F'); v[2] := Ord('F');
+      Be.Put(7101, v);
+      Succeeded := True;
+      Msg := 'yazma kabul edildi (standby korumasi asildi)';
+    end
+    else
+    begin
+      (Be as IVdbReplHost).ReplSetApply(False);
+      Msg := 'ReplSetApply(False) cagrildi';
+    end;
+  except
+    on E: Exception do
+    begin
+      Rejected := True;
+      Msg := E.ClassName + ': ' + E.Message;
+    end;
+  end;
+end;
+
 procedure RunF;
 var
   dir, db, msg, m, rep: string;
   be: IVdbBackend;
+  host: IVdbReplHost;
+  tw: TForeignThread;
+  v: TBytes;
   i: Integer;
   ok, rejected: Boolean;
   r: TSqlResult;
@@ -1313,6 +1360,74 @@ begin
     ok := (Length(r.Rows) > 0) and (Trim(r.Rows[0][0]) = '1');
     Chk('f4_okuma_calisiyor', ok,
       Format('satir=%s', [r.Rows[0][0]]));
+
+    { SK19-01: apply izni IS PARCACIGI kapsamli olmali. Bu thread apply
+      thread'ini temsil eder; izin aldiginda (a) baska thread yazamamali,
+      (b) kendisi yazabilmeli, (c) baska thread izni kapatamamali,
+      (d) izin birakilinca kendisi de yazamamali. }
+    host := be as IVdbReplHost;
+    host.ReplSetApply(True);
+    try
+      tw := TForeignThread.Create(True);
+      tw.Be := be;
+      tw.Mode := 0;
+      tw.Start;
+      tw.WaitFor;
+      Chk('f8_apply_sirasinda_yabanci_yazma_reddedildi',
+        tw.Rejected and (Pos('standby', tw.Msg) > 0), tw.Msg);
+      tw.Free;
+
+      { Apply thread'i kendisi yazabilmeli (izin gercekten ise yarar). }
+      SetLength(v, 3);
+      v[0] := Ord('A'); v[1] := Ord('P'); v[2] := Ord('P');
+      ok := True;
+      try
+        be.Put(7102, v);
+      except
+        on E: Exception do
+        begin
+          ok := False;
+          rep := E.ClassName + ': ' + E.Message;
+        end;
+      end;
+      Chk('f9_apply_thread_yazabiliyor', ok, rep);
+
+      { Baska bir thread izni KAPATAMAMALI (sahip korunur). }
+      tw := TForeignThread.Create(True);
+      tw.Be := be;
+      tw.Mode := 1;
+      tw.Start;
+      tw.WaitFor;
+      tw.Free;
+      ok := True;
+      try
+        v[0] := Ord('A'); v[1] := Ord('P'); v[2] := Ord('2');
+        be.Put(7103, v);
+      except
+        on E: Exception do
+        begin
+          ok := False;
+          rep := E.ClassName + ': ' + E.Message;
+        end;
+      end;
+      Chk('f10_yabanci_izin_kapatamaz', ok, rep);
+    finally
+      host.ReplSetApply(False);
+    end;
+    { Izin birakildi: apply thread'i de artik yazamamali. }
+    ok := False;
+    try
+      v[0] := Ord('A'); v[1] := Ord('P'); v[2] := Ord('3');
+      be.Put(7104, v);
+      rep := 'yazma kabul edildi (izin kapanmadi)';
+    except
+      on E: Exception do
+      begin
+        ok := Pos('standby', E.Message) > 0;
+        rep := E.ClassName + ': ' + E.Message;
+      end;
+    end;
+    Chk('f11_izin_birakilinca_yazma_reddedilir', ok, rep);
 
     FreeAndNil(GSq);
     FreeAndNil(GTb);
