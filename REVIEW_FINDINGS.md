@@ -123,6 +123,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | SK19-07 | YÜKSEK | Bozuk/kesik `<db>.repl\mode` dosyasi sessizce `vrrNone` kabul ediliyordu; standby yazma yasagi kalkip backend yazilabilir acilabiliyordu (fail-open) | DÜZELTİLDİ (politika okumasi uc durumlu yok/gecerli/bozuk; surum 2 + zorunlu alan + yinelenen/bilinmeyen alan reddi + katı sayi dogrulama + CRC; bozukta yazma fail-closed, okuma serbest; kırmızı→yeşil, iki platform; ayrıntı §14.25) |
 | SK19-08 | YÜKSEK | `ReplSupported` yalniz `(FLog<>nil) and FLog.Enabled` bakiyordu; `LogFinish` hatasindan (`FLogProblem`) sonra bile saglik `current` raporlanip PUMP/PRUNE calismaya devam edebiliyor, tasima zincirindeki eksik seq, seq-farki hesabinda gizlenebiliyordu | DÜZELTİLDİ (mimari yetenek ile runtime sagligi ayrildi: `Supported`/`Healthy`/`GapDetected`/`NeedsReseed`; yeni `vhsDegraded`; START/PUMP/PRUNE saglik guard'i; `CollectGroupFiles` ile gercek bosluk tespiti, atlama yok; `SHOW HEALTH`/`ADVISE` gercek durum; kırmızı→yeşil, iki platform; ayrıntı §14.26) |
 | SK19-06 | YÜKSEK | `LogCryptoForSeg` duz metin segmenti kosulsuz kabul ediyordu; `Open` yalniz son segmenti denetleyip duz metni sessizce atlayarak yeni sifreli segment aciyordu -> sifreli veritabaninda eski gunluk kayitlari diskte acik kaliyor, karisik zincir uyari vermeden kabul ediliyordu | DÜZELTİLDİ (anahtar varken duz metin/karsik zincir fail-closed; tum segment zinciri dogrulanir; acik tek yonlu `VdbLogMigrateToEncrypted`: saf bayt transformu, `.mig` + anahtarla dogrulama + atomik rename, kesinti sonrasi yeniden calistirilabilir; kırmızı→yeşil, iki platform; ayrıntı §14.27) |
+| SK19-09 | YÜKSEK | UNIX canlilik denetimi `/proc/<pid>` varligina bakiyordu; /proc olmayan UNIX'te canli surec olu sanilip `ReplTryBreakStaleLock` canli kilidi calabiliyordu (iki yazar). owner.txt'de surec kimligi yoktu, PID yeniden kullanimi ayirt edilemiyordu | DÜZELTİLDİ (POSIX `kill(pid,0)` + EPERM=canli/ESRCH=olu/diger=canli; Linux starttime token'i owner.txt'ye yazilir; yalniz iki token da okunup FARKLIysa devralma; desteklenmeyen platformda otomatik devralma kapali; kırmızı→yeşil, iki platform; ayrıntı §14.28) |
 
 ---
 
@@ -4968,6 +4969,105 @@ varyant: migration yok`, `FAIL q8b_kesinti_bildirildi`, ve
   kullanildi; bu bir test altyapisi duzeltmesidir, urun kodu degil.
 
 **Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil)
+
+### 14.28 SK19-09 - UNIX'te /proc yoksa canli kilit calinabiliyordu (YUKSEK) - DUZELTILDI
+
+**Durum:** DUZELTILDI (kirmizi→yesil, iki platform)
+
+**Dosya/satir**
+- `VDbReplV3.pas` - `ReplPidAlive` imzasi `(const APid: LongWord; out AToken: string)`
+  oldu; UNIX'te `/proc` yerine `fpKill(pid, 0)` kullanilir. Windows yolu
+  (OpenProcess/GetExitCodeProcess) korunur, token bos doner.
+- `VDbReplV3.pas` - yeni `ReplPidTakeoverSupported`, `ReplProcStartToken`,
+  `ReplParseOwner`; `ReplTryBreakStaleLock` yeniden yazildi;
+  `ReplLockAcquire` owner.txt'ye dorduncu alan olarak baslangic kimligini yazar.
+- `VDbReplV3.pas` - arayuzde yalniz test kancalari:
+  `VdbReplDebugPidTakeoverSupported`, `VdbReplDebugPidAlive`,
+  `VdbReplDebugProcStartToken`.
+- `tests/repl_v3/repl_v3.lpr` - `WriteStaleLockTok` yardimcisi ve yeni grup R
+  (`RunR`, r1..r10 + r5b/r7a).
+
+**Mekanizma ve etki (once)**
+`ReplPidAlive` UNIX'te `fpStat('/proc/' + pid)` basarisina bakiyordu. `/proc`
+dizini olmayan UNIX sistemlerinde (macOS/BSD, chroot, kisitli container) CANLI
+bir surec de "dosya yok" olarak gorulur ve olu sayilirdi. `ReplTryBreakStaleLock`
+bu yanitla kilidi `.stale.*` adina tasiyip siliyordu: ayni slotta iki surec ayni
+anda yazabilir hale geliyordu (split-brain'in kilit katmani). Ayrica owner.txt
+yalniz `<pid> <ms> <host>` icerdiginden PID yeniden kullanildiginda eski sahip
+ile yeni surec ayirt edilemiyordu.
+
+**Duzeltme**
+- Windows: mevcut OpenProcess/PROCESS_QUERY_INFORMATION + GetExitCodeProcess;
+  `ERROR_ACCESS_DENIED` "canli" sayilir.
+- UNIX: `fpKill(pid, 0)`; donus 0 ise canli; hata `ESysEPERM` ise canli (surec
+  var, baska kullanici); `ESysESRCH` ise olu; DIGER tum hatalarda canli kabul
+  edilir (asla "emin degilken olu" deme kurali).
+- `ReplPidTakeoverSupported`: Windows ve UNIX'te True; diger platformlarda
+  False ve `ReplTryBreakStaleLock` hemen cikar - otomatik stale devralma
+  tamamen kapalidir.
+- PID yeniden kullanimi: owner.txt dorduncu alan `starttime` kimligidir. Linux'ta
+  `/proc/<pid>/stat` son `)` sonrasindaki 20. alan (stat alan 22) okunur;
+  okunamazsa bos. Eski uc alanli owner.txt token'siz kabul edilir ve canli
+  gorunen kilit ASLA kirilmaz (muhafazakar).
+- Devralma yalniz su kosulda: kayitli token ve guncel token ikisi de dolu ve
+  FARKLI (PID yeniden kullanilmis ⇒ kayitli sahip artik yok). Ayni pid (kendi
+  surecimiz) erken cikis kurali korunur.
+- `ReplLockAcquire` owner satirina token ekler; mevcut uc alanli bicimle geriye
+  uyumludur (bos token).
+
+**Test (grup R, 12 kontrol)**
+- r1: otomatik devralma bu platformda destekli.
+- r2/r3: kendi pid canli; 999999 olu.
+- r4: Linux pid 1 canli (EPERM yolu); Windows pid 4 canli (access-denied yolu).
+- r5/r5b: Linux'ta starttime token'i dolu ve iki okumada ayni; Windows'ta bos
+  (guvenli).
+- r6: kendi pid + ESLESEN token -> kilit korunur (zaman asimi).
+- r7: Linux'ta pid 1 + YANLIS token -> kilit devralinir; r7a pid 1 kimliginin
+  okunabildigini dogrular. Windows'ta token yok -> kilit korunur.
+- r8: bozuk owner.txt -> kilit korunur.
+- r9: olu pid 999999 + token'li owner -> kilit devralinir (eski uc alanli
+  ayristirici bunu okuyamaz; kirmizi varyantta bu yuzden FAIL).
+- r10: owner.txt bir DIZIN (okunamaz) -> kilit korunur.
+- Her basarisiz acquire `VDBREPL_LOCK_MS=5000` bekledigi icin grup R kosuya
+  yaklasik 25 sn ekler.
+
+**Kanit (kirmizi→yesil)**
+
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows yesil 2 (son test) | 240 PASS, 0 FAIL | `build/s9/sk19_09_green2` |
+| Windows kirmizi (HEAD `VDbReplV3.pas` + yeni test) | 239 PASS, 1 FAIL (r9) | `build/s9/sk19_09_red2` |
+| Linux yesil 2 (son test, fpc 3.2.2) | 242 PASS, 0 FAIL | `build/s9/sk19_09_linux_green2.txt` |
+| Linux kirmizi | 238 PASS, 4 FAIL (r5, r7a, r7, r9) | `build/s9/sk19_09_linux_red.txt` |
+| Hedefli kapilar | 11/11 PASS | `build/s9/r62_gates.log` |
+| Regresyon kapilari | 9/9 PASS (repl_v3 240, sql_features 90) | `build/s9/r62_reg.log` |
+
+Kirmizi varyant: HEAD `VDbReplV3.pas` + yalniz derleme sembolleri (uc test
+kancasi; `ReplPidAlive` eski 1 argumanli /proc surumu, token bos; owner
+ayristirici eski 3 alanli). Davranis eski, test dosyasi yeni. Kirmizi mesajlar
+eski davranisi gosterir: Linux'ta `FAIL r5_baslangic_kimligi_var - tok=`,
+`FAIL r7a_pid1_kimligi_okunabilir`, `FAIL r7_pid_yeniden_kullanimi_devralindi`,
+`FAIL r9_kimlikli_olu_kilit_devralindi`; Windows'ta yalniz r9. Fixed dosya geri
+yuklendi; `fc /b` temiz.
+
+**Kalan sinir**
+- `/proc` olmayan UNIX'te starttime token'i okunamaz. Canli surec korunur (kill
+  yolu calisir) ama PID yeniden kullanimi ayirt edilemez; bu yuzden OLU surecin
+  kilidi otomatik devralinmaz, elle temizlik gerekir. Bilincli guvenli taraf.
+- Windows'ta token uretilmez; PID yeniden kullanimi tespiti yoktur. Olu surec
+  OpenProcess ile kesin saptanip devralinir; canli gorunen kilit asla otomatik
+  kirilmaz.
+- `/proc` olmayan bir UNIX uzerinde GERCEK calisma zamani testi yoktur; o yol
+  kod incelemesi + platform kapisi ile korunur, Linux'ta kill/EPERM/ESRCH
+  davranisi pid 1 ve 999999 ile olculdu.
+- owner.txt okunamazsa (izin/bozuk/dizin) kilit korunur; operatore kalir.
+- Host adi eslesmiyorsa devralma yoktur (paylasimli diskte baska host'un
+  kilidi).
+- Bu bulgu yalniz canlilik/devralma kararini duzeltir; `ReplLockAcquire`'in
+  owner.txt yazma hatasini yutup True donmesi SK19-10'da ele alinir.
+
+**Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil; sinirlar
+acikca belgelendi)
 
 
 

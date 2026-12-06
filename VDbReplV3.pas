@@ -218,6 +218,12 @@ var
 { v3 teshis (test kapisi): tasima yolu guvenlik yardimcilari. }
 function VdbDebugPathInsideDir(const ADir, APath: string): Boolean;
 function VdbDebugRejectReparse(const APath: string; out AErr: string): Boolean;
+{ SK19-09: kilit sahibi surec canliligi test/tani kancalari. Uretimde de
+  AYNI guvenli davranisi gosterir: platform destegi, canlilik ve Linux
+  surec baslangic kimligi. }
+function VdbReplDebugPidTakeoverSupported: Boolean;
+function VdbReplDebugPidAlive(const APid: LongWord): Boolean;
+function VdbReplDebugProcStartToken(const APid: LongWord): string;
 { Ikincil -> birincil terfi: devri (epoch) artirir, yazma kilidini kaldirir.
   Eski birincil ayni devirle yazamaz; acik ve denetlenebilir tek yol. }
 function VdbReplPromote(ABe: IVdbBackend; out AMsg: string): Boolean;
@@ -581,15 +587,26 @@ begin
 end;
 {$ENDIF}
 
+{ SK19-09: baslangic kimligi ReplPidAlive'dan once bildirilir. }
+function ReplProcStartToken(const APid: LongWord): string; forward;
+
 { Surec yasiyor mu? Yanlis cevap GUVENLI yone kacar: emin degilsek
-  "yasiyor" deriz, kilidi ASLA bozmayiz. }
-function ReplPidAlive(const APid: LongWord): Boolean;
+  "yasiyor" deriz, kilidi ASLA bozmayiz.
+
+  SK19-09: "/proc" VARSAYIMI KALDIRILDI. UNIX'te POSIX kill(pid, 0)
+  kullanilir: 0 -> canli, EPERM -> canli (baska kullanici), ESRCH -> olu,
+  diger hata -> belirsiz, guvenli yon "canli". Boylece /proc bulunmayan
+  UNIX sistemlerinde canli surec yanlislikla "olu" sayilmaz. Ayrica Linux'ta
+  surec baslangic kimligi (starttime) okunur; PID yeniden kullanimi ancak
+  bu kimlikle ayirt edilebilir. }
+function ReplPidAlive(const APid: LongWord; out AToken: string): Boolean;
 {$IFDEF WINDOWS}
 var
   h: THandle;
   code: DWORD;
 begin
   Result := False;
+  AToken := '';
   if APid = 0 then Exit;
   h := OpenProcess(PROCESS_QUERY_INFORMATION, False, APid);
   if h = 0 then
@@ -607,14 +624,161 @@ begin
 end;
 {$ELSE}
 var
-  st: Stat;
+  err: cint;
 begin
   Result := False;
+  AToken := '';
   if APid = 0 then Exit;
-  { /proc girdisi varsa surec yasiyor demektir. }
-  Result := (fpStat('/proc/' + IntToStr(APid), st) = 0);
+  if fpKill(APid, 0) = 0 then
+    Result := True
+  else
+  begin
+    err := fpGetErrno;
+    if err = ESysEPERM then
+      Result := True          // surec var, sinyal yetkisi yok (baska kullanici)
+    else if err = ESysESRCH then
+      Result := False         // boyle bir surec yok: olu
+    else
+      Result := True;         // belirsiz: guvenli yon
+  end;
+  if Result then AToken := ReplProcStartToken(APid);
 end;
 {$ENDIF}
+
+{ SK19-09: otomatik stale-lock devralma yalniz gercek surec canliligi
+  sorgulanabilen platformlarda aciktir. Desteklenmeyen platformda kalici
+  kilit, iki yazarli bozulmadan iyidir. }
+function ReplPidTakeoverSupported: Boolean;
+begin
+{$IFDEF WINDOWS}
+  Result := True;
+{$ELSE}
+  {$IFDEF UNIX}
+  Result := True;
+  {$ELSE}
+  Result := False;
+  {$ENDIF}
+{$ENDIF}
+end;
+
+{ SK19-09: Linux surec baslangic kimligi = /proc/<pid>/stat alan 22
+  (starttime, sistem acilisindan beri tik). /proc yoksa bos doner; bos
+  kimlik "yeniden kullanim ayirt edilemez" demektir ve kilit KIRILMAZ.
+  comm alani bosluk/parantez tasiyabildigi icin SON ')' sonrasi sayilir:
+  state=1, ppid=2, ... starttime=20. }
+function ReplProcStartToken(const APid: LongWord): string;
+{$IFDEF LINUX}
+var
+  path, txt: string;
+  f: TFileStream;
+  buf: array[0..4095] of AnsiChar;
+  n, p, i, tok: Integer;
+begin
+  Result := '';
+  if APid = 0 then Exit;
+  path := '/proc/' + IntToStr(APid) + '/stat';
+  if not FileExists(path) then Exit;
+  txt := '';
+  try
+    f := TFileStream.Create(path, fmOpenRead or fmShareDenyNone);
+    try
+      n := f.Read(buf, SizeOf(buf));
+      if n > 0 then SetString(txt, PAnsiChar(@buf[0]), n);
+    finally
+      f.Free;
+    end;
+  except
+    Exit;
+  end;
+  p := 0;
+  for i := Length(txt) downto 1 do
+    if txt[i] = ')' then
+    begin
+      p := i;
+      Break;
+    end;
+  if p <= 0 then Exit;
+  tok := 0;
+  i := p + 1;
+  while i <= Length(txt) do
+  begin
+    while (i <= Length(txt)) and (txt[i] = ' ') do Inc(i);
+    if i > Length(txt) then Break;
+    Inc(tok);
+    if tok = 20 then
+    begin
+      Result := '';
+      while (i <= Length(txt)) and (txt[i] <> ' ') do
+      begin
+        Result := Result + txt[i];
+        Inc(i);
+      end;
+      Exit;
+    end;
+    while (i <= Length(txt)) and (txt[i] <> ' ') do Inc(i);
+  end;
+end;
+{$ELSE}
+begin
+  Result := '';
+end;
+{$ENDIF}
+
+function VdbReplDebugPidTakeoverSupported: Boolean;
+begin
+  Result := ReplPidTakeoverSupported;
+end;
+
+function VdbReplDebugPidAlive(const APid: LongWord): Boolean;
+var
+  tok: string;
+begin
+  Result := ReplPidAlive(APid, tok);
+end;
+
+function VdbReplDebugProcStartToken(const APid: LongWord): string;
+begin
+  Result := ReplProcStartToken(APid);
+end;
+
+{ SK19-09: owner.txt bicimi: "<pid> <ms> <makine> [<baslangic kimligi>]".
+  4. alan istege baglidir: eski kilit dosyalarinda yoktur. Eksik kimlik
+  "PID yeniden kullanimi ayirt edilemez" demektir; canli pid KIRILMAZ. }
+function ReplParseOwner(const ATxt: string; out APid: LongWord;
+  out AHost, AToken: string): Boolean;
+var
+  txt, tok: string;
+  i, n: Integer;
+  toks: array[0..3] of string;
+begin
+  Result := False;
+  APid := 0;
+  AHost := '';
+  AToken := '';
+  txt := Trim(ATxt);
+  n := 0;
+  i := 1;
+  while (i <= Length(txt)) and (n < 4) do
+  begin
+    while (i <= Length(txt)) and (txt[i] = ' ') do Inc(i);
+    if i > Length(txt) then Break;
+    tok := '';
+    while (i <= Length(txt)) and (txt[i] <> ' ') do
+    begin
+      tok := tok + txt[i];
+      Inc(i);
+    end;
+    toks[n] := tok;
+    Inc(n);
+  end;
+  if n < 3 then Exit;
+  APid := LongWord(StrToInt64Def(toks[0], 0));
+  if APid = 0 then Exit;
+  AHost := toks[2];
+  if AHost = '' then Exit;
+  if n >= 4 then AToken := toks[3];
+  Result := True;
+end;
 
 { Oldurulmus bir surecden kalan kilit dizinini devralir.
 
@@ -627,14 +791,15 @@ end;
   surec temizler, kaybeden beklemede kalir. }
 function ReplTryBreakStaleLock(const ALockDir, AHost: string): Boolean;
 var
-  ownerPath, txt, pidStr, hostStr, stale: string;
+  ownerPath, txt, hostStr, recTok, curTok, stale: string;
   f: TFileStream;
   buf: array[0..511] of AnsiChar;
-  n, sp1, sp2: Integer;
+  n: Integer;
   pid: LongWord;
 begin
   Result := False;
   if AHost = '' then Exit;
+  if not ReplPidTakeoverSupported then Exit;
   ownerPath := IncludeTrailingPathDelimiter(ALockDir) + 'owner.txt';
   if not FileExists(ownerPath) then Exit;
   txt := '';
@@ -649,20 +814,18 @@ begin
   except
     Exit;
   end;
-  txt := Trim(txt);
-  sp1 := Pos(' ', txt);
-  if sp1 <= 0 then Exit;
-  pidStr := Copy(txt, 1, sp1 - 1);
-  pid := LongWord(StrToInt64Def(pidStr, 0));
-  if pid = 0 then Exit;
+  if not ReplParseOwner(txt, pid, hostStr, recTok) then Exit;
   { Ayni pid: bu surec icindeki baska bir thread kilidi tutuyor. }
   if pid = LongWord(GetProcessID) then Exit;
-  hostStr := Copy(txt, sp1 + 1, MaxInt);
-  sp2 := Pos(' ', hostStr);
-  if sp2 > 0 then hostStr := Copy(hostStr, sp2 + 1, MaxInt) else hostStr := '';
-  hostStr := Trim(hostStr);
   if not SameText(hostStr, AHost) then Exit;
-  if ReplPidAlive(pid) then Exit;
+  if ReplPidAlive(pid, curTok) then
+  begin
+    { SK19-09: surec CANLI. Yalnizca kayitli ve simdiki baslangic kimligi
+      IKISI DE varsa ve FARKLIysa PID yeniden kullanilmistir: eski sahip
+      kesin OLUDUR, kilit guvenle devralinir. Kimlik eksikse (eski kilit
+      dosyasi, /proc yok) yeniden kullanim ayirt EDILEMEZ -> kilit KIRILMAZ. }
+    if (recTok = '') or (curTok = '') or (recTok = curTok) then Exit;
+  end;
   stale := ALockDir + '.stale.' + IntToStr(GetProcessID) + '.' +
     IntToStr(VdbLogNowMs);
   if not SysUtils.RenameFile(ALockDir, stale) then Exit;
@@ -675,11 +838,12 @@ function ReplLockAcquire(const ALockDir: string; out AErr: string): Boolean;
 var
   waited: Integer;
   f: TFileStream;
-  owner, host: string;
+  owner, host, tok: string;
   broken: Boolean;
 begin
   AErr := '';
   host := ReplHostName;
+  tok := ReplProcStartToken(GetProcessID);
   broken := False;
   waited := 0;
   while not CreateDir(ALockDir) do
@@ -704,7 +868,7 @@ begin
     f := TFileStream.Create(owner, fmCreate);
     try
       owner := IntToStr(GetProcessID) + ' ' + IntToStr(VdbLogNowMs) + ' ' +
-        host + LineEnding;
+        host + ' ' + tok + LineEnding;
       f.WriteBuffer(owner[1], Length(owner));
       VDbFlushStream(f);
     finally

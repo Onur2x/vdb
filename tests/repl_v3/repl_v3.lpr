@@ -189,6 +189,16 @@ begin
     BytesOf(IntToStr(APid) + ' 1 ' + HostNameOf + LineEnding));
 end;
 
+{ SK19-09: baslangic kimligi alaniyla (4. alan) kilit kur. Bos kimlik
+  Windows'ta normaldir; Linux'ta PID yeniden kullanimi testi icin dolu. }
+procedure WriteStaleLockTok(const ALockDir: string; APid: LongWord;
+  const AToken: string);
+begin
+  ForceDirectories(ALockDir);
+  WriteWhole(IncludeTrailingPathDelimiter(ALockDir) + 'owner.txt',
+    BytesOf(IntToStr(APid) + ' 1 ' + HostNameOf + ' ' + AToken + LineEnding));
+end;
+
 procedure PutU32(var B: TBytes; P: Integer; V: LongWord);
 begin
   B[P] := Byte(V and $FF);
@@ -3405,7 +3415,158 @@ begin
     Format('min=%d max=%d beklenen=%d', [mn, mx, seqMain]));
 end;
 
-{ --- cocuk surec modlari -------------------------------------------------- }
+{ --- R: SK19-09 surec canliligi / PID yeniden kullanimi ------------------ }
+
+procedure RunR;
+var
+  dir, pdb, sdb, ship, msg, err, lockDir, tok, wrongTok: string;
+  bp, bs: IVdbBackend;
+  ok, baseInst: Boolean;
+  total: Int64;
+
+  procedure DropLock(const ADir: string);
+  begin
+    SysUtils.DeleteFile(IncludeTrailingPathDelimiter(ADir) + 'owner.txt');
+    RemoveDir(IncludeTrailingPathDelimiter(ADir) + 'owner.txt');
+    RemoveDir(ADir);
+  end;
+
+begin
+  dir := GRoot + 'r';
+  WipeDir(dir);
+  ForceDirectories(dir);
+  pdb := dir + PathDelim + 'p.odb';
+  sdb := dir + PathDelim + 's.odb';
+  ship := dir + PathDelim + 'ship';
+  bp := nil;
+  bs := nil;
+  try
+    bp := OpenPlain(pdb, 0);
+    (bp as TVdbBackendV3).EnableChangeLog(True);
+    bp.Put(7001, BytesOf('r-deger'));
+    bp.Flush;
+    ok := VdbReplStart(bp, True, SLOT, ship, msg);
+    if not ok then
+    begin
+      Chk('r1_hazirlik', False, msg);
+      Exit;
+    end;
+    ok := PumpAll(bp, 5, total, baseInst, err);
+    bp := nil;
+    if not ok then
+    begin
+      Chk('r1_hazirlik', False, err);
+      Exit;
+    end;
+
+    bs := OpenPlain(sdb, 0);
+    (bs as TVdbBackendV3).EnableChangeLog(True);
+    ok := VdbReplStart(bs, False, SLOT, ship, msg);
+    if not ok then
+    begin
+      Chk('r1_hazirlik', False, msg);
+      Exit;
+    end;
+
+    { r1: platform destegi. Windows ve UNIX gercek API kullanir. }
+    Chk('r1_pid_kontrol_destekli', VdbReplDebugPidTakeoverSupported,
+      'platform destegi');
+
+    { r2: bu surec canli. }
+    Chk('r2_canli_pid_yasiyor',
+      VdbReplDebugPidAlive(LongWord(GetProcessID)), 'kendi pid');
+
+    { r3: var olmayan pid olu. }
+    Chk('r3_olu_pid_olu', not VdbReplDebugPidAlive(999999), 'pid 999999');
+
+    { r4: baska kullaniciya/sisteme ait canli pid. Linux'ta pid 1 ya
+      EPERM (baska kullanici) ya 0 dondurur; ikisi de CANLI demektir.
+      Windows'ta sistem pid'ine OpenProcess erisim reddi verir. }
+    {$IFDEF UNIX}
+    Chk('r4_baska_kullanici_pid_canli', VdbReplDebugPidAlive(1),
+      'pid 1 (EPERM yolu)');
+    {$ELSE}
+    Chk('r4_sistem_pid_canli', VdbReplDebugPidAlive(4),
+      'pid 4 (erisim reddi yolu)');
+    {$ENDIF}
+
+    { r5: Linux baslangic kimligi dolu ve kararli; Windows'ta yok (bos)
+      ve bu durumda yeniden kullanim kilidi KIRMAZ. }
+    tok := VdbReplDebugProcStartToken(LongWord(GetProcessID));
+    {$IFDEF UNIX}
+    Chk('r5_baslangic_kimligi_var', tok <> '', 'tok=' + tok);
+    Chk('r5b_baslangic_kimligi_stabil',
+      tok = VdbReplDebugProcStartToken(LongWord(GetProcessID)), 'iki okuma');
+    {$ELSE}
+    Chk('r5_baslangic_kimligi_yok_guvenli', tok = '',
+      'Windows kimlik yok -> eski kilit kirilmaz');
+    {$ENDIF}
+
+    lockDir := SlotFileOf(bs, SLOT) + '.lock';
+
+    { r6: canli pid + ESLESEN kimlik -> kilit KORUNUR. }
+    WriteStaleLockTok(lockDir, LongWord(GetProcessID), tok);
+    ok := VdbReplPump(bs, total, baseInst, err);
+    Chk('r6_eslesen_kimlik_kilit_korundu',
+      (not ok) and (Pos('kilidi zaman asimi', err) > 0),
+      Format('ok=%s err=%s', [BoolToStr(ok, True), err]));
+    DropLock(lockDir);
+
+    { r7: PID yeniden kullanimi. Kayitli kimlik simdikinden FARKLI ise
+      eski sahip oludur -> Linux'ta kilit devralinir. Kimlik yoksa
+      (Windows) belirsizdir -> kilit KIRILMAZ. Linux'ta baska bir CANLI
+      surec (pid 1) uzerinden kurulur; kendi pid'imiz erken cikis kuralina
+      takilir ve "ayni surec" sayilir. }
+    {$IFDEF UNIX}
+    wrongTok := VdbReplDebugProcStartToken(1) + 'x';
+    Chk('r7a_pid1_kimligi_okunabilir',
+      VdbReplDebugProcStartToken(1) <> '', 'pid 1 starttime');
+    WriteStaleLockTok(lockDir, 1, wrongTok);
+    ok := VdbReplPump(bs, total, baseInst, err);
+    Chk('r7_pid_yeniden_kullanimi_devralindi', ok,
+      Format('ok=%s err=%s', [BoolToStr(ok, True), err]));
+    {$ELSE}
+    wrongTok := tok + 'x';
+    WriteStaleLockTok(lockDir, LongWord(GetProcessID), wrongTok);
+    ok := VdbReplPump(bs, total, baseInst, err);
+    Chk('r7_kimlik_yok_guvenli_kaldi',
+      (not ok) and (Pos('kilidi zaman asimi', err) > 0),
+      Format('ok=%s err=%s', [BoolToStr(ok, True), err]));
+    {$ENDIF}
+    DropLock(lockDir);
+
+    { r8: bozuk owner metni -> sahip okunamiyor -> kilit KIRILMAZ. }
+    ForceDirectories(lockDir);
+    WriteWhole(IncludeTrailingPathDelimiter(lockDir) + 'owner.txt',
+      BytesOf('bozuk-icerik' + LineEnding));
+    ok := VdbReplPump(bs, total, baseInst, err);
+    Chk('r8_bozuk_owner_kilit_korundu',
+      (not ok) and (Pos('kilidi zaman asimi', err) > 0),
+      Format('ok=%s err=%s', [BoolToStr(ok, True), err]));
+    DropLock(lockDir);
+
+    { r9: OLU pid + 4 alanli (kimlikli) owner -> devralinir. Eski 3 alanli
+      cozucu bu bicimi taniyamiyordu. }
+    WriteStaleLockTok(lockDir, 999999, '1');
+    ok := VdbReplPump(bs, total, baseInst, err);
+    Chk('r9_kimlikli_olu_kilit_devralindi', ok,
+      Format('ok=%s err=%s', [BoolToStr(ok, True), err]));
+    DropLock(lockDir);
+
+    { r10: owner.txt OKUNAMIYOR (dosya yerine dizin) -> kilit KIRILMAZ. }
+    ForceDirectories(lockDir);
+    ForceDirectories(IncludeTrailingPathDelimiter(lockDir) + 'owner.txt');
+    ok := VdbReplPump(bs, total, baseInst, err);
+    Chk('r10_okunamayan_owner_kilit_korundu',
+      (not ok) and (Pos('kilidi zaman asimi', err) > 0),
+      Format('ok=%s err=%s', [BoolToStr(ok, True), err]));
+    DropLock(lockDir);
+  finally
+    bs := nil;
+    bp := nil;
+  end;
+end;
+
 procedure ChildPump;var
   be: IVdbBackend;
   pumps, i: Integer;
@@ -3514,6 +3675,8 @@ begin
   RunP;
   WriteLn('BILGI grup Q: SK19-06 duz metin ChangeLog segment siniri');
   RunQ;
+  WriteLn('BILGI grup R: SK19-09 surec canliligi / PID yeniden kullanimi');
+  RunR;
 
   WriteLn('SONUC: ', GPass, ' PASS, ', GFail, ' FAIL, ', GNotRun, ' NOTRUN');
   if GFail > 0 then
