@@ -231,7 +231,14 @@ function VdbReplDebugProcStartToken(const APid: LongWord): string;
 var
   VdbReplDebugFaultLockOwner: Integer;
 { Ikincil -> birincil terfi: devri (epoch) artirir, yazma kilidini kaldirir.
-  Eski birincil ayni devirle yazamaz; acik ve denetlenebilir tek yol. }
+  SK19-11: Epoch TEK BASINA disal fencing DEGILDIR. Eski birincil ag
+  bolunmesi sirasinda hala yazabiliyorsa yeni devri gormeden yerel yazmayi
+  surdurebilir. Bu yuzden terfi yalnizca operatorun "eski birincil
+  durduruldu" onayini TASIYAN VdbReplPromoteFenced ile yapilir; onay
+  <db>.repl/fence.log dosyasina denetim kaydi olarak yazilir.
+  Onaysiz VdbReplPromote cagrisi REDDEDILIR (sessizce terfi ETMEZ). }
+function VdbReplPromoteFenced(ABe: IVdbBackend; const AFenceEvidence: string;
+  out AMsg: string): Boolean;
 function VdbReplPromote(ABe: IVdbBackend; out AMsg: string): Boolean;
 { Kalici rol politikasi (<db>.repl\\mode). Backend acilista bunu okur. }
 { SK19-07: politika okumasi UC DURUMLUDUR ve bozuk dosya SESSIZCE
@@ -424,6 +431,67 @@ end;
 function AckPathOf(const ASlotDir: string): string;
 begin
   Result := IncludeTrailingPathDelimiter(ASlotDir) + 'ack';
+end;
+
+{ SK19-11: terfi (PROMOTE) icin operatorun "eski birincil durduruldu"
+  onayinin DENETIM kaydi. Bu bir dogrulama degildir: sistem disal fencing
+  yapamaz; kayit, onayin kim tarafindan ve hangi devirde verildigini
+  sonradan denetlenebilir kilar. }
+function FenceLogPathOf(const ADbPath: string): string;
+begin
+  Result := IncludeTrailingPathDelimiter(VdbReplSlotDir(ADbPath)) + 'fence.log';
+end;
+
+{ Denetim satiri TEK satir olmali: kontrol karakterleri bosluga cevrilir,
+  uzunluk sinirlanir. Boylece kanit metni dosya bicimini bozamaz. }
+function FenceSafeText(const AText: string): string;
+var
+  i, n: Integer;
+begin
+  n := Length(AText);
+  if n > 400 then n := 400;
+  SetLength(Result, n);
+  for i := 1 to n do
+    if AText[i] < ' ' then
+      Result[i] := ' '
+    else
+      Result[i] := AText[i];
+end;
+
+function WriteFenceRecord(const ADbPath, ASlot: string; AEpoch: QWord;
+  const AEvidence: string; out AErr: string): Boolean;
+var
+  path, line: string;
+  f: TFileStream;
+begin
+  Result := False;
+  AErr := '';
+  path := FenceLogPathOf(ADbPath);
+  line := 'vdb.repl.fence=1 epoch=' + UIntToStr(AEpoch) +
+    ' slot=' + ASlot + ' at_ms=' + IntToStr(VdbLogNowMs) +
+    ' evidence=' + FenceSafeText(AEvidence) + LineEnding;
+  try
+    if not ForceDirectories(ExtractFileDir(path)) then
+    begin
+      AErr := 'fencing kayit dizini olusturulamadi';
+      Exit;
+    end;
+    if FileExists(path) then
+      f := TFileStream.Create(path, fmOpenReadWrite)
+    else
+      f := TFileStream.Create(path, fmCreate);
+    try
+      f.Seek(0, soEnd);
+      f.WriteBuffer(line[1], Length(line));
+      VDbFlushStream(f);
+    finally
+      f.Free;
+    end;
+    Result := True;
+  except
+    on E: Exception do
+      AErr := E.Message;
+  end;
 end;
 
 { Ikincil, KALICI olarak uyguladigi konumu birincile imzali bildirir.
@@ -2698,6 +2766,16 @@ begin
         Exit(False);
       end;
     end;
+    { SK19-11: STOP edilmis bir standby (rol vrrStandby) START ile sessizce
+      birincile cevrilemez; aksi halde disal fencing onayi atlanirdi. Tek
+      yol VdbReplPromoteFenced'dir. (Yeni slot / vrrNone / vrrPrimary
+      etkilenmez.) }
+    if AIsPrimary and (S.Role = vrrStandby) then
+    begin
+      AMsg := 'REPLICATION: standby dugumu START ile birincile cevrilemez; ' +
+        'harici fencing onayi ile PROMOTE gerekli (epoch tek basina yetmez)';
+      Exit(False);
+    end;
     host := ReplHostOf(ABe);
     S.Dest := ADest;
     if AIsPrimary then
@@ -2818,15 +2896,26 @@ begin
   end;
 end;
 
-function VdbReplPromote(ABe: IVdbBackend; out AMsg: string): Boolean;
+function VdbReplPromoteFenced(ABe: IVdbBackend; const AFenceEvidence: string;
+  out AMsg: string): Boolean;
 var
   S: TVdbReplSlotInfo;
-  p, lk, lkErr: string;
+  p, lk, lkErr, fence, fenceErr: string;
   host: IVdbReplHost;
   arr: TVdbReplSlotArray;
   i, n: Integer;
 begin
   AMsg := '';
+  { SK19-11: onaysiz terfi YOK. Bos onay, "eski birincil durduruldu"
+    kontrolunun atlandigi anlamina gelir; epoch bunu telafi etmez. }
+  fence := Trim(AFenceEvidence);
+  if fence = '' then
+  begin
+    AMsg := 'PROMOTE: harici fencing onayi gerekli. Epoch tek basina ' +
+      'split-brain korumasi degildir; eski birincilin durduruldugunu ' +
+      'dogrulayip VdbReplPromoteFenced(..., <kanit>) kullanin';
+    Exit(False);
+  end;
   ForceDirectories(VdbReplSlotDir(ABe.FilePath));
   lk := DbLockDir(ABe);
   if not ReplLockAcquire(lk, lkErr) then
@@ -2883,11 +2972,25 @@ begin
     end;
     if host <> nil then
       host.ReplSetRole(vrrPrimary, S.Epoch);
-    AMsg := Format('terfi tamam (slot: %s, devir: %d)', [S.Name, S.Epoch]);
+    { Onay KALICI denetim kaydina yazilir. Yazilamazsa terfi geri alinmaz
+      (rol zaten uygulandi) ama operator acik uyari gorur. }
+    if not WriteFenceRecord(ABe.FilePath, S.Name, S.Epoch, fence, fenceErr) then
+      AMsg := Format('terfi tamam (slot: %s, devir: %d) [UYARI: fencing ' +
+        'kaydi yazilamadi: %s]', [S.Name, S.Epoch, fenceErr])
+    else
+      AMsg := Format('terfi tamam (slot: %s, devir: %d); harici fencing ' +
+        'DOGRULANMADI, operator onayi kaydedildi', [S.Name, S.Epoch]);
     Result := True;
   finally
     ReplLockRelease(lk);
   end;
+end;
+
+function VdbReplPromote(ABe: IVdbBackend; out AMsg: string): Boolean;
+begin
+  { SK19-11: eski imza korunur ama ARTIK ONAYSIZ TERFI ETMEZ; cagirani
+    acik mesajla VdbReplPromoteFenced'a yonlendirir. }
+  Result := VdbReplPromoteFenced(ABe, '', AMsg);
 end;
 
 function VdbReplPump(ABe: IVdbBackend; out ACount: Int64;

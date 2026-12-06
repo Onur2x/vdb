@@ -1491,8 +1491,12 @@ begin
         Chk('f7b_stop_reopen_yasak', False,
           'yeniden acilista yazma kabul edildi (rol kalici degil)');
 
-      { Yazmak icin ACIK terfi gerekir. }
+      { Yazmak icin ACIK terfi gerekir. SK19-11: onaysiz PROMOTE
+        REDDEDILIR; epoch tek basina split-brain korumasi degildir. }
       ok := VdbReplPromote(be, msg);
+      Chk('f8_fencingsiz_promote_reddedildi',
+        (not ok) and (Pos('fencing', msg) > 0), msg);
+      ok := VdbReplPromoteFenced(be, 'test: eski birincil p durduruldu', msg);
       Chk('f8_promote', ok, msg);
       if ok then
       begin
@@ -3695,6 +3699,151 @@ begin
   end;
 end;
 
+procedure RunT;
+var
+  dir, adb, bdb, cdb, ship, msg, err, fencePath: string;
+  ba, bb, bc: IVdbBackend;
+  ea, eb: QWord;
+  ok: Boolean;
+  total: Int64;
+  baseInst: Boolean;
+  arr: TVdbReplSlotArray;
+begin
+  dir := GRoot + 't';
+  WipeDir(dir);
+  ForceDirectories(dir);
+  adb := dir + PathDelim + 'a.odb';
+  bdb := dir + PathDelim + 'b.odb';
+  cdb := dir + PathDelim + 'c.odb';
+  ship := dir + PathDelim + 'ship';
+  ba := nil;
+  bb := nil;
+  bc := nil;
+  try
+    { A birincil; B ikincil. B, A'nin tabanini uygular. }
+    ba := OpenPlain(adb, 0);
+    (ba as TVdbBackendV3).EnableChangeLog(True);
+    ba.Put(8101, BytesOf('t-a-deger'));
+    ba.Flush;
+    ok := VdbReplStart(ba, True, SLOT, ship, msg);
+    if not ok then
+    begin
+      Chk('t1_hazirlik', False, msg);
+      Exit;
+    end;
+    ok := PumpAll(ba, 5, total, baseInst, err);
+    if not ok then
+    begin
+      Chk('t1_hazirlik', False, err);
+      Exit;
+    end;
+
+    bb := OpenPlain(bdb, 0);
+    (bb as TVdbBackendV3).EnableChangeLog(True);
+    ok := VdbReplStart(bb, False, SLOT, ship, msg);
+    if not ok then
+    begin
+      Chk('t1_hazirlik', False, msg);
+      Exit;
+    end;
+    ok := PumpAll(bb, 8, total, baseInst, err);
+    if not ok then
+    begin
+      Chk('t1_hazirlik', False, err);
+      Exit;
+    end;
+
+    { t1: kanitsiz PROMOTE REDDEDILIR. Epoch tek basina split-brain
+      korumasi degildir; operator onayi olmadan terfi YOK. }
+    ok := VdbReplPromote(bb, msg);
+    Chk('t1_fencingsiz_promote_reddedildi',
+      (not ok) and (Pos('fencing', msg) > 0), msg);
+
+    { t2: bos/beyaz kanit da REDDEDILIR. }
+    ok := VdbReplPromoteFenced(bb, '   ', msg);
+    Chk('t2_bos_kanit_reddedildi',
+      (not ok) and (Pos('fencing', msg) > 0), msg);
+
+    { t3: kanitli PROMOTE kabul; kanit denetim gunlugune yazilir. }
+    ok := VdbReplPromoteFenced(bb, 'test: eski birincil A durduruldu (fence-t)', msg);
+    Chk('t3_kanitli_promote', ok, msg);
+
+    { t4: terfi sonrasi B yazabilir. }
+    ok := True;
+    try
+      bb.Put(8102, BytesOf('t-b-deger'));
+      bb.Flush;
+    except
+      on E: Exception do
+      begin
+        ok := False;
+        err := E.Message;
+      end;
+    end;
+    Chk('t4_terfi_sonrasi_yazma', ok, err);
+
+    { t5: fencing onayi denetim gunlugunde (kanit, devir) kayitli. }
+    fencePath := VdbReplSlotDir(bb.FilePath) + PathDelim + 'fence.log';
+    ok := FileExists(fencePath);
+    if ok then
+    begin
+      err := StrOf(ReadWhole(fencePath));
+      ok := (Pos('evidence=', err) > 0) and (Pos('fence-t', err) > 0) and
+        (Pos('epoch=', err) > 0);
+    end;
+    Chk('t5_fencing_kaydi', ok, fencePath);
+
+    { t6: DURUST SINIR: eski birincil A hala YAZABILIR. Epoch onu
+      durdurmaz; sistem kendi kendini iyilestirdigini IDDIA ETMEZ.
+      Gercek split-brain'i onleyen sey disal fencing'dir, bu kod degil. }
+    ok := True;
+    try
+      ba.Put(8103, BytesOf('t-a-hala-yaziyor'));
+      ba.Flush;
+    except
+      on E: Exception do
+      begin
+        ok := False;
+        err := E.Message;
+      end;
+    end;
+    Chk('t6_eski_birincil_yazabiliyor', ok, err);
+
+    { t7: iki birincil ayni anda var; B'nin devri daha yuksek. Bu,
+      split-brain'in kod tarafindan KENDILIGINDEN cozulmedigini kanitlar. }
+    arr := VdbReplList(ba);
+    ok := (Length(arr) = 1) and (arr[0].Role = vrrPrimary);
+    if ok then ea := arr[0].Epoch else ea := 0;
+    arr := VdbReplList(bb);
+    ok := ok and (Length(arr) = 1) and (arr[0].Role = vrrPrimary);
+    if ok then eb := arr[0].Epoch else eb := 0;
+    Chk('t7_iki_birincil_kabul_edilir', ok and (eb > ea),
+      Format('ea=%d eb=%d', [Int64(ea), Int64(eb)]));
+
+    { t8/t9: standby'yi START ile birincile cevirmek REDDEDILIR; yalniz
+      kanitli PROMOTE yolu vardir. }
+    bc := OpenPlain(cdb, 0);
+    (bc as TVdbBackendV3).EnableChangeLog(True);
+    ok := VdbReplStart(bc, False, SLOT, ship, msg);
+    if not ok then
+    begin
+      Chk('t8_hazirlik', False, msg);
+      Exit;
+    end;
+    ok := VdbReplStart(bc, True, SLOT, ship, msg);
+    Chk('t8_start_ile_terfi_reddedildi',
+      (not ok) and (Pos('PROMOTE', msg) > 0), msg);
+    arr := VdbReplList(bc);
+    ok := (Length(arr) = 1) and (arr[0].Role = vrrStandby);
+    Chk('t9_rol_standby_kaldi', ok,
+      Format('slot=%d', [Length(arr)]));
+  finally
+    bc := nil;
+    bb := nil;
+    ba := nil;
+  end;
+end;
+
 procedure ChildPump;var
   be: IVdbBackend;
   pumps, i: Integer;
@@ -3807,6 +3956,8 @@ begin
   RunR;
   WriteLn('BILGI grup S: SK19-10 kilit sahip dosyasi fail-closed');
   RunS;
+  WriteLn('BILGI grup T: SK19-11 dissal fencing siniri');
+  RunT;
 
   WriteLn('SONUC: ', GPass, ' PASS, ', GFail, ' FAIL, ', GNotRun, ' NOTRUN');
   if GFail > 0 then

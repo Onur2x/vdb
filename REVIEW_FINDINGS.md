@@ -125,6 +125,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | SK19-06 | YÜKSEK | `LogCryptoForSeg` duz metin segmenti kosulsuz kabul ediyordu; `Open` yalniz son segmenti denetleyip duz metni sessizce atlayarak yeni sifreli segment aciyordu -> sifreli veritabaninda eski gunluk kayitlari diskte acik kaliyor, karisik zincir uyari vermeden kabul ediliyordu | DÜZELTİLDİ (anahtar varken duz metin/karsik zincir fail-closed; tum segment zinciri dogrulanir; acik tek yonlu `VdbLogMigrateToEncrypted`: saf bayt transformu, `.mig` + anahtarla dogrulama + atomik rename, kesinti sonrasi yeniden calistirilabilir; kırmızı→yeşil, iki platform; ayrıntı §14.27) |
 | SK19-09 | YÜKSEK | UNIX canlilik denetimi `/proc/<pid>` varligina bakiyordu; /proc olmayan UNIX'te canli surec olu sanilip `ReplTryBreakStaleLock` canli kilidi calabiliyordu (iki yazar). owner.txt'de surec kimligi yoktu, PID yeniden kullanimi ayirt edilemiyordu | DÜZELTİLDİ (POSIX `kill(pid,0)` + EPERM=canli/ESRCH=olu/diger=canli; Linux starttime token'i owner.txt'ye yazilir; yalniz iki token da okunup FARKLIysa devralma; desteklenmeyen platformda otomatik devralma kapali; kırmızı→yeşil, iki platform; ayrıntı §14.28) |
 | SK19-10 | ORTA | `ReplLockAcquire` owner.txt yazimini try/except ile yutup yine de True donuyordu; kilit dizini elde edilip sahiplik kaniti yazilamazsa sahipsiz kilit sonsuza kadar kalabiliyor, kimligi olmayan kilit hicbir zaman guvenle devralinamiyordu | DÜZELTİLDİ (owner once `owner.txt.tmp`'ye yazilir, flush edilir, atomik rename ile `owner.txt` olur; herhangi bir adim basarisizsa acquire False + kilit dizini guvenle geri alinir/erisilemez ada tasinir; `.tmp` tek basina sahiplik sayilmaz; kırmızı→yeşil, iki platform; ayrıntı §14.29) |
+| SK19-11 | YÜKSEK | Epoch disal fencing gibi sunuluyordu; oysa yalniz eski devirli gruplari reddediyordu. Bolunme sirasinda eski birincil yerel yazmaya devam edebiliyor, kanitsiz `PROMOTE` (ve `START ... PRIMARY`) sessizce ikinci birincil uretebiliyordu | DÜZELTİLDİ (kanit zorunlu `VdbReplPromoteFenced`, eski imza her zaman reddediyor, onay `<db>.repl/fence.log`'a yaziliyor, standby'yi `START` ile birincile cevirme reddediliyor; grup T split-brain'in kendiliginden iyilesmedigini kanitliyor; otomatik failover/HA iddiasi yok; ayrıntı §14.30) |
 
 ---
 
@@ -5151,6 +5152,103 @@ ok=True ...`, ayni sekilde s3, s4, s5. Fixed dosya geri yuklendi; `fc /b` temiz.
   en-iyi-caba silmedir ve degistirilmedi.
 
 **Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil)
+
+### 14.30 SK19-11 - Epoch disal fencing yerine gecmiyordu; kanitsiz terfi ikinci birincil uretebiliyordu (YUKSEK) - DUZELTILDI
+
+**Durum:** DUZELTILDI. `VDbReplV3.pas`, `tests/repl_v3/repl_v3.lpr`,
+`docs/engineering/REPLICATION_OPERATIONS.md`.
+
+**Mekanizma ve etki (once):**
+- `VdbReplPromote(ABe, msg)` tek bir "kanit" parametresi almadan terfi
+  ediyordu; yalniz `_db.lock`, tek-slot ve `vrrStandby` kosullarina
+  bakiyordu. Operatorun eski birincili durdurup durdurmadigi
+  denetlenmiyor, hicbir yere yazilmiyordu.
+- `VdbReplStart(ABe, True, ...)` bir `vrrStandby` slotu da dogrudan
+  `vrrPrimary` yapabiliyordu; yani `PROMOTE` disinda ikinci bir terfi
+  kapisi vardi ve o da kanitsizdi.
+- Epoch yalnizca `H.Epoch < S.Epoch` olan **tasima gruplarini** reddeder.
+  Bolunme sirasinda eski birincil hala yerel diskine yazabilir; yeni
+  birincil de yazar. Sistem bunu kendiliginden cozemez. Eski dokuman
+  bunu kismen soyluyordu ama kod "kanitsiz terfi" kapisini acik
+  birakiyordu.
+
+**Duzeltme:**
+1. Tek terfi yolu `VdbReplPromoteFenced(ABe, AFenceEvidence, AMsg)`.
+   `AFenceEvidence` bos/beyaz ise terfi REDDEDILIR ve mesaj operatoru
+   kanitli yola yonlendirir. Kisa imza `VdbReplPromote` korunur ama
+   her zaman `AFenceEvidence=''` ile cagirip reddeder.
+2. Basarili terfide onay `<db>.repl/fence.log` dosyasina **eklenir**:
+   `vdb.repl.fence=1 epoch=<n> slot=<ad> at_ms=<zaman> evidence=<kanit>`.
+   `evidence` ilk 400 karaktere kirpilir, kontrol karakterleri bosluga
+   cevrilir; satir flush edilir. Kayit yazilamazsa terfi geri alinmaz
+   (rol zaten uygulandi) ama sonuc mesaji acik `[UYARI: fencing kaydi
+   yazilamadi: ...]` icerir.
+3. `VdbReplStart` icinde `AIsPrimary and (S.Role = vrrStandby)` icin
+   erken red: `standby dugumu START ile birincile cevrilemez; harici
+   fencing onayi ile PROMOTE gerekli`. Yeni slot / `vrrNone` /
+   `vrrPrimary` etkilenmez.
+4. Dokuman: §3 yeniden yazildi (kanit zorunlu, `fence.log`, bunun bir
+   operator beyani oldugu, kriptografik fencing/lease/quorum olmadigi),
+   §3.1 zorunlu operator proseduru, §3.2 split-brain kabul testi, §10.1
+   yedek listesine `fence.log` eklendi, bayat "98 kontrol" sayisi
+   guncellendi.
+
+**Test (grup T, 9 kontrol):**
+| Kontrol | Ne kanitlar |
+|---|---|
+| t1 | Kanitsiz `VdbReplPromote` reddedilir, mesajda `fencing` var |
+| t2 | Bos/beyaz kanit reddedilir |
+| t3 | Gercek kanitla `VdbReplPromoteFenced` basarili |
+| t4 | Terfi sonrasi yeni birincil yazar |
+| t5 | `<db>.repl/fence.log` var; `evidence=`, `epoch=`, kanit metni icinde |
+| t6 | **Eski birincil hala yazar** (epoch onu durdurmaz; durust sinir) |
+| t7 | Iki slot da `vrrPrimary`; yeni devir daha yuksek (kendiliginden iyilesme yok) |
+| t8 | `START` ile standby→primary reddedilir, mesajda `PROMOTE` |
+| t9 | Red sonrasi rol `vrrStandby` kalir |
+
+f8 guncellendi: `f8_fencingsiz_promote_reddedildi` (yeni) + `f8_promote`
+kanitli cagri ile. f9 degismedi.
+
+**Kanit:**
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows yesil | 268 PASS, 0 FAIL | `build/s9/sk19_11_green` |
+| Windows kirmizi | 259 PASS, 9 FAIL (f8 x3, t1,t2,t3,t5,t8,t9) | `build/s9/sk19_11_red` |
+| Windows yesil 2 (restore sonrasi) | 268 PASS, 0 FAIL | `build/s9/sk19_11_green2` |
+| Linux yesil (fpc 3.2.2) | 270 PASS, 0 FAIL | `build/s9/sk19_11_linux_green.txt` |
+| Linux kirmizi | 261 PASS, 9 FAIL (birebir ayni) | `build/s9/sk19_11_linux_red.txt` |
+| Linux yesil 2 (restore sonrasi) | 270 PASS, 0 FAIL | `build/s9/sk19_11_linux_green2.txt` |
+| Hedefli kapilar | 11/11 PASS | `build/s9/r62_gates.log` |
+| Regresyon kapilari | 9/9 PASS (repl_v3 268, sql_features 90) | `build/s9/r62_reg.log` |
+
+Kirmizi varyant: guncel `VDbReplV3.pas`te YALNIZ SK19-11 davranisi eski
+haline getirildi (kanit kapisi ve `fence.log` yazimi devre disi, START
+guard'i devre disi; `VdbReplPromote` eski gibi terfi eder). SK19-09/10
+duzeltmeleri yerinde kalir. Tipik FAIL'ler: `FAIL
+f8_fencingsiz_promote_reddedildi - terfi tamam (slot: s1, devir: 1)`,
+`FAIL t1_fencingsiz_promote_reddedildi - ...`, `FAIL t5_fencing_kaydi -
+...fence.log`, `FAIL t8_start_ile_terfi_reddedildi - PRIMARY replikasyon
+basladi ...`. t3 t2'nin ardindan rol degistigi icin kademeli FAIL olur;
+t4/t6/t7 her iki surumde de PASS kalir (durust sinir kontrolu). Fixed
+dosya geri yuklendi; `fc /b` temiz.
+
+**Kalan sinir**
+- `fence.log` kaniti **operator beyanidir**; yazilim eski birincilin
+  gercekten oldugunu dogrulamaz. Kriptografik fencing token, lease,
+  quorum veya uzak kilit servisi yoktur.
+- Otomatik failover/HA yoktur ve bu bulguyla **eklenmedi**; terfi hala
+  elle ve kanitlidir.
+- Epoch hala yalniz eski devirli tasima gruplarini reddeder; eski
+  birincilin yerel yazmasi ancak disal mudahale (kapatma/ag kesme) ile
+  durur. Grup T bunu acikca gosterir (t6/t7).
+- Geri donus (eski birincili yeniden katma) icin otomatik rollback/rejoin
+  yoktur; operator slotu elle temizlemelidir (§3.1).
+- `fence.log` yazimi basarisiz olsa bile terfi geri alinmaz; uyari
+  verilir. Bu bilincli: yarim kalmis rol degisikligini geri almak daha
+  risklidir.
+
+**Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil;
+split-brain siniri testle ve dokumanla ayni sekilde anlatiliyor)
 
 
 

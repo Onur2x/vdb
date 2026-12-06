@@ -10,9 +10,10 @@ Ilgili belgeler: `docs/engineering/BACKUP_RESTORE.md` (yedek/WAL),
 `docs/architecture/CRYPTO_ADR.md` (kripto kararlari),
 `docs/engineering/WAL_RECOVERY_AUDIT.md` (gunluk kurtarma).
 
-Kanit ozeti: `tests/repl_v3/repl_v3.lpr` bugun **98 kontrol** kosar ve
-`tests/run_gates.sh` icinde kayitlidir; hedefli 11 kapi + genis regresyon
-8 kapi (repl_v3 dahil) Windows fpc 3.2.4 ve WSL fpc 3.2.2'de PASS'tir.
+Kanit ozeti: `tests/repl_v3/repl_v3.lpr` bugun **268 kontrol** (Linux'ta
+`/proc` kimlik kontrolu ile 270) kosar ve `tests/run_gates.sh` icinde
+kayitlidir; hedefli 11 kapi + genis regresyon 9 kapi (repl_v3 dahil) Windows
+fpc 3.2.4 ve WSL fpc 3.2.2'de PASS'tir.
 
 ---
 
@@ -68,16 +69,32 @@ serbestti).
 
 ## 3. Terfi (PROMOTE) ve fencing sinirlari
 
-`VdbReplPromote(ABe, msg)`:
+**Terfi yalniz `VdbReplPromoteFenced(ABe, <kanit>, msg)` ile yapilir.**
+Kisa imza `VdbReplPromote(ABe, msg)` korunur ama **her zaman reddeder**;
+cagirani acik mesajla kanitli yola yonlendirir. Boylece "farkinda olmadan
+kanitsiz terfi" kodu yazilamaz.
 
-1. `_db.lock` alinir (bkz. §6).
-2. Rol atanmis **tam olarak bir** slot aranir; `n=0` veya `n>1` ->
+Adimlar:
+
+1. `<kanit>` bos/beyaz ise terfi **REDDEDILIR**
+   (`harici fencing onayi gerekli`). Kanit, operatorun eski birincili
+   gercekten durdurdugunu bildigini belgelemesidir.
+2. `_db.lock` alinir (bkz. §6).
+3. Rol atanmis **tam olarak bir** slot aranir; `n=0` veya `n>1` ->
    terfi REDDEDILIR (belirsizlik sessizce cozulmez).
-3. Yalniz `vrrStandby` terfi eder.
-4. `S.Epoch := S.Epoch + 1`, rol `vrrPrimary`, `Running=True`.
-5. `SaveSlot` + `WritePolicy(primary, epoch)` kalici yazilir; ikisi de
+4. Yalniz `vrrStandby` terfi eder.
+5. `S.Epoch := S.Epoch + 1`, rol `vrrPrimary`, `Running=True`.
+6. `SaveSlot` + `WritePolicy(primary, epoch)` kalici yazilir; ikisi de
    atomiktir (§7).
-6. `ReplEnsureDurableLog` cagrilir (§8).
+7. `ReplEnsureDurableLog` cagrilir (§8).
+8. Onay `<db>.repl/fence.log` dosyasina **eklenir**:
+   `vdb.repl.fence=1 epoch=<n> slot=<ad> at_ms=<zaman> evidence=<kanit>`.
+   Yazilamazsa terfi geri alinmaz (rol zaten uygulandi) ama mesaj
+   `[UYARI: fencing kaydi yazilamadi: ...]` ile acikca uyarir.
+
+`START REPLICATION` ile `vrrStandby` bir dugum **birincile cevrilemez**;
+komut `PROMOTE gerekli (epoch tek basina yetmez)` diyerek reddeder. Yeni
+slot, `vrrNone` ve `vrrPrimary` dugumler bu kapidan etkilenmez.
 
 Fencing kurallari:
 
@@ -91,14 +108,49 @@ Fencing kurallari:
 
 **Sinirlar (durust):**
 
+- `fence.log` kaydi bir **operator beyanidir**; kriptografik kanit,
+  lease, quorum veya uzak kilit servisi **degildir**. Yazilim eski
+  birincilin gercekten oldugunu dogrulayamaz.
 - Epoch bir **devir sayacidir**, dagitik bir fencing token servisi
   degildir. Eski birincil hala calisiyorsa ve ag/disk erisimi varsa,
   yeni sahibin devrini gormeden yazmaya devam edebilir. Bunu yalnizca
-  operatorun eski dugumu durdurmasi engeller.
+  operatorun eski dugumu durdurmasi (guc/ag kesme, makine kapatma)
+  engeller.
 - Terfi otomatik degildir; hicbir zaman "birincil oldu" sinyaliyle
-  kendiliginden tetiklenmez.
+  kendiliginden tetiklenmez. **Otomatik failover / HA yoktur ve boyle
+  sunulmaz.**
 - `Epoch` slot basina ve rol dosyasinda tutulur; slot dosyasi silinirse
   devir gecmisi kaybolur (bkz. §10, yedek zorunlulugu).
+
+### 3.1 Operator fencing proseduru (zorunlu sira)
+
+1. Eski birincili **durdur**: uygulamayi kapat, gerekirse makineyi/agi
+   kes. Yalniz `STOP` komutu yeterli **degildir** (surec yasamaya devam
+   edebilir ve yerel yazma surer).
+2. Eski birincilin yazamadigini **dogrula** (surec yok, disk/ag erisimi
+   yok).
+3. Ikincilde `PROMOTE` cagir ve kanit metnine ne yaptigini yaz
+   (or. `"eski birincil A 12:40'ta kapatildi, ag baglantisi kesildi"`).
+4. `fence.log` satirini kaydet; olay kaydina ekle.
+5. Eski birincili geri getireceksen **once** onun slotunu/rolunu elle
+   temizle; ayni `DbId`/slot ile iki birincil birakma.
+
+### 3.2 Split-brain kabul testi
+
+`tests/repl_v3/repl_v3.lpr` grup T bunu **iddia etmeden** gosterir:
+
+- Kanitsiz `PROMOTE` ve bos kanit REDDEDILIR (t1, t2).
+- Kanitli terfi kabul edilir ve `fence.log`'a yazilir (t3, t5).
+- Terfi sonrasi yeni birincil yazar (t4).
+- **Eski birincil de yazmaya devam eder (t6)** ve iki slot da
+  `vrrPrimary` gorunur, yeni devir daha yuksektir (t7). Yani sistem
+  split-brain'i **kendiliginden iyilestirmez**; epoch yalniz eski
+  gruplarin sizmasini engeller.
+- `START` ile standby terfisi REDDEDILIR, rol `vrrStandby` kalir
+  (t8, t9).
+
+Bu test "guvenli otomatik devir" degil, **sinirin dogru cizildigini**
+kanitlar.
 
 ---
 
@@ -291,6 +343,8 @@ Bir replikasyon kurulumunun tam yedegi **ucunu birlikte** icermelidir:
 1. Veritabani dosyasi (ve WAL/ChangeLog'u) — bkz. `BACKUP_RESTORE.md`.
 2. `<db>.repl/<slot>.slot` — rol, epoch, `source_db_id`, `last_seq`.
 3. `<db>.repl/mode` — kalici rol/epoch politikasi.
+4. `<db>.repl/fence.log` — terfi onaylari/kanitlari (denetim izi;
+   yoksa da yedek gecerlidir ama terfi gecmisi kanitsiz kalir).
 
 Slot dosyasi veya `mode` atlanirsa, geri yuklenen ikincil yanlis devirle
 acilabilir ya da yanlis rol okuyabilir. Tasima dizinindeki `bases/` altinda
