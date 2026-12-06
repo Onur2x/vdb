@@ -45,7 +45,7 @@ interface
 
 uses
   SysUtils, Classes, VDbBackendApi, VDbChangeLog, VDbCrc32, VDbSync,
-  VDbCryptoCore
+  VDbCryptoTypes, VDbCryptoRandom, VDbCryptoCore
   {$IFDEF WINDOWS}, Windows{$ENDIF}
   {$IFDEF UNIX}, BaseUnix{$ENDIF};
 
@@ -194,6 +194,14 @@ function VdbReplPrune(ABe: IVdbBackend; out AResult: TVdbReplPruneResult;
 { v3: bu veritabaninin replikasyon kimligi (0 = alinamadi). Bagli tasimada
   grup basligi bu degerle karsilastirilir. }
 function VdbReplDbId(ABe: IVdbBackend): QWord;
+{ SK19-05: YALNIZ TEST kancalari. Uretimde bos/False kalir.
+  VdbReplDebugFixedNonce: 16 bayt ise tasima nonce'u HEP bu deger olur
+    (tekrar uretimi zorlamak icin).
+  VdbReplDebugFailNonceRandom: True ise CSPRNG cagrisi basarisiz sayilir
+    -> yazim fail-closed durur (sabit/zayif nonce ile DEVAM EDILMEZ). }
+var
+  VdbReplDebugFixedNonce: TBytes;
+  VdbReplDebugFailNonceRandom: Boolean;
 { v3 teshis (test kapisi): tasima yolu guvenlik yardimcilari. }
 function VdbDebugPathInsideDir(const ADir, APath: string): Boolean;
 function VdbDebugRejectReparse(const APath: string; out AErr: string): Boolean;
@@ -215,6 +223,9 @@ const
     hem sifreli tasimayi TASIR ve okuyucu bunu basliktan anlar. }
   VDBREPL_FLAG_GENBREAK = 1;
   VDBREPL_FLAG_ENC      = 2;
+  { SK19-05: tasima nonce uretimi (CSPRNG + tekrar korumasi). }
+  VDBREPL_NONCE_TRIES   = 8;
+  VDBREPL_NONCE_RECENT  = 1024;
 
 type
   TVdbReplHdr = record
@@ -263,6 +274,12 @@ end;
   (LongWord ile "Call by var ... Got LongWord expected LongInt" hatasi). }
 var
   GReplTmpCounter: LongInt = 0;
+  { SK19-05: son uretilen tasima nonce'larinin ozet halkasi; ayni nonce
+    iki kez yazilmaz. Yalniz surec belleginde tutulur (yeniden baslatmada
+    bosalir; CSPRNG zaten taze deger uretir). }
+  GReplNonceRing: array[0..VDBREPL_NONCE_RECENT - 1] of QWord;
+  GReplNoncePos: Integer = 0;
+  GReplNonceCount: Integer = 0;
 
 function ReplTempName(const APath: string): string;
 begin
@@ -1093,10 +1110,103 @@ begin
     Result := False;
 end;
 
+{ SK19-05: tasima nonce'u CSPRNG'DEN gelir ve surec icinde tekrar
+  KABUL EDILMEZ.
+
+  ONCEKI DURUM: nonce = (VdbLogNowMs xor (PID shl 32) xor sayac) | tick.
+  Bu kriptografik rastgelelik degildi: ayni milisaniyede, ayni PID ve ayni
+  sayac degeriyle calisan iki yazim (ornegin iki thread ya da hizli
+  yeniden baslatma) AYNI nonce'u uretebiliyordu; AES-CTR'de ayni anahtar +
+  ayni nonce = anahtar akisi yeniden kullanimi -> sifreli tasima icerigi
+  cozulebilir hale gelir.
+
+  DUZELTME: 16 bayt OS CSPRNG (Windows CryptoAPI / /dev/urandom). Kaynak
+  basarisiz olursa FAIL-CLOSED: grup yazilmaz, hata yukari tasinir; sabit
+  ya da zaman tabanli nonce ile DEVAM EDILMEZ (duz metin fallback yok).
+
+  EK KORUMA: son VDBREPL_NONCE_RECENT nonce'un ozeti halka tamponda
+  tutulur; cakisan nonce en fazla VDBREPL_NONCE_TRIES kez yeniden
+  uretilir, hala cakisiyorsa yazim REDDEDILIR. Boylece zayif/bozuk bir
+  RNG sessizce nonce tekrarina donusemez. }
+function ReplNonceHash(const N: TBytes): QWord;
+var
+  i: Integer;
+begin
+  Result := QWord(1469598103934665603);
+  for i := 0 to High(N) do
+  begin
+    Result := Result xor QWord(N[i]);
+    Result := Result * QWord(1099511628211);
+  end;
+end;
+
+function ReplFreshGroupNonce(out ANonce: TBytes; out AErr: string): Boolean;
+var
+  tryIdx, j: Integer;
+  h: QWord;
+  seen: Boolean;
+begin
+  Result := False;
+  AErr := '';
+  for tryIdx := 1 to VDBREPL_NONCE_TRIES do
+  begin
+    ANonce := nil;
+    if Length(VdbReplDebugFixedNonce) = 16 then
+    begin
+      SetLength(ANonce, 16);
+      Move(VdbReplDebugFixedNonce[0], ANonce[0], 16);
+    end
+    else
+    begin
+      if VdbReplDebugFailNonceRandom then
+      begin
+        AErr := 'tasima nonce uretilemedi (CSPRNG): test enjeksiyonu';
+        Exit;
+      end;
+      try
+        if not VDbCryptoOsRandomBytes(ANonce, 16) then
+        begin
+          AErr := 'tasima nonce uretilemedi (CSPRNG): kaynak bos dondu';
+          Exit;
+        end;
+      except
+        on E: Exception do
+        begin
+          AErr := 'tasima nonce uretilemedi (CSPRNG): ' + E.Message;
+          Exit;
+        end;
+      end;
+      if Length(ANonce) <> 16 then
+      begin
+        AErr := 'tasima nonce uretilemedi (CSPRNG): eksik bayt';
+        Exit;
+      end;
+    end;
+    h := ReplNonceHash(ANonce);
+    seen := False;
+    for j := 0 to GReplNonceCount - 1 do
+      if GReplNonceRing[j] = h then
+      begin
+        seen := True;
+        Break;
+      end;
+    if not seen then
+    begin
+      GReplNonceRing[GReplNoncePos] := h;
+      GReplNoncePos := (GReplNoncePos + 1) mod VDBREPL_NONCE_RECENT;
+      if GReplNonceCount < VDBREPL_NONCE_RECENT then
+        Inc(GReplNonceCount);
+      Exit(True);
+    end;
+  end;
+  AErr := 'tasima nonce tekrari reddedildi (CSPRNG tekrar uretti)';
+end;
+
 function WriteGroupFile(const ADir: string; ASeq, ATsMs: Int64;
   AKind, AFlags, AGen: LongWord; const ABaseName: string;
   const AData: TBytes; const AKey: TBytes; AEpoch: QWord;
-  AOwnerDbId: QWord; const AOwnerSlot: string): Boolean;
+  AOwnerDbId: QWord; const AOwnerSlot: string;
+  out AErr: string): Boolean;
 var
   hdr, enc, macIn, mac, nonce: TBytes;
   nb, dl, sl: Integer;
@@ -1105,10 +1215,10 @@ var
   crc: LongWord;
   master, encKey, macKey: TBytes;
   ct: TVdbAes256Ctr;
-  n64: QWord;
   encMode: Boolean;
 begin
   Result := False;
+  AErr := '';
   nb := Length(ABaseName);
   dl := Length(AData);
   sl := Length(AOwnerSlot);
@@ -1159,12 +1269,10 @@ begin
       master := VDbSha256(AKey);
     encKey := VDbHmacSha256(master, ReplLabel('VDBREPL-ENC-v1'));
     macKey := VDbHmacSha256(master, ReplLabel('VDBREPL-MAC-v1'));
-    SetLength(nonce, 16);
-    n64 := QWord(VdbLogNowMs) xor (QWord(GetProcessID) shl 32) xor
-      QWord(InterLockedIncrement(GReplTmpCounter));
-    Move(n64, nonce[0], 8);
-    n64 := QWord(GetTickCount64);
-    Move(n64, nonce[8], 8);
+    { SK19-05: nonce artik CSPRNG'den ve tekrar korumali; bkz.
+      ReplFreshGroupNonce. Kaynak hatasi FAIL-CLOSED: grup yazilmaz. }
+    if not ReplFreshGroupNonce(nonce, AErr) then
+      Exit;
     SetLength(enc, dl);
     if dl > 0 then
     begin
@@ -1607,9 +1715,10 @@ begin
           Exit;
         end;
         if not WriteGroupFile(dir, b.Seq, b.TsMs, VDBREPL_KIND_BASE,
-          b.Flags, b.Gen, b.Name, nil, tkey, S.Epoch, ownerId, S.Name) then
+          b.Flags, b.Gen, b.Name, nil, tkey, S.Epoch, ownerId, S.Name,
+          AErr) then
         begin
-          AErr := 'taban isareti yazilamadi';
+          AErr := 'taban isareti yazilamadi: ' + AErr;
           Exit;
         end;
         S.LastSeq := b.Seq;
@@ -1640,18 +1749,20 @@ begin
           end;
           { Saf checkpoint: veri degismedi, yalniz konum ilerler. }
           if not WriteGroupFile(dir, g.Seq, g.TsMs, VDBREPL_KIND_BASE,
-            g.Flags, g.Gen, '', nil, tkey, S.Epoch, ownerId, S.Name) then
+            g.Flags, g.Gen, '', nil, tkey, S.Epoch, ownerId, S.Name,
+            AErr) then
           begin
-            AErr := 'checkpoint isareti yazilamadi';
+            AErr := 'checkpoint isareti yazilamadi: ' + AErr;
             Exit;
           end;
         end
         else
         begin
           if not WriteGroupFile(dir, g.Seq, g.TsMs, VDBREPL_KIND_DATA,
-            0, 0, '', g.Data, tkey, S.Epoch, ownerId, S.Name) then
+            0, 0, '', g.Data, tkey, S.Epoch, ownerId, S.Name, AErr) then
           begin
-            AErr := 'grup dosyasi yazilamadi (seq ' + IntToStr(g.Seq) + ')';
+            AErr := 'grup dosyasi yazilamadi (seq ' + IntToStr(g.Seq) + '): ' +
+              AErr;
             Exit;
           end;
         end;

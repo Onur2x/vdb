@@ -119,6 +119,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | SK19-02 | KRITIK | ChangeLog fsync'i WAL `AwaitDurable`'dan once calisiyordu; WAL'de durabil olmayan commit gunlukte kalici olup hayalet commit uretebiliyordu | DÜZELTİLDİ (durabil gunluk modunda WAL fsync'i ChangeLog oncesi; kırmızı→yeşil, iki platform; ayrıntı §14.21) |
 | SK19-04 | KRITIK | `.vrgp` grubunda taban adi (BaseName) MAC kapsami disindaydi; ayni uzunlukta ad degistirilerek yanlis taban imajina yonlendirme yapilabiliyordu | DÜZELTİLDİ (ad MAC girdisine katildi, surum v4 + v3 reddi, sabit zamanli MAC, fazla bayt reddi; kırmızı→yeşil, iki platform; ayrıntı §14.22) |
 | SK19-03 | KRITIK | Sifreli gunluk AES-CTR nonce salt'i `Randomize`/`Random(MaxInt)` + saat/tick karisimiydi (CSPRNG degil); ayni tikte acilan iki surec ayni nonce'lari uretebiliyordu -> CTR gizliligi kirilirdi | DÜZELTİLDİ (salt OS CSPRNG'den, hata fail-closed; sayac tasmasi reddi; on-disk bicim degismedi; kırmızı→yeşil, iki platform; ayrıntı §14.23) |
+| SK19-05 | KRITIK | Tasima (`.vrgp`) nonce'u zaman+PID+sayac+tick karisimiydi; CSPRNG yok ve nonce tekrari kontrol edilmiyordu -> ayni anahtar+nonce = AES-CTR anahtar akisi yeniden kullanimi | DÜZELTİLDİ (nonce OS CSPRNG'den, surec ici halka ile tekrar reddi, hata fail-closed; on-disk bicim degismedi; kırmızı→yeşil, iki platform; ayrıntı §14.24) |
 
 ---
 
@@ -4583,6 +4584,87 @@ bildirimleri; `fc /b` uc dosyada temiz).
   rotasyonu ileride degerlendirilebilir.
 - Sayac tukenmesi (2^64 kayit/salt) pratikte ulasilamaz; yine de fail-closed
   reddedilir.
+
+**Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil)
+
+---
+
+### 14.24 SK19-05 - Tasima (.vrgp) nonce'u CSPRNG degildi, tekrar korumasi yoktu (KRITIK) - DUZELTILDI
+
+**Durum:** DUZELTILDI (kirmizi→yesil, iki platform)
+
+**Dosya/satir**
+- `VDbReplV3.pas` - `uses` icine `VDbCryptoTypes, VDbCryptoRandom` eklendi.
+- `VDbReplV3.pas` - test kancalari `VdbReplDebugFixedNonce: TBytes`,
+  `VdbReplDebugFailNonceRandom: Boolean` (interface; uretimde bos/False).
+- `VDbReplV3.pas` - `VDBREPL_NONCE_TRIES = 8`, `VDBREPL_NONCE_RECENT = 1024`;
+  `GReplNonceRing` / `GReplNoncePos` / `GReplNonceCount`.
+- `VDbReplV3.pas` - `ReplNonceHash` (FNV-1a 64) ve
+  `ReplFreshGroupNonce(out ANonce; out AErr)`.
+- `VDbReplV3.pas` - `WriteGroupFile` imzasina `out AErr`; BASE / checkpoint /
+  DATA olmak uzere 3 cagri yeri hata metnini yukari tasir.
+- `tests/repl_v3/repl_v3.lpr` - yeni grup N (`RunN`, n1..n11 + n8b).
+
+**Mekanizma ve etki (once)**
+Sifreli tasima nonce'u `VdbLogNowMs xor (PID shl 32) xor sayac` + alt 8 bayt
+`GetTickCount64` karisimiydi. Kriptografik rastgelelik yoktu ve uretilen
+nonce'larin daha once kullanilip kullanilmadigi HIC kontrol edilmiyordu.
+Ayni anahtar + ayni nonce = AES-CTR anahtar akisi yeniden kullanimi; iki grup
+XOR'lanarak duz metin geri alinabilir (gizlilik tamamen kirilir). Zaman/tick
+tekrar eden degerler uretebildigi icin bu yalniz teorik degildi.
+
+**Duzeltme**
+- Nonce artik OS CSPRNG'sinden (`VDbCryptoOsRandomBytes`, 16 bayt; Windows
+  CryptoAPI / `/dev/urandom`). Kaynak hatasi FAIL-CLOSED: grup YAZILMAZ,
+  `AErr := 'tasima nonce uretilemedi (CSPRNG): ...'` ile cagirana doner.
+- Surec ici 1024 kayitlik halka (ring) ile son nonce'larin FNV-1a 64 hash'i
+  tutulur; cakisma varsa en fazla `VDBREPL_NONCE_TRIES` kez yeniden uretilir,
+  hala cakisiyorsa `'tasima nonce tekrari reddedildi (CSPRNG tekrar uretti)'`
+  ile reddedilir. Sessiz kabul YOK.
+- On-disk bicim DEGISMEDI (nonce yine 16 bayt) -> surum yukseltmesi gerekmedi;
+  eski dosyalar ayni bicimde okunur.
+
+**Test (grup N, 13 kontrol)**
+- n1/n2 sifreli primary baslar ve pump calisir.
+- n3 (iki kez) ayri veri gruplari tasinir.
+- n4 nonce sayisi >= 3; n5 ilk nonce tamamen sifir degil.
+- n6 hicbir nonce tekrar etmiyor (ciftli karsilastirma).
+- n7 ASIL KANIT: CSPRNG hatasi FAIL-CLOSED (pump basarisiz, 'CSPRNG' mesaji).
+- n8 hata sirasinda nonce/grup sayisi artmaz; n8b kanca temizlenince bekleyen
+  grup normal nonce ile tasinir.
+- n9 sabit nonce ile ilk yazim basarili.
+- n10 ASIL KANIT: ayni nonce ikinci kez -> 'nonce tekrari' ile REDDEDILIR.
+- n11 kanca temizlenince normal yazim devam eder.
+
+**Kanit (kirmizi→yesil)**
+
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows yesil | 179 PASS, 0 FAIL | `build/s9/sk19_05_green.log` |
+| Windows kirmizi (HEAD kodu + yeni test) | 176 PASS, 3 FAIL (n7,n8,n10) | `build/s9/sk19_05_red.log` |
+| Windows yesil 2 (restore sonrasi) | 179 PASS, 0 FAIL | `build/s9/sk19_05_green2/repl_v3.run.log` |
+| Linux yesil (fpc 3.2.2) | 179 PASS, 0 FAIL | `/tmp/vdb_rpl03_sk19_05_green_T89Ic7/run.log` (`build/s9/sk19_05_linux_green.txt`) |
+| Linux kirmizi | 176 PASS, 3 FAIL (n7,n8,n10) | `/tmp/vdb_rpl03_sk19_05_red_uZNvda/run.log` (`build/s9/sk19_05_linux_red.txt`) |
+| Linux yesil 2 (restore sonrasi) | 179 PASS, 0 FAIL | `/tmp/vdb_rpl03_sk19_05_green2_oGkpnR/run.log` (`build/s9/sk19_05_linux_green2.txt`) |
+| Hedefli kapilar | 11/11 PASS | `build/s9/r62_gates.log` |
+| Regresyon kapilari | 9/9 PASS (repl_v3 179, sql_features 90) | `build/s9/r62_reg.log` |
+
+Kirmizi mesajlar: `FAIL n7_csprng_hatasi_fail_closed - PUMP: 1 grup tasindi`,
+`FAIL n8_csprng_hatasinda_grup_yazilmadi - once=4 sonra=5`,
+`FAIL n10_nonce_tekrari_reddedildi - PUMP: 1 grup tasindi`. Yesil n10:
+`grup dosyasi yazilamadi (seq 7): tasima nonce tekrari reddedildi (CSPRNG
+tekrar uretti)`.
+Yedekler `build/s9/VDbReplV3.pas.sk19_05_fixed.pas`,
+`build/s9/repl_v3.lpr.sk19_05_fixed.lpr`; kirmizi
+`build/s9/VDbReplV3.pas.sk19_05_red.pas` (HEAD + yalniz test kancasi
+bildirimleri; `fc /b` temiz).
+
+**Kalan sinir**
+- Tekrar halkasi SUREC ICIDIR (1024 kayit). Ayni anahtarla yazan birden fazla
+  surec olsa bile cakisma olasiligi CSPRNG ciktisina baglidir (16 bayt -> ihmal
+  edilebilir); ancak halka baska sureclerin nonce'larini gormez.
+- Kalici (diskte tutulan) nonce defteri yoktur; yeniden baslatmada halka
+  sifirlanir. 16 baytlik CSPRNG nonce'u icin bu pratikte yeterlidir.
 
 **Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil)
 

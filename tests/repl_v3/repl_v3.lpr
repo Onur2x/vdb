@@ -2604,6 +2604,149 @@ begin
   end;
 end;
 
+{ SK19-05: tasima (.vrgp) nonce'u CSPRNG'DEN gelmeli ve surec icinde
+  TEKRAR ETMEMELI. Tekrar = AES-CTR anahtar akisi yeniden kullanimi ->
+  sifreli tasima cozulebilir. Kaynak hatasi FAIL-CLOSED olmali: sabit ya
+  da zaman tabanli nonce ile devam edilmez. }
+procedure RunN;
+var
+  dir, pdb, ship, msg, tdir: string;
+  bp: IVdbBackend;
+  ok: Boolean;
+  n: Int64;
+  bi: Boolean;
+  i, k, before, after: Integer;
+  zero, dup: Boolean;
+  fixed: TBytes;
+  nonces: array of TBytes;
+
+  function EncNoncesOf(const ADir: string): Integer;
+  var
+    L: TStringList;
+    j: Integer;
+    d: TBytes;
+    fl: LongWord;
+  begin
+    Result := 0;
+    SetLength(nonces, 0);
+    if not DirectoryExists(ADir) then Exit;
+    L := ListGroups(ADir);
+    try
+      for j := 0 to L.Count - 1 do
+      begin
+        d := ReadWhole(IncludeTrailingPathDelimiter(ADir) + L[j]);
+        if Length(d) < VDBREPL_HDR_ID + 16 then Continue;
+        fl := LongWord(d[28]) or (LongWord(d[29]) shl 8) or
+          (LongWord(d[30]) shl 16) or (LongWord(d[31]) shl 24);
+        if (fl and 2) = 0 then Continue; { bit1 = sifreli tasima }
+        SetLength(nonces, Result + 1);
+        SetLength(nonces[Result], 16);
+        Move(d[VDBREPL_HDR_ID], nonces[Result][0], 16);
+        Inc(Result);
+      end;
+    finally
+      L.Free;
+    end;
+  end;
+
+begin
+  dir := GRoot + 'n';
+  WipeDir(dir);
+  ForceDirectories(dir);
+  pdb := dir + PathDelim + 'n.odb';
+  ship := dir + PathDelim + 'ship';
+  tdir := TransportDir(ship, SLOT);
+  bp := nil;
+  nonces := nil;
+  VdbReplDebugFixedNonce := nil;
+  VdbReplDebugFailNonceRandom := False;
+  try
+    bp := OpenEnc(pdb, 0);
+    (bp as TVdbBackendV3).EnableChangeLog(True);
+    bp.Put(9301, BytesOf('n-bir'));
+    bp.Flush;
+    ok := VdbReplStart(bp, True, SLOT, ship, msg);
+    Chk('n1_primary_basladi', ok, msg);
+    ok := PumpAll(bp, 10, n, bi, msg);
+    Chk('n2_ilk_tasima', ok, msg);
+
+    { Iki AYRI veri grubu uret. }
+    for i := 2 to 3 do
+    begin
+      bp.Put(9300 + i, BytesOf('n-' + IntToStr(i)));
+      bp.Flush;
+      ok := VdbReplPump(bp, n, bi, msg);
+      Chk('n3_grup_' + IntToStr(i), ok and (n > 0), msg);
+    end;
+
+    i := EncNoncesOf(tdir);
+    Chk('n4_sifreli_gruplar_nonce_tasiyor', i >= 3,
+      Format('nonce sayisi=%d', [i]));
+
+    { n5: nonce tamamen sifir olmamali (atlanmis/zayif uretim). }
+    zero := i = 0;
+    if i > 0 then
+    begin
+      zero := True;
+      for k := 0 to 15 do
+        if nonces[0][k] <> 0 then
+          zero := False;
+    end;
+    Chk('n5_nonce_sifir_degil', not zero, 'ilk nonce tamamen sifir');
+
+    { n6: hicbir nonce TEKRAR etmemeli. }
+    dup := False;
+    for k := 0 to i - 1 do
+      for before := k + 1 to i - 1 do
+        if CompareMem(@nonces[k][0], @nonces[before][0], 16) then
+          dup := True;
+    Chk('n6_nonce_tekrari_yok', not dup, Format('nonce sayisi=%d', [i]));
+
+    { n7/n8: CSPRNG hatasi fail-closed; yeni grup YAZILMAZ. }
+    before := i;
+    VdbReplDebugFailNonceRandom := True;
+    bp.Put(9305, BytesOf('n-csprng-hatasi'));
+    bp.Flush;
+    ok := VdbReplPump(bp, n, bi, msg);
+    VdbReplDebugFailNonceRandom := False;
+    Chk('n7_csprng_hatasi_fail_closed',
+      (not ok) and (Pos('CSPRNG', msg) > 0), msg);
+    after := EncNoncesOf(tdir);
+    Chk('n8_csprng_hatasinda_grup_yazilmadi', after = before,
+      Format('once=%d sonra=%d', [before, after]));
+
+    { n8b: hata sonrasi bekleyen grup normal nonce ile tasinir (fail-closed
+      kalici bir tikanma degil). }
+    ok := VdbReplPump(bp, n, bi, msg);
+    Chk('n8b_hata_sonrasi_bekleyen_tasindi', ok, msg);
+
+    { n9/n10: ayni nonce zorlanirsa ikinci yazim REDDEDILMELI. }
+    SetLength(fixed, 16);
+    for k := 0 to 15 do
+      fixed[k] := Byte($40 + k);
+    VdbReplDebugFixedNonce := fixed;
+    bp.Put(9306, BytesOf('n-sabit-1'));
+    bp.Flush;
+    ok := VdbReplPump(bp, n, bi, msg);
+    Chk('n9_sabit_nonce_ilk_yazim', ok, msg);
+    bp.Put(9307, BytesOf('n-sabit-2'));
+    bp.Flush;
+    ok := VdbReplPump(bp, n, bi, msg);
+    Chk('n10_nonce_tekrari_reddedildi',
+      (not ok) and (Pos('nonce tekrari', msg) > 0), msg);
+    VdbReplDebugFixedNonce := nil;
+
+    { n11: kanca temizlenince normal yazim devam eder. }
+    bp.Put(9308, BytesOf('n-sonra'));
+    bp.Flush;
+    ok := VdbReplPump(bp, n, bi, msg);
+    Chk('n11_tekrar_sonrasi_normal_yazim', ok, msg);
+  finally
+    VdbReplDebugFixedNonce := nil;
+    VdbReplDebugFailNonceRandom := False;
+  end;
+end;
+
 { --- cocuk surec modlari -------------------------------------------------- }
 procedure ChildPump;
 var
@@ -2706,6 +2849,8 @@ begin
   RunL;
   WriteLn('BILGI grup M: SK19-03 sifreli gunluk nonce CSPRNG + sayac tasmasi');
   RunM;
+  WriteLn('BILGI grup N: SK19-05 tasima nonce CSPRNG + tekrar korumasi');
+  RunN;
 
   WriteLn('SONUC: ', GPass, ' PASS, ', GFail, ' FAIL, ', GNotRun, ' NOTRUN');
   if GFail > 0 then
