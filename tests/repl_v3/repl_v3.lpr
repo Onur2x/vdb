@@ -3567,6 +3567,134 @@ begin
   end;
 end;
 
+procedure RunS;
+var
+  dir, pdb, sdb, ship, msg, err, lockDir: string;
+  bp, bs: IVdbBackend;
+  ok, baseInst: Boolean;
+  total: Int64;
+
+  procedure DropLock(const ADir: string);
+  begin
+    SysUtils.DeleteFile(IncludeTrailingPathDelimiter(ADir) + 'owner.txt');
+    SysUtils.DeleteFile(IncludeTrailingPathDelimiter(ADir) + 'owner.txt.tmp');
+    RemoveDir(IncludeTrailingPathDelimiter(ADir) + 'owner.txt');
+    RemoveDir(ADir);
+  end;
+
+  procedure FaultCase(AFault: Integer; const AName: string);
+  var
+    e: string;
+    good: Boolean;
+  begin
+    VdbReplDebugFaultLockOwner := AFault;
+    try
+      good := VdbReplPump(bs, total, baseInst, e);
+    finally
+      VdbReplDebugFaultLockOwner := 0;
+    end;
+    Chk(AName + '_acquire_reddedildi',
+      (not good) and (Pos('kilit sahip dosyasi yazilamadi', e) > 0),
+      Format('ok=%s err=%s', [BoolToStr(good, True), e]));
+    { Sahipsiz kilit KALMAMALI: dizin ve gecici dosya temizlenmis olmali. }
+    Chk(AName + '_sahipsiz_kilit_yok',
+      (not DirectoryExists(lockDir)) and
+      (not FileExists(lockDir + PathDelim + 'owner.txt.tmp')),
+      'kilit dizini ve .tmp temiz');
+    { Temizlikten sonra normal acquire BASARILI olmali: kilit tikali degil. }
+    good := VdbReplPump(bs, total, baseInst, e);
+    Chk(AName + '_sonra_normal_acquire', good,
+      Format('ok=%s err=%s', [BoolToStr(good, True), e]));
+    DropLock(lockDir);
+  end;
+
+begin
+  dir := GRoot + 's';
+  WipeDir(dir);
+  ForceDirectories(dir);
+  pdb := dir + PathDelim + 'p.odb';
+  sdb := dir + PathDelim + 's.odb';
+  ship := dir + PathDelim + 'ship';
+  bp := nil;
+  bs := nil;
+  VdbReplDebugFaultLockOwner := 0;
+  try
+    bp := OpenPlain(pdb, 0);
+    (bp as TVdbBackendV3).EnableChangeLog(True);
+    bp.Put(8001, BytesOf('s-deger'));
+    bp.Flush;
+    ok := VdbReplStart(bp, True, SLOT, ship, msg);
+    if not ok then
+    begin
+      Chk('s1_hazirlik', False, msg);
+      Exit;
+    end;
+    ok := PumpAll(bp, 5, total, baseInst, err);
+    bp := nil;
+    if not ok then
+    begin
+      Chk('s1_hazirlik', False, err);
+      Exit;
+    end;
+
+    bs := OpenPlain(sdb, 0);
+    (bs as TVdbBackendV3).EnableChangeLog(True);
+    ok := VdbReplStart(bs, False, SLOT, ship, msg);
+    if not ok then
+    begin
+      Chk('s1_hazirlik', False, msg);
+      Exit;
+    end;
+
+    lockDir := SlotFileOf(bs, SLOT) + '.lock';
+
+    { s1: normal acquire/release; sahip dosyasi yazilir, is bitince kilit
+      dizini KALMAZ. }
+    ok := VdbReplPump(bs, total, baseInst, err);
+    Chk('s1_normal_acquire', ok,
+      Format('ok=%s err=%s', [BoolToStr(ok, True), err]));
+    Chk('s1_kilit_birakildi', not DirectoryExists(lockDir), lockDir);
+    DropLock(lockDir);
+
+    { s2..s5: sahip dosyasinin her adimi basarisiz olursa acquire REDDEDILIR
+      ve kilit geri alinir; sahipsiz kilit KALMAZ. }
+    FaultCase(1, 's2_owner_olusturma');
+    FaultCase(2, 's3_owner_yazma');
+    FaultCase(3, 's4_owner_flush');
+    FaultCase(4, 's5_owner_rename');
+
+    { s6: SALDIRI/ANOMALI: sahipsiz (owner.txt'siz) kilit dizini varsa
+      otomatik devralinmaz; kilit korunur, sonra elle temizlenebilir. }
+    ForceDirectories(lockDir);
+    ok := VdbReplPump(bs, total, baseInst, err);
+    Chk('s6_sahipsiz_kilit_calinmadi',
+      (not ok) and (Pos('kilidi zaman asimi', err) > 0),
+      Format('ok=%s err=%s', [BoolToStr(ok, True), err]));
+    Chk('s6_kilit_hala_orada', DirectoryExists(lockDir), lockDir);
+    DropLock(lockDir);
+
+    { s7: yarim yazilmis owner.tmp tek basina sahiplik saymaz; kilit
+      kirilmaz. }
+    ForceDirectories(lockDir);
+    WriteWhole(lockDir + PathDelim + 'owner.txt.tmp',
+      BytesOf('999999 1 makine 1' + LineEnding));
+    ok := VdbReplPump(bs, total, baseInst, err);
+    Chk('s7_gecici_dosya_sahiplik_degil',
+      (not ok) and (Pos('kilidi zaman asimi', err) > 0),
+      Format('ok=%s err=%s', [BoolToStr(ok, True), err]));
+    DropLock(lockDir);
+
+    { s8: son olarak kilit hala islevsel; normal pump basarili. }
+    ok := VdbReplPump(bs, total, baseInst, err);
+    Chk('s8_kilit_islevsel', ok,
+      Format('ok=%s err=%s', [BoolToStr(ok, True), err]));
+  finally
+    VdbReplDebugFaultLockOwner := 0;
+    bs := nil;
+    bp := nil;
+  end;
+end;
+
 procedure ChildPump;var
   be: IVdbBackend;
   pumps, i: Integer;
@@ -3677,6 +3805,8 @@ begin
   RunQ;
   WriteLn('BILGI grup R: SK19-09 surec canliligi / PID yeniden kullanimi');
   RunR;
+  WriteLn('BILGI grup S: SK19-10 kilit sahip dosyasi fail-closed');
+  RunS;
 
   WriteLn('SONUC: ', GPass, ' PASS, ', GFail, ' FAIL, ', GNotRun, ' NOTRUN');
   if GFail > 0 then

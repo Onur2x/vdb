@@ -124,6 +124,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | SK19-08 | YÜKSEK | `ReplSupported` yalniz `(FLog<>nil) and FLog.Enabled` bakiyordu; `LogFinish` hatasindan (`FLogProblem`) sonra bile saglik `current` raporlanip PUMP/PRUNE calismaya devam edebiliyor, tasima zincirindeki eksik seq, seq-farki hesabinda gizlenebiliyordu | DÜZELTİLDİ (mimari yetenek ile runtime sagligi ayrildi: `Supported`/`Healthy`/`GapDetected`/`NeedsReseed`; yeni `vhsDegraded`; START/PUMP/PRUNE saglik guard'i; `CollectGroupFiles` ile gercek bosluk tespiti, atlama yok; `SHOW HEALTH`/`ADVISE` gercek durum; kırmızı→yeşil, iki platform; ayrıntı §14.26) |
 | SK19-06 | YÜKSEK | `LogCryptoForSeg` duz metin segmenti kosulsuz kabul ediyordu; `Open` yalniz son segmenti denetleyip duz metni sessizce atlayarak yeni sifreli segment aciyordu -> sifreli veritabaninda eski gunluk kayitlari diskte acik kaliyor, karisik zincir uyari vermeden kabul ediliyordu | DÜZELTİLDİ (anahtar varken duz metin/karsik zincir fail-closed; tum segment zinciri dogrulanir; acik tek yonlu `VdbLogMigrateToEncrypted`: saf bayt transformu, `.mig` + anahtarla dogrulama + atomik rename, kesinti sonrasi yeniden calistirilabilir; kırmızı→yeşil, iki platform; ayrıntı §14.27) |
 | SK19-09 | YÜKSEK | UNIX canlilik denetimi `/proc/<pid>` varligina bakiyordu; /proc olmayan UNIX'te canli surec olu sanilip `ReplTryBreakStaleLock` canli kilidi calabiliyordu (iki yazar). owner.txt'de surec kimligi yoktu, PID yeniden kullanimi ayirt edilemiyordu | DÜZELTİLDİ (POSIX `kill(pid,0)` + EPERM=canli/ESRCH=olu/diger=canli; Linux starttime token'i owner.txt'ye yazilir; yalniz iki token da okunup FARKLIysa devralma; desteklenmeyen platformda otomatik devralma kapali; kırmızı→yeşil, iki platform; ayrıntı §14.28) |
+| SK19-10 | ORTA | `ReplLockAcquire` owner.txt yazimini try/except ile yutup yine de True donuyordu; kilit dizini elde edilip sahiplik kaniti yazilamazsa sahipsiz kilit sonsuza kadar kalabiliyor, kimligi olmayan kilit hicbir zaman guvenle devralinamiyordu | DÜZELTİLDİ (owner once `owner.txt.tmp`'ye yazilir, flush edilir, atomik rename ile `owner.txt` olur; herhangi bir adim basarisizsa acquire False + kilit dizini guvenle geri alinir/erisilemez ada tasinir; `.tmp` tek basina sahiplik sayilmaz; kırmızı→yeşil, iki platform; ayrıntı §14.29) |
 
 ---
 
@@ -5068,6 +5069,88 @@ yuklendi; `fc /b` temiz.
 
 **Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil; sinirlar
 acikca belgelendi)
+
+### 14.29 SK19-10 - Kilit sahip dosyasi yazilamazsa sahipsiz kilit kaliyordu (ORTA) - DUZELTILDI
+
+**Durum:** DUZELTILDI (kirmizi→yesil, iki platform)
+
+**Dosya/satir**
+- `VDbReplV3.pas` - `ReplLockAcquire` yeniden yazildi: owner metni once
+  `owner.txt.tmp`'ye yazilir, `VDbFlushStream` ile diske indirilir, sonra
+  atomik `RenameFile` ile `owner.txt` olur. Hata varsa `ReplLockAbandon`.
+- `VDbReplV3.pas` - yeni `ReplLockAbandon(ALockDir, ATmpFile, out AErr)`:
+  `.tmp` + `owner.txt` silinir, dizin `RemoveDir`; dizin silinemezse
+  `.abandon.<pid>.<ms>` adina tasinip orada temizlenir; ikisi de olmazsa hata
+  metni doner.
+- `VDbReplV3.pas` - arayuzde YALNIZ test kancasi
+  `VdbReplDebugFaultLockOwner: Integer` (0=normal, 1=olusturma, 2=yazma,
+  3=flush, 4=rename hatasi).
+- `tests/repl_v3/repl_v3.lpr` - yeni grup S (`RunS`, s1..s8).
+
+**Mekanizma ve etki (once)**
+`ReplLockAcquire` once `CreateDir` ile kilit dizinini aliyor, sonra owner.txt'yi
+`try/except` icine alip TUM hatalari yutuyor, `Result := True` ise blok
+DISINDA kosulsuz calisiyordu. Sonuc: sahiplik kaniti yazilamasa bile kilit
+"alindi" sayiliyordu. owner.txt olmayan kilit dizini:
+- otomatik stale devralma tarafindan ASLA kirilmaz (`owner.txt` yok -> cikis),
+- bu yuzden surec cokerse/orneklenemezse slot KALICI olarak tikali kalir;
+- yarim yazilmis owner.txt ise yanlis pid/host ile "canli sahip" izlenimi
+  vererek teshisi yaniltir.
+
+**Duzeltme**
+- Sahiplik kaniti yazilamazsa acquire FAIL-CLOSED: `Result := False`,
+  `AErr` = `kilit sahip dosyasi yazilamadi: <neden>; kilit geri alindi`.
+- Siraslama: `.tmp` yaz -> flush -> atomik rename. Boylece `owner.txt` ya
+  TAM vardir ya hic yoktur; yarim dosya gorunmez.
+- Geri alma: `.tmp` ve `owner.txt` silinir, dizin kaldirilir; dizin
+  silinemezse (acik tutamak/izin) kilit yolu `.abandon.*` adina tasinir,
+  boylece yeni sahip normal yoldan ilerleyebilir ve kalinti sahipsiz kalir.
+- Mevcut atomik devralma (SK19-09) ve zaman asimi davranisi degismedi.
+- `.tmp` dosyasi tek basina sahiplik SAYILMAZ; `ReplTryBreakStaleLock` yalniz
+  `owner.txt` okur, dolayisiyla yarim kalan gecici dosya kilidi canli
+  gostermez.
+
+**Test (grup S, 18 kontrol)**
+- s1: normal acquire/release; is bitince kilit dizini kalmaz.
+- s2..s5: olusturma/yazma/flush/rename hatasi enjeksiyonu; acquire reddedilir,
+  hata metni beklenir, kilit dizini ve `.tmp` kalmaz, ardindan normal acquire
+  BASARILI olur (kilit tikali degil).
+- s6: sahipsiz kilit dizini (owner.txt yok) otomatik DEVRALINMAZ; kilit
+  korunur, zaman asimi doner.
+- s7: yalniz `owner.txt.tmp` varsa sahiplik sayilmaz; kilit korunur.
+- s8: tum senaryolardan sonra kilit hala islevsel (normal pump basarili).
+
+**Kanit (kirmizi→yesil)**
+
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows yesil | 258 PASS, 0 FAIL | `build/s9/sk19_10_green` |
+| Windows kirmizi | 254 PASS, 4 FAIL (s2,s3,s4,s5) | `build/s9/sk19_10_red` |
+| Windows yesil 2 (restore sonrasi) | 258 PASS, 0 FAIL | `build/s9/sk19_10_green2` |
+| Linux yesil (fpc 3.2.2) | 260 PASS, 0 FAIL | `build/s9/sk19_10_linux_green.txt` |
+| Linux kirmizi | 256 PASS, 4 FAIL (birebir ayni) | `build/s9/sk19_10_linux_red.txt` |
+| Linux yesil 2 (restore sonrasi) | 260 PASS, 0 FAIL | `build/s9/sk19_10_linux_green2.txt` |
+| Hedefli kapilar | 11/11 PASS | `build/s9/r62_gates.log` |
+| Regresyon kapilari | 9/9 PASS (repl_v3 258, sql_features 90) | `build/s9/r62_reg.log` |
+
+Kirmizi varyant: guncel `VDbReplV3.pas`te YALNIZ SK19-10 davranisi eski haline
+getirildi (owner yazimi yutulur, acquire True doner; test kancasi var ama
+yok sayilir). SK19-09 duzeltmesi yerinde kalir; boylece FAIL'ler yalnizca
+SK19-10 davranisini gosterir: `FAIL s2_owner_olusturma_acquire_reddedildi -
+ok=True ...`, ayni sekilde s3, s4, s5. Fixed dosya geri yuklendi; `fc /b` temiz.
+
+**Kalan sinir**
+- Geri alma da basarisiz olursa (dizin ne silinebiliyor ne tasinabiliyor)
+  acquire yine False doner ama sahipsiz dizin kalabilir; `AErr` bunu
+  `TEMIZLIK BASARISIZ` olarak acikca soyler. Boyle bir dizin otomatik
+  devralinmaz; elle temizlik gerekir (bilincli guvenli taraf).
+- `.abandon.*` kalintisi teshis dosyasidir; otomatik temizlenmez.
+- Test kancalari (`VdbReplDebugFaultLockOwner`) uretimde 0'dir; basarisiz
+  adimi yalniz testte zorlar.
+- Bu bulgu acquire yolunu kapatir; kilit birakma (`ReplLockRelease`) zaten
+  en-iyi-caba silmedir ve degistirilmedi.
+
+**Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil)
 
 
 

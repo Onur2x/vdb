@@ -224,6 +224,12 @@ function VdbDebugRejectReparse(const APath: string; out AErr: string): Boolean;
 function VdbReplDebugPidTakeoverSupported: Boolean;
 function VdbReplDebugPidAlive(const APid: LongWord): Boolean;
 function VdbReplDebugProcStartToken(const APid: LongWord): string;
+{ SK19-10: YALNIZ TEST kancasi. 0=normal; 1=owner dosyasi olusturma,
+  2=yazma, 3=flush, 4=atomik yeniden adlandirma hatasi enjekte eder.
+  Kilit sahip dosyasi yazilamazsa ACQUIRE BASARISIZ olmali ve kilit dizini
+  guvenle geri alinmalidir; sahipsiz kilit birakilmaz. }
+var
+  VdbReplDebugFaultLockOwner: Integer;
 { Ikincil -> birincil terfi: devri (epoch) artirir, yazma kilidini kaldirir.
   Eski birincil ayni devirle yazamaz; acik ve denetlenebilir tek yol. }
 function VdbReplPromote(ABe: IVdbBackend; out AMsg: string): Boolean;
@@ -834,12 +840,41 @@ begin
   Result := True;
 end;
 
+function ReplLockAbandon(const ALockDir, ATmpFile: string; out AErr: string): Boolean;
+var
+  alt: string;
+begin
+  AErr := '';
+  if ATmpFile <> '' then SysUtils.DeleteFile(ATmpFile);
+  SysUtils.DeleteFile(IncludeTrailingPathDelimiter(ALockDir) + 'owner.txt');
+  if RemoveDir(ALockDir) then Exit(True);
+  { Dizin silinemiyorsa (acik tutamak/izin) kilit YOLUNU bosalt: kalinti
+    dizin erisilemez bir ada tasinir, yeni sahip normal yoldan alabilir.
+    Kalinti dizin sahipsizdir ve otomatik devralmayi etkilemez. }
+  alt := ALockDir + '.abandon.' + IntToStr(GetProcessID) + '.' +
+    IntToStr(VdbLogNowMs);
+  if SysUtils.RenameFile(ALockDir, alt) then
+  begin
+    SysUtils.DeleteFile(IncludeTrailingPathDelimiter(alt) + 'owner.txt');
+    RemoveDir(alt);
+    Exit(True);
+  end;
+  AErr := 'kilit dizini temizlenemedi: ' + ALockDir;
+  Result := False;
+end;
+
 function ReplLockAcquire(const ALockDir: string; out AErr: string): Boolean;
 var
   waited: Integer;
   f: TFileStream;
-  owner, host, tok: string;
+  owner, tmpOwner, content, host, tok, cleanErr: string;
   broken: Boolean;
+
+  procedure OwnerFault(const AMsg: string);
+  begin
+    raise Exception.Create('test: ' + AMsg);
+  end;
+
 begin
   AErr := '';
   host := ReplHostName;
@@ -863,21 +898,45 @@ begin
     Sleep(10);
     Inc(waited, 10);
   end;
+  { SK19-10: sahip dosyasi kilidin TEK sahiplik kanitidir. Once gecici ada
+    yazilir, flush edilir, sonra atomik olarak owner.txt'ye tasinir; boylece
+    yarim yazilmis owner dosyasi (yanlis canli pid gibi) olusmaz. Herhangi
+    bir adim basarisizsa kilit GERI ALINIR ve acquire False doner. }
   owner := IncludeTrailingPathDelimiter(ALockDir) + 'owner.txt';
+  tmpOwner := owner + '.tmp';
   try
-    f := TFileStream.Create(owner, fmCreate);
+    if VdbReplDebugFaultLockOwner = 1 then
+      OwnerFault('owner olusturma hatasi');
+    f := TFileStream.Create(tmpOwner, fmCreate);
     try
-      owner := IntToStr(GetProcessID) + ' ' + IntToStr(VdbLogNowMs) + ' ' +
+      content := IntToStr(GetProcessID) + ' ' + IntToStr(VdbLogNowMs) + ' ' +
         host + ' ' + tok + LineEnding;
-      f.WriteBuffer(owner[1], Length(owner));
+      if VdbReplDebugFaultLockOwner = 2 then
+        OwnerFault('owner yazma hatasi');
+      f.WriteBuffer(content[1], Length(content));
+      if VdbReplDebugFaultLockOwner = 3 then
+        OwnerFault('owner flush hatasi');
       VDbFlushStream(f);
     finally
       f.Free;
     end;
+    if VdbReplDebugFaultLockOwner = 4 then
+      OwnerFault('owner rename hatasi');
+    if not SysUtils.RenameFile(tmpOwner, owner) then
+      raise Exception.Create('owner.txt yeniden adlandirilamadi: ' + owner);
+    Result := True;
   except
-    { Sahip dosyasi yalnizca teshis icindir; kilidin kendisi dizindir. }
+    on E: Exception do
+    begin
+      if ReplLockAbandon(ALockDir, tmpOwner, cleanErr) then
+        AErr := 'kilit sahip dosyasi yazilamadi: ' + E.Message +
+          '; kilit geri alindi'
+      else
+        AErr := 'kilit sahip dosyasi yazilamadi: ' + E.Message +
+          '; TEMIZLIK BASARISIZ: ' + cleanErr;
+      Result := False;
+    end;
   end;
-  Result := True;
 end;
 
 procedure ReplLockRelease(const ALockDir: string);
