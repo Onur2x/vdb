@@ -146,6 +146,18 @@ begin
   end;
 end;
 
+{ Tasinabilir kopyalama: Windows CopyFile yalniz Windows birimidir; WSL fpc
+  (Linux) derlemesinde bulunmaz. Icerigi bayt bayt aktarir. }
+function CopyWhole(const ASrc, ADst: string): Boolean;
+begin
+  try
+    WriteWhole(ADst, ReadWhole(ASrc));
+    Result := FileExists(ADst);
+  except
+    Result := False;
+  end;
+end;
+
 function HostNameOf: string;
 {$IFDEF WINDOWS}
 var
@@ -3121,9 +3133,280 @@ begin
   end;
 end;
 
-{ --- cocuk surec modlari -------------------------------------------------- }
-procedure ChildPump;
+procedure RunQ;
 var
+  dir, db, db2, db3, dbx, db5, msg, err: string;
+  log: TVdbChangeLog;
+  rd: TVdbLogReader;
+  ok: Boolean;
+  conv, i, nsec: Integer;
+  seqMain, seq8, seq9, seq, ts, mx: Int64;
+  mn: Int64;
+  k2: TBytes;
+  sr: TSearchRec;
+  hdr: TBytes;
+  segs: TStringList;
+
+  function CountMask(const ADir, AMask: string): Integer;
+  begin
+    Result := 0;
+    if FindFirst(IncludeTrailingPathDelimiter(ADir) + AMask,
+      faAnyFile, sr) = 0 then
+    begin
+      try
+        repeat
+          if (sr.Attr and faDirectory) = 0 then Inc(Result);
+        until FindNext(sr) <> 0;
+      finally
+        SysUtils.FindClose(sr);
+      end;
+    end;
+  end;
+
+  function AllSegsEncrypted(const ADir: string): Boolean;
+  var
+    d: TBytes;
+  begin
+    Result := True;
+    if FindFirst(IncludeTrailingPathDelimiter(ADir) + 'seg-*.vlog',
+      faAnyFile, sr) = 0 then
+    begin
+      try
+        repeat
+          if (sr.Attr and faDirectory) <> 0 then Continue;
+          d := ReadWhole(IncludeTrailingPathDelimiter(ADir) + sr.Name);
+          if (Length(d) < 512) or ((GetU32(d, 32) and 1) = 0) then
+            Exit(False);
+        until FindNext(sr) <> 0;
+      finally
+        SysUtils.FindClose(sr);
+      end;
+    end;
+  end;
+
+  { Duz metin gunluk + birkac commit. ACommits giris sayisi; AOutSeq son seq. }
+  function MakePlainLog(const ADb: string; ACommits: Integer;
+    ASegMax: Int64; out AOutSeq: Int64): Boolean;
+  var
+    lg: TVdbChangeLog;
+    j: Integer;
+    s, t: Int64;
+  begin
+    Result := False;
+    AOutSeq := 0;
+    lg := TVdbChangeLog.Create;
+    try
+      lg.SegMax := ASegMax;
+      lg.Open(ADb, True, nil);
+      if not lg.Enabled then Exit;
+      for j := 1 to ACommits do
+      begin
+        lg.BeginGroup;
+        lg.AddPut(1, QWord(9200 + j), nil, BytesOf(Format('q%d', [j])));
+        if not lg.EndGroup(0, s, t) then Exit;
+        AOutSeq := s;
+      end;
+      Result := True;
+    finally
+      lg.Free;
+    end;
+  end;
+
+  function SegListOf(const ADir: string): TStringList;
+  begin
+    Result := TStringList.Create;
+    if FindFirst(IncludeTrailingPathDelimiter(ADir) + 'seg-*.vlog',
+      faAnyFile, sr) = 0 then
+    begin
+      try
+        repeat
+          if (sr.Attr and faDirectory) = 0 then Result.Add(sr.Name);
+        until FindNext(sr) <> 0;
+      finally
+        SysUtils.FindClose(sr);
+      end;
+    end;
+    Result.Sort;
+  end;
+
+begin
+  dir := GRoot + 'q';
+  WipeDir(dir);
+  ForceDirectories(dir);
+  db := dir + PathDelim + 'a.odb';
+  db2 := dir + PathDelim + 'b.odb';
+  db3 := dir + PathDelim + 'c.odb';
+  dbx := dir + PathDelim + 'x.odb';
+  db5 := dir + PathDelim + 'r.odb';
+  VdbLogDebugMigrateAbortAfter := 0;
+  SetLength(k2, 32);
+  for i := 0 to 31 do
+    k2[i] := Byte((i * 7 + 13) and $FF);
+
+  { q1: sifresiz gunluk + commit'ler. }
+  ok := MakePlainLog(db, 3, VDBLOG_SEG_MAX, seqMain);
+  Chk('q1_duz_metin_gunluk_yazildi', ok and (seqMain >= 3),
+    Format('seq=%d', [seqMain]));
+
+  { q2 (ASIL KANIT): anahtarla acilis duz metin segmenti REDDETMELI. Eski kod
+    son segmenti sessizce atlayip yeni sifreli segment aciyordu. }
+  log := TVdbChangeLog.Create;
+  try
+    log.Open(db, True, GKey);
+    ok := (not log.Enabled) and (Pos('duz metin', log.LastError) > 0);
+    msg := log.LastError;
+  finally
+    log.Free;
+  end;
+  Chk('q2_sifreli_acilis_duz_metin_red', ok, msg);
+
+  { q3: acik migration tum segmentleri donusturur. }
+  ok := VdbLogMigrateToEncrypted(db, GKey, err, conv);
+  Chk('q3_migration_basarili', ok and (conv >= 1),
+    Format('conv=%d err=%s', [conv, err]));
+
+  { q4: migration sonrasi sifreli acilis calisir; sira korunmustur. }
+  log := TVdbChangeLog.Create;
+  try
+    log.Open(db, False, GKey);
+    ok := log.Enabled and (log.LastSeq = seqMain);
+    msg := Format('enabled=%d last=%d beklenen=%d err=%s',
+      [Ord(log.Enabled), log.LastSeq, seqMain, log.LastError]);
+  finally
+    log.Free;
+  end;
+  Chk('q4_migration_sonrasi_acilis', ok, msg);
+
+  { q5: kalinti taramasi: tum segmentler ENC, .mig/.plain yok. }
+  ok := AllSegsEncrypted(VdbLogDirOf(db)) and
+    (CountMask(VdbLogDirOf(db), '*.mig') = 0) and
+    (CountMask(VdbLogDirOf(db), '*.plain') = 0);
+  Chk('q5_duz_metin_kalinti_yok', ok,
+    Format('mig=%d plain=%d', [CountMask(VdbLogDirOf(db), '*.mig'),
+      CountMask(VdbLogDirOf(db), '*.plain')]));
+
+  { q6: YANLIS anahtarla acilis fail-closed. }
+  log := TVdbChangeLog.Create;
+  try
+    log.Open(db, False, k2);
+    ok := (not log.Enabled) and (Pos('anahtar', log.LastError) > 0);
+    msg := log.LastError;
+  finally
+    log.Free;
+  end;
+  Chk('q6_yanlis_anahtar_red', ok, msg);
+
+  { q7: sifreli gunluge YANLIS anahtarla migration: red + hicbir dosya
+    degismez. }
+  nsec := SegListOf(VdbLogDirOf(db)).Count;
+  ok := VdbLogMigrateToEncrypted(db, k2, err, conv);
+  ok := (not ok) and (Pos('farkli anahtarla', err) > 0) and
+    (SegListOf(VdbLogDirOf(db)).Count = nsec) and
+    (CountMask(VdbLogDirOf(db), '*.mig') = 0) and
+    (CountMask(VdbLogDirOf(db), '*.plain') = 0);
+  Chk('q7_yanlis_anahtar_migration_red', ok, err);
+
+  { q8: KESINTI + yeniden baslatma. Kucuk SegMax ile cok segment uretilir;
+    kanca 1 segment sonrasi durdurur, ikinci kosu tamamlar; veri kaybi yok. }
+  ok := MakePlainLog(db2, 6, 700, seq8);
+  if not ok then
+    Chk('q8a_kesinti_onkoşul', False, 'duz gunluk yazilamadi')
+  else
+  begin
+    ok := (SegListOf(VdbLogDirOf(db2)).Count >= 2);
+    Chk('q8a_cok_segment_uretildi', ok,
+      Format('seg=%d', [SegListOf(VdbLogDirOf(db2)).Count]));
+    VdbLogDebugMigrateAbortAfter := 1;
+    ok := VdbLogMigrateToEncrypted(db2, GKey, err, conv);
+    VdbLogDebugMigrateAbortAfter := 0;
+    Chk('q8b_kesinti_bildirildi',
+      (not ok) and (Pos('kesinti', err) > 0), err);
+    ok := VdbLogMigrateToEncrypted(db2, GKey, err, conv);
+    Chk('q8c_yeniden_kosu_tamamlar', ok, err);
+    log := TVdbChangeLog.Create;
+    try
+      log.Open(db2, False, GKey);
+      ok := log.Enabled and (log.LastSeq = seq8);
+      msg := Format('last=%d beklenen=%d err=%s',
+        [log.LastSeq, seq8, log.LastError]);
+    finally
+      log.Free;
+    end;
+    Chk('q8d_kesinti_sonrasi_veri_kaybi_yok', ok, msg);
+  end;
+
+  { q9: KARISIK zincir: sifreli gunluge duz metin segment eklenirse acilis
+    fail-closed; migration hepsini sifreli yapar. }
+  ok := MakePlainLog(db3, 1, VDBLOG_SEG_MAX, seq9);
+  ok := ok and VdbLogMigrateToEncrypted(db3, GKey, err, conv);
+  ok := ok and MakePlainLog(dbx, 1, VDBLOG_SEG_MAX, seq);
+  if ok then
+    ok := CopyWhole(IncludeTrailingPathDelimiter(VdbLogDirOf(dbx)) +
+      'seg-000001.vlog',
+      IncludeTrailingPathDelimiter(VdbLogDirOf(db3)) +
+      'seg-000099.vlog');
+  if not ok then
+    Chk('q9a_karisik_zincir_kuruldu', False, 'hazirlik basarisiz')
+  else
+  begin
+    log := TVdbChangeLog.Create;
+    try
+      log.Open(db3, False, GKey);
+      ok := (not log.Enabled) and (Pos('duz metin', log.LastError) > 0);
+      msg := log.LastError;
+    finally
+      log.Free;
+    end;
+    Chk('q9b_karisik_zincir_red', ok, msg);
+    ok := VdbLogMigrateToEncrypted(db3, GKey, err, conv);
+    Chk('q9c_karisik_migration', ok and (conv = 1),
+      Format('conv=%d err=%s', [conv, err]));
+    ok := AllSegsEncrypted(VdbLogDirOf(db3));
+    Chk('q9d_karisik_sonrasi_hepsi_sifreli', ok, '');
+  end;
+
+  { q10: zaten sifreli gunlukte migration NO-OP (conv=0) ve acilis calisir. }
+  ok := VdbLogMigrateToEncrypted(db2, GKey, err, conv);
+  Chk('q10_migration_noop', ok and (conv = 0),
+    Format('conv=%d err=%s', [conv, err]));
+
+  { q11: backup/restore benzeri: gunluk segmentleri baska veritabanina
+    kopyalanir; anahtarla acilir ve sira aynidir. }
+  ForceDirectories(VdbLogDirOf(db5));
+  segs := SegListOf(VdbLogDirOf(db));
+  try
+    ok := segs.Count > 0;
+    for i := 0 to segs.Count - 1 do
+      ok := ok and CopyWhole(
+        IncludeTrailingPathDelimiter(VdbLogDirOf(db)) + segs[i],
+        IncludeTrailingPathDelimiter(VdbLogDirOf(db5)) + segs[i]);
+  finally
+    segs.Free;
+  end;
+  log := TVdbChangeLog.Create;
+  try
+    log.Open(db5, False, GKey);
+    ok := ok and log.Enabled and (log.LastSeq = seqMain);
+    msg := Format('last=%d beklenen=%d err=%s',
+      [log.LastSeq, seqMain, log.LastError]);
+  finally
+    log.Free;
+  end;
+  Chk('q11_kopyada_acilis_ayni_sira', ok, msg);
+
+  { q12: kopyada okuma/replay dogrulamasi (seq araligi korunmus). }
+  rd := TVdbLogReader.Create(db5, GKey);
+  try
+    ok := rd.SeqRange(mn, mx);
+  finally
+    rd.Free;
+  end;
+  Chk('q12_kopyada_seq_range', ok and (mn >= 1) and (mx = seqMain),
+    Format('min=%d max=%d beklenen=%d', [mn, mx, seqMain]));
+end;
+
+{ --- cocuk surec modlari -------------------------------------------------- }
+procedure ChildPump;var
   be: IVdbBackend;
   pumps, i: Integer;
   n: Int64;
@@ -3229,6 +3512,8 @@ begin
   RunO;
   WriteLn('BILGI grup P: SK19-08 replikasyon runtime saglik/gap');
   RunP;
+  WriteLn('BILGI grup Q: SK19-06 duz metin ChangeLog segment siniri');
+  RunQ;
 
   WriteLn('SONUC: ', GPass, ' PASS, ', GFail, ' FAIL, ', GNotRun, ' NOTRUN');
   if GFail > 0 then

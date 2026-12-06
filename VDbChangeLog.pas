@@ -350,6 +350,26 @@ var
   VdbLogDebugFailNonceRandom: Boolean;
   VdbLogDebugNonceCounter: QWord;
 
+{ SK19-06: YALNIZ TEST kancasi (uretimde 0). >0 ise migration bu kadar
+  segmenti donusturdukten sonra KESINTI taklit eder; ikinci kosu tamamlar
+  (yeniden baslatilabilirlik sinanir). }
+var
+  VdbLogDebugMigrateAbortAfter: Integer;
+
+{ SK19-06: DUZ METIN -> SIFRELI gunluk gecisi (acik, tek yonlu).
+  Anahtar verilen bir veritabaninda gunlukte duz metin segment bulunmasi artik
+  FAIL-CLOSED hatasidir (eski kayitlar diskte okunabilir kaliyordu). Bu islev
+  TUM segmentleri ayni anahtarla sifreli bicime cevirir. Donusum SAF BAYT
+  TRANSFORMUDUR: mantiksal kayitlar yeniden kodlanmaz; kayit basligi, seq,
+  zaman, tur, tablo ve anahtar AYNEN korunur; yalniz yuk nonce + AES-CTR +
+  HMAC ile sarilir. Her segment once .mig'e yazilir, ANAHTARLA bastan sona
+  dogrulanir, sonra atomik yer degistirir; kaynak ancak tam dogrulanmis
+  donusumden sonra silinir. Kesinti sonrasi yeniden cagrilabilir.
+  AConverted: bu cagrida donusturulen segment sayisi (zaten sifreli olanlar
+  sayilmaz). Hata: AErr'de neden; o ana kadarki segmentler donusmus olabilir. }
+function VdbLogMigrateToEncrypted(const ADbPath: string; const AKey: TBytes;
+  out AErr: string; out AConverted: Integer): Boolean;
+
 { REPLIKASYON: ham grup baytlarini kayitlara cozer (END atilir; taban
   kaydi cozulmez -> False). Basarida True. }
 function VdbLogDecodeGroup(const AData: TBytes;
@@ -522,7 +542,7 @@ begin
 end;
 
 function LogCryptoForSeg(const AHdr: TBytes; const AKey: TBytes;
-  out C: TVdbLogCrypto): Boolean;
+  out C: TVdbLogCrypto; AAllowPlain: Boolean = False): Boolean;
 var
   flags: LongWord;
   keyId: QWord;
@@ -532,7 +552,16 @@ begin
   if Length(AHdr) < VDBLOG_SEG_HDR then Exit;
   flags := ReadU32(AHdr, 32);
   if (flags and not VDBLOG_SEG_FLAG_ENC) <> 0 then Exit;
-  if (flags and VDBLOG_SEG_FLAG_ENC) = 0 then Exit(True);
+  if (flags and VDBLOG_SEG_FLAG_ENC) = 0 then
+  begin
+    { SK19-06: ANAHTAR verilmisse duz metin segment KABUL EDILMEZ. Eskiden
+      burada kosulsuz Exit(True) vardi: sifreli veritabaninda kalmis eski duz
+      metin segmentler okunmaya devam ediyordu (gecmis diskte acik). Simdi
+      varsayilan FAIL-CLOSED; yalniz acik migration yolu (AAllowPlain) plaintext
+      okur. Anahtar yoksa (sifresiz DB) davranis aynen korunur. }
+    if Length(AKey) = 0 then Exit(True);
+    Exit(AAllowPlain);
+  end;
   if Length(AKey) = 0 then Exit;
   LogDerive(AKey, C);
   keyId := ReadU64(AHdr, 36);
@@ -852,6 +881,123 @@ begin
     xor QWord(GetTickCount64) xor QWord(VdbLogNowMs);
 end;
 
+{ SK19-06: gunluk dizinindeki seg-NNNNNN.vlog numaralari (artan). }
+function LogSegNos(const ADir: string): TList<LongWord>;
+var
+  sr: TSearchRec;
+  v: LongWord;
+begin
+  Result := TList<LongWord>.Create;
+  if FindFirst(IncludeTrailingPathDelimiter(ADir) + 'seg-*.vlog',
+    faAnyFile, sr) = 0 then
+  begin
+    repeat
+      if (sr.Attr and faDirectory) = 0 then
+      begin
+        if Copy(sr.Name, 1, 4) = 'seg-' then
+        begin
+          v := LongWord(StrToIntDef(Copy(sr.Name, 5, 6), 0));
+          if v > 0 then Result.Add(v);
+        end;
+      end;
+    until FindNext(sr) <> 0;
+    SysUtils.FindClose(sr);
+  end;
+  Result.Sort;
+end;
+
+{ Bir segmentin 512 B basligini okur ve Magic + CRC dogrular. }
+function LogSegHeader(const APath: string; out AHdr: TBytes;
+  out AErr: string): Boolean;
+var
+  S: TFileStream;
+begin
+  Result := False;
+  AHdr := nil;
+  AErr := '';
+  if not FileExists(APath) then
+  begin
+    AErr := 'segment yok: ' + APath;
+    Exit;
+  end;
+  S := TFileStream.Create(APath, fmOpenRead or fmShareDenyNone);
+  try
+    SetLength(AHdr, VDBLOG_SEG_HDR);
+    if S.Read(AHdr[0], VDBLOG_SEG_HDR) <> VDBLOG_SEG_HDR then
+    begin
+      AErr := 'segment basligi kesik: ' + APath;
+      Exit;
+    end;
+    if ReadU32(AHdr, 0) <> VDBLOG_MAGIC_SEG then
+    begin
+      AErr := 'segment magic gecersiz: ' + APath;
+      Exit;
+    end;
+    if ReadU32(AHdr, VDBLOG_SEG_HDR - 4) <>
+       VDbCrc32OfBytes(AHdr, VDBLOG_SEG_HDR - 4) then
+    begin
+      AErr := 'segment basligi crc uyusmuyor: ' + APath;
+      Exit;
+    end;
+    Result := True;
+  finally
+    S.Free;
+  end;
+end;
+
+{ SK19-06: tum segmentlerin AYNI sifreleme modunda oldugunu dogrular.
+  Karisik zincir (bir duz metin + bir sifreli) ve tek basina kalmis duz metin
+  segment FAIL-CLOSED reddedilir: anahtar verilmisse duz metin okunamaz; anahtar
+  yoksa sifreli segment okunamaz. }
+function LogCheckSegChain(const ADir: string; const ACrypto: TVdbLogCrypto;
+  out AErr: string): Boolean;
+var
+  segs: TList<LongWord>;
+  i: Integer;
+  hdr: TBytes;
+  flags: LongWord;
+begin
+  Result := False;
+  AErr := '';
+  segs := LogSegNos(ADir);
+  try
+    for i := 0 to segs.Count - 1 do
+    begin
+      if not LogSegHeader(IncludeTrailingPathDelimiter(ADir) + 'seg-' +
+        Format('%.6d', [segs[i]]) + '.vlog', hdr, AErr) then
+        Exit;
+      flags := ReadU32(hdr, 32);
+      if (flags and not VDBLOG_SEG_FLAG_ENC) <> 0 then
+      begin
+        AErr := 'segment bilinmeyen bayrak tasiyor';
+        Exit;
+      end;
+      if (flags and VDBLOG_SEG_FLAG_ENC) <> 0 then
+      begin
+        if not ACrypto.Encrypted then
+        begin
+          AErr := 'degisim gunlugu sifreli; veritabani anahtari yok';
+          Exit;
+        end;
+        if ReadU64(hdr, 36) <> ACrypto.KeyId then
+        begin
+          AErr := 'degisim gunlugu anahtar kimligi uyusmuyor';
+          Exit;
+        end;
+      end
+      else if ACrypto.Encrypted then
+      begin
+        AErr := 'degisim gunlugu duz metin segment iceriyor ' +
+          '(sifreleme zorunlu; VdbLogMigrateToEncrypted ile donusturun)';
+        Exit;
+      end;
+    end;
+    Result := True;
+  finally
+    segs.Free;
+  end;
+end;
+
 procedure TVdbChangeLog.Open(const ADbPath: string; ACreate: Boolean;
   const AKey: TBytes);
 var
@@ -861,6 +1007,7 @@ var
   segCrypto: TVdbLogCrypto;
   segFlags: LongWord;
   segKeyId: QWord;
+  chainErr: string;
 begin
   Close;
   FDbPath := ADbPath;
@@ -923,6 +1070,15 @@ begin
     Exit;
   end;
   ForceDirectories(IncludeTrailingPathDelimiter(FDir) + 'base');
+  { SK19-06: TUM segment zinciri tek sifreleme modunda olmali. Eskiden yalniz
+    son segment denetleniyor, duz metin segment sessizce ATLANIP yeni sifreli
+    segment aciliyordu: eski kayitlar diskte duz metin kalip okunabiliyordu.
+    Simdi karisik zincir ve duz metin segment FAIL-CLOSED. }
+  if not LogCheckSegChain(FDir, FCrypto, chainErr) then
+  begin
+    FError := chainErr;
+    Exit;
+  end;
   if not ScanTail(lastSeq, lastGen, lastSeg) then
   begin
     FGuid := NewLogGuid;
@@ -980,8 +1136,12 @@ begin
       end
       else if FCrypto.Encrypted then
       begin
+        { SK19-06: SESSIZ ATLAMA YOK. Son segment duz metinse yeni segment
+          acmak eski kayitlari acik birakirdi; migration acikca yapilmali. }
+        FError := 'degisim gunlugu duz metin segment iceriyor ' +
+          '(sifreleme zorunlu; VdbLogMigrateToEncrypted ile donusturun)';
         FreeAndNil(FSeg);
-        OpenNewSeg(lastSeg + 1);
+        Exit;
       end;
     end;
     FSeg.Position := FSeg.Size;
@@ -2629,6 +2789,350 @@ begin
     Result := r.PruneToSeq(AMinSeq, KeepBases, AR, AErr);
   finally
     r.Free;
+  end;
+end;
+
+{ ================= SK19-06: duz metin -> sifreli gecis ================= }
+
+{ Bir DUZ kaydin (baslik 40 + yuk + crc32) sifreli karsiligini uretir.
+  Mantiksal icerik DEGISMEZ: baslik baytlari aynen kopyalanir, yalniz RecLen
+  yeni zarfi yansitir; yuk nonce + AES-CTR + HMAC ile sarilir ve CRC yenilenir.
+  Uretilen baytlar BuildRec'in sifreli dalıyla ayni bicimdedir. }
+function LogEncodeRecPlainToEnc(var C: TVdbLogCrypto;
+  const APlain: TBytes): TBytes;
+var
+  rl, envLen, total: Integer;
+  payload, nonce, env, tag: TBytes;
+  crc: LongWord;
+begin
+  rl := Integer(ReadU32(APlain, 4));
+  payload := Copy(APlain, VDBLOG_REC_HDR, rl);
+  envLen := VDBLOG_ENC_OVERHEAD + rl;
+  total := VDBLOG_REC_HDR + envLen + 4;
+  SetLength(Result, total);
+  Move(APlain[0], Result[0], VDBLOG_REC_HDR);
+  PutU32(Result, 4, LongWord(envLen));
+  LogNonce(C, nonce);
+  Move(nonce[0], Result[VDBLOG_REC_HDR], VDBLOG_ENC_NONCE);
+  if rl > 0 then
+  begin
+    Move(payload[0], Result[VDBLOG_REC_HDR + VDBLOG_ENC_NONCE], rl);
+    LogXorInPlace(C.EncKey, nonce,
+      @Result[VDBLOG_REC_HDR + VDBLOG_ENC_NONCE], rl);
+  end;
+  env := Copy(Result, VDBLOG_REC_HDR, envLen - VDBLOG_ENC_TAG);
+  tag := LogMac(C, @Result[0], env);
+  Move(tag[0], Result[VDBLOG_REC_HDR + envLen - VDBLOG_ENC_TAG],
+    VDBLOG_ENC_TAG);
+  crc := VDbCrc32OfBytes(Result, total - 4);
+  PutU32(Result, total - 4, crc);
+end;
+
+{ Duz metin segmentini .mig dosyasina sifreli olarak yazar (kaynak DEGISMEZ). }
+function LogConvertSeg(const ASrc, ADst: string; var C: TVdbLogCrypto;
+  out ARecCount: Integer; out AErr: string): Boolean;
+var
+  S, O: TFileStream;
+  hdr, all, enc: TBytes;
+  rl, magic: Integer;
+  crcStored: LongWord;
+begin
+  Result := False;
+  ARecCount := 0;
+  AErr := '';
+  if not LogSegHeader(ASrc, hdr, AErr) then Exit;
+  PutU32(hdr, 32, VDBLOG_SEG_FLAG_ENC);
+  PutU64(hdr, 36, C.KeyId);
+  PutU32(hdr, VDBLOG_SEG_HDR - 4, VDbCrc32OfBytes(hdr, VDBLOG_SEG_HDR - 4));
+  S := TFileStream.Create(ASrc, fmOpenRead or fmShareDenyNone);
+  try
+    S.Position := VDBLOG_SEG_HDR;
+    O := TFileStream.Create(ADst, fmCreate);
+    try
+      O.WriteBuffer(hdr[0], VDBLOG_SEG_HDR);
+      while S.Position + VDBLOG_REC_HDR <= S.Size do
+      begin
+        SetLength(all, VDBLOG_REC_HDR);
+        if S.Read(all[0], VDBLOG_REC_HDR) <> VDBLOG_REC_HDR then
+        begin
+          AErr := 'kayit basligi kesik: ' + ASrc;
+          Exit;
+        end;
+        rl := Integer(ReadU32(all, 4));
+        if (rl < 0) or (S.Position + rl + 4 > S.Size) then
+        begin
+          AErr := 'kayit uzunlugu gecersiz: ' + ASrc;
+          Exit;
+        end;
+        SetLength(all, VDBLOG_REC_HDR + rl + 4);
+        if rl > 0 then
+          if S.Read(all[VDBLOG_REC_HDR], rl) <> rl then
+          begin
+            AErr := 'kayit yuku kesik: ' + ASrc;
+            Exit;
+          end;
+        if S.Read(all[VDBLOG_REC_HDR + rl], 4) <> 4 then
+        begin
+          AErr := 'kayit crc alani kesik: ' + ASrc;
+          Exit;
+        end;
+        crcStored := ReadU32(all, Length(all) - 4);
+        if VDbCrc32OfBytes(all, Length(all) - 4) <> crcStored then
+        begin
+          AErr := 'kayit crc uyusmuyor (kaynak bozuk): ' + ASrc;
+          Exit;
+        end;
+        magic := Integer(ReadU32(all, 0));
+        if (magic <> Integer(VDBLOG_MAGIC_REC)) and
+           (magic <> Integer(VDBLOG_MAGIC_END)) and
+           (magic <> Integer(VDBLOG_MAGIC_BASE)) then
+        begin
+          AErr := 'bilinmeyen kayit magic: ' + ASrc;
+          Exit;
+        end;
+        enc := LogEncodeRecPlainToEnc(C, all);
+        O.WriteBuffer(enc[0], Length(enc));
+        Inc(ARecCount);
+      end;
+      VDbFlushStream(O);
+    finally
+      O.Free;
+    end;
+  finally
+    S.Free;
+  end;
+  VDbFlushDir(ExtractFileDir(ADst));
+  Result := True;
+end;
+
+{ .mig segmentini ANAHTARLA bastan sona dogrular: baslik ENC + bizim KeyId,
+  her kayit CRC + HMAC tag gecerli ve cozulebilir. }
+function LogVerifyEncSeg(const APath: string; var C: TVdbLogCrypto;
+  out ARecCount: Integer; out AErr: string): Boolean;
+var
+  S: TFileStream;
+  hdr, raw: TBytes;
+  E: TVdbLogEntry;
+  isEnd: Boolean;
+  ec: LongWord;
+  n: Integer;
+begin
+  Result := False;
+  ARecCount := 0;
+  AErr := '';
+  if not LogSegHeader(APath, hdr, AErr) then Exit;
+  if (ReadU32(hdr, 32) and VDBLOG_SEG_FLAG_ENC) = 0 then
+  begin
+    AErr := 'dogrulama: segment sifreli degil (' + APath + ')';
+    Exit;
+  end;
+  if ReadU64(hdr, 36) <> C.KeyId then
+  begin
+    AErr := 'dogrulama: anahtar kimligi uyusmuyor (' + APath + ')';
+    Exit;
+  end;
+  S := TFileStream.Create(APath, fmOpenRead or fmShareDenyNone);
+  try
+    S.Position := VDBLOG_SEG_HDR;
+    n := 0;
+    while S.Position < S.Size do
+    begin
+      if not ReadOneRecordRaw(S, E, isEnd, ec, raw, C) then
+      begin
+        AErr := Format('dogrulama: kayit %d cozulemedi (%s)',
+          [n + 1, APath]);
+        Exit;
+      end;
+      Inc(n);
+    end;
+    ARecCount := n;
+    Result := True;
+  finally
+    S.Free;
+  end;
+end;
+
+function VdbLogMigrateToEncrypted(const ADbPath: string; const AKey: TBytes;
+  out AErr: string; out AConverted: Integer): Boolean;
+var
+  dir: string;
+  segs: TList<LongWord>;
+  i, nOrig, nNew: Integer;
+  C: TVdbLogCrypto;
+  saltBytes, hdr: TBytes;
+  src, mig, plain, e: string;
+  flags: LongWord;
+begin
+  Result := False;
+  AErr := '';
+  AConverted := 0;
+  if Length(AKey) = 0 then
+  begin
+    AErr := 'migration icin sifreleme anahtari gerekli';
+    Exit;
+  end;
+  dir := VdbLogDirOf(ADbPath);
+  if not DirectoryExists(dir) then
+  begin
+    Result := True;   { gunluk yok: yapilacak bir sey yok }
+    Exit;
+  end;
+  LogDerive(AKey, C);
+  if not C.Encrypted then
+  begin
+    AErr := 'sifreleme anahtari turetilemedi';
+    Exit;
+  end;
+  { SK19-03 ile ayni kural: nonce salt CSPRNG'den; hata FAIL-CLOSED. }
+  saltBytes := nil;
+  try
+    VDbCryptoOsRandomBytes(saltBytes, 8);
+  except
+    on E2: Exception do
+    begin
+      AErr := 'nonce salt uretilemedi (CSPRNG): ' + E2.Message;
+      Exit;
+    end;
+  end;
+  if Length(saltBytes) <> 8 then
+  begin
+    AErr := 'nonce salt uretilemedi (CSPRNG): eksik bayt';
+    Exit;
+  end;
+  C.NonceSalt := ReadU64(saltBytes, 0);
+  C.NonceCounter := 0;
+  segs := LogSegNos(dir);
+  try
+    if segs.Count = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+    { 0) Onceki kesintiden kalan dosyalari kurtar. .mig her zaman yeniden
+      uretilir; .plain yalniz asil dosya YOKKEN geri alinir (aksi halde
+      incelenmek uzere korunur ve migration durur). }
+    for i := 0 to segs.Count - 1 do
+    begin
+      src := IncludeTrailingPathDelimiter(dir) + 'seg-' +
+        Format('%.6d', [segs[i]]) + '.vlog';
+      plain := src + '.plain';
+      mig := src + '.mig';
+      if FileExists(plain) and (not FileExists(src)) then
+        if not RenameFile(plain, src) then
+        begin
+          AErr := 'kurtarma: ' + plain + ' geri alinamadi';
+          Exit;
+        end;
+      if FileExists(src) and FileExists(plain) then
+      begin
+        AErr := 'elle inceleme gerekli: hem ' + src + ' hem ' + plain +
+          ' var (once .plain dosyasini dogrulayin)';
+        Exit;
+      end;
+      if FileExists(mig) then SysUtils.DeleteFile(mig);
+    end;
+    { 1) ON DOGRULAMA: hicbir dosya degistirilmeden once tum zincir tutarli
+      olmali; sifreli segmentler bizim anahtarimizla yazilmis olmali. }
+    for i := 0 to segs.Count - 1 do
+    begin
+      src := IncludeTrailingPathDelimiter(dir) + 'seg-' +
+        Format('%.6d', [segs[i]]) + '.vlog';
+      if not LogSegHeader(src, hdr, e) then
+      begin
+        AErr := e;
+        Exit;
+      end;
+      flags := ReadU32(hdr, 32);
+      if (flags and not VDBLOG_SEG_FLAG_ENC) <> 0 then
+      begin
+        AErr := 'segment bilinmeyen bayrak tasiyor: ' + src;
+        Exit;
+      end;
+      if (flags and VDBLOG_SEG_FLAG_ENC) <> 0 then
+        if ReadU64(hdr, 36) <> C.KeyId then
+        begin
+          AErr := 'segment farkli anahtarla sifrelenmis: ' + src;
+          Exit;
+        end;
+    end;
+    { 2) Donusum: her segment ayri ayri yazilir, dogrulanir, atomik degisir. }
+    for i := 0 to segs.Count - 1 do
+    begin
+      src := IncludeTrailingPathDelimiter(dir) + 'seg-' +
+        Format('%.6d', [segs[i]]) + '.vlog';
+      if not FileExists(src) then Continue;
+      if not LogSegHeader(src, hdr, e) then
+      begin
+        AErr := e;
+        Exit;
+      end;
+      if (ReadU32(hdr, 32) and VDBLOG_SEG_FLAG_ENC) <> 0 then Continue;
+      mig := src + '.mig';
+      plain := src + '.plain';
+      if not LogConvertSeg(src, mig, C, nOrig, e) then
+      begin
+        SysUtils.DeleteFile(mig);
+        AErr := e;
+        Exit;
+      end;
+      if not LogVerifyEncSeg(mig, C, nNew, e) then
+      begin
+        SysUtils.DeleteFile(mig);
+        AErr := e;
+        Exit;
+      end;
+      if nNew <> nOrig then
+      begin
+        SysUtils.DeleteFile(mig);
+        AErr := Format('dogrulama: kayit sayisi uyusmuyor (%d <> %d): %s',
+          [nNew, nOrig, src]);
+        Exit;
+      end;
+      { Atomik degistirme: kaynak .plain'e tasinir, .mig asil ada gecer.
+        Kaynak ancak basarili dogrulama + rename SONRASI silinir. }
+      if not RenameFile(src, plain) then
+      begin
+        SysUtils.DeleteFile(mig);
+        AErr := 'segment adi degistirilemedi: ' + src;
+        Exit;
+      end;
+      if not RenameFile(mig, src) then
+      begin
+        RenameFile(plain, src);
+        SysUtils.DeleteFile(mig);
+        AErr := 'yeni segment yerine konamadi: ' + src;
+        Exit;
+      end;
+      VDbFlushDir(dir);
+      SysUtils.DeleteFile(plain);
+      Inc(AConverted);
+      if (VdbLogDebugMigrateAbortAfter > 0) and
+         (AConverted >= VdbLogDebugMigrateAbortAfter) then
+      begin
+        AErr := 'test: migration kesintiye ugradi';
+        Exit;
+      end;
+    end;
+    { 3) Son tarama: hicbir duz metin segment kalmamali. }
+    for i := 0 to segs.Count - 1 do
+    begin
+      src := IncludeTrailingPathDelimiter(dir) + 'seg-' +
+        Format('%.6d', [segs[i]]) + '.vlog';
+      if not FileExists(src) then Continue;
+      if not LogSegHeader(src, hdr, e) then
+      begin
+        AErr := e;
+        Exit;
+      end;
+      if (ReadU32(hdr, 32) and VDBLOG_SEG_FLAG_ENC) = 0 then
+      begin
+        AErr := 'son tarama: segment hala duz metin: ' + src;
+        Exit;
+      end;
+    end;
+    Result := True;
+  finally
+    segs.Free;
   end;
 end;
 

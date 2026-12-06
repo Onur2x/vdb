@@ -122,6 +122,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | SK19-05 | KRITIK | Tasima (`.vrgp`) nonce'u zaman+PID+sayac+tick karisimiydi; CSPRNG yok ve nonce tekrari kontrol edilmiyordu -> ayni anahtar+nonce = AES-CTR anahtar akisi yeniden kullanimi | DÜZELTİLDİ (nonce OS CSPRNG'den, surec ici halka ile tekrar reddi, hata fail-closed; on-disk bicim degismedi; kırmızı→yeşil, iki platform; ayrıntı §14.24) |
 | SK19-07 | YÜKSEK | Bozuk/kesik `<db>.repl\mode` dosyasi sessizce `vrrNone` kabul ediliyordu; standby yazma yasagi kalkip backend yazilabilir acilabiliyordu (fail-open) | DÜZELTİLDİ (politika okumasi uc durumlu yok/gecerli/bozuk; surum 2 + zorunlu alan + yinelenen/bilinmeyen alan reddi + katı sayi dogrulama + CRC; bozukta yazma fail-closed, okuma serbest; kırmızı→yeşil, iki platform; ayrıntı §14.25) |
 | SK19-08 | YÜKSEK | `ReplSupported` yalniz `(FLog<>nil) and FLog.Enabled` bakiyordu; `LogFinish` hatasindan (`FLogProblem`) sonra bile saglik `current` raporlanip PUMP/PRUNE calismaya devam edebiliyor, tasima zincirindeki eksik seq, seq-farki hesabinda gizlenebiliyordu | DÜZELTİLDİ (mimari yetenek ile runtime sagligi ayrildi: `Supported`/`Healthy`/`GapDetected`/`NeedsReseed`; yeni `vhsDegraded`; START/PUMP/PRUNE saglik guard'i; `CollectGroupFiles` ile gercek bosluk tespiti, atlama yok; `SHOW HEALTH`/`ADVISE` gercek durum; kırmızı→yeşil, iki platform; ayrıntı §14.26) |
+| SK19-06 | YÜKSEK | `LogCryptoForSeg` duz metin segmenti kosulsuz kabul ediyordu; `Open` yalniz son segmenti denetleyip duz metni sessizce atlayarak yeni sifreli segment aciyordu -> sifreli veritabaninda eski gunluk kayitlari diskte acik kaliyor, karisik zincir uyari vermeden kabul ediliyordu | DÜZELTİLDİ (anahtar varken duz metin/karsik zincir fail-closed; tum segment zinciri dogrulanir; acik tek yonlu `VdbLogMigrateToEncrypted`: saf bayt transformu, `.mig` + anahtarla dogrulama + atomik rename, kesinti sonrasi yeniden calistirilabilir; kırmızı→yeşil, iki platform; ayrıntı §14.27) |
 
 ---
 
@@ -4859,6 +4860,112 @@ dort dosyada da temiz.
   `vhsDegraded` otomatik reseed YAPMAZ; yalniz acikca raporlar.
 - `NeedsReseed` gunluk problemi durumunda slot calisiyorsa True'dur; operator
   gunlugu onarip yeniden baslatabilir, bu durumda reseed gerekmeyebilir.
+
+**Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil)
+
+### 14.27 SK19-06 - Sifreli veritabani duz metin ChangeLog segmentlerini kabul ediyordu (YUKSEK) - DUZELTILDI
+
+**Durum:** DUZELTILDI (kirmizi→yesil, iki platform)
+
+**Dosya/satir**
+- `VDbChangeLog.pas` - `LogCryptoForSeg` imzasina `AAllowPlain: Boolean = False`
+  eklendi; anahtar verilmisse duz metin segment artik reddedilir (eski kosulsuz
+  `Exit(True)` kaldirildi).
+- `VDbChangeLog.pas` - yeni `LogSegNos`, `LogSegHeader`, `LogCheckSegChain`;
+  `TVdbChangeLog.Open` TUM segment zincirini dogrular; son segment duz metinse
+  sessiz atlama yerine `FError` + `Exit`.
+- `VDbChangeLog.pas` - yeni `VdbLogMigrateToEncrypted` + yardimcilari
+  `LogEncodeRecPlainToEnc`, `LogConvertSeg`, `LogVerifyEncSeg`; yalniz test
+  kancasi `VdbLogDebugMigrateAbortAfter`.
+- `tests/repl_v3/repl_v3.lpr` - yeni grup Q (`RunQ`, q1..q12); tasinabilir
+  `CopyWhole` (WSL fpc'de Windows `CopyFile` birimi yok).
+
+**Mekanizma ve etki (once)**
+`LogCryptoForSeg` duz metin segmentte kosulsuz `Exit(True)` yapiyordu: sifreli
+veritabaninda kalmis eski duz metin segmentler okunmaya devam ediyordu. `Open`
+yalniz SON segmenti denetliyor, duz metinse sessizce `FreeAndNil(FSeg)` +
+`OpenNewSeg(lastSeg + 1)` ile yeni sifreli segment aciyordu. Sonuc: (a) gecmis
+kayitlar diskte duz metin kaliyordu (gizlilik siniri), (b) karisik zincir
+(duz + sifreli) hicbir uyari olmadan kabul edilebiliyordu, (c) "sifrelendi"
+sanilan veritabaninin eski bolumu acikti.
+
+**Duzeltme**
+- Fail-closed okuma: anahtar verilmisse TUM segmentler ENC ve ayni `KeyId`
+  olmali; anahtar yoksa sifreli segment, anahtar varsa duz metin segment
+  reddedilir; karisik zincir reddedilir. `AAllowPlain` yalniz acik migration
+  yoluna plaintext okutur (varsayilan False).
+- `Open` once `LogCheckSegChain` calistirir; hicbir segment yazilmadan once
+  hata verir. Son segment duz metin olsa bile yeni segment ACILMAZ; `FError`
+  acikca migration onerir.
+- Acik, tek yonlu migration
+  `VdbLogMigrateToEncrypted(ADbPath, AKey, out AErr, out AConverted)`:
+  - SAF BAYT TRANSFORMU: mantiksal kayit yeniden kodlanmaz; baslik/seq/zaman/
+    tur/tablo/anahtar aynen korunur, yalniz yuk nonce + AES-CTR + HMAC ile
+    sarilir ve CRC yenilenir; segment basligi ENC + `KeyId` + CRC guncellenir;
+  - her segment once `.mig`'e yazilir, ANAHTARLA bastan sona dogrulanir (kayit
+    sayisi esitligi dahil), sonra `RenameFile` ile atomik yer degistirir;
+    kaynak `.plain` olarak ancak basarili dogrulama ve rename'den sonra silinir;
+  - ON DOGRULAMA: hicbir dosya degismeden once tum zincir tutarli ve sifreli
+    segmentler bizim anahtarimizla yazilmis olmali; yanlis anahtar hicbir seyi
+    degistirmez;
+  - nonce salt OS CSPRNG'den (SK19-03 ile ayni kural), hata fail-closed;
+  - kesinti sonrasi yeniden cagrilabilir: `.mig` her zaman yeniden uretilir,
+    `.plain` yalniz asil dosya yokken geri alinir, ikisi birden varsa "elle
+    inceleme" ile durur.
+- Test kancasi `VdbLogDebugMigrateAbortAfter` yalniz testte >0; uretimde 0.
+
+**Test (grup Q, 12 kontrol)**
+- q1-q2 (ASIL KANIT): sifresiz gunluk + commit'ler; anahtarla acilis
+  REDDEDILIR (`duz metin`).
+- q3-q5: migration basarili (conv>=1); sonrasi sifreli acilis `LastSeq`
+  korunur; `.mig`/`.plain` kalintisi yok, tum segmentler ENC.
+- q6-q7: yanlis anahtarla acilis reddi; sifreli gunluge yanlis anahtarla
+  migration reddi, dosya sayisi degismez, `.mig`/`.plain` olusmaz.
+- q8: kucuk SegMax ile cok segment; kanca 1 segment sonrasi kesinti, ikinci
+  kosu tamamlar, `LastSeq` kaybi yok.
+- q9: karisik zincir (sifreliye duz metin segment eklenir) fail-closed;
+  migration hepsini sifreli yapar.
+- q10: zaten sifreli gunlukte migration NO-OP (conv=0).
+- q11-q12: segmentler baska veritabanina kopyalanir; anahtarla acilir, sira ve
+  seq araligi korunur.
+
+**Kanit (kirmizi→yesil)**
+
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows yesil | 230 PASS, 0 FAIL | `build/s9/sk19_06_green` |
+| Windows kirmizi (HEAD `VDbChangeLog.pas` + yeni test) | 220 PASS, 8 FAIL (q2,q3,q5,q7,q8b,q8c,q9a,q10) | `build/s9/sk19_06_red` |
+| Windows yesil 2 (restore sonrasi) | 230 PASS, 0 FAIL | `build/s9/sk19_06_green2` |
+| Linux yesil (fpc 3.2.2) | 230 PASS, 0 FAIL | `build/s9/sk19_06_linux_green.txt` |
+| Linux kirmizi | 220 PASS, 8 FAIL (birebir ayni) | `build/s9/sk19_06_linux_red.txt` |
+| Linux yesil 2 (restore sonrasi) | 230 PASS, 0 FAIL | `build/s9/sk19_06_linux_green2.txt` |
+| Hedefli kapilar | 11/11 PASS | `build/s9/r62_gates.log` |
+| Regresyon kapilari | 9/9 PASS (repl_v3 230, sql_features 90) | `build/s9/r62_reg.log` |
+
+Kirmizi varyant: HEAD `VDbChangeLog.pas` + yalniz derleme sembolleri
+(`VdbLogMigrateToEncrypted` stub -> `False`, `VdbLogDebugMigrateAbortAfter`
+= 0); davranis eski, test dosyasi yeni. Kirmizi mesajlar eski davranisi
+gosterir; orn. `FAIL q2_sifreli_acilis_duz_metin_red - ` (hata bos: duz metin
+sessizce kabul), `FAIL q3_migration_basarili - conv=0 err=SK19-06 kirmizi
+varyant: migration yok`, `FAIL q8b_kesinti_bildirildi`, ve
+`FAIL q9a_karisik_zincir_kuruldu - hazirlik basarisiz`. Fixed dosya geri yuklendi; `fc /b` temiz.
+
+**Kalan sinir**
+- Migration acik bir operator islemidir; otomatik/politika tetikli degildir.
+  Sifreli veritabaninda duz metin segment varsa `Open` fail-closed kalir ve
+  migration cagrilana kadar gunluk kullanilamaz (guvenli taraf).
+- Migration sirasinda ayni veritabani baska bir surec tarafindan
+  ACILMAMALIDIR; bu islev kendi kilidini almaz. Yalniz backend kapaliyken
+  cagrilmalidir.
+- Donusum segment bazinda atomiktir; TUM gunluk icin all-or-nothing degildir.
+  Kesintide bir kisim segment sifreli, kalan duz kalabilir; yeniden cagri
+  tamamlar. Karisik ara durumda `Open` reddeder (sessiz kabul yok).
+- Disk-dolu/fsync arizasinda kaynak `.plain` olarak kalabilir; migration bu
+  durumda "elle inceleme" ile durur, veri kaybi olmaz.
+- Sifreleme anahtarinin kaybi migration'i imkansiz kilar; anahtar yedegi
+  disinda kurtarma yoktur (tasarim geregi).
+- WSL fpc 3.2.2'de `CopyFile` bulunmadigi icin testte tasinabilir `CopyWhole`
+  kullanildi; bu bir test altyapisi duzeltmesidir, urun kodu degil.
 
 **Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil)
 
