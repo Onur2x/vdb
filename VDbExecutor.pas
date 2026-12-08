@@ -23356,6 +23356,13 @@ var
   Sel: TSqlSelectStmt;
   txt: string;
 begin
+  { SKILL15: `CONCURRENTLY` ayristiriliyor (VDbParser.pas) ama eszamanli
+    yenileme YOK — asagidaki yol view'i Reset + yeniden yukleme ile BLOKLAYARAK
+    yeniler. Sessizce farkli davranmak yanlis soz verir; fail-closed reddet. }
+  if Stmt.Concurrently then
+    raise EVDbException.Create(ecUnsupported,
+      'REFRESH MATERIALIZED VIEW CONCURRENTLY desteklenmiyor: ' +
+      'eszamanli yenileme yok; CONCURRENTLY olmadan calistirin');
   if not FT.MaterializedViewExists(Stmt.ViewName) then
     raise EVDbException.Create(ecTableNotFound, 'materialized view yok: ' + Stmt.ViewName);
   txt := FT.GetMaterializedViewSelectText(Stmt.ViewName);

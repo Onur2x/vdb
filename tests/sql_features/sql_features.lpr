@@ -645,6 +645,73 @@ begin
   CloseAll;
 end;
 
+{ SF15 (SKILL15): MATERIALIZED VIEW yasam dongusu + CONCURRENTLY fail-closed.
+  Kanit zinciri: CREATE -> SELECT -> REFRESH -> kalicilik (yeniden acilis) -> DROP.
+  SKILL15 denetimi: `CONCURRENTLY` ayristiriliyor ama eszamanli yenileme YOK
+  (bloklayan reset). Bu yuzden komut sessizce farkli davranmak yerine
+  fail-closed REDDEDILMELI; test bunu negatif kontrol olarak kilitler. }
+procedure CaseMaterializedView;
+var
+  n: Int64;
+  ok: Boolean;
+begin
+  OpenFresh('mv');
+  Sq.Exec('CREATE TABLE src (id INTEGER PRIMARY KEY, v TEXT)');
+  Sq.Exec('INSERT INTO src (id, v) VALUES (1, ''a'')');
+  Sq.Exec('INSERT INTO src (id, v) VALUES (2, ''b'')');
+  Sq.Exec('INSERT INTO src (id, v) VALUES (3, ''c'')');
+
+  ok := TryExec(Sq, 'CREATE MATERIALIZED VIEW mv AS SELECT id, v FROM src', err);
+  Chk('SF15 CREATE MATERIALIZED VIEW', ok, err);
+  n := IntQ(Sq, 'SELECT COUNT(*) FROM mv');
+  Chk('SF15 ilk materyalizasyon 3 satir', n = 3, 'n=' + IntToStr(n));
+  Chk('SF15 MV icerik id=2', CellQ(Sq, 'SELECT v FROM mv WHERE id = 2') = 'b',
+    'v=' + CellQ(Sq, 'SELECT v FROM mv WHERE id = 2'));
+
+  { Kaynak degisir; MV eski materyalize degeri KORUMALI. }
+  Sq.Exec('INSERT INTO src (id, v) VALUES (4, ''d'')');
+  n := IntQ(Sq, 'SELECT COUNT(*) FROM mv');
+  Chk('SF15 kaynak degisince MV sabit kalir', n = 3, 'n=' + IntToStr(n));
+
+  ok := TryExec(Sq, 'REFRESH MATERIALIZED VIEW mv', err);
+  Chk('SF15 REFRESH MATERIALIZED VIEW', ok, err);
+  n := IntQ(Sq, 'SELECT COUNT(*) FROM mv');
+  Chk('SF15 REFRESH sonrasi 4 satir', n = 4, 'n=' + IntToStr(n));
+
+  { Negatif kontrol: CONCURRENTLY DESTEKLENMIYOR -> reddedilmeli. }
+  ok := TryExec(Sq, 'REFRESH MATERIALIZED VIEW CONCURRENTLY mv', err);
+  Chk('SF15 CONCURRENTLY fail-closed reddedilir', not ok,
+    'ok=' + BoolToStr(ok, True) + ' err=' + err);
+  Chk('SF15 CONCURRENTLY reddi nedeni bildirir', (not ok) and
+    (Pos('CONCURRENTLY', err) > 0) and (Pos('desteklenmiyor', err) > 0), err);
+  n := IntQ(Sq, 'SELECT COUNT(*) FROM mv');
+  Chk('SF15 CONCURRENTLY reddi veriyi bozmaz', n = 4, 'n=' + IntToStr(n));
+
+  { Kalicilik: yeniden acilis sonrasi MV ve satirlari yerinde. }
+  CloseAll;
+  Be := TVdbBackendV3.Create(GDb);
+  Tb := TVTableDb.CreateBackend(Be);
+  Tb.Open(GDir);
+  Sq := TVSql.Create(Tb);
+  n := IntQ(Sq, 'SELECT COUNT(*) FROM mv');
+  Chk('SF15 yeniden acilis sonrasi MV 4 satir', n = 4, 'n=' + IntToStr(n));
+
+  { DROP + kalicilik. }
+  ok := TryExec(Sq, 'DROP MATERIALIZED VIEW mv', err);
+  Chk('SF15 DROP MATERIALIZED VIEW', ok, err);
+  ok := TryExec(Sq, 'SELECT COUNT(*) FROM mv', err);
+  Chk('SF15 DROP sonrasi MV yok', (not ok) or (IntQ(Sq, 'SELECT COUNT(*) FROM mv') = -1), err);
+  CloseAll;
+  Be := TVdbBackendV3.Create(GDb);
+  Tb := TVTableDb.CreateBackend(Be);
+  Tb.Open(GDir);
+  Sq := TVSql.Create(Tb);
+  ok := TryExec(Sq, 'SELECT COUNT(*) FROM mv', err);
+  Chk('SF15 yeniden acilis sonrasi MV hala yok',
+    (not ok) or (IntQ(Sq, 'SELECT COUNT(*) FROM mv') = -1), err);
+  CloseAll;
+end;
+
 begin
   GPass := 0;
   GFail := 0;
@@ -687,6 +754,10 @@ begin
   try CaseAnalyzeStats except
     on E: Exception do begin Inc(GFail);
       WriteLn('FAIL SF14 beklenmeyen hata: ', E.ClassName, ': ', E.Message); end;
+  end;
+  try CaseMaterializedView except
+    on E: Exception do begin Inc(GFail);
+      WriteLn('FAIL SF15 beklenmeyen hata: ', E.ClassName, ': ', E.Message); end;
   end;
   WriteLn;
   WriteLn('SONUC: ', GPass, ' PASS, ', GFail, ' FAIL');

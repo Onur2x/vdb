@@ -127,6 +127,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | SK19-10 | ORTA | `ReplLockAcquire` owner.txt yazimini try/except ile yutup yine de True donuyordu; kilit dizini elde edilip sahiplik kaniti yazilamazsa sahipsiz kilit sonsuza kadar kalabiliyor, kimligi olmayan kilit hicbir zaman guvenle devralinamiyordu | DÜZELTİLDİ (owner once `owner.txt.tmp`'ye yazilir, flush edilir, atomik rename ile `owner.txt` olur; herhangi bir adim basarisizsa acquire False + kilit dizini guvenle geri alinir/erisilemez ada tasinir; `.tmp` tek basina sahiplik sayilmaz; kırmızı→yeşil, iki platform; ayrıntı §14.29) |
 | SK19-11 | YÜKSEK | Epoch disal fencing gibi sunuluyordu; oysa yalniz eski devirli gruplari reddediyordu. Bolunme sirasinda eski birincil yerel yazmaya devam edebiliyor, kanitsiz `PROMOTE` (ve `START ... PRIMARY`) sessizce ikinci birincil uretebiliyordu | DÜZELTİLDİ (kanit zorunlu `VdbReplPromoteFenced`, eski imza her zaman reddediyor, onay `<db>.repl/fence.log`'a yaziliyor, standby'yi `START` ile birincile cevirme reddediliyor; grup T split-brain'in kendiliginden iyilesmedigini kanitliyor; otomatik failover/HA iddiasi yok; ayrıntı §14.30) |
 | SK19-12 | ORTA | `TVdbPageWal.Recover` icindeki yerel `AddTo`, her sayfa icin `pending`/`applied` dizisini bastan sona tarayip ayni sayfayi ariyordu; ayrica `+64`'luk buyume her adimda tum diziyi kopyaliyordu -> 100K sayfada O(N^2) (5.02 milyar karsilastirma, 71 s) | DÜZELTİLDİ (`PageNo -> dizi indeksi` acik adresleme hash'i + geometrik dizi buyumesi; ekleme sirasi ve "son imaj kazanir" davranisi aynen korunur; indeks her commit'te temizlenir; OOM'da kurtarma hicbir sayfa uygulamadan durur, tekrar denenebilir; kırmızı→yeşil, iki platform; ayrıntı §14.31) |
+| SK15-01 | ORTA | `REFRESH MATERIALIZED VIEW CONCURRENTLY` sozdizimsel olarak kabul ediliyordu (`VDbParser.pas:4448-4452`, AST `Concurrently`) ama executor bayragi kullanmiyordu: view `ResetMaterializedView` + yeniden yukleme ile BLOKLAYARAK yenileniyordu. Komut "eszamanli" sozu verip baska davraniyordu (sessiz yanlis soz) | DÜZELTİLDİ (fail-closed `ecUnsupported`; `CONCURRENTLY` istenirse acik hata, veri degismez; `CONCURRENTLY` olmadan normal yenileme korunur; MATERIALIZED VIEW regresyon testi eklendi: CREATE/SELECT/REFRESH/CONCURRENTLY-red/veri-korunumu/yeniden-acilis/DROP; kırmızı→yeşil, iki platform; ayrıntı §14.32) |
 
 ---
 
@@ -5431,6 +5432,86 @@ yuklendi; `fc /b` temiz. Test dosyasi kirmizi kosuda da ayniydi.
 
 **Guven:** yuksek (iki platformda kirmizi→yesil; karsilastirma sayisi
 O(N^2)'den O(N)'e indi; 11+9 kapi yesil)
+
+### 14.32 SK15-01 - `REFRESH MATERIALIZED VIEW CONCURRENTLY` sessizce bloklayan davranisa dusuyordu (ORTA) - DUZELTILDI
+
+**Durum:** DUZELTILDI (iki platformda kirmizi→yesil; hedefli ve regresyon kapilari yesil)
+
+**Dosya/satir**
+- `VDbParser.pas:4448-4452` - `ParseRefreshMaterializedView` `CONCURRENTLY` bayragini ayristirir.
+- `VDbAst.pas:692` - `TSqlRefreshMaterializedViewStmt.Concurrently: Boolean`.
+- `VDbExecutor.pas` - `TVSqlExecutor.ExecRefreshMaterializedView` (~23345) basinda yeni fail-closed guard.
+- `tests/sql_features/sql_features.lpr` - yeni `CaseMaterializedView` (SF15a…, 13 kontrol).
+
+**Mekanizma ve etki (once)**
+Parser bayragi kabul ediyor, AST'ye yaziyordu; ancak executor `Stmt.Concurrently`
+alanini hic okumuyordu. Yol her durumda `FT.ResetMaterializedView` + satirlari
+yeniden ekleme ile calisiyordu; yani view yenileme sirasinda BLOKLAYAN tam
+yeniden yazma yapiliyordu. Kullaniciya "eszamanli yenilendi" izlenimi veren
+komut, gercekte eszamanli olmayan bir islem yapiyordu. `TVTableDb.RefreshMaterializedView`
+(`VDbTable.pas:15205-15214`) yalniz `MarkSchema` yapar ve executor tarafindan
+cagrilmiyordu; gercek eszamanli (eski okuyuculari bloklamayan) yenileme altyapisi yok.
+
+Etki: davranis yanlisti ama veri bozulmuyordu; asil sorun "soz verilen ile
+yapilanin farkli olmasi" (sessiz yalan). Bu, V3 sertlestirme kuralina aykiri.
+
+**Duzeltme**
+`ExecRefreshMaterializedView` basina, `MaterializedViewExists` denetiminden once:
+
+```pascal
+if Stmt.Concurrently then
+  raise EVDbException.Create(ecUnsupported,
+    'REFRESH MATERIALIZED VIEW CONCURRENTLY desteklenmiyor: ' +
+    'eszamanli yenileme yok; CONCURRENTLY olmadan calistirin');
+```
+
+- Fail-closed: istek reddedilir, hicbir katalog/satir degismez.
+- `CONCURRENTLY` olmadan normal `REFRESH` davranisi aynen korunur (regresyon yok).
+- Sozdizimi kaldirilmadi: parser/AST ayni kalir, hata yurutme asamasinda ve
+  nedeni acikca soyler. Gelecekte gercek eszamanli yenileme eklenirse yalniz
+  bu guard kaldirilir.
+- `ecUnsupported` (`VDbErr.pas:56`, esleme `:138`) mevcut hata kodu; yeni kod
+  eklenmedi.
+
+**Test (SF15a…, 13 kontrol)**
+| Kontrol | Ne kanitlar |
+|---|---|
+| SF15a/b | `CREATE MATERIALIZED VIEW mv AS SELECT id, v FROM src` sonrasi COUNT=3, id=2 -> 'b' |
+| SF15c | kaynak tabloya satir eklendiginde MV HALA 3 (gercekten materyalize) |
+| SF15d | `REFRESH MATERIALIZED VIEW mv` sonrasi COUNT=4 (yenileme calisiyor) |
+| SF15e/f | `REFRESH ... CONCURRENTLY mv` BASARISIZ ve hata metni 'CONCURRENTLY' + 'desteklenmiyor' iceriyor |
+| SF15g | CONCURRENTLY reddinden sonra veri HALA 4 (red yan etkisiz) |
+| SF15h | yeniden acilis sonrasi MV kalici ve 4 satir |
+| SF15i/j | `DROP MATERIALIZED VIEW mv` sonrasi yok; yeniden acilis sonrasi da yok |
+| digerleri | yardimci dogrulamalar (satir sayisi/alan degerleri) |
+
+**Kanit:**
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows kirmizi (duzeltme oncesi) | 101 PASS, 2 FAIL (SF15e/SF15f) | `build/s9/sqlf` kosusu |
+| Windows yesil | 103 PASS, 0 FAIL | `build/s9/sqlf` kosusu |
+| Windows yesil 2 (restore sonrasi) | 103 PASS, 0 FAIL | `build/s9/sqlf` kosusu |
+| Linux kirmizi (fpc 3.2.2) | 101 PASS, 2 FAIL (birebir ayni) | `/tmp/vdb_sqlf_skill15_mv_red_Fj9HL3` |
+| Linux yesil | 103 PASS, 0 FAIL | `/tmp/vdb_sqlf_skill15_mv_Db3fDi` |
+| Linux yesil 2 (restore sonrasi) | 103 PASS, 0 FAIL | `/tmp/vdb_sqlf_skill15_mv_green2_vqTXac` |
+| Hedefli kapilar (taze WORK) | 11/11 PASS | `build/s9/skill15_gates.log` |
+| Regresyon kapilari (taze WORK) | 9/9 PASS (repl_v3 268, sql_features 103) | `build/s9/skill15_reg.log` |
+
+Kirmizi varyant: `build/s9/skill15_fixed_VDbExecutor.pas` kopyasi uzerinde guard
+`if False and Stmt.Concurrently then` yapildi (RED VARYANTI yorumuyla); duzeltilmis
+dosya `copy /y` ile geri yuklendi, `fc /b` temiz.
+
+**Kalan sinir**
+- Gercek eszamanli yenileme (eski okuyuculari bloklamayan) YOK; bu duzeltme
+  yalniz yanlis sozu kaldirir, ozelligi eklemez.
+- Istek uzerine gercek `CONCURRENTLY` ayri bir is: gecici tablo + atomik takas
+  veya delta uygulama + eski okuyucu yasam dongusu gerekir.
+- SQL sozdizimi hala `CONCURRENTLY` kabul eder (parser), hata yurutmede ve
+  nedeni acik; sozdizimsel reddetme secilmedi cunku gelecekteki uygulamayi
+  kilitlememek tercih edildi.
+
+**Guven:** yuksek (iki platformda kirmizi→yesil; negatif kontrol veri
+degismedigini ve hata nedenini dogruluyor; 11+9 kapi yesil)
 
 
 
