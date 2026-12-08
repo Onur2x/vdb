@@ -26,7 +26,7 @@ uses
   VDbCore, VDbTable, VDbAst, VDbJson, VDbErr, VDbText, VDbXml, VDbSpatial,
   VDbRange, VDbParser, VDbTypes, VDbReplication, VDbParallel, VDbMonitor,
   VDbPlatform, VDbCost, VDbExtension, VDbVector, VDbArrow, VDbParquet,
-  VDbTrace, VDbChangeLog, VDbReplV3, VDbSpill, VDbDecimal;
+  VDbTrace, VDbChangeLog, VDbReplV3, VDbSpill, VDbDecimal, VDbJobs;
 
 const
   // F2-18: DISTINCT / UNION tekilleÅŸtirme sonucu ve set-op birlestirme
@@ -583,6 +583,15 @@ type
     { R-06: SHOW LOCKS - salt-okunur kilit teshisi (IVdbDiagHost). Yalniz
       gercek sayilar; desteklenmiyorsa 'n/a' + acik sinir. Esik/alarm YOK. }
     procedure ExecShowLocks(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+    { SK15-05: G4 bakim zamanlayicisi (isbirlikli). Kalici is defteri
+      (vdb_jobs.txt) + SQL CRUD. Arka plan parcacigi YOK: calistirma host'un
+      kendi thread'inden TVdbJobRegistry.RunDue ile yapilir. Yalniz
+      ANALYZE/VACUUM/REINDEX/CHECKPOINT/BACKUP komutlari kabul edilir. }
+    procedure ExecCreateJob(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+    procedure ExecDropJob(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+    procedure ExecAlterJob(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+    procedure ExecShowJobs(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+    function JobRegistryPath: string;
     { ORDER BY tek kolon ve bu kolon indeksliyse, satirlar INDeks sirasiyla
       okunur; OFFSET/LIMIT erken uygulanir. "ORDER BY n LIMIT 10" 100.000
       satirlik tabloda ~900 ms yerine ~0 ms surer.
@@ -25797,6 +25806,11 @@ begin
     admShowHealth:   ExecShowHealth(Stmt, Res);
     admAdvise:       ExecAdvise(Stmt, Res);
     admShowLocks:    ExecShowLocks(Stmt, Res);
+    // SK15-05: G4 bakim zamanlayicisi (kalici is defteri; arka plan parcacigi YOK)
+    admCreateJob:    ExecCreateJob(Stmt, Res);
+    admDropJob:      ExecDropJob(Stmt, Res);
+    admAlterJob:     ExecAlterJob(Stmt, Res);
+    admShowJobs:     ExecShowJobs(Stmt, Res);
   else
     Res.Affected := 0; Res.Msg := 'OK';
   end;
@@ -26320,6 +26334,115 @@ begin
   Res.Msg := Stmt.TableName + ': ' + IntToStr(np) + ' bolum, ' +
     IntToStr(Length(rows)) + ' satir';
 end;
+
+{ ------------------------------------------------------------
+  SK15-05: G4 bakim zamanlayicisi
+    Kalici is defteri (vdb_jobs.txt) + SQL CRUD. Arka plan parcacigi
+    YOKTUR: yurutme host'un kendi thread'inden TVdbJobRegistry.RunDue ile
+    yapilir. Bu bilincli bir tasarimdir; executor/SQL katmaninda kilit
+    olmadigi icin arka plan parcacigindan TVSql.Exec cagirmak yaris uretir.
+  //---------------------------------------------------------- }
+function TVSqlExecutor.JobRegistryPath: string;
+begin
+  Result := FT.Dir + VDB_JOBS_FILE;
+end;
+
+procedure TVSqlExecutor.ExecCreateJob(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+var
+  reg: TVdbJobRegistry;
+  err: string;
+begin
+  reg := TVdbJobRegistry.Create(JobRegistryPath);
+  try
+    if not reg.Load then
+      raise EVDbException.Create(ecIOError, 'is defteri okunamadi: ' + reg.LastError);
+    if not reg.Add(Stmt.JobName, Stmt.JobCommand, Stmt.JobIntervalSec, err) then
+      raise EVDbException.Create(ecInvalidArgument, err);
+    if not reg.Save then
+      raise EVDbException.Create(ecIOError, 'is defteri yazilamadi: ' + reg.LastError);
+    Res.Affected := 1;
+    Res.Msg := 'is olusturuldu: ' + Stmt.JobName;
+  finally
+    reg.Free;
+  end;
+end;
+
+procedure TVSqlExecutor.ExecDropJob(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+var
+  reg: TVdbJobRegistry;
+begin
+  reg := TVdbJobRegistry.Create(JobRegistryPath);
+  try
+    if not reg.Load then
+      raise EVDbException.Create(ecIOError, 'is defteri okunamadi: ' + reg.LastError);
+    if not reg.Remove(Stmt.JobName) then
+      raise EVDbException.Create(ecNotFound, 'is bulunamadi: ' + Stmt.JobName);
+    if not reg.Save then
+      raise EVDbException.Create(ecIOError, 'is defteri yazilamadi: ' + reg.LastError);
+    Res.Affected := 1;
+    Res.Msg := 'is silindi: ' + Stmt.JobName;
+  finally
+    reg.Free;
+  end;
+end;
+
+procedure TVSqlExecutor.ExecAlterJob(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+var
+  reg: TVdbJobRegistry;
+begin
+  reg := TVdbJobRegistry.Create(JobRegistryPath);
+  try
+    if not reg.Load then
+      raise EVDbException.Create(ecIOError, 'is defteri okunamadi: ' + reg.LastError);
+    if not reg.SetEnabled(Stmt.JobName, Stmt.JobAction = 'ENABLE') then
+      raise EVDbException.Create(ecNotFound, 'is bulunamadi: ' + Stmt.JobName);
+    if not reg.Save then
+      raise EVDbException.Create(ecIOError, 'is defteri yazilamadi: ' + reg.LastError);
+    Res.Affected := 1;
+    Res.Msg := 'is guncellendi: ' + Stmt.JobName + ' ' + Stmt.JobAction;
+  finally
+    reg.Free;
+  end;
+end;
+
+procedure TVSqlExecutor.ExecShowJobs(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+var
+  reg: TVdbJobRegistry;
+  j: TVdbJob;
+  i: Integer;
+begin
+  reg := TVdbJobRegistry.Create(JobRegistryPath);
+  try
+    if not reg.Load then
+      raise EVDbException.Create(ecIOError, 'is defteri okunamadi: ' + reg.LastError);
+    SetLength(Res.Fields, 7);
+    Res.Fields[0] := 'name';
+    Res.Fields[1] := 'command';
+    Res.Fields[2] := 'every_sec';
+    Res.Fields[3] := 'enabled';
+    Res.Fields[4] := 'runs';
+    Res.Fields[5] := 'fails';
+    Res.Fields[6] := 'last_status';
+    SetLength(Res.Rows, reg.Count);
+    for i := 0 to reg.Count - 1 do
+    begin
+      j := reg.GetJob(i);
+      SetLength(Res.Rows[i], 7);
+      Res.Rows[i][0] := j.Name;
+      Res.Rows[i][1] := j.Command;
+      Res.Rows[i][2] := IntToStr(j.IntervalSec);
+      if j.Enabled then Res.Rows[i][3] := '1' else Res.Rows[i][3] := '0';
+      Res.Rows[i][4] := IntToStr(j.RunCount);
+      Res.Rows[i][5] := IntToStr(j.FailCount);
+      Res.Rows[i][6] := j.LastStatus;
+    end;
+    Res.Affected := reg.Count;
+    Res.Msg := IntToStr(reg.Count) + ' is';
+  finally
+    reg.Free;
+  end;
+end;
+
 
 { ------------------------------------------------------------
   ExecShowStats (R-24, 2026-10-13)

@@ -4664,7 +4664,12 @@ end;
   ============================================================ }
 
 function TVDbParser.ParseAdmin(const Kw1, Kw2: string): TSqlAdminStmt;
-var T, U: string; st: TSqlAdminStmt;
+var
+  T, U: string;
+  st: TSqlAdminStmt;
+  { SK15-05: CREATE JOB aralik cozumlemesi }
+  JobN, JobMult: Int64;
+  JobUnit: string;
 begin
   // Kw1 = ilk keyword (CREATE/DROP/OPEN/CLOSE/BACKUP/VERIFY/VACUUM/REINDEX/SHOW/LIST)
   // Kw2 = ikinci keyword (DATABASE, TABLES vs.) - bazi durumlarda bos
@@ -4803,6 +4808,57 @@ begin
     Exit(st);
   end;
 
+  // ---- SK15-05: G4 bakim zamanlayicisi (isbirlikli; arka plan parcacigi YOK) ----
+  // CREATE JOB <ad> EVERY <n> <SECOND|MINUTE|HOUR> RUN '<komut>'
+  if (Kw1 = 'CREATE') and (Kw2 = 'JOB') then
+  begin
+    st := TSqlAdminStmt.Create(admCreateJob);
+    ExpectToken(T); st.JobName := VDbNorm(T);
+    Expect('EVERY');
+    ExpectToken(T);
+    JobN := StrToInt64Def(T, 0);
+    if JobN <= 0 then
+      raise EVDbException.CreateFmt(ecSyntaxError,
+        'CREATE JOB: EVERY <n> icin pozitif tam sayi gerekir, "%s" bulundu', [T]);
+    ExpectToken(T);
+    JobUnit := UpperCase(T);
+    JobMult := 0;
+    if (JobUnit = 'SECOND') or (JobUnit = 'SECONDS') or (JobUnit = 'SEC') then JobMult := 1
+    else if (JobUnit = 'MINUTE') or (JobUnit = 'MINUTES') or (JobUnit = 'MIN') then JobMult := 60
+    else if (JobUnit = 'HOUR') or (JobUnit = 'HOURS') then JobMult := 3600;
+    if JobMult = 0 then
+      raise EVDbException.CreateFmt(ecSyntaxError,
+        'CREATE JOB: aralik birimi SECOND, MINUTE veya HOUR olmali, "%s" bulundu', [T]);
+    if JobN * JobMult > 31536000 then
+      raise EVDbException.Create(ecSyntaxError,
+        'CREATE JOB: aralik en fazla 31536000 saniye (365 gun) olabilir');
+    st.JobIntervalSec := Integer(JobN * JobMult);
+    Expect('RUN');
+    ExpectToken(T);
+    st.JobCommand := VDbUnquote(T);
+    Exit(st);
+  end;
+
+  if (Kw1 = 'DROP') and (Kw2 = 'JOB') then
+  begin
+    st := TSqlAdminStmt.Create(admDropJob);
+    ExpectToken(T); st.JobName := VDbNorm(T);
+    Exit(st);
+  end;
+
+  // ALTER JOB <ad> ENABLE|DISABLE
+  if (Kw1 = 'ALTER') and (Kw2 = 'JOB') then
+  begin
+    st := TSqlAdminStmt.Create(admAlterJob);
+    ExpectToken(T); st.JobName := VDbNorm(T);
+    ExpectToken(T);
+    st.JobAction := UpperCase(T);
+    if (st.JobAction <> 'ENABLE') and (st.JobAction <> 'DISABLE') then
+      raise EVDbException.CreateFmt(ecSyntaxError,
+        'ALTER JOB: ENABLE veya DISABLE bekleniyor, "%s" bulundu', [T]);
+    Exit(st);
+  end;
+
   if Kw1 = 'SHOW' then
   begin
     if PeekToken = 'REPLICATION' then
@@ -4860,6 +4916,8 @@ begin
   begin
     U := PeekToken;
     if U = 'TABLES' then begin NextToken(T); Exit(TSqlAdminStmt.Create(admShowTables)); end;
+    // SK15-05: SHOW JOBS — bakim zamanlayicisi is listesi (salt okunur)
+    if U = 'JOBS' then begin NextToken(T); Exit(TSqlAdminStmt.Create(admShowJobs)); end;
     if U = 'DATABASES' then begin NextToken(T); Exit(TSqlAdminStmt.Create(admListDbs)); end;
     // R-21: SHOW EXTENSIONS — yuklu extension listesi
     if U = 'EXTENSIONS' then begin NextToken(T); Exit(TSqlAdminStmt.Create(admShowExtensions)); end;
@@ -4918,7 +4976,7 @@ begin
       Exit(st);
     end;
     raise EVDbException.CreateFmt(ecSyntaxError,
-      '"%s" sonrasi TABLES, DATABASES, INDEXES, PARTITIONS, STATS, WAL, PAGE, HOTSPOTS, HEALTH, LOCKS veya CREATE TABLE bekleniyor', [Kw1]);
+      '"%s" sonrasi TABLES, DATABASES, INDEXES, PARTITIONS, STATS, WAL, PAGE, HOTSPOTS, HEALTH, LOCKS, JOBS veya CREATE TABLE bekleniyor', [Kw1]);
   end;
 
   // 2026-10-04: DESCRIBE t  /  DESC t   (MySQL/PostgreSQL uyumu)
@@ -5548,6 +5606,7 @@ begin
     else if U2 = 'DATABASE'  then Result := ParseAdmin('CREATE', 'DATABASE')
     else if U2 = 'REPLICATION' then Result := ParseAdmin('CREATE', 'REPLICATION')
     else if U2 = 'EXTENSION' then Result := ParseAdmin('CREATE', 'EXTENSION')
+    else if U2 = 'JOB' then Result := ParseAdmin('CREATE', 'JOB')
     else raise EVDbException.CreateFmt(ecSyntaxError, 'CREATE sonrasi bilinmeyen: "%s" (%s)', [T, CurPos]);
   end
   else if U = 'DROP' then
@@ -5570,6 +5629,7 @@ begin
     else if U2 = 'DATABASE' then Result := ParseAdmin('DROP', 'DATABASE')
     else if U2 = 'REPLICATION' then Result := ParseAdmin('DROP', 'REPLICATION')
     else if U2 = 'EXTENSION' then Result := ParseAdmin('DROP', 'EXTENSION')
+    else if U2 = 'JOB' then Result := ParseAdmin('DROP', 'JOB')
     else if U2 = 'ROLE' then begin FLastMainToken := 'DROP'; Result := ParseRole; end
     else if U2 = 'POLICY' then
     begin
@@ -5594,6 +5654,8 @@ begin
       Result := TSqlAdminStmt.Create(admAlterDbKey);
       (Result as TSqlAdminStmt).NewKeyPassword := T;
     end
+    // SK15-05: ALTER JOB <ad> ENABLE|DISABLE
+    else if UpperCase(T) = 'JOB' then Result := ParseAdmin('ALTER', 'JOB')
     else raise EVDbException.CreateFmt(ecSyntaxError,
       'ALTER sonrasi bilinmeyen: "%s"', [T]);
   end

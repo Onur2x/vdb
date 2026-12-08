@@ -10,13 +10,14 @@ program skill15_evidence;
     SE3  VDbParallel: isci havuzu, parca dagitimi, seri esdegerlik, hata
     SE4  VDbTrace   : span agaci, JSON/OTLP govdesi, endpoint ayristirma
     SE5  TimeTravel : ParseSnapshotSpec, WAL gecmisi, SQL AS OF SEQUENCE
-    SE6  CBO        : VDbCost modeli + EXPLAIN'in gercek scan secimi }
+    SE6  CBO        : VDbCost modeli + EXPLAIN'in gercek scan secimi
+    SE7  Jobs (G4)  : bakim zamanlayicisi - defter, due, RunDue, SQL yuzeyi }
 {$mode delphi}{$H+}
 uses
   {$IFDEF UNIX}cthreads,{$ENDIF}
   SysUtils, Classes, Math,
   VDbTypes, VDbJson, VDbErr,
-  VDbVector, VDbParallel, VDbTrace, VDbCost,
+  VDbVector, VDbParallel, VDbTrace, VDbCost, VDbJobs,
   VDbCore, VDbTable, VDbSql, VDbBackendApi, VDbBackendV3, VDbTimeTravel;
 
 var
@@ -816,6 +817,187 @@ begin
   end;
 end;
 
+var
+  GJobRanCount: Integer;
+  GJobRanCmd: string;
+
+function JobRunner(const ACommand: string; out AErr: string): Boolean;
+begin
+  AErr := '';
+  Inc(GJobRanCount);
+  GJobRanCmd := ACommand;
+  Result := True;
+end;
+
+{ ==================================================================== }
+{ SE7 - G4 bakim zamanlayicisi (isbirlikli; arka plan parcacigi YOK)   }
+{ ==================================================================== }
+procedure CaseJobs;
+var
+  be: TVdbBackendV3;
+  tb: TVTableDb;
+  sq: TVSql;
+  dir, upath: string;
+  reg: TVdbJobRegistry;
+  r: TSqlResult;
+  rep: TVdbJobRunInfoArray;
+  err: string;
+  sec: Integer;
+  ok: Boolean;
+  sawErr: Boolean;
+begin
+  { --- komut siniri (fail-closed) --- }
+  Chk('SE7 ANALYZE kabul', VdbJobCommandAllowed('ANALYZE t'));
+  Chk('SE7 VACUUM kabul', VdbJobCommandAllowed('VACUUM'));
+  Chk('SE7 REINDEX kabul', VdbJobCommandAllowed('REINDEX'));
+  Chk('SE7 CHECKPOINT kabul', VdbJobCommandAllowed('CHECKPOINT'));
+  Chk('SE7 BACKUP kabul', VdbJobCommandAllowed('BACKUP TO ''x'''));
+  Chk('SE7 INSERT reddedilir', not VdbJobCommandAllowed('INSERT INTO t VALUES (1)'));
+  Chk('SE7 DROP TABLE reddedilir', not VdbJobCommandAllowed('DROP TABLE t'));
+  Chk('SE7 SELECT reddedilir', not VdbJobCommandAllowed('SELECT 1'));
+  Chk('SE7 cok cumleli (;) reddedilir',
+    not VdbJobCommandAllowed('ANALYZE t; DROP TABLE t'));
+  Chk('SE7 bos komut reddedilir', not VdbJobCommandAllowed('   '));
+
+  { --- aralik ayristirma --- }
+  Chk('SE7 30 SECOND = 30', VdbJobParseIntervalSec('30 SECOND', sec) and (sec = 30),
+    IntToStr(sec));
+  Chk('SE7 5 MINUTE = 300', VdbJobParseIntervalSec('5 minute', sec) and (sec = 300),
+    IntToStr(sec));
+  Chk('SE7 2 HOUR = 7200', VdbJobParseIntervalSec('2 HOUR', sec) and (sec = 7200),
+    IntToStr(sec));
+  Chk('SE7 birimsiz 90 = 90', VdbJobParseIntervalSec('90', sec) and (sec = 90),
+    IntToStr(sec));
+  Chk('SE7 bozuk aralik reddedilir', not VdbJobParseIntervalSec('abc', sec));
+
+  dir := IncludeTrailingPathDelimiter(GetTempDir) + 'vdb_skill15_jobs_' +
+    IntToStr(GetProcessID);
+  Wipe(dir);
+  ForceDirectories(dir);
+  upath := dir + 'unit_jobs.txt';
+
+  { --- defter: ekle / ada gore bul / kalicilik / due / RunDue --- }
+  reg := TVdbJobRegistry.Create(upath);
+  try
+    Chk('SE7 bos defter yuklenir', reg.Load and (reg.Count = 0),
+      IntToStr(reg.Count));
+    ok := reg.Add('j1', 'ANALYZE t', 60, err);
+    Chk('SE7 is eklenir', ok, err);
+    ok := reg.Add('j1', 'VACUUM', 60, err);
+    Chk('SE7 ayni ad reddedilir', (not ok) and (Pos('zaten var', err) > 0), err);
+    ok := reg.Add('bad', 'DROP TABLE t', 60, err);
+    Chk('SE7 kotu komut eklenmez', (not ok) and (Pos('izinli degil', err) > 0), err);
+    ok := reg.Add('j2', 'VACUUM', 60, err);
+    Chk('SE7 ikinci is eklenir', ok, err);
+    Chk('SE7 Find harf duyarsiz', reg.Find('J1') = 0, IntToStr(reg.Find('J1')));
+    Chk('SE7 Find yok -> -1', reg.Find('nope') = -1);
+    Chk('SE7 ilk firsatta due=2', reg.DueCount(1000000) = 2,
+      IntToStr(reg.DueCount(1000000)));
+    Chk('SE7 defter kaydedilir', reg.Save, reg.LastError);
+  finally
+    reg.Free;
+  end;
+
+  reg := TVdbJobRegistry.Create(upath);
+  try
+    Chk('SE7 kalici defter yeniden yuklenir', reg.Load and (reg.Count = 2),
+      IntToStr(reg.Count));
+    Chk('SE7 komut kalici', reg.GetJob(1).Command = 'VACUUM',
+      reg.GetJob(1).Command);
+    Chk('SE7 runner yok -> fail-closed',
+      reg.RunDue(1000000, nil, rep, err) = -1, err);
+    Chk('SE7 runner yok -> LastRun degismez', reg.GetJob(0).LastRunUnix = 0,
+      IntToStr(reg.GetJob(0).LastRunUnix));
+
+    GJobRanCount := 0;
+    GJobRanCmd := '';
+    Chk('SE7 RunDue 2 is calistirir',
+      reg.RunDue(1000000, JobRunner, rep, err) = 2, err);
+    Chk('SE7 runner gercekten cagrildi', GJobRanCount = 2,
+      IntToStr(GJobRanCount));
+    Chk('SE7 rapor 2 satir', Length(rep) = 2, IntToStr(Length(rep)));
+    Chk('SE7 RunCount=1', reg.GetJob(0).RunCount = 1,
+      IntToStr(reg.GetJob(0).RunCount));
+    Chk('SE7 LastStatus=ok', reg.GetJob(0).LastStatus = 'ok',
+      reg.GetJob(0).LastStatus);
+    Chk('SE7 LastRun guncellendi', reg.GetJob(0).LastRunUnix = 1000000,
+      IntToStr(reg.GetJob(0).LastRunUnix));
+    Chk('SE7 hemen sonra due=0', reg.DueCount(1000010) = 0,
+      IntToStr(reg.DueCount(1000010)));
+    Chk('SE7 60 sn sonra due=2', reg.DueCount(1000060) = 2,
+      IntToStr(reg.DueCount(1000060)));
+    Chk('SE7 j1 devre disi', reg.SetEnabled('j1', False));
+    Chk('SE7 devre disi sonrasi due=1', reg.DueCount(1000060) = 1,
+      IntToStr(reg.DueCount(1000060)));
+    Chk('SE7 devre disi hali kaydedilir', reg.Save, reg.LastError);
+  finally
+    reg.Free;
+  end;
+
+  reg := TVdbJobRegistry.Create(upath);
+  try
+    Chk('SE7 enabled=0 kalici', reg.Load and (not reg.GetJob(0).Enabled));
+    Chk('SE7 RunCount kalici', reg.GetJob(0).RunCount = 1);
+    Chk('SE7 Remove j1', reg.Remove('j1'));
+    Chk('SE7 Remove sonrasi Count=1', reg.Count = 1, IntToStr(reg.Count));
+  finally
+    reg.Free;
+  end;
+
+  { --- SQL yuzeyi: gercek v3 veritabani + SHOW JOBS + ALTER/DROP --- }
+  be := TVdbBackendV3.Create(dir + 'jobs.odb');
+  tb := nil;
+  sq := nil;
+  try
+    tb := TVTableDb.CreateBackend(be);
+    tb.Open(dir);
+    sq := TVSql.Create(tb);
+    sq.Exec('CREATE TABLE t (id INTEGER PRIMARY KEY)');
+    sq.Exec('INSERT INTO t (id) VALUES (1)');
+
+    Chk('SE7 SQL CREATE JOB calisir',
+      sq.Exec('CREATE JOB j1 EVERY 1 HOUR RUN ''ANALYZE t''').Affected = 1);
+
+    r := sq.Exec('SHOW JOBS');
+    Chk('SE7 SHOW JOBS 7 kolon', Length(r.Fields) = 7, IntToStr(Length(r.Fields)));
+    Chk('SE7 SHOW JOBS j1 satiri', (Length(r.Rows) = 1) and
+      (Trim(r.Rows[0][0]) = 'j1'), Cell0(r));
+    Chk('SE7 SHOW JOBS komut', (Length(r.Rows) = 1) and
+      (Trim(r.Rows[0][1]) = 'ANALYZE t'));
+    Chk('SE7 SHOW JOBS every_sec=3600', (Length(r.Rows) = 1) and
+      (Trim(r.Rows[0][2]) = '3600'));
+    Chk('SE7 SHOW JOBS enabled=1', (Length(r.Rows) = 1) and
+      (Trim(r.Rows[0][3]) = '1'));
+
+    Chk('SE7 SQL ALTER JOB DISABLE calisir',
+      sq.Exec('ALTER JOB j1 DISABLE').Affected = 1);
+    r := sq.Exec('SHOW JOBS');
+    Chk('SE7 DISABLE sonrasi enabled=0', (Length(r.Rows) = 1) and
+      (Trim(r.Rows[0][3]) = '0'), Cell0(r));
+
+    Chk('SE7 SQL DROP JOB calisir', sq.Exec('DROP JOB j1').Affected = 1);
+    r := sq.Exec('SHOW JOBS');
+    Chk('SE7 DROP sonrasi is yok', Length(r.Rows) = 0,
+      IntToStr(Length(r.Rows)));
+
+    { izinli olmayan komut SQL yuzeyinde de reddedilir }
+    sawErr := False;
+    try
+      sq.Exec('CREATE JOB bad EVERY 1 HOUR RUN ''INSERT INTO t VALUES (1)''');
+    except
+      on E: Exception do sawErr := True;
+    end;
+    Chk('SE7 SQL kotu komut hata verir', sawErr);
+    r := sq.Exec('SHOW JOBS');
+    Chk('SE7 SQL kotu komut is olusturmaz', Length(r.Rows) = 0,
+      IntToStr(Length(r.Rows)));
+  finally
+    if sq <> nil then sq.Free;
+    if tb <> nil then tb.Free;
+    be := nil;
+  end;
+end;
+
 begin
   try
     CaseVector;
@@ -869,6 +1051,15 @@ begin
     begin
       Inc(GFail);
       WriteLn('FAIL SE6 beklenmeyen hata: ', E.ClassName, ': ', E.Message);
+    end;
+  end;
+  try
+    CaseJobs;
+  except
+    on E: Exception do
+    begin
+      Inc(GFail);
+      WriteLn('FAIL SE7 beklenmeyen hata: ', E.ClassName, ': ', E.Message);
     end;
   end;
 

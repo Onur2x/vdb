@@ -858,7 +858,9 @@ type
     // R-65: salt-okunur saglik ozeti ve oneriler; esik/alarm YOKTUR
     admShowHealth, admAdvise,
     { R-06: SHOW LOCKS - salt-okunur kilit teshisi. Esik/alarm YOK. }
-    admShowLocks
+    admShowLocks,
+    // SK15-05: G4 bakim zamanlayicisi (isbirlikli; arka plan parcacigi YOK)
+    admCreateJob, admDropJob, admAlterJob, admShowJobs
   );
 
   TSqlAdminStmt = class(TSqlStmtNode)
@@ -893,6 +895,11 @@ type
     // R-21: Extension/Plugin
     ExtName: string;        // extension adi
     ExtPath: string;        // CREATE EXTENSION ... FROM 'yol' (opsiyonel)
+    // SK15-05: G4 bakim zamanlayicisi
+    JobName: string;        // is adi
+    JobCommand: string;     // calistirilacak komut (ANALYZE/VACUUM/...)
+    JobAction: string;      // ALTER JOB: ENABLE | DISABLE
+    JobIntervalSec: Integer; // aralik (saniye)
     constructor Create(AKind: TAdminKind);
   end;
 
@@ -2146,6 +2153,10 @@ begin
   BackupPath := '';
   IfExists := False;
   IfNotExists := False;
+  JobName := '';
+  JobCommand := '';
+  JobAction := '';
+  JobIntervalSec := 0;
 end;
 
 { TSqlJsonStmt }

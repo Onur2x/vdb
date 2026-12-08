@@ -131,6 +131,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | SK15-02 | ORTA | Vektor/HNSW (`VDbVector`), VECTOR SQL yuzyeyi, paralel isci havuzu (`VDbParallel`), tracing (`VDbTrace`) ve time-travel (`VDbTimeTravel`) kodda ve SQL yuzyeyinde vardi ama hicbir kapida gercek sonucla olculmuyordu; kanit zincirinin son halkasi (test) kopuktu. `AS OF SEQUENCE` yalniz v3 sayfa motorunda gercek gecmis uretir; v2 KV yolunda tablo yazimi WAL uretmedigi icin gecmis yoktur ve fail-closed olmaliydi — bu davranis da test edilmemisdi. | TEST EKLENDİ (`tests/skill15_evidence/skill15_evidence.lpr`, 89 kontrol: SE1 25 / SE2 7 / SE3 18 / SE4 20 / SE5 19). 5 kasitli mutasyonla kirmizi (80 PASS / 9 FAIL, iki platform, birebir ayni kontroller), restore sonrasi yesil (89/0, iki platform). Olculen sinirlar (KV WAL yok, HNSW esigi 512, export ag testi yok) dokumante edildi. Ayri karar gerekir: suite kalici kapi listesine eklenmedi (kapı sayıları sabit tutuluyor); ayrıntı §14.33 |
 | SK15-03 | ORTA | SKILL15 denetimi "maliyet tabanli plan secimi yok" diyordu; gercekte `VDbCost` CBO'su hem `NarrowRows` icindeki gercek yurutme kararinda (6501-6517) hem `ExecExplain`'de vardi, ama hicbir kapida olculmuyordu. Gercek farklar: ANALYZE edilmemis tabloda maliyet karari yok; `TryIndexCount`/`TryIndexOrder` maliyete bakmaz (tasarim geregi); JOIN yurutme sirasi maliyete bakmaz (yalniz EXPLAIN metninde `VdbJoinOuterFirst`). | OLCULDU + DOKUMANTE EDILDI (§14.34; SE6 28 kontrol, suite 89 -> 117). Tek karar noktasi `VdbIndexIsSelective` mutasyonu iki platformda 112 PASS / 5 FAIL, restore sonrasi 117/0. Kod degisikligi yapilmadi: yurutmedeki scan secimi zaten CBO'lu; JOIN sirasi veri kaybi riski tasidigi icin ayri karar |
 | SK15-04 | ORTA | G4 (job/schedule) ve G5 (event/pub-sub) gercekten yok (Parser/AST/Executor/Storage'da tek eslesme yok). Uygulamayi bloke eden olculen gercek: `VDbSql.pas`/`VDbExecutor.pas` icinde hicbir kilit yok (kilitler yalniz alt katmanlarda) — arka plan parcacigindan `TVSql.Exec` cagirmak yaris uretir. | KAPSAM OLCULDU, UYGULANMADI (§14.35; bilincli karar). Dogru sira: komut serilestirme noktasi -> kalici `jobs` tablosu + `SHOW JOBS` -> yalniz kuyruktan calisan zamanlayici -> sonra G5. Onerilen guvenli ilk dilim: zamanlayici yalniz bakim komutlari (ANALYZE/VACUUM/REINDEX/checkpoint/BACKUP) calistirsin; kullanici SQL'i ikinci adim |
+| SK15-05 | ORTA | G4'un guvenli ilk dilimi YOKTU: kalici is defteri, `CREATE/DROP/ALTER JOB`, `SHOW JOBS` ve zamanlanmis bakim calistirma yolu. | UYGULANDI (§14.36): `VDbJobs.pas` (kalici defter + fail-closed komut siniri + `RunDue`), AST/Parser/Executor/TVTableDb yuzeyi. **Arka plan parcacigi YOK** (olculen kilit eksikligi nedeniyle); zamanlayici isbirlikli: host kendi thread'inden `RunDue` cagirir. SE7 39 kontrol (suite 172). Iki mutasyonla kirmizi 157/15 iki platformda birebir ayni, restore sonrasi 172/0; kapilar 11/11 + 9/9 |
 
 ---
 
@@ -5710,6 +5711,88 @@ ikinci adim olarak komut kuyruguna baglanir.
 **Guven:** yuksek (yoklugu grep ile, engelleyici bulgu kilit aramasiyla dogrulandi;
 iki platformda uygulanacak bir degisiklik olmadigi icin kirmizi/yesil kanit yok —
 bu bir kod degisikligi degil, kapsam olcumudur)
+
+### 14.36 SK15-05 - G4'un guvenli ilk dilimi: bakim zamanlayicisi (jobs + SHOW JOBS) (ORTA) - UYGULANDI
+
+**Durum:** UYGULANDI (iki platformda kirmizi→yesil: 157 PASS / 15 FAIL -> 172 PASS / 0 FAIL)
+
+**Neden arka plan parcacigi YOK.** §14.35'te olculdu: `VDbSql.pas`/`VDbExecutor.pas`
+icinde hicbir kilit yok; arka plan parcacigindan `TVSql.Exec` cagirmak yaris uretir.
+Bir zamanlayici parcacigi bu yarisi "Sleep ile gizleme" ya da yarisi yeniden ucretmek
+anlamina gelirdi. Bunun yerine **isbirlikli (cooperative)** tasarim secildi: kalici is
+defteri + SQL CRUD, ve calistirmayi **host kendi thread'inden** `TVdbJobRegistry.RunDue`
+ile yapar. Boylece sozlesme acik; sessiz yaris yok.
+
+**Dosya/satir**
+- `VDbJobs.pas` - YENI birim (bagimlilik yalniz SysUtils/Classes; VDbSql/VDbExecutor'a
+  bagimli degil -> dongu yok). `TVdbJob`, `TVdbJobRunInfo`, `TVdbJobRunFn`,
+  `VdbJobCommandAllowed`/`Keyword`/`ParseIntervalSec`/`FormatInterval`, `TVdbJobRegistry`.
+- `VDbAst.pas` - `TAdminKind` + `admCreateJob/admDropJob/admAlterJob/admShowJobs`;
+  `TSqlAdminStmt` icin `JobName/JobCommand/JobAction/JobIntervalSec`.
+- `VDbParser.pas` - `ParseAdmin` icinde `CREATE JOB <ad> EVERY <n> <SECOND|MINUTE|HOUR>
+  RUN '<komut>'`, `DROP JOB`, `ALTER JOB ... ENABLE|DISABLE`, `SHOW JOBS`; hata
+  mesajina `JOBS`; ana dispatch'te `U2='JOB'` dallari.
+- `VDbTable.pas` - `property Dir: string read FDir;` (defter yolu; arayuze dokunmaz).
+- `VDbExecutor.pas` - `uses VDbJobs`; `ExecCreateJob/ExecDropJob/ExecAlterJob/
+  ExecShowJobs` + `JobRegistryPath` (`FT.Dir + VDB_JOBS_FILE`), dispatch kayitlari.
+
+**Komut siniri (fail-closed).** Bir is yalnizca bakim komutu calistirabilir: ANALYZE,
+VACUUM, REINDEX, CHECKPOINT, BACKUP. `;` iceren cok cumleli girdi ve diger tum komutlar
+reddedilir. Amac: bir "is" tanimini keyfi SQL'e donusturmeyi engellemek.
+
+**Kalicilik.** Duz metin defter (`vdb_jobs.txt`), ilk satir `VDBJOBS 1`, sonra TAB
+ayrimli 9 alan; `%`/TAB/CR/LF kacisli. Yazim `.tmp` + eski dosya `.bak` + rename;
+yarim yazilmis defter birakilmaz, eski defter silinmez.
+
+**`RunDue` sozlesmesi.** Kosucu `nil` ise fail-closed: hicbir is "calismis gibi"
+gosterilmez, `LastRunUnix`/`RunCount` GUNCELLENMEZ, `-1` doner. Due kumesi ONCE
+sabitlenir (bir is en fazla bir kez). Kosucu exception'i yakalanir -> fail. Basarida
+hata metni birakmak fail sayilir; basarisizlikta bos metin acik bir hata metnine
+cevrilir.
+
+**Kapsam (SE7, 39 kontrol)**
+| Grup | Kontrol | Ne kanitlar |
+|---|---|---|
+| Komut siniri (10) | 10 | ANALYZE/VACUUM/REINDEX/CHECKPOINT/BACKUP kabul; INSERT/DROP TABLE/SELECT/`;`/bos red |
+| Aralik (5) | 5 | `30 SECOND=30`, `5 minute=300`, `2 HOUR=7200`, `90=90`, `abc` red |
+| Defter (7) | 7 | bos defter; ekle; ayni ad reddi; kotu komut eklenmez; Find harf duyarsiz; Find yok=-1; due=2 |
+| Kalicilik + RunDue (14) | 14 | yeniden yukleme (ad/komut/enabled/LastRun/RunCount); runner nil fail-closed (LastRun degismez); RunDue 2 + runner gercekten cagrildi + rapor 2; RunCount=1/LastStatus=ok/LastRun; hemen sonra due=0, 60 sn sonra due=2; disable -> due=1; kalicilik; Remove |
+| SQL yuzeyi (8) | 8 | `CREATE JOB` (Affected=1); `SHOW JOBS` 7 kolon + j1 satiri + komut + every_sec=3600 + enabled=1; `ALTER ... DISABLE` -> enabled=0; `DROP JOB` -> is yok; `CREATE JOB ... RUN 'INSERT ...'` hata + is olusturmaz |
+
+**Kirmizi kanit (iki mutasyon)**
+| Mutasyon | Bozulan | Windows | Linux |
+|---|---|---|---|
+| `VDbJobs.pas` `VdbJobCommandAllowed` -> `Exit(True)` (komut siniri yok sayilir) | izinli olmayan komutlar kabul | 157/15 | 157/15 |
+| `VdbJobIsDue` `>=` -> `>` (sinir kaydirilir) | tam aralikta due hesaplari | (ayni kosu) | (ayni kosu) |
+
+Dusen 15 kontrol iki platformda **birebir ayni**: `SE7 INSERT reddedilir`,
+`DROP TABLE reddedilir`, `SELECT reddedilir`, `kotu komut eklenmez`,
+`ilk firsatta due=2`, `kalici defter yeniden yuklenir`, `komut kalici`,
+`RunDue 2 is calistirir`, `runner gercekten cagrildi`, `rapor 2 satir`,
+`60 sn sonra due=2`, `devre disi sonrasi due=1`, `Remove sonrasi Count=1`,
+`SQL kotu komut hata verir`, `SQL kotu komut is olusturmaz`.
+`SE7 cok cumleli (;) reddedilir` PASS kaldi: `;` kontrolu anahtar sozcuk
+hesabindan ONCE calisir, bu yuzden mutasyondan etkilenmez (beklenen; kontrol
+gevsetilmedi). Mutasyonlar `copy /y` + `fc /b` ile geri alindi
+("no differences encountered").
+
+**Yesil kanit (restore sonrasi)**
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows (fpc 3.2.4) | BUILD=0, RUN=0, **172 PASS / 0 FAIL** | `build/s9/ev/run.log` |
+| Linux (fpc 3.2.2) | BUILD=0, RUN=0, **172 PASS / 0 FAIL** | `/tmp/vdb_skill15_ev_ev_jobs_green_UX2JCd` |
+| Kapilar (hedefli 11 / regresyon 9) | **11/11 PASS, 9/9 PASS** (sql_features 103/0, repl_v3 268/0) | `build/s9/gates_sk15c.log` / `reg_sk15c.log` |
+
+**Olculen sinirlar (gizlenmiyor)**
+- **Zamanlanmis otomatik tetikleme YOK**: motor kendi kendine `RunDue` cagirmaz.
+  Host uygulamasi kendi dongusunden cagirmalidir; bu bilincli (kilit eksikligi).
+- **Kullanici SQL'i zamanlanamaz**: yalniz bakim komutlari. Keyfi SQL, komut
+  serilestirme noktasi eklenmeden guvenli degil (§14.35).
+- **G5 (event/pub-sub) YOK**: teslimati oturum/aktarim katmanina baglar; ayri is.
+- Defter duz metindir (sirlar degil, komut adlari icerir); sifreleme kapsami disinda.
+
+**Guven:** yuksek (iki platformda iki mutasyonla kirmizi 157/15 birebir ayni, restore
+sonrasi yesil 172/0; kapilar 11/11 + 9/9; sinirlar acikca yazildi)
 
 
 

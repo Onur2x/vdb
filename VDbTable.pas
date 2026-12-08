@@ -1158,6 +1158,10 @@ function IdxColsOfTable(TableId: Word; ColIdx: Integer): TIntArray;
     function ViewSelectText(const ViewName: string): string;
     function IsView(const Name: string): Boolean;
     property Kv: TVDb read FKv;
+    { SK15-05: veritabani dizini (izleyen ayirici ile). Bakim isleri
+      defteri bu dizinde `vdb_jobs.txt` olarak durur; arka plan parcacigi
+      YOK, host kendi thread'inden RunDue cagirir. }
+    property Dir: string read FDir;
     { Sprint 2.6 (2026-10-24): motor arayuzu. SQL/executor katmani satir
       yolunda bunu kullanir; boylece altinda v2 (satir-kayit dosyasi) ya da
       v3 (4 KB sayfa motoru) olabilir. `Kv` yalnizca henuz arayuzde
