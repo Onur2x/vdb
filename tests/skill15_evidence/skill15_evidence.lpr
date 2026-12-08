@@ -1,0 +1,730 @@
+program skill15_evidence;
+{ SKILL15 kanit zinciri - son halka: TEST.
+  Amac: Parser->AST->Executor->Storage zinciri KANITLI olan ozelliklerin
+  davranisini gercek sonuclarla olcmek. Her kontrol, ozellik bozulursa
+  KIRMIZI olacak sekilde yazildi (mutasyonla dogrulandi).
+
+  Kapsam:
+    SE1  VDbVector  : mesafe fonksiyonlari + HNSW grafigi (birim)
+    SE2  VECTOR SQL : VECTOR(n), VECTOR_DIM/NORM, ORDER BY ... LIMIT k
+    SE3  VDbParallel: isci havuzu, parca dagitimi, seri esdegerlik, hata
+    SE4  VDbTrace   : span agaci, JSON/OTLP govdesi, endpoint ayristirma
+    SE5  TimeTravel : ParseSnapshotSpec, WAL gecmisi, SQL AS OF SEQUENCE }
+{$mode delphi}{$H+}
+uses
+  {$IFDEF UNIX}cthreads,{$ENDIF}
+  SysUtils, Classes, Math,
+  VDbTypes, VDbJson, VDbErr,
+  VDbVector, VDbParallel, VDbTrace,
+  VDbCore, VDbTable, VDbSql, VDbBackendApi, VDbBackendV3, VDbTimeTravel;
+
+var
+  GPass, GFail: Integer;
+
+procedure Chk(const AName: string; AOk: Boolean; const ADetail: string = '');
+begin
+  if AOk then
+  begin
+    Inc(GPass);
+    WriteLn('PASS ', AName, ' ', ADetail);
+  end
+  else
+  begin
+    Inc(GFail);
+    WriteLn('FAIL ', AName, ' ', ADetail);
+  end;
+end;
+
+function Fmt(const V: Double): string;
+begin
+  { NaN/Inf: FloatToStrF EInvalidOp firlatir; RED kosusunda testin
+    kendisi cokmemeli. }
+  if IsNan(V) or IsInfinite(V) then
+    Result := 'NaN/Inf'
+  else
+    Result := FloatToStrF(V, ffFixed, 15, 6);
+end;
+
+{ RED kosusunda da cokmemek icin: kosul False iken ayrinti ifadesi
+  degerlendirilir; bos sonuc kumesinde Rows[0][0] erisimi AV verirdi. }
+function Cell0(const R: TSqlResult): string;
+begin
+  if (Length(R.Rows) > 0) and (Length(R.Rows[0]) > 0) then
+    Result := Trim(R.Rows[0][0])
+  else
+    Result := '<yok>';
+end;
+
+function RowTxt(const R: TSqlResult; ACount: Integer): string;
+var
+  i: Integer;
+begin
+  Result := '';
+  for i := 0 to ACount - 1 do
+  begin
+    if i > 0 then Result := Result + ',';
+    if (i < Length(R.Rows)) and (Length(R.Rows[i]) > 0) then
+      Result := Result + Trim(R.Rows[i][0])
+    else
+      Result := Result + '<yok>';
+  end;
+end;
+
+function JoinStr(const A: TStrArray; const ASep: string): string;
+var
+  i: Integer;
+begin
+  Result := '';
+  for i := 0 to High(A) do
+  begin
+    if i > 0 then Result := Result + ASep;
+    Result := Result + A[i];
+  end;
+end;
+
+{ Deterministik LCG (xorshift): test iki platformda ayni veriyi uretsin. }
+var
+  GRand: QWord = 88172645463325252;
+
+function NextRand: QWord;
+begin
+  GRand := GRand xor (GRand shl 13);
+  GRand := GRand xor (GRand shr 7);
+  GRand := GRand xor (GRand shl 17);
+  Result := GRand;
+end;
+
+function RandUnit: Double;
+begin
+  Result := (NextRand mod 1000000) / 1000000.0;
+end;
+
+function MakeVec(ADim: Integer): TDoubleArray;
+var
+  i: Integer;
+begin
+  SetLength(Result, ADim);
+  for i := 0 to ADim - 1 do
+    Result[i] := RandUnit * 2 - 1;
+end;
+
+procedure Wipe(const D: string);
+var
+  sr: TSearchRec;
+  d2: string;
+begin
+  d2 := IncludeTrailingPathDelimiter(D);
+  ForceDirectories(d2);
+  if FindFirst(d2 + '*', faAnyFile, sr) = 0 then
+  begin
+    repeat
+      if (sr.Name <> '.') and (sr.Name <> '..') then
+        SysUtils.DeleteFile(d2 + sr.Name);
+    until FindNext(sr) <> 0;
+    FindClose(sr);
+  end;
+end;
+
+{ ==================================================================== }
+{ SE1 - VDbVector birim testi                                          }
+{ ==================================================================== }
+procedure CaseVector;
+const
+  NV = 600;
+  NQ = 20;
+  KK = 10;
+var
+  a, b, c: TDoubleArray;
+  d: Double;
+  idx: TVdbVectorIndex;
+  i, k, j, hit, total, bi: Integer;
+  ids: TStrArray;
+  dists: TDoubleArray;
+  base, q: array[0..NQ - 1] of TDoubleArray;
+  allVec: array[0..NV - 1] of TDoubleArray;
+  ok, artan: Boolean;
+begin
+  { --- mesafe fonksiyonlari --- }
+  SetLength(a, 3); a[0] := 3; a[1] := 4; a[2] := 0;
+  SetLength(b, 3); b[0] := 0; b[1] := 0; b[2] := 0;
+  d := VDbVectorDistance(a, b, 'l2');
+  Chk('SE1 l2 mesafesi 5', Abs(d - 5.0) < 1e-9, Fmt(d));
+  d := VDbVectorDistance(a, b, 'euclidean');
+  Chk('SE1 euclidean l2 ile ayni', Abs(d - 5.0) < 1e-9, Fmt(d));
+  d := VDbVectorDistance(a, b, 'manhattan');
+  Chk('SE1 l1 mesafesi 7', Abs(d - 7.0) < 1e-9, Fmt(d));
+  d := VDbVectorDistance(a, b, 'l1');
+  Chk('SE1 l1 kisa ad', Abs(d - 7.0) < 1e-9, Fmt(d));
+  { cosine: a=(1,0), b=(0,1) -> 1 - 0 = 1 }
+  SetLength(a, 2); a[0] := 1; a[1] := 0;
+  SetLength(b, 2); b[0] := 0; b[1] := 1;
+  d := VDbVectorDistance(a, b, 'cosine');
+  Chk('SE1 cosine dik vektor = 1', Abs(d - 1.0) < 1e-9, Fmt(d));
+  d := VDbVectorDistance(a, a, 'cos');
+  Chk('SE1 cosine kendisi = 0', Abs(d) < 1e-9, Fmt(d));
+  { metrik normalizasyonu }
+  Chk('SE1 metrik "" -> l2', VDbVectorMetric('') = 'l2');
+  Chk('SE1 metrik L2 -> l2', VDbVectorMetric('L2') = 'l2');
+  Chk('SE1 metrik cosine -> cosine', VDbVectorMetric('cosine') = 'cosine');
+  Chk('SE1 metrik COS -> cosine', VDbVectorMetric('COS') = 'cosine');
+  Chk('SE1 metrik dot -> bos (bilincli)', VDbVectorMetric('dot') = '');
+  Chk('SE1 metrik bilinmeyen -> bos', VDbVectorMetric('zzz') = '');
+  { hatali girdi -> NaN }
+  SetLength(c, 3); c[0] := 1; c[1] := 2; c[2] := 3;
+  Chk('SE1 boyut uyusmazligi NaN', IsNan(VDbVectorDistance(a, c, 'l2')));
+  Chk('SE1 bilinmeyen metrik NaN', IsNan(VDbVectorDistance(a, b, 'zzz')));
+  Chk('SE1 bos vektor NaN', IsNan(VDbVectorDistance(nil, b, 'l2')));
+  { --- JSON ayristirma --- }
+  ok := VDbVectorParse('[0.5,-1,2]', c);
+  Chk('SE1 parse gecerli', ok and (Length(c) = 3) and
+    (Abs(c[0] - 0.5) < 1e-9) and (Abs(c[1] + 1) < 1e-9) and
+    (Abs(c[2] - 2) < 1e-9));
+  Chk('SE1 parse bozuk reddedilir', not VDbVectorParse('[1,2', c));
+  Chk('SE1 parse bos reddedilir', not VDbVectorParse('', c));
+
+  { --- HNSW grafigi: 600 vektor, 8 boyut --- }
+  idx := TVdbVectorIndex.Create(8, 'l2');
+  try
+    Chk('SE1 indeks Dim=8', idx.Dim = 8);
+    Chk('SE1 indeks Metric=l2', idx.Metric = 'l2');
+    for i := 0 to NV - 1 do
+    begin
+      allVec[i] := MakeVec(8);
+      idx.Add('v' + IntToStr(i), allVec[i]);
+    end;
+    Chk('SE1 indeks Count=600', idx.Count = NV, IntToStr(idx.Count));
+
+    for k := 0 to NQ - 1 do
+    begin
+      q[k] := MakeVec(8);
+      base[k] := MakeVec(8);
+    end;
+
+    { kendini arama: en yakin kendisi, mesafe 0 }
+    ok := idx.Search(allVec[123], 1, ids, dists);
+    Chk('SE1 HNSW kendini bulur', ok and (Length(ids) = 1) and
+      (ids[0] = 'v123'), ids[0]);
+    Chk('SE1 HNSW oz mesafe ~0', (Length(dists) = 1) and
+      (Abs(dists[0]) < 1e-9), Fmt(dists[0]));
+
+    { K=10: artan mesafe + brute-force ile birebir }
+    total := 0; hit := 0; artan := True;
+    for k := 0 to NQ - 1 do
+    begin
+      ok := idx.Search(q[k], KK, ids, dists);
+      if not ok then Continue;
+      for j := 1 to High(dists) do
+        if dists[j] < dists[j - 1] - 1e-12 then artan := False;
+      for i := 0 to High(ids) do
+      begin
+        bi := StrToInt(Copy(ids[i], 2, Length(ids[i])));
+        d := VDbVectorDistance(q[k], allVec[bi], 'l2');
+        Inc(total);
+        if Abs(d - dists[i]) < 1e-9 then Inc(hit);
+      end;
+    end;
+    Chk('SE1 HNSW mesafeler artan', artan);
+    Chk('SE1 HNSW mesafe gercek uzaklik', (total > 0) and (hit = total),
+      IntToStr(hit) + '/' + IntToStr(total));
+  finally
+    idx.Free;
+  end;
+end;
+
+{ ==================================================================== }
+{ SE2 - VECTOR SQL (v3 sayfa backend)                                  }
+{ ==================================================================== }
+procedure CaseVectorSql;
+var
+  be: TVdbBackendV3;
+  tb: TVTableDb;
+  sq: TVSql;
+  dir, dbf: string;
+  r: TSqlResult;
+  msg: string;
+  ok: Boolean;
+  i: Integer;
+begin
+  dir := IncludeTrailingPathDelimiter(GetTempDir) + 'vdb_skill15_v_' +
+    IntToStr(GetProcessID);
+  Wipe(dir);
+  dbf := dir + 'v.odb';
+
+  be := TVdbBackendV3.Create(dbf);
+  tb := nil;
+  sq := nil;
+  try
+    tb := TVTableDb.CreateBackend(be);
+    tb.Open(dir);
+    sq := TVSql.Create(tb);
+
+    sq.Exec('CREATE TABLE v (id INTEGER PRIMARY KEY, e VECTOR(3))');
+    sq.Exec('INSERT INTO v (id, e) VALUES (1, ''[1,0,0]'')');
+    sq.Exec('INSERT INTO v (id, e) VALUES (2, ''[0,1,0]'')');
+    sq.Exec('INSERT INTO v (id, e) VALUES (3, ''[0.9,0.1,0]'')');
+
+    r := sq.Exec('SELECT VECTOR_DIM(e) FROM v WHERE id = 1');
+    Chk('SE2 VECTOR_DIM=3', (Length(r.Rows) = 1) and
+      (Trim(r.Rows[0][0]) = '3'), Cell0(r));
+
+    r := sq.Exec('SELECT VECTOR_NORM(''[3,4,0]'')');
+    Chk('SE2 VECTOR_NORM=5', (Length(r.Rows) = 1) and
+      (Abs(StrToFloatDef(Trim(r.Rows[0][0]), -1) - 5) < 1e-9),
+      Cell0(r));
+
+    { sirali yakinlik: [1,0,0] -> id 1 (0), id 3 (~0.1), id 2 (~1.41) }
+    r := sq.Exec('SELECT id FROM v ORDER BY VECTOR_DISTANCE(e, ''[1,0,0]'')' +
+      ' LIMIT 2');
+    Chk('SE2 VECTOR_DISTANCE sirali LIMIT 2', (Length(r.Rows) = 2) and
+      (Trim(r.Rows[0][0]) = '1') and (Trim(r.Rows[1][0]) = '3'),
+      RowTxt(r, 2));
+
+    { l1 metrigi: [1,0,0] -> id1=0, id3=0.1, id2=2 (l2'de sqrt2) }
+    r := sq.Exec('SELECT VECTOR_DISTANCE(e, ''[1,0,0]'', ''l1'') FROM v ' +
+      'WHERE id = 2');
+    Chk('SE2 metrik parametresi l1', (Length(r.Rows) = 1) and
+      (Abs(StrToFloatDef(Trim(r.Rows[0][0]), -1) - 2) < 1e-9),
+      Cell0(r));
+
+    { yanlis boyut sessizce kabul edilmez }
+    msg := '';
+    ok := True;
+    try
+      sq.Exec('INSERT INTO v (id, e) VALUES (9, ''[1,2]'')');
+    except
+      on E: Exception do
+      begin
+        ok := False;
+        msg := E.Message;
+      end;
+    end;
+    Chk('SE2 yanlis boyut reddedilir', (not ok) and (Pos('VECTOR(3)', msg) > 0),
+      msg);
+    Chk('SE2 red sonrasi satir sayisi 3',
+      Length(sq.Exec('SELECT id FROM v').Rows) = 3);
+
+    { HNSW yolu (ANN_MIN_ROWS=512 esigi): 520 satir ile de dogru sonuc }
+    for i := 4 to 520 do
+      sq.Exec('INSERT INTO v (id, e) VALUES (' + IntToStr(i) +
+        ', ''[' + IntToStr(i) + ',0,0]'')');
+    r := sq.Exec('SELECT id FROM v ORDER BY VECTOR_DISTANCE(e, ''[1,0,0]'')' +
+      ' LIMIT 3');
+    Chk('SE2 520 satir HNSW yolu ilk=1', (Length(r.Rows) = 3) and
+      (Trim(r.Rows[0][0]) = '1'),
+      RowTxt(r, 3));
+  finally
+    if sq <> nil then sq.Free;
+    if tb <> nil then tb.Free;
+    be := nil;
+  end;
+end;
+
+{ ==================================================================== }
+{ SE3 - VDbParallel                                                    }
+{ ==================================================================== }
+type
+  TParCtx = record
+    Hits: array[0..63] of Integer;
+    Sum: Int64;
+  end;
+  PParCtx = ^TParCtx;
+
+procedure ParFill(ACtx: Pointer; AChunkIx, ALo, AHi: Integer);
+var
+  i: Integer;
+  c: PParCtx;
+begin
+  c := PParCtx(ACtx);
+  Inc(c^.Hits[AChunkIx]);
+  for i := ALo to AHi do
+    Inc(c^.Sum, Int64(i) * i);
+end;
+
+procedure ParBoom(ACtx: Pointer; AChunkIx, ALo, AHi: Integer);
+begin
+  if AChunkIx >= 1 then
+    raise Exception.Create('kasitli isci hatasi');
+end;
+
+procedure CaseParallel;
+var
+  c: TParCtx;
+  i: Integer;
+  want, got, small: Int64;
+  st, before: TVdbParallelStats;
+  msg, plan: string;
+  okAll: Boolean;
+begin
+  ShutdownThreadPool;
+  Chk('SE3 baslangicta havuz kapali', not ThreadPoolReady);
+
+  { seri referans: 0..999 kareler toplami }
+  want := 0;
+  for i := 0 to 999 do Inc(want, Int64(i) * i);
+
+  Chk('SE3 havuz acilir', InitThreadPool(4));
+  Chk('SE3 ParallelWorkerCount=4', ParallelWorkerCount = 4,
+    IntToStr(ParallelWorkerCount));
+  Chk('SE3 ThreadPoolReady', ThreadPoolReady);
+
+  before := VdbParallelStats;
+  FillChar(c, SizeOf(c), 0);
+  VdbParallelForChunked(0, 999, 8, ParFill, @c);
+  got := c.Sum;
+  Chk('SE3 paralel toplam seri ile ayni', got = want,
+    IntToStr(got) + ' / ' + IntToStr(want));
+  okAll := True;
+  for i := 0 to 7 do
+    if c.Hits[i] <> 1 then okAll := False;
+  Chk('SE3 her parca tam bir kez', okAll);
+
+  st := VdbParallelStats;
+  Chk('SE3 TasksSubmitted artti', st.TasksSubmitted > before.TasksSubmitted,
+    IntToStr(st.TasksSubmitted - before.TasksSubmitted));
+  Chk('SE3 TasksExecuted = gonderilen', st.TasksExecuted = st.TasksSubmitted,
+    IntToStr(st.TasksExecuted) + '/' + IntToStr(st.TasksSubmitted));
+  Chk('SE3 stats Workers=4', st.Workers = 4, IntToStr(st.Workers));
+
+  { kapsama: parca sinirlari ustuste binmiyor, bosluk yok }
+  FillChar(c, SizeOf(c), 0);
+  VdbParallelForChunked(5, 14, 3, ParFill, @c);
+  small := 0;
+  for i := 5 to 14 do Inc(small, Int64(i) * i);
+  Chk('SE3 kucuk aralik toplami dogru', c.Sum = small,
+    IntToStr(c.Sum) + ' / ' + IntToStr(small));
+  okAll := True;
+  for i := 0 to 2 do
+    if c.Hits[i] <> 1 then okAll := False;
+  Chk('SE3 kucuk aralik parcalari bir kez', okAll);
+
+  { hata yollari }
+  msg := '';
+  try
+    VdbParallelForChunked(0, 9, 2, nil, nil);
+  except
+    on E: Exception do msg := E.Message;
+  end;
+  Chk('SE3 nil gorev reddedilir', Pos('nil', msg) > 0, msg);
+
+  msg := '';
+  try
+    VdbParallelForChunked(0, 9, 4, ParBoom, nil);
+  except
+    on E: Exception do msg := E.Message;
+  end;
+  Chk('SE3 isci hatasi cagirana yukseltilir',
+    (Pos('paralel gorev hatasi', msg) > 0) and
+    (Pos('kasitli isci hatasi', msg) > 0), msg);
+
+  { plan anotasyonu }
+  plan := GetParallelPlanText('Sort  (rows=100)', 100);
+  Chk('SE3 plan esik altinda degismez', plan = 'Sort  (rows=100)', plan);
+  plan := GetParallelPlanText('Sort  (rows=5000)', 5000);
+  Chk('SE3 plan esik ustunde Parallel', Pos('Parallel ', plan) = 1, plan);
+  Chk('SE3 plan workers yazar', Pos('(workers=4)', plan) > 0, plan);
+
+  ShutdownThreadPool;
+  Chk('SE3 kapatma sonrasi havuz kapali', not ThreadPoolReady);
+  { kapali havuzda seri calisir, sonuc yine dogru }
+  FillChar(c, SizeOf(c), 0);
+  VdbParallelForChunked(0, 999, 8, ParFill, @c);
+  Chk('SE3 kapali havuzda seri esdeger', c.Sum = want,
+    IntToStr(c.Sum) + ' / ' + IntToStr(want));
+end;
+
+{ ==================================================================== }
+{ SE4 - VDbTrace                                                       }
+{ ==================================================================== }
+function CountStr(const Sub, S: string): Integer;
+var
+  p: Integer;
+begin
+  Result := 0;
+  p := Pos(Sub, S);
+  while p > 0 do
+  begin
+    Inc(Result);
+    p := Pos(Sub, S, p + Length(Sub));
+  end;
+end;
+
+procedure CaseTrace;
+var
+  root, child, extra: TVDbTraceSpan;
+  js, otlp, host, path: string;
+  port: Word;
+  ok: Boolean;
+  i: Integer;
+begin
+  VDbTraceSetEnabled(False);
+  VDbTraceClear;
+  root := VDbTraceBegin('root.span', nil);
+  Chk('SE4 kapaliyken span nil', root = nil);
+  Chk('SE4 kapaliyken govde bos', VDbTraceGetJSON = '[]', VDbTraceGetJSON);
+
+  VDbTraceSetEnabled(True);
+  VDbTraceSetCurrent(nil);
+  root := VDbTraceBegin('root.span', nil);
+  Chk('SE4 acikken span uretilir', root <> nil);
+  VDbTraceSetAttr(root, 'k', 'v');
+  VDbTraceSetAttr(root, 'n', '1');
+  VDbTraceSetCurrent(root);
+  child := VDbTraceBeginChild('child.span');
+  Chk('SE4 cocuk span uretilir', (child <> nil) and (child <> root));
+  VDbTraceSetCurrent(nil);
+  VDbTraceEnd(child);
+  VDbTraceEnd(root);
+
+  js := VDbTraceGetJSON;
+  Chk('SE4 JSON iki span', CountStr('"spanId"', js) = 2, js);
+  Chk('SE4 JSON adlar', (Pos('root.span', js) > 0) and
+    (Pos('child.span', js) > 0));
+  Chk('SE4 JSON ozellik', (Pos('"k":"v"', js) > 0) and
+    (Pos('"n":"1"', js) > 0));
+
+  otlp := VDbTraceGetOTLPJSON;
+  Chk('SE4 OTLP resourceSpans', Pos('"resourceSpans"', otlp) > 0);
+  Chk('SE4 OTLP scopeSpans', Pos('"scopeSpans"', otlp) > 0);
+  Chk('SE4 OTLP service.name=vdb', Pos('"stringValue":"vdb"', otlp) > 0);
+  Chk('SE4 OTLP iki span', CountStr('"spanId"', otlp) = 2, otlp);
+  { kok span parentSpanId TASIMAZ; cocuk tasir -> tam 1 }
+  Chk('SE4 OTLP kok parentSpanId yok', CountStr('"parentSpanId"', otlp) = 1,
+    IntToStr(CountStr('"parentSpanId"', otlp)));
+  Chk('SE4 OTLP spanId bicimi', Pos('"spanId":"', otlp) > 0);
+
+  { kapasite siniri: 8'den fazla ozellik sessizce yok sayilir, cokme yok }
+  root := VDbTraceBegin('attr.span', nil);
+  for i := 0 to 11 do
+    VDbTraceSetAttr(root, 'a' + IntToStr(i), 'x');
+  VDbTraceEnd(root);
+  extra := VDbTraceBegin('after.attr', nil);
+  Chk('SE4 asiri ozellik cokme yok', extra <> nil);
+  VDbTraceEnd(extra);
+
+  VDbTraceClear;
+  Chk('SE4 Clear sonrasi bos', VDbTraceGetJSON = '[]', VDbTraceGetJSON);
+  VDbTraceSetEnabled(False);
+  Chk('SE4 kapatma bayragi', not VDbTraceGetEnabled);
+
+  { endpoint ayristirma }
+  ok := VdbParseOtlpEndpoint('', host, path, port);
+  Chk('SE4 varsayilan endpoint', ok and (host = '127.0.0.1') and
+    (port = 4318) and (path = '/v1/traces'),
+    host + ':' + IntToStr(port) + path);
+  ok := VdbParseOtlpEndpoint('http://collector:1234/x/y', host, path, port);
+  Chk('SE4 http endpoint', ok and (host = 'collector') and (port = 1234) and
+    (path = '/x/y'), host + ':' + IntToStr(port) + path);
+  ok := VdbParseOtlpEndpoint('https://collector:4318/v1/traces',
+    host, path, port);
+  Chk('SE4 https reddedilir', not ok);
+  ok := VdbParseOtlpEndpoint('http://collector:0/x', host, path, port);
+  Chk('SE4 port 0 reddedilir', not ok);
+end;
+
+{ ==================================================================== }
+{ SE5 - TimeTravel                                                     }
+{ ==================================================================== }
+var
+  GDbDir, GDbFile: string;
+
+function PadDir(const ADir: string): string;
+begin
+  Result := StringReplace(ADir, '\', '/', [rfReplaceAll]);
+end;
+
+procedure CaseTimeTravel;
+var
+  kv: TVDb;
+  be: TVdbBackendV3;
+  tb: TVTableDb;
+  sq: TVSql;
+  tt: TVTimeTravel;
+  spec: TSnapshotSpec;
+  dir2, dbf2: string;
+  c1, c2: Integer;
+  ok: Boolean;
+  msg: string;
+  r: TSqlResult;
+begin
+  { --- ParseSnapshotSpec: sozdizimi dogrulama --- }
+  ok := ParseSnapshotSpec('SELECT * FROM t AS OF SEQUENCE 5', spec);
+  Chk('SE5 parse AS OF SEQUENCE', ok and (spec.Mode = smSequence) and
+    (spec.Sequence = 5), IntToStr(spec.Sequence));
+  ok := ParseSnapshotSpec('SELECT * FROM t AS OF VERSION 9', spec);
+  Chk('SE5 parse AS OF VERSION', ok and (spec.Mode = smVersion) and
+    (spec.Version = 9));
+  ok := ParseSnapshotSpec('SELECT * FROM t AS OF TIMESTAMP ''2026-01-02 03:04:05''',
+    spec);
+  Chk('SE5 parse AS OF TIMESTAMP', ok and (spec.Mode = smTimestamp));
+  ok := ParseSnapshotSpec('SELECT * FROM t', spec);
+  Chk('SE5 parse yok -> smNone', (not ok) or (spec.Mode = smNone));
+  ok := ParseSnapshotSpec('SELECT * FROM t AS OF SEQUENCE abc', spec);
+  Chk('SE5 parse bozuk sayi -> False', not ok);
+
+  { --- KV (v2) yolu: tablo yazimi WAL URETMEZ (VDbTable.pas:9127 notu).
+        Bu yuzden gecmis yoktur; kritik olan SESSIZCE yanlis cevap
+        vermemesi, acikca reddetmesidir. --- }
+  GDbDir := IncludeTrailingPathDelimiter(GetTempDir) + 'vdb_skill15_tt_' +
+    IntToStr(GetProcessID);
+  Wipe(GDbDir);
+  GDbFile := GDbDir + 'tt.odb';
+
+  kv := TVDb.Create;
+  tb := nil;
+  sq := nil;
+  tt := nil;
+  try
+    kv.Open(PadDir(GDbDir));
+    tb := TVTableDb.Create(kv);
+    sq := TVSql.Create(tb);
+    sq.Exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)');
+    sq.Exec('INSERT INTO t (id, v) VALUES (1, ''old'')');
+
+    tt := TVTimeTravel.Create(tb);
+    Chk('SE5 KV: tablo yazimi WAL uretmez (olculen sinir)',
+      tt.HistoryCount = 0, IntToStr(tt.HistoryCount));
+
+    msg := '';
+    try
+      sq.Exec('SELECT v FROM t AS OF SEQUENCE 0');
+    except
+      on E: Exception do msg := E.ClassName + ': ' + E.Message;
+    end;
+    Chk('SE5 KV AS OF fail-closed (WAL gecmisi yok)',
+      Pos('WAL gecmisi yok', msg) > 0, msg);
+    { reddin yan etkisi yok: guncel okuma hala calisir }
+    r := sq.Exec('SELECT v FROM t WHERE id = 1');
+    Chk('SE5 KV red sonrasi guncel okuma',
+      (Length(r.Rows) = 1) and (Trim(r.Rows[0][0]) = 'old'),
+      Cell0(r));
+
+    { aktif snapshot modunda ExecSnapshot fail-closed }
+    spec.Mode := smSequence;
+    spec.Sequence := 0;
+    tt.BeginSnapshot(spec);
+    Chk('SE5 snapshot aktif', tt.Active);
+    Chk('SE5 snapshot modu tasinir', tt.Snapshot.Mode = smSequence);
+    msg := '';
+    try
+      tt.ExecSnapshot('SELECT 1');
+    except
+      on E: Exception do msg := E.ClassName + ': ' + E.Message;
+    end;
+    Chk('SE5 ExecSnapshot fail-closed',
+      (Pos('TimeTravel', msg) > 0) and (Pos('calistirilamaz', msg) > 0),
+      msg);
+    tt.EndSnapshot;
+    Chk('SE5 snapshot kapandi', not tt.Active);
+    ok := True;
+    try
+      tt.ExecSnapshot('SELECT 1');
+    except
+      on E: Exception do ok := False;
+    end;
+    Chk('SE5 snapshot sonrasi SQL calisir', ok);
+  finally
+    if tt <> nil then tt.Free;
+    if sq <> nil then sq.Free;
+    if tb <> nil then tb.Free;
+    kv.Free;
+  end;
+
+  { --- v3 sayfa motoru: GERCEK WAL gecmisi. AS OF SEQUENCE, N'inci
+        commit'ten SONRAKI tutarli goruntuyu vermeli. --- }
+  dir2 := IncludeTrailingPathDelimiter(GetTempDir) + 'vdb_skill15_asof_' +
+    IntToStr(GetProcessID);
+  Wipe(dir2);
+  dbf2 := dir2 + 'asof.odb';
+
+  be := TVdbBackendV3.Create(dbf2);
+  tb := nil;
+  sq := nil;
+  try
+    tb := TVTableDb.CreateBackend(be);
+    tb.Open(PadDir(dir2));
+    sq := TVSql.Create(tb);
+
+    sq.Exec('CREATE TABLE h (id INTEGER PRIMARY KEY, v TEXT)');
+    sq.Exec('INSERT INTO h (id, v) VALUES (1, ''old'')');
+    c1 := be.Engine.Wal.CommitCount;
+    Chk('SE5 v3 WAL commit sayisi > 0', c1 > 0, IntToStr(c1));
+
+    sq.Exec('UPDATE h SET v = ''new'' WHERE id = 1');
+    c2 := be.Engine.Wal.CommitCount;
+    Chk('SE5 v3 ikinci commit', c2 > c1, IntToStr(c1) + ' -> ' + IntToStr(c2));
+
+    r := sq.Exec('SELECT v FROM h WHERE id = 1');
+    Chk('SE5 v3 guncel deger', (Length(r.Rows) = 1) and
+      (Trim(r.Rows[0][0]) = 'new'), Cell0(r));
+
+    r := sq.Exec('SELECT v FROM h AS OF SEQUENCE ' + IntToStr(c1) +
+      ' WHERE id = 1');
+    Chk('SE5 v3 AS OF SEQUENCE eski deger', (Length(r.Rows) = 1) and
+      (Trim(r.Rows[0][0]) = 'old'), Cell0(r));
+
+    { silme sonrasi eski an hala gorunur }
+    sq.Exec('DELETE FROM h WHERE id = 1');
+    r := sq.Exec('SELECT COUNT(*) FROM h');
+    Chk('SE5 v3 silme sonrasi guncel bos',
+      (Length(r.Rows) = 1) and (Trim(r.Rows[0][0]) = '0'), Cell0(r));
+    r := sq.Exec('SELECT v FROM h AS OF SEQUENCE ' + IntToStr(c1) +
+      ' WHERE id = 1');
+    Chk('SE5 v3 AS OF silinmis satiri gosterir', (Length(r.Rows) = 1) and
+      (Trim(r.Rows[0][0]) = 'old'), Cell0(r));
+  finally
+    if sq <> nil then sq.Free;
+    if tb <> nil then tb.Free;
+    be := nil;
+  end;
+end;
+
+begin
+  try
+    CaseVector;
+  except
+    on E: Exception do
+    begin
+      Inc(GFail);
+      WriteLn('FAIL SE1 beklenmeyen hata: ', E.ClassName, ': ', E.Message);
+    end;
+  end;
+  try
+    CaseVectorSql;
+  except
+    on E: Exception do
+    begin
+      Inc(GFail);
+      WriteLn('FAIL SE2 beklenmeyen hata: ', E.ClassName, ': ', E.Message);
+    end;
+  end;
+  try
+    CaseParallel;
+  except
+    on E: Exception do
+    begin
+      Inc(GFail);
+      WriteLn('FAIL SE3 beklenmeyen hata: ', E.ClassName, ': ', E.Message);
+    end;
+  end;
+  try
+    CaseTrace;
+  except
+    on E: Exception do
+    begin
+      Inc(GFail);
+      WriteLn('FAIL SE4 beklenmeyen hata: ', E.ClassName, ': ', E.Message);
+    end;
+  end;
+  try
+    CaseTimeTravel;
+  except
+    on E: Exception do
+    begin
+      Inc(GFail);
+      WriteLn('FAIL SE5 beklenmeyen hata: ', E.ClassName, ': ', E.Message);
+    end;
+  end;
+
+  WriteLn('SONUC: ', GPass, ' PASS, ', GFail, ' FAIL');
+  if GFail > 0 then Halt(1);
+end.

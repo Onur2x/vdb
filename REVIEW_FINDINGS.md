@@ -128,6 +128,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | SK19-11 | YÜKSEK | Epoch disal fencing gibi sunuluyordu; oysa yalniz eski devirli gruplari reddediyordu. Bolunme sirasinda eski birincil yerel yazmaya devam edebiliyor, kanitsiz `PROMOTE` (ve `START ... PRIMARY`) sessizce ikinci birincil uretebiliyordu | DÜZELTİLDİ (kanit zorunlu `VdbReplPromoteFenced`, eski imza her zaman reddediyor, onay `<db>.repl/fence.log`'a yaziliyor, standby'yi `START` ile birincile cevirme reddediliyor; grup T split-brain'in kendiliginden iyilesmedigini kanitliyor; otomatik failover/HA iddiasi yok; ayrıntı §14.30) |
 | SK19-12 | ORTA | `TVdbPageWal.Recover` icindeki yerel `AddTo`, her sayfa icin `pending`/`applied` dizisini bastan sona tarayip ayni sayfayi ariyordu; ayrica `+64`'luk buyume her adimda tum diziyi kopyaliyordu -> 100K sayfada O(N^2) (5.02 milyar karsilastirma, 71 s) | DÜZELTİLDİ (`PageNo -> dizi indeksi` acik adresleme hash'i + geometrik dizi buyumesi; ekleme sirasi ve "son imaj kazanir" davranisi aynen korunur; indeks her commit'te temizlenir; OOM'da kurtarma hicbir sayfa uygulamadan durur, tekrar denenebilir; kırmızı→yeşil, iki platform; ayrıntı §14.31) |
 | SK15-01 | ORTA | `REFRESH MATERIALIZED VIEW CONCURRENTLY` sozdizimsel olarak kabul ediliyordu (`VDbParser.pas:4448-4452`, AST `Concurrently`) ama executor bayragi kullanmiyordu: view `ResetMaterializedView` + yeniden yukleme ile BLOKLAYARAK yenileniyordu. Komut "eszamanli" sozu verip baska davraniyordu (sessiz yanlis soz) | DÜZELTİLDİ (fail-closed `ecUnsupported`; `CONCURRENTLY` istenirse acik hata, veri degismez; `CONCURRENTLY` olmadan normal yenileme korunur; MATERIALIZED VIEW regresyon testi eklendi: CREATE/SELECT/REFRESH/CONCURRENTLY-red/veri-korunumu/yeniden-acilis/DROP; kırmızı→yeşil, iki platform; ayrıntı §14.32) |
+| SK15-02 | ORTA | Vektor/HNSW (`VDbVector`), VECTOR SQL yuzyeyi, paralel isci havuzu (`VDbParallel`), tracing (`VDbTrace`) ve time-travel (`VDbTimeTravel`) kodda ve SQL yuzyeyinde vardi ama hicbir kapida gercek sonucla olculmuyordu; kanit zincirinin son halkasi (test) kopuktu. `AS OF SEQUENCE` yalniz v3 sayfa motorunda gercek gecmis uretir; v2 KV yolunda tablo yazimi WAL uretmedigi icin gecmis yoktur ve fail-closed olmaliydi — bu davranis da test edilmemisdi. | TEST EKLENDİ (`tests/skill15_evidence/skill15_evidence.lpr`, 89 kontrol: SE1 25 / SE2 7 / SE3 18 / SE4 20 / SE5 19). 5 kasitli mutasyonla kirmizi (80 PASS / 9 FAIL, iki platform, birebir ayni kontroller), restore sonrasi yesil (89/0, iki platform). Olculen sinirlar (KV WAL yok, HNSW esigi 512, export ag testi yok) dokumante edildi. Ayri karar gerekir: suite kalici kapi listesine eklenmedi (kapı sayıları sabit tutuluyor); ayrıntı §14.33 |
 
 ---
 
@@ -5512,6 +5513,85 @@ dosya `copy /y` ile geri yuklendi, `fc /b` temiz.
 
 **Guven:** yuksek (iki platformda kirmizi→yesil; negatif kontrol veri
 degismedigini ve hata nedenini dogruluyor; 11+9 kapi yesil)
+
+### 14.33 SK15-02 - Vector/HNSW, paralel, tracing ve time-travel davranisi test edilmemis (kanit zinciri kopuk) (ORTA) - TEST EKLENDI
+
+**Durum:** TEST EKLENDI (iki platformda kirmizi→yesil: 80 PASS / 9 FAIL -> 89 PASS / 0 FAIL)
+
+**Dosya/satir**
+- `tests/skill15_evidence/skill15_evidence.lpr` - YENI bagimsiz kanit programi (SE1…SE5).
+- Kapsanan kaynak: `VDbVector.pas` (`VDbVectorDistance/Metric/Parse`, `TVdbVectorIndex`),
+  `VDbExecutor.pas` (`VECTOR_DIM/NORM/DISTANCE` ~4183-4230, `TryVectorNarrow` ~17381,
+  `BuildAsOfRows` ~13899), `VDbParallel.pas` (`VdbParallelForChunked` ~410,
+  `GetParallelPlanText`), `VDbTrace.pas` (JSON ~242, OTLP ~283-296,
+  `VdbParseOtlpEndpoint`), `VDbTimeTravel.pas` (`ParseSnapshotSpec`, `HistoryCount`,
+  `ExecSnapshot`), `VDbBackendV3.pas` (`ScanAllAt` ~4031).
+
+**Mekanizma ve etki (once)**
+Bu bes alt sistem SKILL15 denetiminde kodda ve SQL yuzyeyinde bulundu (Parser -> AST ->
+Executor -> Storage zinciri tamam) ama zincirin son halkasi - patronu gercek sonucla
+olcen test - hicbir kapida yoktu. "Uygulandi" demek ile "calisiyor" demek arasindaki
+fark bu bes alanda kanitsizdi: HNSW'nin gercekten dogru komsulari dondurup dondurmedigi,
+paralel parcalamanin satir kaybetmedigi/ustuste bindirmedigi, span agacinin ve OTLP
+govdesinin gecerli oldugu, `AS OF SEQUENCE`'in gecmisi gercekten geri getirdigi
+olculmuyordu. Bir regresyon sessizce gecerdi.
+
+**Kapsam (89 kontrol)**
+| Vaka | Kontrol | Ne kanitlar |
+|---|---|---|
+| SE1 `VDbVector` | 25 | l2/euclidean=5, l1/manhattan=7, cosine dik=1/kendisi=0; metrik normalizasyonu (''/L2 -> l2, cosine/COS -> cosine, `dot` -> '' bilincli, bilinmeyen -> ''); NaN yollari (boyut uyusmazligi, bilinmeyen metrik, nil); `VDbVectorParse` iyi/bozuk/bos; HNSW 600 vektor (`Dim/Metric/Count=600`, kayitli vektorle arama -> kendisi, mesafe 0, 20 sorgu x K=10: mesafeler artan + gercek uzaklikla birebir 200/200) |
+| SE2 VECTOR SQL (v3) | 7 | `VECTOR(3)` kolonu, `VECTOR_DIM=3`, `VECTOR_NORM('[3,4,0]')=5`, `ORDER BY VECTOR_DISTANCE(e,'[1,0,0]') LIMIT 2` -> 1,3; `l1` metrik parametresi id=2 -> 2; yanlis boyut `'[1,2]'` reddi (`'VECTOR(3) bekleniyor: e'`) ve satir sayisinin korunmasi; 520 satirla HNSW yolu (ANN_MIN_ROWS=512) ilk=1 |
+| SE3 `VDbParallel` | 18 | havuz kapali/acik, `ParallelWorkerCount=4`, 0..999 kareler toplami seri ile birebir, 8 parca her biri tam bir kez, `VdbParallelStats` (Submitted/Executed/Workers), kucuk aralik 5..14/3 parca toplam + parcalar birer kez, nil gorev reddi, isci hatasinin cagirana yukseltilmesi, `GetParallelPlanText` esik alti degismez / ustunde `Parallel ... (workers=4)`, kapatma sonrasi kapali + seri esdeger |
+| SE4 `VDbTrace` | 20 | kapaliyken nil ve `[]`; root+child+attr; JSON 2 span + adlar + ozellikler; OTLP `resourceSpans`/`scopeSpans`/`service.name=vdb`/2 span; kok span `parentSpanId` TASIMAZ (tam 1); 12 ozellikte cokme yok; `Clear`; kapatma bayragi; `VdbParseOtlpEndpoint` (varsayilan 127.0.0.1:4318 `/v1/traces`, `http://collector:1234/x/y`, https red, port 0 red) |
+| SE5 TimeTravel | 19 | `ParseSnapshotSpec` SEQUENCE/VERSION/TIMESTAMP/yok/bozuk; **KV (v2) olculen sinir**: tablo yazimi WAL uretmez -> `HistoryCount=0`, `AS OF SEQUENCE` fail-closed ('WAL gecmisi yok'), red sonrasi guncel okuma calisir; snapshot aktifken `ExecSnapshot` fail-closed ('TimeTravel ... calistirilamaz'), kapaninca SQL calisir; **v3 gercek WAL**: commit sayisi artar, guncel 'new', `AS OF SEQUENCE c1` -> 'old', silme sonrasi guncel 0 iken AS OF silinmis satiri 'old' gosterir |
+
+**Kirmizi kanit (5 kasitli mutasyon)**
+| Mutasyon (dosya) | Bozulan | Dusen kontrol | Windows | Linux |
+|---|---|---|---|---|
+| `VDbVector.pas` `VDbVectorMetric`: l1/manhattan -> `'l2'` | l1 metrigi yok sayilir | `SE1 l1 mesafesi 7` (5,000000), `SE1 l1 kisa ad` | FAIL | FAIL |
+| `VDbExecutor.pas` ~4197 `VECTOR_DIM` -> `Length(va)+1` | boyut fonksiyonu yanlis | `SE2 VECTOR_DIM=3` (4) | FAIL | FAIL |
+| `VDbParallel.pas` ~423 `chunks := 1` | parcalama kapanir | `SE3 her parca tam bir kez`, `SE3 kucuk aralik parcalari bir kez`, `SE3 isci hatasi cagirana yukseltilir` | FAIL | FAIL |
+| `VDbTrace.pas` ~285 `if rec.ParentID <> ''` -> `if True` | kok span'a da parentSpanId | `SE4 OTLP kok parentSpanId yok` (2) | FAIL | FAIL |
+| `VDbBackendV3.pas` ~4056 `n := Sequence` -> `n := total` | istenen an yok sayilir | `SE5 v3 AS OF SEQUENCE eski deger` (new), `SE5 v3 AS OF silinmis satiri gosterir` (`<yok>`) | FAIL | FAIL |
+
+Sonuc (mutasyonlu): **80 PASS / 9 FAIL** — Windows ve Linux'ta birebir ayni 9 kontrol.
+Mutasyonlar `copy /y build\s9\sk15red_*.pas` ile geri yuklendi; 5/5 dosya `fc /b`
+"no differences encountered".
+
+**Yesil kanit (restore sonrasi, commit edilen test dosyasiyla)**
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows (fpc 3.2.4, Delphi modu) | BUILD=0, RUN=0, **89 PASS / 0 FAIL** | `build/s9/ev/run.log` |
+| Linux (fpc 3.2.2, ObjFPC) | BUILD=0, RUN=0, **89 PASS / 0 FAIL** | `/tmp/vdb_skill15_ev_ev_green3_fqlwLq` |
+| Linux (onceki yesil, ayni sayilar) | 89 / 0 | `/tmp/vdb_skill15_ev_ev_green_ilr5yM` |
+
+Test yaziminda ogrenilenler (testin kendisi de kanit gibi calisir): `Fmt` NaN/Inf'te
+`EInvalidOp` firlatir -> NaN/Inf korumasi eklendi; `Chk`'in ayrinti ifadesi kosul False
+iken de degerlendirilir -> bos sonuc kumesinde `Rows[0][0]` AV verirdi, `Cell0`/`RowTxt`
+yardimcilari eklendi. Bunlar testin kendisini saglamlastirir, kontrol gevsetmez.
+
+**Olculen sinirlar (gizlenmiyor)**
+- **v2 KV yolu tablo yaziminda WAL uretmez** (`VDbTable.pas:9127`) -> KV uzerinde
+  `HistoryCount=0` ve `AS OF SEQUENCE` fail-closed'dir. Time-travel/HISTORY yalniz v3
+  sayfa motorunda gercek gecmis sunar. Bu bir hata degil, mimari sinir; test bunu
+  "sessiz yanlis cevap vermiyor" seklinde dogrular.
+- **HNSW esigi `ANN_MIN_ROWS=512`**: 512 ve altinda tam tarama (kesin) yolu kullanilir;
+  HNSW yalniz 520 satirla tetiklendi. Kucuk tabloda ANN'e gerek olmadigi tasarim karari.
+- **Ag testi yok**: `VDbTraceExportOTLP` gercek HTTP POST'u test edilmedi; yalniz govde
+  (JSON/OTLP) ve endpoint ayristirma kaplandi. Ag cagrisi senkron ve istege bagli oldugu
+  icin testte gercek soket disariya bagimlilik yaratirdi.
+- **Recall esigi yerine birebir mesafe**: HNSW sonucunun gercek uzaklikla birebir
+  eslestigi 200/200 olculuyor (K=10, 20 sorgu); "recall >= %80" gibi kaygan bir esik
+  kullanilmadi.
+
+**Kapi listesine eklenmedi (gerekce)**
+Bu suite hedefli (11) veya regresyon (9) kapi setine EKLENMEDI: kapi sayilari sabit
+tutuluyor ve yeni bir suite bu sayiyi degistirirdi. Suite bagimsiz kosulabilir
+(`tests/skill15_evidence/`); kalici kapiya alinmasi ayri bir karar ve sayi guncellemesi
+gerektirir (oneri: hedefli kapilara 12. giris olarak, ~15 sn).
+
+**Guven:** yuksek (iki platformda mutasyonla kirmizi 80/9, restore sonrasi yesil 89/0,
+dusen kontroller mutasyonla birebir eslesiyor; olculen sinirlar acikca yazildi)
 
 
 
