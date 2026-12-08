@@ -9,13 +9,14 @@ program skill15_evidence;
     SE2  VECTOR SQL : VECTOR(n), VECTOR_DIM/NORM, ORDER BY ... LIMIT k
     SE3  VDbParallel: isci havuzu, parca dagitimi, seri esdegerlik, hata
     SE4  VDbTrace   : span agaci, JSON/OTLP govdesi, endpoint ayristirma
-    SE5  TimeTravel : ParseSnapshotSpec, WAL gecmisi, SQL AS OF SEQUENCE }
+    SE5  TimeTravel : ParseSnapshotSpec, WAL gecmisi, SQL AS OF SEQUENCE
+    SE6  CBO        : VDbCost modeli + EXPLAIN'in gercek scan secimi }
 {$mode delphi}{$H+}
 uses
   {$IFDEF UNIX}cthreads,{$ENDIF}
   SysUtils, Classes, Math,
   VDbTypes, VDbJson, VDbErr,
-  VDbVector, VDbParallel, VDbTrace,
+  VDbVector, VDbParallel, VDbTrace, VDbCost,
   VDbCore, VDbTable, VDbSql, VDbBackendApi, VDbBackendV3, VDbTimeTravel;
 
 var
@@ -678,6 +679,143 @@ begin
   end;
 end;
 
+{ ==================================================================== }
+{ SE6 - Maliyet tabanli plan secimi (CBO)                              }
+{ ==================================================================== }
+function PlanText(const R: TSqlResult): string;
+var
+  j: Integer;
+begin
+  Result := '';
+  for j := 0 to High(R.Rows) do
+    if Length(R.Rows[j]) > 0 then
+    begin
+      if Result <> '' then Result := Result + ' | ';
+      Result := Result + Trim(R.Rows[j][0]);
+    end;
+end;
+
+procedure CaseCostBasedPlan;
+var
+  be: TVdbBackendV3;
+  tb: TVTableDb;
+  sq: TVSql;
+  dir: string;
+  r: TSqlResult;
+  e: TVdbCostEstimate;
+  plan: string;
+  i: Integer;
+begin
+  { --- model: saf maliyet fonksiyonlari --- }
+  Chk('SE6 seq scan maliyeti = satir sayisi',
+    Abs(VdbSeqScanCost(1000) - 1000.0) < 1e-9, Fmt(VdbSeqScanCost(1000)));
+  Chk('SE6 index scan 1 satir = 1+1*(1+4)',
+    Abs(VdbIndexScanCost(1000, 1, False) - 6.0) < 1e-9,
+    Fmt(VdbIndexScanCost(1000, 1, False)));
+  Chk('SE6 index-only 100 satir = 1+100*(1+0.2)',
+    Abs(VdbIndexScanCost(1000, 100, True) - 121.0) < 1e-9,
+    Fmt(VdbIndexScanCost(1000, 100, True)));
+  Chk('SE6 1/1000 secici -> indeks secilir',
+    VdbIndexIsSelective(1000, 1, False));
+  Chk('SE6 900/1000 secici degil -> indeks reddedilir',
+    not VdbIndexIsSelective(1000, 900, False));
+  Chk('SE6 esitlik tahmini = rows/distinct',
+    Abs(VdbEstimateEqRows(1000, 10, 0) - 100.0) < 1e-9,
+    Fmt(VdbEstimateEqRows(1000, 10, 0)));
+  Chk('SE6 istatistiksiz tahmin = rows/(rows/4) = 4',
+    Abs(VdbEstimateEqRows(1000, 0, 0) - 4.0) < 1e-9,
+    Fmt(VdbEstimateEqRows(1000, 0, 0)));
+  Chk('SE6 join kucuk tablo dis tarafta', VdbJoinOuterFirst(5, 9) and
+    (not VdbJoinOuterFirst(9, 5)));
+
+  e := VdbChooseScanForRows(1000, 1000, True, True);
+  Chk('SE6 tam kapsama -> Seq Scan secilir', e.Kind = pkSeqScan,
+    VdbPlanKindName(e.Kind));
+  e := VdbChooseScanForRows(1000, 1, True, True);
+  Chk('SE6 az satir -> Index-Only secilir', e.Kind = pkIndexOnlyScan,
+    VdbPlanKindName(e.Kind));
+  e := VdbChooseScanForRows(1000, 900, False, False);
+  Chk('SE6 indeks yoksa Seq Scan', e.Kind = pkSeqScan,
+    VdbPlanKindName(e.Kind));
+
+  { --- gercek yurutme: v3 tablo + indeks + ANALYZE --- }
+  dir := IncludeTrailingPathDelimiter(GetTempDir) + 'vdb_skill15_cbo_' +
+    IntToStr(GetProcessID);
+  Wipe(dir);
+  be := TVdbBackendV3.Create(dir + 'cbo.odb');
+  tb := nil;
+  sq := nil;
+  try
+    tb := TVTableDb.CreateBackend(be);
+    tb.Open(dir);
+    sq := TVSql.Create(tb);
+
+    sq.Exec('CREATE TABLE c (id INTEGER PRIMARY KEY, v INTEGER)');
+    for i := 1 to 1000 do
+      sq.Exec('INSERT INTO c (id, v) VALUES (' + IntToStr(i) + ',' +
+        IntToStr(i mod 10) + ')');
+    sq.Exec('CREATE INDEX ix_c_v ON c (v)');
+    Chk('SE6 indeks olustu', True);
+
+    { OLCULEN SINIR: istatistik yokken maliyet karari yok; EXPLAIN
+      maliyet gostermez ve indeks kosulsuz kullanilir. }
+    plan := PlanText(sq.Exec('EXPLAIN SELECT id FROM c WHERE v >= 0'));
+    Chk('SE6 istatistiksiz EXPLAIN maliyet yazmaz',
+      Pos('cost=', plan) = 0, plan);
+
+    sq.Exec('ANALYZE c');
+    Chk('SE6 ANALYZE calisti', True);
+
+    { secici olmayan aralik: 1000/1000 satir -> Seq Scan }
+    plan := PlanText(sq.Exec('EXPLAIN SELECT id FROM c WHERE v >= 0'));
+    Chk('SE6 ANALYZE sonrasi secici olmayan -> Seq Scan',
+      Pos('Seq Scan on c', plan) > 0, plan);
+    Chk('SE6 Seq Scan plani maliyet yazar', Pos('cost=', plan) > 0, plan);
+    Chk('SE6 Seq Scan tahmini 1000 satir', Pos('rows=1000', plan) > 0, plan);
+
+    { secici esitlik: 100/1000 -> Index Only Scan }
+    plan := PlanText(sq.Exec('EXPLAIN SELECT id FROM c WHERE v = 5'));
+    Chk('SE6 ANALYZE sonrasi secici esitlik -> Index Only Scan',
+      Pos('Index Only Scan', plan) > 0, plan);
+    Chk('SE6 secici planda indeks adi', Pos('ix_c_v', plan) > 0, plan);
+
+    { PK esitligi her zaman PK indeksi }
+    plan := PlanText(sq.Exec('EXPLAIN SELECT id FROM c WHERE id = 7'));
+    Chk('SE6 PK esitligi -> PK indeksi', Pos('c_pkey', plan) > 0, plan);
+
+    { yurutulen plan + gercek satir sayisi (EXPLAIN ANALYZE) }
+    plan := PlanText(sq.Exec('EXPLAIN ANALYZE SELECT id FROM c WHERE v >= 0'));
+    Chk('SE6 yurutulen plan Seq Scan', Pos('Seq Scan on c', plan) > 0, plan);
+    Chk('SE6 yurutulen plan gercek 1000 satir',
+      Pos('Actual Rows: 1000', plan) > 0, plan);
+
+    plan := PlanText(sq.Exec('EXPLAIN ANALYZE SELECT id FROM c WHERE v = 5'));
+    Chk('SE6 yurutulen plan Index Only Scan',
+      Pos('Index Only Scan', plan) > 0, plan);
+    Chk('SE6 yurutulen index plani gercek 100 satir',
+      Pos('Actual Rows: 100', plan) > 0, plan);
+
+    { plan ile sonuc kumesi tutarli: CBO yanlis cevap uretmiyor }
+    Chk('SE6 aralik sonucu 1000 satir',
+      Length(sq.Exec('SELECT id FROM c WHERE v >= 0').Rows) = 1000);
+    Chk('SE6 esitlik sonucu 100 satir',
+      Length(sq.Exec('SELECT id FROM c WHERE v = 5').Rows) = 100);
+
+    { OLCULEN SINIR: JOIN sirasi maliyete bakmiyor (yalniz EXPLAIN
+      metninde gosterim). Iki taraf da Seq Scan. }
+    plan := PlanText(sq.Exec(
+      'EXPLAIN SELECT a.id FROM c a JOIN c b ON a.id = b.id'));
+    Chk('SE6 JOIN plani Nested Loop', Pos('Nested Loop Join', plan) > 0,
+      plan);
+    Chk('SE6 JOIN sirasi maliyet tabanli DEGIL (olculen sinir)',
+      Pos('Seq Scan on c', plan) > 0, plan);
+  finally
+    if sq <> nil then sq.Free;
+    if tb <> nil then tb.Free;
+    be := nil;
+  end;
+end;
+
 begin
   try
     CaseVector;
@@ -722,6 +860,15 @@ begin
     begin
       Inc(GFail);
       WriteLn('FAIL SE5 beklenmeyen hata: ', E.ClassName, ': ', E.Message);
+    end;
+  end;
+  try
+    CaseCostBasedPlan;
+  except
+    on E: Exception do
+    begin
+      Inc(GFail);
+      WriteLn('FAIL SE6 beklenmeyen hata: ', E.ClassName, ': ', E.Message);
     end;
   end;
 

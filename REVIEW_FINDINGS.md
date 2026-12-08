@@ -129,6 +129,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | SK19-12 | ORTA | `TVdbPageWal.Recover` icindeki yerel `AddTo`, her sayfa icin `pending`/`applied` dizisini bastan sona tarayip ayni sayfayi ariyordu; ayrica `+64`'luk buyume her adimda tum diziyi kopyaliyordu -> 100K sayfada O(N^2) (5.02 milyar karsilastirma, 71 s) | DÜZELTİLDİ (`PageNo -> dizi indeksi` acik adresleme hash'i + geometrik dizi buyumesi; ekleme sirasi ve "son imaj kazanir" davranisi aynen korunur; indeks her commit'te temizlenir; OOM'da kurtarma hicbir sayfa uygulamadan durur, tekrar denenebilir; kırmızı→yeşil, iki platform; ayrıntı §14.31) |
 | SK15-01 | ORTA | `REFRESH MATERIALIZED VIEW CONCURRENTLY` sozdizimsel olarak kabul ediliyordu (`VDbParser.pas:4448-4452`, AST `Concurrently`) ama executor bayragi kullanmiyordu: view `ResetMaterializedView` + yeniden yukleme ile BLOKLAYARAK yenileniyordu. Komut "eszamanli" sozu verip baska davraniyordu (sessiz yanlis soz) | DÜZELTİLDİ (fail-closed `ecUnsupported`; `CONCURRENTLY` istenirse acik hata, veri degismez; `CONCURRENTLY` olmadan normal yenileme korunur; MATERIALIZED VIEW regresyon testi eklendi: CREATE/SELECT/REFRESH/CONCURRENTLY-red/veri-korunumu/yeniden-acilis/DROP; kırmızı→yeşil, iki platform; ayrıntı §14.32) |
 | SK15-02 | ORTA | Vektor/HNSW (`VDbVector`), VECTOR SQL yuzyeyi, paralel isci havuzu (`VDbParallel`), tracing (`VDbTrace`) ve time-travel (`VDbTimeTravel`) kodda ve SQL yuzyeyinde vardi ama hicbir kapida gercek sonucla olculmuyordu; kanit zincirinin son halkasi (test) kopuktu. `AS OF SEQUENCE` yalniz v3 sayfa motorunda gercek gecmis uretir; v2 KV yolunda tablo yazimi WAL uretmedigi icin gecmis yoktur ve fail-closed olmaliydi — bu davranis da test edilmemisdi. | TEST EKLENDİ (`tests/skill15_evidence/skill15_evidence.lpr`, 89 kontrol: SE1 25 / SE2 7 / SE3 18 / SE4 20 / SE5 19). 5 kasitli mutasyonla kirmizi (80 PASS / 9 FAIL, iki platform, birebir ayni kontroller), restore sonrasi yesil (89/0, iki platform). Olculen sinirlar (KV WAL yok, HNSW esigi 512, export ag testi yok) dokumante edildi. Ayri karar gerekir: suite kalici kapi listesine eklenmedi (kapı sayıları sabit tutuluyor); ayrıntı §14.33 |
+| SK15-03 | ORTA | SKILL15 denetimi "maliyet tabanli plan secimi yok" diyordu; gercekte `VDbCost` CBO'su hem `NarrowRows` icindeki gercek yurutme kararinda (6501-6517) hem `ExecExplain`'de vardi, ama hicbir kapida olculmuyordu. Gercek farklar: ANALYZE edilmemis tabloda maliyet karari yok; `TryIndexCount`/`TryIndexOrder` maliyete bakmaz (tasarim geregi); JOIN yurutme sirasi maliyete bakmaz (yalniz EXPLAIN metninde `VdbJoinOuterFirst`). | OLCULDU + DOKUMANTE EDILDI (§14.34; SE6 28 kontrol, suite 89 -> 117). Tek karar noktasi `VdbIndexIsSelective` mutasyonu iki platformda 112 PASS / 5 FAIL, restore sonrasi 117/0. Kod degisikligi yapilmadi: yurutmedeki scan secimi zaten CBO'lu; JOIN sirasi veri kaybi riski tasidigi icin ayri karar |
 
 ---
 
@@ -5592,6 +5593,75 @@ gerektirir (oneri: hedefli kapilara 12. giris olarak, ~15 sn).
 
 **Guven:** yuksek (iki platformda mutasyonla kirmizi 80/9, restore sonrasi yesil 89/0,
 dusen kontroller mutasyonla birebir eslesiyor; olculen sinirlar acikca yazildi)
+
+### 14.34 SK15-03 - "Maliyet tabanli plan secimi yok" iddiasi kismen yanlis; CBO var ve olculdu, gercek eksik JOIN sirasi (ORTA) - OLCULDU + DOKUMANTE EDILDI
+
+**Durum:** OLCULDU (SE6, 28 kontrol) + durum duzeltildi. Kod degisikligi YAPILMADI:
+yurutmedeki indeks/tam-tarama secimi zaten maliyet tabanli; tek gercek eksik (JOIN
+yurutme sirasi) davranis degistiren buyuk ve riskli bir is oldugu icin ayri karara birakildi.
+
+**Dosya/satir**
+- `VDbCost.pas` - saf maliyet modeli (217 satir): `VdbSeqScanCost`, `VdbIndexScanCost`,
+  `VdbIndexIsSelective` (satir 118-127, TEK karar noktasi), `VdbChooseScan`,
+  `VdbChooseScanForRows`, `VdbEstimateEqRows`, `VdbJoinOuterFirst`, `VdbFormatCost`.
+  Sabitler: `VDB_C_SEQ_ROW=1.0`, `VDB_C_IDX_PROBE=1.0`, `VDB_C_IDX_FETCH=4.0`,
+  `VDB_C_IDX_ONLY=0.2`.
+- `VDbExecutor.pas:6501-6517` - **gercek yurutme karari**: `NarrowRows` icinde, tablo
+  istatistigi varsa MCV/kapsama hesabiyla `VdbIndexIsSelective` cagrilir; secici degilse
+  `Exit` -> cagiran tam tarama yapar.
+- `VDbExecutor.pas:24278`, `24621`, `24680-24727` - `ExecExplain`: ayni karar
+  fonksiyonlariyla plan metni + `(cost=... rows=...)`.
+
+**Mekanizma ve etki (once)**
+SKILL15 denetimi "maliyet tabanli plan secimi yok" diyordu. Bu **kismen yanlisti**:
+CBO hem plan metninde hem gercek satir seciminde vardi. Eksik olan, bu davranisin
+hicbir kapida olculmemesiydi - yani "var" iddiasi kanitsizdi ve bir regresyon
+(maliyet karsilastirmasinin ters cevrilmesi) sessizce gecebilirdi.
+
+**Kapsam (SE6, 28 kontrol)**
+| Grup | Kontrol | Ne kanitlar |
+|---|---|---|
+| Model (11) | 11 | `VdbSeqScanCost(1000)=1000`; `VdbIndexScanCost(1000,1,False)=6`; `(1000,100,True)=121`; `VdbIndexIsSelective(1000,1)=True`, `(1000,900)=False`; `VdbEstimateEqRows(1000,10,0)=100`, `(1000,0,0)=4` (rows/(rows/4)); `VdbJoinOuterFirst(5,9)=True`, `(9,5)=False`; `VdbChooseScanForRows(1000,1000)=SeqScan`, `(1000,1)=IndexOnly`, indekssiz=SeqScan |
+| Gercek yurutme (17) | 17 | v3 tablo, 1000 satir (`v = i mod 10`), `CREATE INDEX ix_c_v`; **istatistiksiz** EXPLAIN `cost=` yazmaz (olculen sinir); `ANALYZE c`; secici olmayan `v >= 0` -> `Seq Scan on c` + `rows=1000`; secici `v = 5` -> `Index Only Scan` + `ix_c_v`; PK esitligi -> `c_pkey`; `EXPLAIN ANALYZE`: Seq Scan `Actual Rows: 1000`, Index Only `Actual Rows: 100`; sonuc kumeleri 1000/100 satir (CBO yanlis cevap uretmiyor); JOIN plani `Nested Loop Join` ve iki taraf da `Seq Scan` (olculen sinir) |
+
+**Kirmizi kanit (tek karar noktasi mutasyonu)**
+| Mutasyon | Bozulan | Dusen kontrol | Windows | Linux |
+|---|---|---|---|---|
+| `VDbCost.pas:123` `VdbIndexIsSelective` -> `if False and (...)` (indeks hic secilmez) | maliyet karsilastirmasi devre disi | `SE6 1/1000 secici -> indeks secilir`, `SE6 az satir -> Index-Only secilir`, `SE6 ANALYZE sonrasi secici esitlik -> Index Only Scan`, `SE6 secici planda indeks adi`, `SE6 yurutulen plan Index Only Scan` | 112/5 | 112/5 |
+
+Dikkat: `SE6 yurutulen index plani gercek 100 satir` mutasyonda **PASS kaldi** - CBO
+yalniz plani degistirdi, sonuc kumesini bozmadi. Bu beklenen davranistir ve kanitin
+"dogruluk degil plan secimi" olctugunu gosterir (kontrol gevsetilmedi).
+
+**Yesil kanit (restore sonrasi)**
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows (fpc 3.2.4) | BUILD=0, RUN=0, **117 PASS / 0 FAIL** | `build/s9/ev/run.log` |
+| Linux (fpc 3.2.2) | BUILD=0, RUN=0, **117 PASS / 0 FAIL** | `/tmp/vdb_skill15_ev_ev_cbo_green_5FOWwu` |
+
+Mutasyon `copy /y` + `fc /b` ile geri alindi ("no differences encountered").
+
+**Olculen sinirlar (gizlenmiyor)**
+- **Istatistik yoksa maliyet karari yok**: `ANALYZE` oncesi EXPLAIN `cost=` yazmaz ve
+  indeks kosulsuz kullanilir (olculdu: `Index Only Scan ... on c` maliyetsiz).
+  Savunulabilir bir varsayilan; ama "her zaman CBO var" denemez.
+- `TryIndexCount` (`COUNT(*)`) ve `TryIndexOrder` (ORDER BY + LIMIT) yolu maliyete
+  bakmaz. Bunlar zaten indeksle kazanc saglamaya calisan ozel yollar; maliyetle
+  reddetmek ters etki yapardi - tasarim geregi dogru.
+- **JOIN yurutme sirasi maliyet tabanli DEGIL**: `VdbJoinOuterFirst` yalniz EXPLAIN
+  metninde (24621) kullanilir; gercek nested-loop dis/ic tablo secimini degistirmez
+  (olculdu: iki taraf da `Seq Scan`). Gercekten kapatilacak fark budur ve yurutme
+  yolunu yeniden duzenlemek gerektirir (veri kaybi riski olan bir alan).
+
+**Neden yurutme sirasi yazilmadi**
+JOIN sirasini maliyete baglamak, satir uretimini dolasan yurutme yolunu yeniden
+duzenlemeyi gerektirir; VDB'de veri kaybi riski kabul edilmiyor ve bu degisiklik
+mevcut 9 regresyon kapisinin tamamini etkiler. Kanit olmadan boyle bir yeniden yazim
+yapmak, tam da SKILL15'in "guvenilir olmayan iyilestirme" dedigi sey olurdu. Karar
+kullaniciya birakildi (ayri is, ~gunler).
+
+**Guven:** yuksek (mutasyonla kirmizi 112/5 iki platformda birebir ayni, restore
+sonrasi yesil 117/0; iddia olculen kanitla duzeltildi, sinirlar acikca yazildi)
 
 
 
