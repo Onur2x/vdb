@@ -116,7 +116,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | R-68 | P3 | Tani yuzeylerinde boolean bicimi tutarsizdi (`SHOW HEALTH` kucuk harf `true/false`, digerleri `True/False`) ve `EXPLAIN ANALYZE` suresi `Integer`e kirpiliyordu (>24 gun tasma) | DÜZELTİLDİ (bicim birlestirildi kırmızı→yeşil iki platform; sure `Int64` — derleme duzeyi, calisma-zamani kirmizi uretilemez) |
 | R-69 | P3 | `SHOW STATS TABLE` min/max gercek veri degerini gosteriyor; maskeleme talebi CBO aralik tahminiyle celisiyor | INCELENDI, DEGISTIRILMEDI (karar: min/max gercek kalir; CBO `StatsOf` bu degerlere bagli. Ayrintı §14.19) |
 | SK19-01 | KRITIK | Standby yazma izni backend geneli tek Boolean'di; apply thread izin alinca baska oturum standby yasagini asabiliyordu (split-brain) | DÜZELTİLDİ (is parcacigi kapsamli `TVdbGate` izni; kırmızı→yeşil, iki platform; ayrıntı §14.20) |
-| SK19-02 | KRITIK | ChangeLog fsync'i WAL `AwaitDurable`'dan once calisiyordu; WAL'de durabil olmayan commit gunlukte kalici olup hayalet commit uretebiliyordu | DÜZELTİLDİ (durabil gunluk modunda WAL fsync'i ChangeLog oncesi; kırmızı→yeşil, iki platform; ayrıntı §14.21) |
+| SK19-02 | KRITIK | ChangeLog fsync'i WAL `AwaitDurable`'dan once calisiyordu; WAL'de durabil olmayan commit gunlukte kalici olup hayalet commit uretebiliyordu | DÜZELTİLDİ (durabil gunluk modunda WAL fsync'i ChangeLog oncesi; kırmızı→yeşil, iki platform; 7 satırlı gercek surec-ölümü çökme matrisi R1-R7 ayrıca koşuldu - §14.21) |
 | SK19-04 | KRITIK | `.vrgp` grubunda taban adi (BaseName) MAC kapsami disindaydi; ayni uzunlukta ad degistirilerek yanlis taban imajina yonlendirme yapilabiliyordu | DÜZELTİLDİ (ad MAC girdisine katildi, surum v4 + v3 reddi, sabit zamanli MAC, fazla bayt reddi; kırmızı→yeşil, iki platform; ayrıntı §14.22) |
 | SK19-03 | KRITIK | Sifreli gunluk AES-CTR nonce salt'i `Randomize`/`Random(MaxInt)` + saat/tick karisimiydi (CSPRNG degil); ayni tikte acilan iki surec ayni nonce'lari uretebiliyordu -> CTR gizliligi kirilirdi | DÜZELTİLDİ (salt OS CSPRNG'den, hata fail-closed; sayac tasmasi reddi; on-disk bicim degismedi; kırmızı→yeşil, iki platform; ayrıntı §14.23) |
 | SK19-05 | KRITIK | Tasima (`.vrgp`) nonce'u zaman+PID+sayac+tick karisimiydi; CSPRNG yok ve nonce tekrari kontrol edilmiyordu -> ayni anahtar+nonce = AES-CTR anahtar akisi yeniden kullanimi | DÜZELTİLDİ (nonce OS CSPRNG'den, surec ici halka ile tekrar reddi, hata fail-closed; on-disk bicim degismedi; kırmızı→yeşil, iki platform; ayrıntı §14.24) |
@@ -4433,6 +4433,90 @@ Yedekler `build/s9/VDbBackendV3.pas.sk19_02_fixed.pas`,
   azaltir; varsayilan (durabil gunluk kapali) yol etkilenmez.
 
 **Guven:** yuksek (iki platformda kirmizi→yesil; 11+9 kapi yesil)
+
+#### 14.21.1 Cokme matrisi - gercek surec olumu (SK19-02 tamamlama)
+
+Denetim raporu SK19-02 icin ALTI cokme noktasini, her birinde birincil /
+ChangeLog / tasima sirasi / ikincil verisinin KARSILASTIRILMASINI istiyordu.
+Grup K (`repl_v3`) yalnizca WAL fsync hatasini enjekte ediyordu; ChangeLog
+ile WAL arasindaki PENCERE (grup yazildi, ACK verilmedi) hic denenmemisti.
+Bu alt bolum o boslugu kapatir.
+
+**Yeni test:** `tests/sk19_02_matrix/sk19_02_matrix.lpr` - her satir AYRI bir
+veritabani ciftinde (birincil + ikincil, taban 20 satir tasinmis) calisir ve
+gerekli satirlarda COCUK SURECI GERCEKTEN OLDURUR (`TerminateProcess` /
+`SIGKILL`; `Close`/`Destroy` CALISMAZ). Cocuk modu:
+`sk19_02_matrix child <db> <stage>`.
+
+**Yeni (yalniz test) altyapi**
+- `VDbPageEngine.pas`: `VDB_CRASH_STAGE_COMMIT_AFTER_LOG = 12` (WAL durabil,
+  gunluk grubu yazildi/fsync edildi, istemciye ACK YOK) + public
+  `DebugFireCrashPoint(AStage)` (backend gibi baska unitler de nokta acabilir;
+  uretimde `CrashAtStage = 0`).
+- `VDbBackendV3.pas`: `LogFinish` icinde `EndGroup` BASARILI olduktan sonra
+  stage 12 tetigi; siralama kaniti icin global `VdbDebugLogAtFinishLsn` /
+  `VdbDebugLogAtFinishDurable` (grup yazildigi ANDAKI motor LSN'i ve o an
+  durabil olan en buyuk LSN).
+
+**Matris (R1-R7) ve beklenen/olculen**
+
+| # | Cokme noktasi | Beklenen | Olculen (yesil) |
+|---|---|---|---|
+| R1 | stage 6: WAL kaydi yazildi, fsync YOK, gunluk yazilmadi | commit "durabil" sayilmaz; gunlukte yeni grup yok; fsync'siz commit sayfa onbelleginde kaldiysa (COUNT=30) yeniden acilis bunu TESPIT eder (nesil kopmasi) ve tasima reddedilir; ikincil tabanda (20) kalir | COUNT=20 veya 30 tutarli, gunluk seq tabanda, tasima 0 veya 'nesil kopmasi' reddi, ikincil=20 |
+| R2 | stage 12: WAL DURABIL + gunluk grubu yazildi/fsync, ACK YOK | commit KORUNUR (COUNT=30), grup yazildi, yeniden acilista YENI nesil kopmasi YOK, grup tasinir, ikincil 30 ve satir kumeleri BIREBIR ayni | hepsi gecti |
+| R3 | stage 7: WAL DURABIL, gunluk YAZILMADI | sayim/VERIFY temiz (COUNT=30), gunluk geride (seq=taban), yeniden acilis BOSLUGU TESPIT eder (Flags=1 BASE), tasima yapilmaz, ikincil 20 | hepsi gecti |
+| R4 | gunluk yazma hatasi (`DebugSetFaultAtLogFinish`, cokme yok) | commit basarili (WAL durabil) ama saglik 'saglikli/current' DEMEZ; `State=vhsDegraded`, `NeedsReseed`; PUMP REDDEDILIR | hepsi gecti |
+| R5 | yarim grup: son segment 8 bayt kesilir | okuyucu yalniz TAM gruplari tasir; ikincil yarim grubu UYGULAMAZ | shipped=1, ikincil=30 (40 DEGIL), birincil=40 |
+| R6 | ACK oncesi olumden sonra AYNI toplu yazim tekrarlanir | satir COGALMAZ (idempotent), VERIFY temiz, ikincil 30, kumeler esit | hepsi gecti |
+| R7 | SIRALAMA KANITI: gunluk grubu yazildigi ANDA | WAL o an DURABIL olmali (`oAnDurabil >= grupLSN`) | `grupLSN=3 oAnDurabil=3` |
+
+**Kirmizi kanit (varyant: yalniz SK19-02 blogu devre disi)**
+`build/s9/sk19_02_red_VDbBackendV3.pas` = duzeltilmis dosyanin AYNISI, tek
+fark satir 4864 `if False and FDurableChangeLog and (syncLsn <> 0) then`
+(pre-`LogFinish` fsync blogu kapali, `AwaitDurable` yine sona kalir). Iki
+platformda AYNI 4 satir duser:
+
+- `r7_gunluk_wal_durabil_sonra - grupLSN=3 oAnDurabil=0` (ASIL ayirt edici:
+  eski sirada gunluk, WAL fsync'inden once yaziliyor)
+- `r3_gunluk_geride - gunlukSeq=3 taban=2` (eski sirada stage 7'ye gelindiginde
+  gunluk coktan yazilmis)
+- `r3_bosluk_tespit_edildi - nesil kopmasi isareti=0`
+- `r3_tasima_yok - shipped=1`
+
+**Kanit (kirmizi→yesil, iki platform)**
+
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows kirmizi | 49 PASS, 4 FAIL, RC=1 | `build/s9/sk19_02_red/sk19_02_matrix.run.log` |
+| Windows yesil | 53 PASS, 0 FAIL, RC=0 | `build/s9/sk19_02_green/sk19_02_matrix.run.log` |
+| Windows yesil 2 (restore sonrasi) | 53 PASS, 0 FAIL, RC=0 | `build/s9/sk19_02_green2/sk19_02_matrix.run.log` |
+| Linux kirmizi (fpc 3.2.2) | 49 PASS, 4 FAIL, RC=1 | `build/s9/sk19_02_linux_red.txt` |
+| Linux yesil | 53 PASS, 0 FAIL, RC=0 | `build/s9/sk19_02_linux_green.txt` |
+| Linux yesil 2 (restore sonrasi) | 53 PASS, 0 FAIL, RC=0 | `build/s9/sk19_02_linux_green2.txt` |
+| Hedefli kapilar | 11/11 PASS | `build/s9/r62_gates_run.sh` |
+| Regresyon kapilari | 9/9 PASS (repl_v3 268, sql_features 90) | `build/s9/r62_reg_run.sh` |
+
+Geri yukleme `fc /b` ile dogrulandi ('no differences encountered'); yedekler
+`build/s9/sk19_02_fixed_VDbBackendV3.pas`, `sk19_02_fixed_VDbPageEngine.pas`,
+`sk19_02_fixed_matrix.lpr`. Kosucular: `build/s9/sk19_02_run.sh` (Windows,
+fpc 3.2.4) ve `build/s9/linux_sk19_02.sh` (WSL, fpc 3.2.2).
+
+**Kalan sinir**
+- Surec olumu page cache'i KAYBETMEZ; bu matris "fsync edilmemis commit
+  yeniden acilista kaybolur" senaryosunu URETEMEZ. Bu yuzden R1'de COUNT=30
+  (commit gorunur) SERBEST birakilmistir; yasak olan TUTARSIZLIKTIR ve olculen
+  sey sudur: gunluk durabil LSN'i asamaz, tasima ya durur ya nesil kopmasi
+  yazar. Gercek guc kesintisi (fsync'in OS tamponunu bosaltmamasi) bu testin
+  kapsami disindadir.
+- R7 siralamayi surec ICINDE olcer (kanca degerleri); fsync'in OS/disk
+  duzeyinde gercekten tamamlandigini ayrica kanitlamaz.
+- Tek makine, tek dosya sistemi. Ag bolunmesi / quorum / harici fencing
+  SK19-11 sinirinda kalir.
+- Test `tests/run_gates.sh`e EKLENMEDI (kapi sayilari degismesin); bu yuzden
+  normal kosuda otomatik calismaz.
+
+**Guven:** yuksek (ayirt edici satir kirmizida iki platformda da dusuyor,
+yesilde geciyor; 11+9 kapi yesil)
 
 ---
 

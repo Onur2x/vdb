@@ -64,6 +64,10 @@ const
   VDB_CRASH_STAGE_CP_AFTER_RESERVE  = 9;  // kilit alindi, pending kurulmadi
   VDB_CRASH_STAGE_CP_AFTER_RECOVER  = 10; // WAL kurtarma bitti, flush yok
   VDB_CRASH_STAGE_CP_BEFORE_TRUNC   = 11; // ana dosya fsync'li, WAL budanmadi
+  { SK19-02: WAL commit'i DURABIL ve ChangeLog grubu YAZILDI/FSYNC EDILDI;
+    istemciye onay (ACK) HENUZ verilmedi. CommitBatch bu noktadan sonra
+    yalnizca denetim/bakim isi yapar. }
+  VDB_CRASH_STAGE_COMMIT_AFTER_LOG  = 12;
 
   { SKILL2 §23.2: butunluk denetleyici modlari.
     quick: baslik + freelist + sayfa kimligi (CRC hesaplanmaz — hizli)
@@ -282,6 +286,12 @@ type
     { Test: surec olumu simulasyonu. Commit edilmemis degisiklikler ve
       WAL tamponu diske yazilmadan atilir. }
     procedure SimulateCrash;
+
+    { SK19-02 (yalniz test): cagiran modulun enjekte etmesi gereken bir
+      noktayi tetikler. CrashAtStage = AStage ise OnCrashPoint cagrilir;
+      degilse hicbir sey olmaz. Boylece backend gibi baska unitler de
+      deterministik cokme noktasi acabilir. Uretimde CrashAtStage = 0. }
+    procedure DebugFireCrashPoint(AStage: Integer);
 
     { SKILL2 §19.2: DETERMINISTIK cokme noktasi. VDB_CRASH_STAGE_*
       sabitlerinden biri verilir; checkpoint/commit o asamaya gelince
@@ -1144,6 +1154,11 @@ begin
   FStore.Close;
   if FWal <> nil then
     FWal.Close;
+end;
+
+procedure TVdbPageEngine.DebugFireCrashPoint(AStage: Integer);
+begin
+  CrashPoint(AStage);
 end;
 
 procedure TVdbPageEngine.CrashPoint(AStage: Integer);

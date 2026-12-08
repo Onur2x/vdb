@@ -1069,6 +1069,15 @@ type
   procedure AppProfUs(out InsUs, TagUs, LogUs: Double; out N: Int64);
 {$ENDIF}
 
+var
+  { SK19-02 (yalniz test) sirali kanit: ChangeLog grubu BASARIYLA yazildigi
+    (ve durabil modda fsync edildigi) ANDA motorun commit LSN'i ve o sirada
+    DURABIL olan en buyuk LSN. Dogru sirada WAL once fsync edildigi icin
+    Durabil >= Lsn olur; eski sirada gunluk once yazilip WAL sonra fsync
+    edildigi icin Lsn > Durabil cikar. Uretimde okunmaz/yazilmaz. }
+  VdbDebugLogAtFinishLsn: LongWord = 0;
+  VdbDebugLogAtFinishDurable: LongWord = 0;
+
 implementation
 
 {$IFDEF CPUPROF}
@@ -1451,6 +1460,16 @@ begin
       Acikca isaretle. }
     FLogProblem := FLog.LastError;
     if FLogProblem = '' then FLogProblem := 'gunluk yazilamadi';
+  end
+  else
+  begin
+    { SK19-02 (yalniz test): sirali kanit degerleri - grup yazildigi anda
+      motor LSN'i ile durabil LSN karsilastirilabilsin. }
+    VdbDebugLogAtFinishLsn := FEng.Store.LSN;
+    VdbDebugLogAtFinishDurable := FEng.DurableLsn;
+    { SK19-02 (yalniz test): grup WAL durabil iken YAZILDI ve (durabil
+      modda) fsync edildi; istemciye ACK verilmedi. }
+    FEng.DebugFireCrashPoint(VDB_CRASH_STAGE_COMMIT_AFTER_LOG);
   end;
   FLogInGroup := False;
 end;
