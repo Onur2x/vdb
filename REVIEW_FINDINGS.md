@@ -130,6 +130,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | SK15-01 | ORTA | `REFRESH MATERIALIZED VIEW CONCURRENTLY` sozdizimsel olarak kabul ediliyordu (`VDbParser.pas:4448-4452`, AST `Concurrently`) ama executor bayragi kullanmiyordu: view `ResetMaterializedView` + yeniden yukleme ile BLOKLAYARAK yenileniyordu. Komut "eszamanli" sozu verip baska davraniyordu (sessiz yanlis soz) | DÜZELTİLDİ (fail-closed `ecUnsupported`; `CONCURRENTLY` istenirse acik hata, veri degismez; `CONCURRENTLY` olmadan normal yenileme korunur; MATERIALIZED VIEW regresyon testi eklendi: CREATE/SELECT/REFRESH/CONCURRENTLY-red/veri-korunumu/yeniden-acilis/DROP; kırmızı→yeşil, iki platform; ayrıntı §14.32) |
 | SK15-02 | ORTA | Vektor/HNSW (`VDbVector`), VECTOR SQL yuzyeyi, paralel isci havuzu (`VDbParallel`), tracing (`VDbTrace`) ve time-travel (`VDbTimeTravel`) kodda ve SQL yuzyeyinde vardi ama hicbir kapida gercek sonucla olculmuyordu; kanit zincirinin son halkasi (test) kopuktu. `AS OF SEQUENCE` yalniz v3 sayfa motorunda gercek gecmis uretir; v2 KV yolunda tablo yazimi WAL uretmedigi icin gecmis yoktur ve fail-closed olmaliydi — bu davranis da test edilmemisdi. | TEST EKLENDİ (`tests/skill15_evidence/skill15_evidence.lpr`, 89 kontrol: SE1 25 / SE2 7 / SE3 18 / SE4 20 / SE5 19). 5 kasitli mutasyonla kirmizi (80 PASS / 9 FAIL, iki platform, birebir ayni kontroller), restore sonrasi yesil (89/0, iki platform). Olculen sinirlar (KV WAL yok, HNSW esigi 512, export ag testi yok) dokumante edildi. Ayri karar gerekir: suite kalici kapi listesine eklenmedi (kapı sayıları sabit tutuluyor); ayrıntı §14.33 |
 | SK15-03 | ORTA | SKILL15 denetimi "maliyet tabanli plan secimi yok" diyordu; gercekte `VDbCost` CBO'su hem `NarrowRows` icindeki gercek yurutme kararinda (6501-6517) hem `ExecExplain`'de vardi, ama hicbir kapida olculmuyordu. Gercek farklar: ANALYZE edilmemis tabloda maliyet karari yok; `TryIndexCount`/`TryIndexOrder` maliyete bakmaz (tasarim geregi); JOIN yurutme sirasi maliyete bakmaz (yalniz EXPLAIN metninde `VdbJoinOuterFirst`). | OLCULDU + DOKUMANTE EDILDI (§14.34; SE6 28 kontrol, suite 89 -> 117). Tek karar noktasi `VdbIndexIsSelective` mutasyonu iki platformda 112 PASS / 5 FAIL, restore sonrasi 117/0. Kod degisikligi yapilmadi: yurutmedeki scan secimi zaten CBO'lu; JOIN sirasi veri kaybi riski tasidigi icin ayri karar |
+| SK15-04 | ORTA | G4 (job/schedule) ve G5 (event/pub-sub) gercekten yok (Parser/AST/Executor/Storage'da tek eslesme yok). Uygulamayi bloke eden olculen gercek: `VDbSql.pas`/`VDbExecutor.pas` icinde hicbir kilit yok (kilitler yalniz alt katmanlarda) — arka plan parcacigindan `TVSql.Exec` cagirmak yaris uretir. | KAPSAM OLCULDU, UYGULANMADI (§14.35; bilincli karar). Dogru sira: komut serilestirme noktasi -> kalici `jobs` tablosu + `SHOW JOBS` -> yalniz kuyruktan calisan zamanlayici -> sonra G5. Onerilen guvenli ilk dilim: zamanlayici yalniz bakim komutlari (ANALYZE/VACUUM/REINDEX/checkpoint/BACKUP) calistirsin; kullanici SQL'i ikinci adim |
 
 ---
 
@@ -5662,6 +5663,53 @@ kullaniciya birakildi (ayri is, ~gunler).
 
 **Guven:** yuksek (mutasyonla kirmizi 112/5 iki platformda birebir ayni, restore
 sonrasi yesil 117/0; iddia olculen kanitla duzeltildi, sinirlar acikca yazildi)
+
+### 14.35 SK15-04 - G4 (job/schedule) ve G5 (event/pub-sub) gercekten YOK; once executor'un serilestirme noktasi gerekiyor (ORTA) - KAPSAM OLCULDU, UYGULANMADI
+
+**Durum:** DOGRULANDI (yok) + engelleyici bulgu olculdu. Ozellik YAZILMADI: bilincli karar,
+gerekce asagida. Uygulama icin kullanici onayi gerekiyor (buyuk ve riskli is).
+
+**Dosya/satir (kanit)**
+- Depo genelinde `LISTEN`/`NOTIFY`/`PUBLISH`/`CREATE JOB`/`SCHEDULE` icin Parser, AST,
+  Executor veya Storage tarafinda **tek bir eslesme yok**; tek `LISTEN` gecisi
+  `VDbAst.pas:1538`'de AST dugumunun serbest birakilmasiyla ilgili bir yorumdur
+  (SQL anahtar sozcugu degil).
+- Yeniden kullanilabilir mevcut altyapi (hepsi arka plan is parcacigi deseni):
+  `VDbBackendV3.pas:202` `TVdbCheckpointThread` (RTL olayi + 500 ms yoklama, backend'den
+  ONCE sonlandirilir), `VDbCdc.pas:73` `TVDbCdcThread` (WAL okuyucu), `VDbSqlServer.pas:68/86`
+  oturum/kabul parcaciklari, `VDbParallel.pas:128` isci havuzu.
+
+**Engelleyici bulgu (asil neden yazilmadi)**
+Gercek bir `CREATE JOB ... AS <SQL>` ancak SQL'i arka plan parcacigindan calistirir.
+Olculdu: **`VDbSql.pas` ve `VDbExecutor.pas` icinde hicbir kilit yok** —
+`TCriticalSection`/`FLock.Enter` eslesmesi sifir. Kilitler yalnizca alt katmanlarda
+(`VDbTable.pas:490-498` indeks/conc defter, `:609` satir kilidi, sayfa motoru, WAL,
+paralel havuz). Yani calisan bir sorgunun deyim durumu (imlec, gecici sonuc, parametre,
+plan onbellegi) korumasizdir; ikinci bir parcaciktan `TVSql.Exec` cagirmak, tam da
+review defterinde tekrar tekrar duzeltilen sinifta bir yaris uretir.
+
+**Neden bu haliyle yazilmadi**
+- Yaris riski tasiyan yeni bir arka plan yurutme yolu eklemek, VDB'nin "veri kaybi
+  riskini kabul etmez" kuraliyla ve "hata yutma / yarisi Sleep ile gizleme yasak"
+  kuraliyla celisir.
+- Dogru sira: (1) executor'a tek bir komut serilestirme noktasi (global komut kilidi ya
+  da tek tuketicili komut kuyrugu), (2) kalici is tablosu (`jobs`: id, sql, next_run,
+  state, last_error) + `SHOW JOBS`, (3) yalniz o kuyruktan calisan zamanlayici parcacik.
+  G5 (pub/sub) bundan SONRA gelir: `NOTIFY` teslimati oturum/aktarim katmanina
+  (`VDbSqlServer`/`VDbPgWire`) bagli durum ister; ayni komut kuyrugu olmadan yaris
+  yuzeyi daha da buyur.
+
+**Daha kucuk, guvenli ilk dilim (oneri)**
+Zamanlayiciyi kullanici SQL'inden ayirmak: `jobs` tablosu + zamanlayici parcacik yalniz
+**bakim komutlarini** (`ANALYZE`, `VACUUM`, `REINDEX`, checkpoint, `BACKUP`) calistirsin.
+Bunlar zaten motorun kendi kilitleri altinda calisan islemlerdir ve executor'un
+korunmasiz deyim durumunu paylasmaz. Boylece G4'un gorunur yarisi (zamanlanmis bakim +
+`SHOW JOBS` + hata gecmisi) dusuk riskle teslim edilebilir; kullanici SQL'i zamanlama
+ikinci adim olarak komut kuyruguna baglanir.
+
+**Guven:** yuksek (yoklugu grep ile, engelleyici bulgu kilit aramasiyla dogrulandi;
+iki platformda uygulanacak bir degisiklik olmadigi icin kirmizi/yesil kanit yok —
+bu bir kod degisikligi degil, kapsam olcumudur)
 
 
 
