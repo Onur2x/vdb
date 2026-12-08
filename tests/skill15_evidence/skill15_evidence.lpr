@@ -11,7 +11,8 @@ program skill15_evidence;
     SE4  VDbTrace   : span agaci, JSON/OTLP govdesi, endpoint ayristirma
     SE5  TimeTravel : ParseSnapshotSpec, WAL gecmisi, SQL AS OF SEQUENCE
     SE6  CBO        : VDbCost modeli + EXPLAIN'in gercek scan secimi
-    SE7  Jobs (G4)  : bakim zamanlayicisi - defter, due, RunDue, SQL yuzeyi }
+    SE7  Jobs (G4)  : bakim zamanlayicisi - defter, due, RunDue, SQL yuzeyi
+    SE8  Join plani : EXPLAIN'in JOIN bolumu yurutulen stratejiyi anlatir }
 {$mode delphi}{$H+}
 uses
   {$IFDEF UNIX}cthreads,{$ENDIF}
@@ -802,14 +803,15 @@ begin
     Chk('SE6 esitlik sonucu 100 satir',
       Length(sq.Exec('SELECT id FROM c WHERE v = 5').Rows) = 100);
 
-    { OLCULEN SINIR: JOIN sirasi maliyete bakmiyor (yalniz EXPLAIN
-      metninde gosterim). Iki taraf da Seq Scan. }
+    { SK15-06: JOIN plan etiketi YURUTULEN stratejiyi anlatir. c.id PK
+      oldugu icin MergeStep indeksli nested loop kullanir; ONCEDEN burada
+      yanlislikla iki "Seq Scan" yaziliyordu. }
     plan := PlanText(sq.Exec(
       'EXPLAIN SELECT a.id FROM c a JOIN c b ON a.id = b.id'));
     Chk('SE6 JOIN plani Nested Loop', Pos('Nested Loop Join', plan) > 0,
       plan);
-    Chk('SE6 JOIN sirasi maliyet tabanli DEGIL (olculen sinir)',
-      Pos('Seq Scan on c', plan) > 0, plan);
+    Chk('SE6 JOIN plani gercek indeks probe gosterir',
+      Pos('Index Scan using c_pkey', plan) > 0, plan);
   finally
     if sq <> nil then sq.Free;
     if tb <> nil then tb.Free;
@@ -998,6 +1000,101 @@ begin
   end;
 end;
 
+{ ==================================================================== }
+{ SE8 - JOIN icra yolu: EXPLAIN yurutulen stratejiyi anlatir mi?       }
+{ ==================================================================== }
+procedure CaseJoinPlan;
+var
+  be: TVdbBackendV3;
+  tb: TVTableDb;
+  sq: TVSql;
+  dir, plan: string;
+  r: TSqlResult;
+  i: Integer;
+begin
+  dir := IncludeTrailingPathDelimiter(GetTempDir) + 'vdb_skill15_join_' +
+    IntToStr(GetProcessID);
+  Wipe(dir);
+  be := TVdbBackendV3.Create(dir + 'join.odb');
+  tb := nil;
+  sq := nil;
+  try
+    tb := TVTableDb.CreateBackend(be);
+    tb.Open(dir);
+    sq := TVSql.Create(tb);
+
+    sq.Exec('CREATE TABLE p (id INTEGER PRIMARY KEY, k INTEGER)');
+    sq.Exec('CREATE TABLE q (id INTEGER PRIMARY KEY, k INTEGER)');
+    for i := 1 to 100 do
+    begin
+      sq.Exec('INSERT INTO p (id, k) VALUES (' + IntToStr(i) + ',' +
+        IntToStr(i mod 10) + ')');
+      sq.Exec('INSERT INTO q (id, k) VALUES (' + IntToStr(i) + ',' +
+        IntToStr(i mod 10) + ')');
+    end;
+    Chk('SE8 iki tablo hazir', True);
+
+    { --- indeks YOK: MergeStep hash join kullanir --- }
+    plan := PlanText(sq.Exec(
+      'EXPLAIN SELECT p.id FROM p JOIN q ON p.k = q.k'));
+    Chk('SE8 indekssiz esitlik -> Hash Join',
+      Pos('Hash Join (build: q)', plan) > 0, plan);
+    Chk('SE8 Hash Join plani indeks yolu iddia ETMEZ',
+      Pos('Index Scan', plan) = 0, plan);
+    Chk('SE8 Hash Join plani iki Seq Scan gosterir',
+      (Pos('Seq Scan on p', plan) > 0) and (Pos('Seq Scan on q', plan) > 0),
+      plan);
+
+    { ayni sorgunun GERCEK sonucu (plan ile tutarli olmali) }
+    r := sq.Exec('SELECT p.id FROM p JOIN q ON p.k = q.k');
+    Chk('SE8 Hash Join sonucu 1000 satir', Length(r.Rows) = 1000,
+      IntToStr(Length(r.Rows)));
+
+    { --- ON'da ek kosul: indeks olsa bile hash yolu --- }
+    plan := PlanText(sq.Exec(
+      'EXPLAIN SELECT p.id FROM p JOIN q ON p.id = q.id AND p.k >= q.k'));
+    Chk('SE8 ON ek kosullu join -> Hash Join',
+      Pos('Hash Join', plan) > 0, plan);
+    r := sq.Exec('SELECT p.id FROM p JOIN q ON p.id = q.id AND p.k >= q.k');
+    Chk('SE8 ON ek kosullu sonuc 100 satir', Length(r.Rows) = 100,
+      IntToStr(Length(r.Rows)));
+
+    { --- esitlik YOK: klasik nested loop --- }
+    plan := PlanText(sq.Exec(
+      'EXPLAIN SELECT p.id FROM p JOIN q ON p.k > q.k'));
+    Chk('SE8 esitliksiz join -> Nested Loop Join',
+      (Pos('Nested Loop Join', plan) > 0) and (Pos('Hash Join', plan) = 0),
+      plan);
+    r := sq.Exec('SELECT p.id FROM p JOIN q ON p.k > q.k');
+    Chk('SE8 esitliksiz join sonucu 4500 satir', Length(r.Rows) = 4500,
+      IntToStr(Length(r.Rows)));
+
+    { --- PK disi indeks: indeksli nested loop --- }
+    sq.Exec('CREATE INDEX ix_q_k ON q (k)');
+    plan := PlanText(sq.Exec(
+      'EXPLAIN SELECT p.id FROM p JOIN q ON p.k = q.k'));
+    Chk('SE8 indeksli esitlik -> Nested Loop Join',
+      Pos('Nested Loop Join', plan) > 0, plan);
+    Chk('SE8 indeksli join plani sag tarafta indeks probe gosterir',
+      Pos('Index Scan on q', plan) > 0, plan);
+    Chk('SE8 indeksli join plani Hash Join iddia etmez',
+      Pos('Hash Join', plan) = 0, plan);
+    r := sq.Exec('SELECT p.id FROM p JOIN q ON p.k = q.k');
+    Chk('SE8 indeksli join sonucu degismez (1000)', Length(r.Rows) = 1000,
+      IntToStr(Length(r.Rows)));
+
+    { --- PK indeksli join: PK adi plana yazilir --- }
+    plan := PlanText(sq.Exec(
+      'EXPLAIN SELECT p.id FROM p JOIN q ON p.id = q.id'));
+    Chk('SE8 PK join plani PK indeks adini gosterir',
+      Pos('Index Scan using q_pkey', plan) > 0, plan);
+  finally
+    if sq <> nil then sq.Free;
+    if tb <> nil then tb.Free;
+    be := nil;
+  end;
+end;
+
 begin
   try
     CaseVector;
@@ -1060,6 +1157,15 @@ begin
     begin
       Inc(GFail);
       WriteLn('FAIL SE7 beklenmeyen hata: ', E.ClassName, ': ', E.Message);
+    end;
+  end;
+  try
+    CaseJoinPlan;
+  except
+    on E: Exception do
+    begin
+      Inc(GFail);
+      WriteLn('FAIL SE8 beklenmeyen hata: ', E.ClassName, ': ', E.Message);
     end;
   end;
 

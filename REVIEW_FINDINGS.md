@@ -132,6 +132,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | SK15-03 | ORTA | SKILL15 denetimi "maliyet tabanli plan secimi yok" diyordu; gercekte `VDbCost` CBO'su hem `NarrowRows` icindeki gercek yurutme kararinda (6501-6517) hem `ExecExplain`'de vardi, ama hicbir kapida olculmuyordu. Gercek farklar: ANALYZE edilmemis tabloda maliyet karari yok; `TryIndexCount`/`TryIndexOrder` maliyete bakmaz (tasarim geregi); JOIN yurutme sirasi maliyete bakmaz (yalniz EXPLAIN metninde `VdbJoinOuterFirst`). | OLCULDU + DOKUMANTE EDILDI (§14.34; SE6 28 kontrol, suite 89 -> 117). Tek karar noktasi `VdbIndexIsSelective` mutasyonu iki platformda 112 PASS / 5 FAIL, restore sonrasi 117/0. Kod degisikligi yapilmadi: yurutmedeki scan secimi zaten CBO'lu; JOIN sirasi veri kaybi riski tasidigi icin ayri karar |
 | SK15-04 | ORTA | G4 (job/schedule) ve G5 (event/pub-sub) gercekten yok (Parser/AST/Executor/Storage'da tek eslesme yok). Uygulamayi bloke eden olculen gercek: `VDbSql.pas`/`VDbExecutor.pas` icinde hicbir kilit yok (kilitler yalniz alt katmanlarda) — arka plan parcacigindan `TVSql.Exec` cagirmak yaris uretir. | KAPSAM OLCULDU, UYGULANMADI (§14.35; bilincli karar). Dogru sira: komut serilestirme noktasi -> kalici `jobs` tablosu + `SHOW JOBS` -> yalniz kuyruktan calisan zamanlayici -> sonra G5. Onerilen guvenli ilk dilim: zamanlayici yalniz bakim komutlari (ANALYZE/VACUUM/REINDEX/checkpoint/BACKUP) calistirsin; kullanici SQL'i ikinci adim |
 | SK15-05 | ORTA | G4'un guvenli ilk dilimi YOKTU: kalici is defteri, `CREATE/DROP/ALTER JOB`, `SHOW JOBS` ve zamanlanmis bakim calistirma yolu. | UYGULANDI (§14.36): `VDbJobs.pas` (kalici defter + fail-closed komut siniri + `RunDue`), AST/Parser/Executor/TVTableDb yuzeyi. **Arka plan parcacigi YOK** (olculen kilit eksikligi nedeniyle); zamanlayici isbirlikli: host kendi thread'inden `RunDue` cagirir. SE7 39 kontrol (suite 172). Iki mutasyonla kirmizi 157/15 iki platformda birebir ayni, restore sonrasi 172/0; kapilar 11/11 + 9/9 |
+| SK15-06 | ORTA | `EXPLAIN`'in JOIN bolumu **yurutulen stratejiyi yanlis anlatiyordu**: her join icin `Nested Loop Join` + iki `Seq Scan` yaziliyordu. Gercekte `MergeStep` (VDbExecutor.pas:9571-9830) ON'da kolon=kolon esitligi + sag kolonda PK/indeks varsa **indeksli nested loop**, esitlik var ama indeks yolu yoksa **hash join**, aksi halde klasik nested loop kullaniyor. Plan metni ile yurutme celisiyordu (sessiz yanlis soz; SK15-01 ile ayni sinif). | DUZELTILDI (§14.37): `ExecExplain` join bolumu `MergeStep` ile ayni kosullari degerlendirip gercek stratejiyi yazar (`Index Scan using <pk>` / `Index Scan on <t> (join key)` / `Hash Join (build: t)` / klasik `Nested Loop Join`); eski sahte "istatistige gore satir sirasi degistirme" kaldirildi. Veri yolu DEGISMEDI. SE8 14 kontrol + SE6'daki yanlis beklenti duzeltildi (suite 186). Kirmizi: strateji tespiti kapatildi -> 181/5 iki platformda birebir ayni; restore sonrasi 186/0; kapilar 11/11 + 9/9 |
 
 ---
 
@@ -5793,6 +5794,97 @@ gevsetilmedi). Mutasyonlar `copy /y` + `fc /b` ile geri alindi
 
 **Guven:** yuksek (iki platformda iki mutasyonla kirmizi 157/15 birebir ayni, restore
 sonrasi yesil 172/0; kapilar 11/11 + 9/9; sinirlar acikca yazildi)
+
+### 14.37 SK15-06 - EXPLAIN'in JOIN bolumu yurutulen stratejiyi yanlis anlatiyordu (ORTA) - DUZELTILDI
+
+**Durum:** DUZELTILDI (iki platformda kirmizi→yesil: 181 PASS / 5 FAIL -> 186 PASS / 0 FAIL)
+
+**Bulgu.** `ExecExplain` JOIN dalinda (duzeltme oncesi `VDbExecutor.pas` ~24623)
+HER join icin kosulsuz `Nested Loop Join` + iki `Seq Scan` yaziliyordu. Gercekte
+yurutme yolu `MergeStep` (bkz. asagida) sunlari yapiyordu:
+1. ON'da kolon=kolon esitligi VARSA ve SAG join kolonunda PK/indeks varsa
+   (ve ON'da esitlikten baska kosul yoksa) -> **indeksli nested loop**
+   (sol taranir, sagda indeks probe edilir).
+2. Esitlik var ama indeks yolu uygulanamiyorsa -> **hash join**
+   (sag taraf kovaya alinir, sol satirlar akitilir).
+3. Aksi halde -> **klasik nested loop** (tam tarama x tam tarama).
+
+Yani `EXPLAIN` "her sey tam tarama" derken motor indeks probe ediyor ya da hash
+kullaniyordu. Bu, SK15-01 ile ayni siniftan bir **sessiz yanlis soz**. Ayrica eski
+blokta "iki taraf ANALYZE edildiyse istatistige gore dis/ic sirayi degistir"
+seklinde, `VdbJoinOuterFirst` adli ve YALNIZ EXPLAIN metninde kullanilan bir
+gosterim vardi; gercek yurutmede boyle bir sira degisikligi YOKTU.
+
+**Dosya/satir**
+- `VDbExecutor.pas` - `ExecExplain` JOIN blogu (~24623) yeniden yazildi.
+  Yeni yardimcilar: yerel `JoinClassifyRef` (ON kosulundaki kolon referansini
+  tablo/kolon olarak siniflandirir; alias once, yoksa tek anlamli ad) ve
+  `JoinFindEq` (AND agacinda kolon=kolon esitligini bulur, iki tablo-ici indeks
+  dondurur). Yeni degiskenler `jTdL/jTdR/jAliasL/jAliasR/jIdxName/jEq/jOnExtra/
+  jRelL/jRelR/jSrc`. Karar `MergeStep`'in `JoinIdxCol1/2`, `JoinUsePk`,
+  `HashOK` kosullariyla ayni kurallara dayanir.
+- Strateji metinleri: `Nested Loop Join` + `Index Scan using <t>_pkey on <t>`
+  (PK) ya da `Index Scan on <t>  (join key)` (PK disi indeks); `Hash Join
+  (build: <t>)`; aksi halde klasik `Nested Loop Join`.
+- **Veri yolu DEGISMEDI**: yalniz raporlama (plan metni). `MergeStep`'e ve
+  scan/probe koduna dokunulmadi.
+
+**Kapsam (SE8, 14 kontrol) + SE6 duzeltmesi**
+| Kontrol | Ne kanitlar |
+|---|---|
+| SE8 indekssiz esitlik -> Hash Join | indeks yokken plan `Hash Join (build: q)` |
+| SE8 Hash Join indeks iddia etmez / iki Seq Scan | plan metni indeks yolu gostermez |
+| SE8 Hash Join sonucu 1000 satir | plan ile GERCEK sonuc tutarli |
+| SE8 ON ek kosullu join -> Hash Join | `ON ... AND p.k >= q.k` hash yolunu zorlar |
+| SE8 ON ek kosullu sonuc 100 satir | sonuc dogru |
+| SE8 esitliksiz join -> Nested Loop Join | `p.k > q.k` klasik yol; Hash yok |
+| SE8 esitliksiz sonuc 4500 satir | sonuc dogru |
+| SE8 indeksli esitlik -> Nested Loop Join | `CREATE INDEX ix_q_k` sonrasi indeksli NL |
+| SE8 indeksli join sag tarafta indeks probe | `Index Scan on q ...` |
+| SE8 indeksli join Hash iddia etmez | celiskili etiket yok |
+| SE8 indeksli join sonucu degismez (1000) | veri yolu bozulmadi |
+| SE8 PK join PK indeks adini gosterir | `Index Scan using q_pkey` |
+| SE6 JOIN plani gercek indeks probe | eski yanlis "Seq Scan" beklentisi duzeltildi (PK uzerinden `c_pkey`) |
+
+SE6'daki tek kontrol beklentisi `Seq Scan` -> `Index Scan using c_pkey` olarak
+DUZELTILDI (gercek yurutme PK indeks probe ediyor). Suite 172 -> **186**.
+
+**Kirmizi kanit (tek mutasyon, strateji tespiti kapatildi)**
+`jEq := False;` eklendi (MergeStep kosullari degerlendirilmez -> eski davranis).
+| Kosu | Sonuc |
+|---|---|
+| Windows (fpc 3.2.4) | **181 PASS / 5 FAIL** |
+| Linux (fpc 3.2.2) | **181 PASS / 5 FAIL** (birebir ayni) |
+
+Dusen 5 kontrol (iki platformda ayni): `SE6 JOIN plani gercek indeks probe
+gosterir`, `SE8 indekssiz esitlik -> Hash Join`, `SE8 ON ek kosullu join -> Hash
+Join`, `SE8 indeksli join plani sag tarafta indeks probe gosterir`,
+`SE8 PK join plani PK indeks adini gosterir`. Linux log
+`/tmp/vdb_skill15_ev_ev_join_red_rBZW5A`. Mutasyon `copy /y` + `fc /b` ile geri
+alindi ("no differences encountered").
+
+**Yesil kanit (restore sonrasi)**
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows (fpc 3.2.4) | BUILD=0, RUN=0, **186 PASS / 0 FAIL** | `build/s9/ev/run.log` |
+| Linux (fpc 3.2.2) | BUILD=0, RUN=0, **186 PASS / 0 FAIL** | `/tmp/vdb_skill15_ev_ev_join_green_UuwVLQ` |
+| Kapilar (hedefli 11 / regresyon 9) | **11/11 PASS, 9/9 PASS** (sql_features 103/0, repl_v3 268/0) | `build/s9/gates_sk15j.log` / `reg_sk15j.log` |
+
+**Olculen sinirlar (gizlenmiyor)**
+- **Plan metni yalniz raporlama**: `EXPLAIN` artik gercek stratejiyi anlatir ama
+  bir planlama/maliyet karari URETMEZ; yurutme sirasi sabittir (sol surucu).
+- **Coklu join zinciri**: `MoreJoins` icin yalniz ilk join etiketi ayrintili
+  yazilir; zincirin tamami tek satirlik `Nested Loop Join` basligi altinda
+  raporlanir (adim adim strateji etiketi yok).
+- **JOIN sirasi hala maliyete bakmiyor**: dis/ic tablo secimi sabit; ANALYZE
+  edilmis tablolarda bile surucu degismez (§14.34'te "ayri ve riskli is" olarak
+  birakildi). Bu bolum yalnizca YANLIS RAPORU duzeltti.
+- Karmasik ON kosullarinda (OR, alt sorgu, fonksiyon) esitlik siniflandirmasi
+  tutmayabilir; o durumda metin klasik yola duser (yanlis "indeks" iddia etmez).
+
+**Guven:** yuksek (iki platformda tek mutasyonla kirmizi 181/5 birebir ayni,
+restore sonrasi yesil 186/0; kapilar 11/11 + 9/9; veri yolunun degismedigi SE8
+sonuc satirlariyla ayrica kanitlandi)
 
 
 

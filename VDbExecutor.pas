@@ -24278,6 +24278,79 @@ var
   actualRows: Integer;
   // R-68: execMs 64-bit; 32-bit kirpma >24 gun tasmasina yol aciyordu.
   execMs: Int64;
+  // SK15-06: JOIN plan etiketi YURUTULEN stratejiyi anlatir (MergeStep ile
+  // ayni kosullar). Bunlar yalniz raporlama icin; hicbir veri yolunu degistirmez.
+  jTdL, jTdR: TTableDef;
+  jAliasL, jAliasR, jIdxName: string;
+  jEq, jOnExtra: Boolean;
+  jRelL, jRelR: Integer;
+  jSrc: TIdxSource;
+
+  { SK15-06: ON kosulundaki kolon=kolon esitligini bulur ve iki kolonun
+    tablo-ici (0-tabanli) indekslerini dondurur. MergeStep'in JoinIdxCol1/2
+    hesabiyla ayni kural: nitelik varsa alias once, yoksa tek anlamli ad. }
+  procedure JoinClassifyRef(C: TSqlColumnRefNode; out ASide, ARel: Integer);
+  var
+    nm: string;
+    k, hit: Integer;
+  begin
+    ASide := 0;
+    ARel := -1;
+    nm := VDbNorm(C.ColumnName);
+    if C.TableQualifier <> '' then
+    begin
+      if SameText(C.TableQualifier, jAliasR) then
+      begin
+        for k := 0 to High(jTdR.Cols) do
+          if VDbNorm(jTdR.Cols[k].Name) = nm then
+          begin ASide := 2; ARel := k; Exit; end;
+      end
+      else if SameText(C.TableQualifier, jAliasL) then
+      begin
+        for k := 0 to High(jTdL.Cols) do
+          if VDbNorm(jTdL.Cols[k].Name) = nm then
+          begin ASide := 1; ARel := k; Exit; end;
+      end;
+      Exit;
+    end;
+    hit := 0;
+    for k := 0 to High(jTdL.Cols) do
+      if VDbNorm(jTdL.Cols[k].Name) = nm then
+      begin ASide := 1; ARel := k; Inc(hit); end;
+    for k := 0 to High(jTdR.Cols) do
+      if VDbNorm(jTdR.Cols[k].Name) = nm then
+      begin ASide := 2; ARel := k; Inc(hit); end;
+    if hit <> 1 then
+    begin
+      ASide := 0;
+      ARel := -1;
+    end;
+  end;
+
+  function JoinFindEq(N: TSqlExprNode; out ARelL, ARelR: Integer): Boolean;
+  var
+    B: TSqlBinaryOpNode;
+    s1, s2, r1, r2: Integer;
+  begin
+    Result := False;
+    if N = nil then Exit;
+    if not (N is TSqlBinaryOpNode) then Exit;
+    B := TSqlBinaryOpNode(N);
+    if B.Op = sboAnd then
+    begin
+      if JoinFindEq(B.Left, ARelL, ARelR) then Exit(True);
+      Exit(JoinFindEq(B.Right, ARelL, ARelR));
+    end;
+    if B.Op <> sboEq then Exit;
+    if (not (B.Left is TSqlColumnRefNode)) or
+       (not (B.Right is TSqlColumnRefNode)) then Exit;
+    JoinClassifyRef(TSqlColumnRefNode(B.Left), s1, r1);
+    JoinClassifyRef(TSqlColumnRefNode(B.Right), s2, r2);
+    if (s1 = 1) and (s2 = 2) then
+    begin ARelL := r1; ARelR := r2; Exit(True); end;
+    if (s1 = 2) and (s2 = 1) then
+    begin ARelL := r2; ARelR := r1; Exit(True); end;
+  end;
 
   function SeqEst(RowCount: Int64): TVdbCostEstimate;
   begin
@@ -24622,24 +24695,85 @@ begin
 
     if usedJoin then
     begin
-      Add('Nested Loop Join');
-      // R-15 Full CBO: iki tablo da ANALYZE edildiyse nested-loop'un
-      // dis (driving) tarafini tahmini DAHA KUCUK olan tablo yapar.
+      { SK15-06: PLAN METNI YURUTULEN STRATEJIYI ANLATMALI.
+        MergeStep (bkz. 9571-9830) gercekte su sirayla karar verir:
+          (1) ON'da kolon=kolon esitligi VARSA ve SAG join kolonunda PK/indeks
+              varsa (ve ON'da esitlikten baska kosul yoksa) -> indeksli
+              nested loop: sol taranir, sagda indeks probe edilir;
+          (2) esitlik var ama indeks yolu uygulanamiyorsa -> hash join
+              (sag taraf kovaya alinir, sol satirlar akitilir);
+          (3) aksi halde -> klasik nested loop (tam tarama x tam tarama).
+        ONCEDEN burada HER ZAMAN "Nested Loop Join" + iki "Seq Scan"
+        yaziliyordu. Indeksli ve hash join yollarinda bu YANLIS bir sozdu
+        (EXPLAIN "tam tarama" derken yurutme indeks probe ediyordu).
+        Simdi ayni kosullar burada degerlendirilir; hicbir veri yolu
+        degismez, yalniz plan metni dogru olur. }
       hasA := GetTableStats(sel.FromTable, stA);
       hasB := GetTableStats(sel.Join.Table, stB);
-      if hasA and hasB and (not VdbJoinOuterFirst(stA.RowCount, stB.RowCount)) then
+
+      jEq := False;
+      jOnExtra := (sel.Join.OnCondition is TSqlBinaryOpNode) and
+        (TSqlBinaryOpNode(sel.Join.OnCondition).Op = sboAnd);
+      if (sel.Join.JoinType = jtInner) and (not sel.Join.Natural) and
+         (sel.Join.OnCondition <> nil) and (sel.Join.LateralIdx = -1) and
+         ((sel.JoinUsing = nil) or (sel.JoinUsing.Count = 0)) and
+         FT.TryGetTableDef(sel.FromTable, jTdL) and
+         FT.TryGetTableDef(sel.Join.Table, jTdR) and
+         (not jTdL.IsView) and (not jTdR.IsView) then
       begin
-        Add('  -> Seq Scan on ' + sel.Join.Table + '  ' + VdbFormatCost(SeqEst(stB.RowCount)));
-        Add('  -> Seq Scan on ' + sel.FromTable + '  ' + VdbFormatCost(SeqEst(stA.RowCount)));
-      end
-      else
+        if sel.FromAlias <> '' then jAliasL := sel.FromAlias
+        else jAliasL := sel.FromTable;
+        if sel.Join.Alias <> '' then jAliasR := sel.Join.Alias
+        else jAliasR := sel.Join.Table;
+        if JoinFindEq(sel.Join.OnCondition, jRelL, jRelR) then
+          jEq := (jTdL.Cols[jRelL].Ctype = jTdR.Cols[jRelR].Ctype);
+      end;
+
+      if jEq and (not jOnExtra) and
+         ((jTdR.PkIndex = jRelR) or
+          FT.TryGetIdxSource(jTdR.TableId, jRelR, jSrc)) then
       begin
+        { (1) indeksli nested loop: sol surucu, sagda probe }
+        Add('Nested Loop Join');
+        if jTdR.PkIndex = jRelR then jIdxName := jTdR.Name + '_pkey'
+        else jIdxName := '';
         if hasA then
-          Add('  -> Seq Scan on ' + sel.FromTable + '  ' + VdbFormatCost(SeqEst(stA.RowCount)))
+          Add('  -> Seq Scan on ' + sel.FromTable + '  ' +
+            VdbFormatCost(SeqEst(stA.RowCount)))
+        else
+          Add('  -> Seq Scan on ' + sel.FromTable);
+        if jIdxName <> '' then
+          Add('  -> Index Scan using ' + jIdxName + ' on ' + sel.Join.Table)
+        else
+          Add('  -> Index Scan on ' + sel.Join.Table + '  (join key)');
+      end
+      else if jEq then
+      begin
+        { (2) hash join: sag taraf kovaya alinir, sol akitilir }
+        Add('Hash Join (build: ' + sel.Join.Table + ')');
+        if hasA then
+          Add('  -> Seq Scan on ' + sel.FromTable + '  ' +
+            VdbFormatCost(SeqEst(stA.RowCount)))
         else
           Add('  -> Seq Scan on ' + sel.FromTable);
         if hasB then
-          Add('  -> Seq Scan on ' + sel.Join.Table + '  ' + VdbFormatCost(SeqEst(stB.RowCount)))
+          Add('  -> Seq Scan on ' + sel.Join.Table + '  ' +
+            VdbFormatCost(SeqEst(stB.RowCount)))
+        else
+          Add('  -> Seq Scan on ' + sel.Join.Table);
+      end
+      else
+      begin
+        { (3) klasik nested loop }
+        Add('Nested Loop Join');
+        if hasA then
+          Add('  -> Seq Scan on ' + sel.FromTable + '  ' +
+            VdbFormatCost(SeqEst(stA.RowCount)))
+        else
+          Add('  -> Seq Scan on ' + sel.FromTable);
+        if hasB then
+          Add('  -> Seq Scan on ' + sel.Join.Table + '  ' +
+            VdbFormatCost(SeqEst(stB.RowCount)))
         else
           Add('  -> Seq Scan on ' + sel.Join.Table);
       end;
