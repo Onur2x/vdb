@@ -18,7 +18,8 @@ program skill15_evidence;
     SE11 ANALYZE'siz : maliyet karari gercek sayilarla verilir
     SE12 Join maliyeti: indeks probe mu hash mi (olculmus bedeller)
     SE13 Join sirasi: kucuk tablo once (maliyete bagli adim sirasi)
-    SE14 ADVISE <select>: sorguya ozel oneri, cumleyi YURUTMEDEN }
+    SE14 ADVISE <select>: sorguya ozel oneri, cumleyi YURUTMEDEN
+    SE15 ADVISE join: coklu join'de TUM tablolar + join anahtarlari }
 {$mode delphi}{$H+}
 uses
   {$IFDEF UNIX}cthreads,{$ENDIF}
@@ -1284,6 +1285,138 @@ begin
 end;
 
 { ==================================================================== }
+{ SE15 - ADVISE SELECT coklu join: TUM tablolar + join anahtarlari     }
+{ ==================================================================== }
+procedure CaseAdviseJoin;
+var
+  be: TVdbBackendV3;
+  tb: TVTableDb;
+  sq: TVSql;
+  dir: string;
+  r: TSqlResult;
+  i: Integer;
+
+  function PlansOf(const A: TSqlResult): string;
+  var
+    k: Integer;
+  begin
+    Result := '';
+    for k := 0 to High(A.Rows) do
+      if (Length(A.Rows[k]) > 0) and (Trim(A.Rows[k][0]) = 'plan') then
+      begin
+        if Result <> '' then Result := Result + ' | ';
+        if Length(A.Rows[k]) > 1 then Result := Result + Trim(A.Rows[k][1]);
+      end;
+  end;
+
+  function HasRow(const A: TSqlResult; const ATopic, AFindingPart: string): Boolean;
+  var
+    k: Integer;
+  begin
+    Result := False;
+    for k := 0 to High(A.Rows) do
+      if (Length(A.Rows[k]) > 1) and
+         SameText(Trim(A.Rows[k][0]), ATopic) and
+         (Pos(AFindingPart, A.Rows[k][1]) > 0) then
+        Exit(True);
+  end;
+
+  { topic'i ATopic olan satir sayisi. }
+  function CountTopic(const A: TSqlResult; const ATopic: string): Integer;
+  var
+    k: Integer;
+  begin
+    Result := 0;
+    for k := 0 to High(A.Rows) do
+      if (Length(A.Rows[k]) > 0) and
+         SameText(Trim(A.Rows[k][0]), ATopic) then Inc(Result);
+  end;
+
+begin
+  dir := IncludeTrailingPathDelimiter(GetTempDir) + 'vdb_skill15_advj_' +
+    IntToStr(GetProcessID);
+  Wipe(dir);
+  be := TVdbBackendV3.Create(dir + 'advj.odb');
+  tb := nil;
+  sq := nil;
+  try
+    tb := TVTableDb.CreateBackend(be);
+    tb.Open(dir);
+    sq := TVSql.Create(tb);
+
+    sq.Exec('CREATE TABLE az1 (id INTEGER PRIMARY KEY, k INTEGER)');
+    sq.Exec('CREATE TABLE az2 (id INTEGER PRIMARY KEY, k INTEGER)');
+    sq.Exec('CREATE TABLE az3 (id INTEGER PRIMARY KEY, k INTEGER, w INTEGER)');
+    for i := 1 to 200 do
+    begin
+      sq.Exec('INSERT INTO az1 (id, k) VALUES (' + IntToStr(i) + ',' +
+        IntToStr(i mod 20) + ')');
+      sq.Exec('INSERT INTO az2 (id, k) VALUES (' + IntToStr(i) + ',' +
+        IntToStr(i mod 20) + ')');
+      sq.Exec('INSERT INTO az3 (id, k, w) VALUES (' + IntToStr(i) + ',' +
+        IntToStr(i mod 20) + ',' + IntToStr(i mod 7) + ')');
+    end;
+    Chk('SE15 uc tablo hazir', True);
+
+    r := sq.Exec('ADVISE SELECT az1.id FROM az1 JOIN az2 ON az1.k = az2.k ' +
+      'JOIN az3 ON az2.k = az3.k WHERE az3.w = 5');
+    Chk('SE15 ADVISE coklu join uc kolon dondurur', Length(r.Fields) = 3,
+      IntToStr(Length(r.Fields)));
+
+    { --- KRITIK: ucuncu tablo artik planda ve onerilerde GORUNUR --- }
+    Chk('SE15 ucuncu tablo istatistik onerisinde var',
+      HasRow(r, 'istatistik', 'tablo az3'), PlansOf(r));
+    Chk('SE15 ikinci tablo istatistik onerisinde var',
+      HasRow(r, 'istatistik', 'tablo az2'), '');
+    Chk('SE15 uc tablonun hepsi istatistik satirinda',
+      CountTopic(r, 'istatistik') >= 3,
+      IntToStr(CountTopic(r, 'istatistik')));
+    Chk('SE15 ucuncu tablo planda gorunur', Pos('az3', PlansOf(r)) > 0,
+      PlansOf(r));
+
+    { --- WHERE predikati ucuncu tabloda: indeks onerisi --- }
+    Chk('SE15 indekssiz kolonda CREATE INDEX onerisi',
+      HasRow(r, 'indeks', 'indeks yok: az3.w'), '');
+
+    { --- join anahtarlari: indekssiz olanlar raporlanir --- }
+    Chk('SE15 join anahtari indekssiz raporlanir (az2.k)',
+      HasRow(r, 'join', 'join kolonu indekssiz: az2.k'), '');
+    Chk('SE15 join anahtari indekssiz raporlanir (az3.k)',
+      HasRow(r, 'join', 'join kolonu indekssiz: az3.k'), '');
+    Chk('SE15 join onerisi "indeks ekle" demez',
+      not HasRow(r, 'join', 'CREATE INDEX'), '');
+
+    { --- plan metni yine EXPLAIN ile birebir ayni --- }
+    Chk('SE15 plani EXPLAIN ile birebir ayni',
+      PlansOf(r) = PlanText(sq.Exec('EXPLAIN SELECT az1.id FROM az1 ' +
+        'JOIN az2 ON az1.k = az2.k JOIN az3 ON az2.k = az3.k ' +
+        'WHERE az3.w = 5')), PlansOf(r));
+
+    Chk('SE15 oneri cumleyi yurutmez',
+      (Length(r.Fields) = 3) and (Pos('oneri (yalniz bilgi)', r.Msg) > 0),
+      r.Msg);
+
+    { --- join kolonuna indeks eklenince o satir kalkar --- }
+    sq.Exec('CREATE INDEX ix_az3_k ON az3 (k)');
+    r := sq.Exec('ADVISE SELECT az1.id FROM az1 JOIN az2 ON az1.k = az2.k ' +
+      'JOIN az3 ON az2.k = az3.k WHERE az3.w = 5');
+    Chk('SE15 join indeksi sonrasi az3.k satiri kalkar',
+      not HasRow(r, 'join', 'join kolonu indekssiz: az3.k'), '');
+    Chk('SE15 diger join anahtari hala raporlanir',
+      HasRow(r, 'join', 'join kolonu indekssiz: az2.k'), '');
+
+    { --- PK uzerinden join: join onerisi YOK --- }
+    r := sq.Exec('ADVISE SELECT az1.id FROM az1 JOIN az2 ON az1.id = az2.id');
+    Chk('SE15 PK join anahtarinda join onerisi yok',
+      not HasRow(r, 'join', 'join kolonu indekssiz: az2.id'), '');
+  finally
+    if sq <> nil then sq.Free;
+    if tb <> nil then tb.Free;
+    be := nil;
+  end;
+end;
+
+{ ==================================================================== }
 { SE10 - Olay gunlugu (G5 ilk dilimi): PUBLISH/SUBSCRIBE/POLL          }
 { ==================================================================== }
 procedure CaseEvents;
@@ -1943,6 +2076,15 @@ begin
     begin
       Inc(GFail);
       WriteLn('FAIL SE14 beklenmeyen hata: ', E.ClassName, ': ', E.Message);
+    end;
+  end;
+  try
+    CaseAdviseJoin;
+  except
+    on E: Exception do
+    begin
+      Inc(GFail);
+      WriteLn('FAIL SE15 beklenmeyen hata: ', E.ClassName, ': ', E.Message);
     end;
   end;
 

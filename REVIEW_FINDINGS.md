@@ -139,6 +139,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | SK15-10 | ORTA | **JOIN yolu maliyete bakmiyordu**: esitlikli JOIN'de sag tarafta PK/indeks varsa yurutme kosulsuz indeks probe ediyordu (uc yolda da maliyet karsilastirmasi yoktu; `HashOK` kosulu `JoinIdxCol2 < 0` oldugu icin indeks varken hash hic secilemiyordu). Olcum (5000x5000, ayni 50.000 satir sonuc): indeks **7203 ms**, hash **15-31 ms** (~480 kat); 1000x20000'de 547 vs 31 ms; yalniz 1 satirlik dis tarafta indeks basabas. | DUZELTILDI (§14.41): `VDbCost`'a olculmus sabitler (`VDB_C_JOIN_PROBE=960`, `VDB_C_JOIN_FETCH=96`, `VDB_JOIN_HASH_MAX_ROWS=200000`) + `VdbJoinPrefersHash`; `JoinRowCountViaIdx` gercek satir sayisi okur (PK dahil, tahmin yok). `TryJoinAgg`/`TryStreamJoin`/`MergeStep` ayni karari kullanir; `JStepStrategy` ile EXPLAIN de ayni karari yazar (plan == yurutme). SE12 12 kontrol, SE6/SE8/SE9 plan beklentileri guncellendi (suite 262). Kirmizi `VdbJoinPrefersHash` kapatildi -> 246/16 iki platformda birebir ayni (EXPLAIN ANALYZE ayrintisinda indeks 5188/454 ms); restore sonrasi 262/0; kapilar 11/11 + 9/9 |
 | SK15-11 | ORTA | **Coklu JOIN'de adim sirasi maliyete bakmiyordu**: adimlar yazim sirasinda yurutuluyordu ve ara sonuc sisiyordu. Olcum (`build/s9/probe11b`, 50000x50000, anahtar basina 1000 eslesme): `bigA JOIN bigB JOIN tiny` -> **`EVDbException: JOIN sonucu cok buyuk (2M sinir)`** (ara sonuc 50M satir, kullanilamaz); `bigA JOIN tiny JOIN bigB` -> 1.000.000 satir, 344 ms. Ayni sorgu, ayni sonuc; yalniz yazim sirasi. Yani bu yalniz yavaslik degil **kullanilabilirlik** kusuru. | DUZELTILDI (§14.42): yeni `ReorderJoinSteps` (acgozlu: ON kosulu birikmis tablolara bagli olan adaylardan GERCEK satir sayisi en kucuk olani once; `JoinRowCountViaIdx` indeks yoksa `Kv.TryGetTableRowCount`/`CountTable` yedegi). `ExecJoinScan` ve `ExecExplain` ayni sirayi kullanir (plan == yurutme). Fail-safe: tum join'ler INNER + nitelikli ON + `SELECT *` yok + USING/NATURAL/LATERAL/CTE/view/RLS yok; aksi halde yazilan sira korunur. SE13 12 kontrol (suite 274). Kirmizi `ReorderJoinSteps` kapatildi -> iki platformda birebir ayni 271/3; restore sonrasi 274/0; kapilar 11/11 + 9/9 |
 | SK15-12 | ORTA | **`ADVISE <select>` belgede var, kodda YOKTU**: parser `ADVISE` cumlesini hic okumuyordu (`ParseAdmin` icinde kosulsuz `Exit(TSqlAdminStmt.Create(admAdvise))`), yani `ADVISE SELECT ...` "anlasilamayan ek" hatasi veriyordu. `ExecAdvise` de yalniz depolama/gunluk/replikasyon/onbellek gibi **genel** olgulari listeliyordu; sorguya ozel plan/indeks/istatistik onerisi uretmiyordu. | UYGULANDI (§14.43): `TSqlAdminStmt.AdviseSelect` (+ `Destroy`) ve parser'da `ADVISE [SELECT ...]` (yalniz SELECT kabul edilir, cumle **YURUTULMEZ**). `ExecAdvise` artik `ExecExplain`'in **ayni** plan metnini `plan` satirlari olarak verir (plan == yurutme), tablo basina istatistik onerisi (`ANALYZE <t>`) ve WHERE esitlik/aralik predikatindaki indekssiz kolon icin en fazla 3 `CREATE INDEX` onerisi uretir; nitelik belirsizse oneri yok. SE14 15 kontrol (suite 289). Kirmizi `AdviseQuery` kapatildi -> iki platformda birebir ayni 282/7; restore sonrasi 289/0; kapilar 11/11 + 9/9 |
+| SK15-13 | ORTA | **ADVISE coklu JOIN'de sessizce eksikti**: `AdviseQuery` yalniz `FromTable` ve `Join.Table` icin `AdviseTable` cagiriyordu; **`MoreJoins` zincirindeki tablolar hic degerlendirilmiyordu** (3 tablolu sordugunda ucuncu tablo hakkinda tek satir yok) ve **join anahtarlarinin indeks durumu hic konusulmuyordu**. Yani SK15-12'nin yeni ozelligi kendi kapsaminda yanlis/eksik bilgi uretiyordu. | DUZELTILDI (§14.44): `MoreJoins` dongusu eklendi (her sag tablo icin istatistik + WHERE onerisi) ve yeni `ConsiderJoinKey` ON'daki `sag.kolon = ...` esitligi icin PK/indeks durumunu raporlar. Join onerisi **bilerek "CREATE INDEX" demez**: maliyet karsilastirmasi (SK15-10) cogu zaman hash'i sectigi icin yalniz "indeks tek basina yol degistirmez" der. SE15 15 kontrol (suite 304). Kirmizi `ConsiderJoinKey` + MoreJoins dongusu kapatildi -> iki platformda birebir ayni 298/6; restore sonrasi 304/0; kapilar 11/11 + 9/9 |
 
 ---
 
@@ -6547,6 +6548,111 @@ yedek `build/s9/sk15o_VDbExecutor.pas`).
 geliyor, dolayisiyla plan ile yurutme ayrisamaz; SE14 plan esitligini birebir
 karsilastiriyor; kirmizi kanit iki platformda ayni 7 kontrolu dusurdu; kapilar
 yesil)
+
+---
+
+### 14.44 SK15-13 - ADVISE coklu join'de yalniz ilk iki tabloyu degerlendiriyordu (ORTA) - DUZELTILDI
+
+**Durum:** once 289 kontrol / 0 FAIL, sonra 304 / 0.
+Kirmizi: 298 PASS / 6 FAIL (Windows ve Linux birebir ayni).
+
+**Bulgu.** SK15-12 ile gelen `ADVISE <select>`, tablo dongusunde yalniz
+`ASel.FromTable` ve `ASel.Join.Table` icin `AdviseTable` cagiriyordu.
+`ASel.MoreJoins` zincirindeki tablolar (3+ tablolu sorgunun ucuncu ve
+sonrasi tablolari) **hic degerlendirilmiyordu**: kullanici `ADVISE` ile uc
+tablolu bir sorgu sordugunda ucuncu tablo hakkinda tek satir gormuyordu ve
+bunun eksik oldugu hicbir yerde yazmiyordu. Ayrica yeni ozelligin en onemli
+kismi olan **join anahtarlarinin indeks durumu** hic konusulmuyordu; yani
+sorgunun en pahali yeri hakkinda oneri yoktu.
+
+Bu, SK15-12'nin kendi kapsaminda urettigi sessiz yanlis/eksik bilgidir
+(SK15-01/SK15-06 ile ayni sinif: "eksik oldugunu soylememek").
+
+**Dosya/satir**
+- `VDbExecutor.pas`, `ExecAdvise` icindeki `AdviseQuery` (~satir 27015).
+  Yeni `ConsiderJoinKey` (~satir 27070) ve yeniden yazilan tablo dongusu
+  (~satir 27105).
+
+**Duzeltme**
+1. `ConsiderJoinKey(N, AliasR, TblR, TdR, AQualRequired)`: ON kosulunda AND
+   agacini gezer, yalniz `sboEq`; **yalniz sag (yeni birlesen/probe) tarafin
+   kolonu** ilgi alani. Nitelik varsa `SameText(TableQualifier, AliasR)`;
+   yoksa yalniz tek tablolu/tek anlamli durumda (`AQualRequired = False`).
+   `TdR.PkIndex = ci` -> cikis. `FT.TryGetIdxSource` True -> cikis.
+   Aksi halde `AddRow('join', 'join kolonu indekssiz: <t>.<c>', ...)`;
+   en fazla 3 join onerisi.
+2. Join onerisi **bilerek "CREATE INDEX" demez**: SK15-10 olcumune gore
+   esitlikli join'de hash cogu zaman daha ucuzdur, indeks tek basina yol
+   degistirmez. Metin bunu acikca soyler ("indeks tek basina yol
+   degistirmez: maliyet karsilastirmasi ... indeks lehine cikarsa kullanilir").
+3. Tablo dongusu: FROM -> `ASel.Join` -> `ASel.MoreJoins` (nil korumali)
+   sirasiyla her tablo icin `AdviseTable` + (gercek tablo ve view degilse)
+   `ConsiderJoinKey`.
+
+**Kapsam (SE15 `CaseAdviseJoin`, 15 kontrol)**
+Tablolar `az1`,`az2` (id PK, k), `az3` (id PK, k, w); her biri 200 satir.
+Sorgu: `az1 JOIN az2 ON az1.k = az2.k JOIN az3 ON az2.k = az3.k WHERE az3.w = 5`.
+
+| Kontrol | Beklenen |
+|---|---|
+| uc tablo hazir | True |
+| ADVISE SELECT 3 kolon | topic/finding/suggestion |
+| ucuncu tablo istatistik satirinda | `tablo az3` |
+| ikinci tablo istatistik satirinda | `tablo az2` |
+| uc tablonun hepsi istatistikte | `CountTopic('istatistik') >= 3` |
+| ucuncu tablo planda gorunur | plan satirinda `az3` |
+| indekssiz WHERE kolonu | `indeks yok: az3.w` |
+| join anahtari indekssiz (az2.k) | `join kolonu indekssiz: az2.k` |
+| join anahtari indekssiz (az3.k) | `join kolonu indekssiz: az3.k` |
+| join onerisi "indeks ekle" demez | `join` satirinda `CREATE INDEX` YOK |
+| plan EXPLAIN ile birebir ayni | plan satirlari == EXPLAIN |
+| oneri cumleyi yurutmez | 3 kolon + `oneri (yalniz bilgi)` |
+| `CREATE INDEX ix_az3_k` sonrasi | az3.k satiri kalkar |
+| diger join anahtari hala raporlanir | `az2.k` |
+| PK join anahtarinda oneri yok | `az1.id = az2.id` -> `az2.id` YOK |
+
+**Kirmizi kanit.** Iki satirlik mutasyon: `ConsiderJoinKey` basina
+`if True then Exit;` ve MoreJoins dongusunun `begin`inden hemen sonra
+`if True then Break;`.
+Windows ve Linux **birebir ayni 298 PASS / 6 FAIL**. Dusenler: ucuncu tablo
+istatistik onerisinde var; uc tablonun hepsi istatistik satirinda (ayrinti
+`2`); indekssiz kolonda CREATE INDEX onerisi; join anahtari indekssiz (az2.k);
+join anahtari indekssiz (az3.k); diger join anahtari hala raporlanir.
+Negatif kontroller (plan == EXPLAIN, PK join onerisi yok, az3.k satiri kalkar,
+cumleyi yurutmez) kirmizida da PASS — testin tek yonlu olmadiginin kaniti.
+Linux log: `/tmp/vdb_skill15_ev_ev_advjoin_red_Fj4789`.
+Yedek `build/s9/sk15p_VDbExecutor.pas`; restore `copy /y` + `fc /b` ->
+"no differences encountered".
+
+**Yesil**
+
+| Kosu | Sonuc |
+|---|---|
+| Windows (`build/s9/ev_run2.sh`, fpc 3.2.4) | BUILD=0 RUN=0 **304 PASS / 0 FAIL** |
+| Linux (`ev_linux.sh ev_advjoin_green`, fpc 3.2.2) | **304 / 0** (`/tmp/vdb_skill15_ev_ev_advjoin_green_YOShIC`) |
+| Kapilar `build/s9/sk15j_gates.sh` | hedefli **11/11**, regresyon **9/9** (sql_features 103/0, repl_v3 268/0) |
+
+**Olculen sinirlar**
+- **Join onerisi bilincli olarak "indeks ekle" demez.** SK15-10 olcumune gore
+  esitlikli join'de hash join hemen her zaman en az esit; indeks probe yalniz
+  cok kucuk dis tarafta basabas. Bu yuzden metin "indeks tek basina yol
+  degistirmez" der; yanlis bir "indeks ekle" tavsiyesi verilmez.
+- **Yalniz iki predikat bicimi**: WHERE'te `kolon op literal` (esitlik ve
+  aralik) ve ON'da `kolon = kolon` esitligi. `OR`, `IN`, `BETWEEN`, ifade
+  indeksi adaylari degerlendirilmez.
+- **En fazla 3 + 3 oneri**: WHERE indeks onerisi 3, join onerisi 3 ile
+  sinirli (cikti sismesin).
+- **Niteliksiz kolon capraz sorguda oneri uretmez**: hangi tabloya ait oldugu
+  belirsizse sessiz tahmin yerine susar.
+- **CTE / view / RLS**: `AdviseTable` ve `ConsiderJoinKey` yalniz gercek
+  tabloda calisir; CTE ya da view sag tarafta ise o adim icin oneri yok.
+- **Oneri advisory**: hicbir sey degistirmez, calistirmaz, esik/alarm yok.
+
+**Guven:** yuksek (join onerisi olculmus maliyet gercegine dayaniyor ve
+bilincli olarak yanlis tavsiye vermiyor; plan satirlari yine yurutmenin kendi
+`ExecExplain` ciktisi; SE15 plan esitligini birebir karsilastiriyor; kirmizi
+kanit iki platformda ayni 6 kontrolu dusurdu; kapilar yesil)
+
 
 
 

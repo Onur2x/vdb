@@ -27016,8 +27016,12 @@ var
   var
     aexp: TSqlExplainStmt;
     ares: TSqlResult;
-    i, idxSuggest: Integer;
+    i, idxSuggest, joinSuggest: Integer;
     al, ral: string;
+    // SK15-13: coklu join zincirinde her tablo ayri degerlendirilir.
+    jo, jni: Integer;
+    jtName, jAlias: string;
+    jtTd: TTableDef;
 
     function ColIdxOf(const Td: TTableDef; const AName: string): Integer;
     var
@@ -27087,6 +27091,51 @@ var
       ConsiderPred(ASel.WhereClause, TblName, Alias, Td2, AQualRequired);
     end;
 
+    { SK15-13: JOIN anahtarinda indeks durumu. ILKELER:
+      - Yalnizca "indeks YOK" olgusunu bildirir; "indeks ekle" DEMEZ, cunku
+        SK15-10'un olculmus maliyet karsilastirmasi cogu durumda hash join'i
+        daha ucuz buluyor. Indeks eklemek tek basina yol degistirmez.
+      - PK / mevcut indeks -> satir yok gurultu uretmez.
+      - Niteliksiz kolon capraz sorguda belirsiz -> oneri yok. }
+    procedure ConsiderJoinKey(N: TSqlExprNode; const AliasR, TblR: string;
+      const TdR: TTableDef; const AQualRequired: Boolean);
+    var
+      B: TSqlBinaryOpNode;
+      CR: TSqlColumnRefNode;
+      ci: Integer;
+      src: TIdxSource;
+      isRight: Boolean;
+    begin
+      if (N = nil) or (joinSuggest >= 3) then Exit;
+      if not (N is TSqlBinaryOpNode) then Exit;
+      B := TSqlBinaryOpNode(N);
+      if B.Op = sboAnd then
+      begin
+        ConsiderJoinKey(B.Left, AliasR, TblR, TdR, AQualRequired);
+        ConsiderJoinKey(B.Right, AliasR, TblR, TdR, AQualRequired);
+        Exit;
+      end;
+      if B.Op <> sboEq then Exit;
+      { Yalniz SAG (yeni birlesen) tarafin kolonu ilgi alani: yurutmede bu
+        taraf lookup/probe tarafidir. Sol taraf zaten surucu (tam tarama). }
+      if not (B.Right is TSqlColumnRefNode) then Exit;
+      CR := TSqlColumnRefNode(B.Right);
+      if CR.TableQualifier <> '' then
+        isRight := SameText(CR.TableQualifier, AliasR)
+      else
+        isRight := not AQualRequired;   // niteliksiz: tek tabloda guvenli
+      if not isRight then Exit;
+      ci := ColIdxOf(TdR, CR.ColumnName);
+      if (ci < 0) or (ci > High(TdR.Cols)) then Exit;
+      if TdR.PkIndex = ci then Exit;                        // PK yeterli
+      if FT.TryGetIdxSource(TdR.TableId, ci, src) then Exit; // indeks var
+      AddRow('join', 'join kolonu indekssiz: ' + TblR + '.' +
+        TdR.Cols[ci].Name,
+        'indeks tek basina yol degistirmez: maliyet karsilastirmasi ' +
+        '(indeks probe / hash join) indeks lehine cikarsa kullanilir');
+      Inc(joinSuggest);
+    end;
+
   begin
     { 1) Plan: yurutmenin kullandigi ayni kaynaktan (ExecExplain). }
     aexp := TSqlExplainStmt.Create;
@@ -27101,8 +27150,12 @@ var
       if Length(ares.Rows[i]) > 0 then
         AddRow('plan', ares.Rows[i][0], '');
 
-    { 2) Tablolar: istatistik + WHERE indeks onerisi. }
+    { 2) Tablolar: istatistik + WHERE indeks onerisi. SK15-13: TUM join
+      zinciri (Join + MoreJoins) degerlendirilir; onceden yalniz ilk iki
+      tablo goruluyordu ve 3+ tablolu sorgularda kalan tablolar hakkinda
+      hicbir sey soylenmiyordu (sessiz eksik). }
     idxSuggest := 0;
+    joinSuggest := 0;
     al := ASel.FromAlias;
     if al = '' then al := ASel.FromTable;
     AdviseTable(ASel.FromTable, al, ASel.HasJoin);
@@ -27111,6 +27164,22 @@ var
       ral := ASel.Join.Alias;
       if ral = '' then ral := ASel.Join.Table;
       AdviseTable(ASel.Join.Table, ral, True);
+      if FT.TryGetTableDef(ASel.Join.Table, jtTd) and (not jtTd.IsView) then
+        ConsiderJoinKey(ASel.Join.OnCondition, ral, ASel.Join.Table, jtTd,
+          True);
+      if ASel.MoreJoins <> nil then
+        for jo := 0 to ASel.MoreJoins.Count - 1 do
+        begin
+          jni := jo;   // indeks okunurlugu
+          jtName := ASel.MoreJoins[jni].Table;
+          if jtName = '' then Continue;
+          jAlias := ASel.MoreJoins[jni].Alias;
+          if jAlias = '' then jAlias := jtName;
+          AdviseTable(jtName, jAlias, True);
+          if FT.TryGetTableDef(jtName, jtTd) and (not jtTd.IsView) then
+            ConsiderJoinKey(ASel.MoreJoins[jni].OnCondition, jAlias, jtName,
+              jtTd, True);
+        end;
     end;
   end;
 
