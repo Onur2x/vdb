@@ -13,7 +13,8 @@ program skill15_evidence;
     SE6  CBO        : VDbCost modeli + EXPLAIN'in gercek scan secimi
     SE7  Jobs (G4)  : bakim zamanlayicisi - defter, due, RunDue, SQL yuzeyi
     SE8  Join plani : EXPLAIN'in JOIN bolumu yurutulen stratejiyi anlatir
-    SE9  Join zinciri: coklu JOIN'de her tablo ve adim yontemi planda }
+    SE9  Join zinciri: coklu JOIN'de her tablo ve adim yontemi planda
+    SE10 Olay gunlugu: PUBLISH/SUBSCRIBE/POLL kaliciligi }
 {$mode delphi}{$H+}
 uses
   {$IFDEF UNIX}cthreads,{$ENDIF}
@@ -937,6 +938,160 @@ begin
   end;
 end;
 
+{ ==================================================================== }
+{ SE10 - Olay gunlugu (G5 ilk dilimi): PUBLISH/SUBSCRIBE/POLL          }
+{ ==================================================================== }
+procedure CaseEvents;
+var
+  be: TVdbBackendV3;
+  tb: TVTableDb;
+  sq: TVSql;
+  dir: string;
+  r: TSqlResult;
+
+  { Hata BEKLENEN cagrilar: istisna firlarsa True. }
+  function Fails(const S: string): Boolean;
+  begin
+    Result := False;
+    try
+      sq.Exec(S);
+    except
+      on E: Exception do Result := True;
+    end;
+  end;
+
+begin
+  dir := IncludeTrailingPathDelimiter(GetTempDir) + 'vdb_skill15_ev_' +
+    IntToStr(GetProcessID);
+  Wipe(dir);
+  be := TVdbBackendV3.Create(dir + 'ev.odb');
+  tb := nil;
+  sq := nil;
+  try
+    tb := TVTableDb.CreateBackend(be);
+    tb.Open(dir);
+    sq := TVSql.Create(tb);
+
+    { --- PUBLISH --- }
+    r := sq.Exec('PUBLISH orders, ''{"id":1}''');
+    Chk('SE10 PUBLISH calisir', r.Affected = 1, IntToStr(r.Affected));
+    Chk('SE10 PUBLISH mesaji sira numarasi verir', Pos('#', r.Msg) > 0,
+      r.Msg);
+    Chk('SE10 bos kanal reddedilir', Fails('PUBLISH'));
+
+    { --- SUBSCRIBE --- }
+    r := sq.Exec('SUBSCRIBE s1 TO orders');
+    Chk('SE10 SUBSCRIBE calisir', r.Affected = 1, IntToStr(r.Affected));
+    Chk('SE10 SUBSCRIBE ayni adi reddeder',
+      Fails('SUBSCRIBE s1 TO orders'));
+
+    r := sq.Exec('SHOW SUBSCRIPTIONS');
+    Chk('SE10 SHOW SUBSCRIPTIONS 6 kolon', Length(r.Fields) = 6,
+      IntToStr(Length(r.Fields)));
+    Chk('SE10 SHOW SUBSCRIPTIONS abone satiri',
+      (Length(r.Rows) = 1) and (Trim(r.Rows[0][0]) = 's1') and
+      (Trim(r.Rows[0][1]) = 'orders'), Cell0(r));
+    { abonelik ONCESI yayinlanan olay teslim EDILMEZ: imlec son seq'te }
+    Chk('SE10 abonelik gecmisi teslim etmez (imlec son seq)',
+      (Length(r.Rows) = 1) and (Trim(r.Rows[0][2]) = '1'), Cell0(r));
+
+    { --- POLL: gecmis olay gelmez --- }
+    r := sq.Exec('POLL EVENTS FROM s1');
+    Chk('SE10 ilk POLL bos (gecmis teslim edilmedi)', Length(r.Rows) = 0,
+      IntToStr(Length(r.Rows)));
+
+    { --- POLL: sonra yayinlanan olay gelir --- }
+    sq.Exec('PUBLISH orders, ''after''');
+    r := sq.Exec('POLL EVENTS FROM s1');
+    Chk('SE10 POLL yeni olayi teslim eder', Length(r.Rows) = 1,
+      IntToStr(Length(r.Rows)));
+    Chk('SE10 POLL 4 kolon (seq, channel, published_unix, payload)',
+      Length(r.Fields) = 4, IntToStr(Length(r.Fields)));
+    Chk('SE10 POLL payload dogru',
+      (Length(r.Rows) = 1) and (Trim(r.Rows[0][3]) = 'after'), Cell0(r));
+    Chk('SE10 POLL kanal adi dogru',
+      (Length(r.Rows) = 1) and (Trim(r.Rows[0][1]) = 'orders'), Cell0(r));
+
+    { --- imlec ilerler: ayni olay iki kez teslim edilmez --- }
+    r := sq.Exec('POLL EVENTS FROM s1');
+    Chk('SE10 ikinci POLL ayni olayi tekrar vermez', Length(r.Rows) = 0,
+      IntToStr(Length(r.Rows)));
+
+    { --- LIMIT --- }
+    sq.Exec('PUBLISH orders, ''b1''');
+    sq.Exec('PUBLISH orders, ''b2''');
+    r := sq.Exec('POLL EVENTS FROM s1 LIMIT 1');
+    Chk('SE10 POLL LIMIT 1 tek satir', Length(r.Rows) = 1,
+      IntToStr(Length(r.Rows)));
+    Chk('SE10 LIMIT ilk olayi verir (b1)',
+      (Length(r.Rows) = 1) and (Trim(r.Rows[0][3]) = 'b1'), Cell0(r));
+    r := sq.Exec('POLL EVENTS FROM s1 LIMIT 1');
+    Chk('SE10 LIMIT kalan olayi verir (b2)',
+      (Length(r.Rows) = 1) and (Trim(r.Rows[0][3]) = 'b2'), Cell0(r));
+
+    { --- kanal filtresi --- }
+    sq.Exec('PUBLISH audit, ''other''');
+    r := sq.Exec('POLL EVENTS FROM s1');
+    Chk('SE10 baska kanal teslim edilmez', Length(r.Rows) = 0,
+      IntToStr(Length(r.Rows)));
+
+    { --- imlec/delivered defteri guncellenir --- }
+    r := sq.Exec('SHOW SUBSCRIPTIONS');
+    Chk('SE10 POLL sonrasi delivered=3',
+      (Length(r.Rows) = 1) and (Trim(r.Rows[0][3]) = '3'), Cell0(r));
+    Chk('SE10 POLL sonrasi imlec son orders seq (4)',
+      (Length(r.Rows) = 1) and (Trim(r.Rows[0][2]) = '4'), Cell0(r));
+
+    { --- Esc/Unesc: yuzde dizileri aynen geri doner --- }
+    sq.Exec('PUBLISH orders, ''a%Tb%%c''');
+    r := sq.Exec('POLL EVENTS FROM s1');
+    Chk('SE10 yuzde iceren payload aynen doner',
+      (Length(r.Rows) = 1) and (Trim(r.Rows[0][3]) = 'a%Tb%%c'), Cell0(r));
+
+    { --- payload'siz PUBLISH --- }
+    sq.Exec('PUBLISH orders');
+    r := sq.Exec('POLL EVENTS FROM s1');
+    Chk('SE10 payloadsiz PUBLISH bos payload teslim eder',
+      (Length(r.Rows) = 1) and (Length(Trim(r.Rows[0][3])) = 0), Cell0(r));
+
+    { --- sinir kontrolleri --- }
+    Chk('SE10 128 karakterden uzun kanal reddedilir',
+      Fails('PUBLISH ' + StringOfChar('c', 129)));
+    Chk('SE10 4096 bayttan uzun payload reddedilir',
+      Fails('PUBLISH orders, ''' + StringOfChar('p', 4097) + ''''));
+
+    { --- kanal eslesmesi harf duyarsiz --- }
+    sq.Exec('SUBSCRIBE s2 TO ORDERS');
+    sq.Exec('PUBLISH orders, ''case''');
+    r := sq.Exec('POLL EVENTS FROM s2');
+    Chk('SE10 kanal eslesmesi harf duyarsiz',
+      (Length(r.Rows) = 1) and (Trim(r.Rows[0][3]) = 'case'), Cell0(r));
+
+    { --- POLL hatasi: bilinmeyen abone --- }
+    Chk('SE10 bilinmeyen abone POLL hatasi',
+      Fails('POLL EVENTS FROM yok'));
+
+    { --- UNSUBSCRIBE --- }
+    r := sq.Exec('UNSUBSCRIBE s1');
+    Chk('SE10 UNSUBSCRIBE calisir', r.Affected = 1, IntToStr(r.Affected));
+    Chk('SE10 UNSUBSCRIBE sonrasi POLL hata',
+      Fails('POLL EVENTS FROM s1'));
+    Chk('SE10 bilinmeyen UNSUBSCRIBE hata', Fails('UNSUBSCRIBE yok'));
+    r := sq.Exec('SHOW SUBSCRIPTIONS');
+    Chk('SE10 UNSUBSCRIBE sonrasi tek abone kaldi',
+      (Length(r.Rows) = 1) and (Trim(r.Rows[0][0]) = 's2'), Cell0(r));
+
+    { --- LIMIT 0/negatif parse hatasi --- }
+    Chk('SE10 POLL LIMIT 0 reddedilir', Fails('POLL EVENTS FROM s2 LIMIT 0'));
+    Chk('SE10 POLL LIMIT negatif reddedilir',
+      Fails('POLL EVENTS FROM s2 LIMIT -1'));
+  finally
+    if sq <> nil then sq.Free;
+    if tb <> nil then tb.Free;
+    be := nil;
+  end;
+end;
+
 var
   GJobRanCount: Integer;
   GJobRanCmd: string;
@@ -1293,6 +1448,15 @@ begin
     begin
       Inc(GFail);
       WriteLn('FAIL SE9 beklenmeyen hata: ', E.ClassName, ': ', E.Message);
+    end;
+  end;
+  try
+    CaseEvents;
+  except
+    on E: Exception do
+    begin
+      Inc(GFail);
+      WriteLn('FAIL SE10 beklenmeyen hata: ', E.ClassName, ': ', E.Message);
     end;
   end;
 

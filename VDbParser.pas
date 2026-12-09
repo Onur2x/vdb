@@ -4859,6 +4859,59 @@ begin
     Exit(st);
   end;
 
+  // ---- SK15-08: G5 kalici olay gunlugu (POLL tabanli; push YOK) ----
+  // PUBLISH <kanal> [, '<payload>']
+  if Kw1 = 'PUBLISH' then
+  begin
+    st := TSqlAdminStmt.Create(admPublish);
+    ExpectToken(T); st.EvChannel := VDbUnquote(T);
+    st.EvPayload := '';
+    if PeekToken = ',' then
+    begin
+      NextToken(T);
+      ExpectToken(T);
+      st.EvPayload := VDbUnquote(T);
+    end;
+    Exit(st);
+  end;
+
+  // SUBSCRIBE <ad> TO <kanal>
+  if Kw1 = 'SUBSCRIBE' then
+  begin
+    st := TSqlAdminStmt.Create(admSubscribe);
+    ExpectToken(T); st.EvSubName := VDbNorm(T);
+    Expect('TO');
+    ExpectToken(T); st.EvChannel := VDbUnquote(T);
+    Exit(st);
+  end;
+
+  // UNSUBSCRIBE <ad>
+  if Kw1 = 'UNSUBSCRIBE' then
+  begin
+    st := TSqlAdminStmt.Create(admUnsubscribe);
+    ExpectToken(T); st.EvSubName := VDbNorm(T);
+    Exit(st);
+  end;
+
+  // POLL EVENTS FROM <ad> [LIMIT <n>]
+  if (Kw1 = 'POLL') and (Kw2 = 'EVENTS') then
+  begin
+    st := TSqlAdminStmt.Create(admPollEvents);
+    Expect('FROM');
+    ExpectToken(T); st.EvSubName := VDbNorm(T);
+    st.EvLimit := 0;
+    if PeekToken = 'LIMIT' then
+    begin
+      NextToken(T);
+      ExpectToken(T);
+      st.EvLimit := StrToIntDef(T, 0);
+      if st.EvLimit <= 0 then
+        raise EVDbException.CreateFmt(ecSyntaxError,
+          'POLL EVENTS: LIMIT icin pozitif tam sayi gerekir, "%s" bulundu', [T]);
+    end;
+    Exit(st);
+  end;
+
   if Kw1 = 'SHOW' then
   begin
     if PeekToken = 'REPLICATION' then
@@ -4918,6 +4971,8 @@ begin
     if U = 'TABLES' then begin NextToken(T); Exit(TSqlAdminStmt.Create(admShowTables)); end;
     // SK15-05: SHOW JOBS — bakim zamanlayicisi is listesi (salt okunur)
     if U = 'JOBS' then begin NextToken(T); Exit(TSqlAdminStmt.Create(admShowJobs)); end;
+    // SK15-08: SHOW SUBSCRIPTIONS - olay abonelikleri (salt okunur)
+    if U = 'SUBSCRIPTIONS' then begin NextToken(T); Exit(TSqlAdminStmt.Create(admShowSubs)); end;
     if U = 'DATABASES' then begin NextToken(T); Exit(TSqlAdminStmt.Create(admListDbs)); end;
     // R-21: SHOW EXTENSIONS — yuklu extension listesi
     if U = 'EXTENSIONS' then begin NextToken(T); Exit(TSqlAdminStmt.Create(admShowExtensions)); end;
@@ -4976,7 +5031,7 @@ begin
       Exit(st);
     end;
     raise EVDbException.CreateFmt(ecSyntaxError,
-      '"%s" sonrasi TABLES, DATABASES, INDEXES, PARTITIONS, STATS, WAL, PAGE, HOTSPOTS, HEALTH, LOCKS, JOBS veya CREATE TABLE bekleniyor', [Kw1]);
+      '"%s" sonrasi TABLES, DATABASES, INDEXES, PARTITIONS, STATS, WAL, PAGE, HOTSPOTS, HEALTH, LOCKS, JOBS, SUBSCRIPTIONS veya CREATE TABLE bekleniyor', [Kw1]);
   end;
 
   // 2026-10-04: DESCRIBE t  /  DESC t   (MySQL/PostgreSQL uyumu)
@@ -5684,6 +5739,19 @@ begin
   else if U = 'ROLE' then Result := ParseRole   // CREATE|DROP ROLE
   else if U = 'CALL' then Result := ParseCall
   else if U = 'RETURN' then Result := ParseReturn
+  // ---- SK15-08: G5 kalici olay gunlugu (POLL tabanli; push YOK) ----
+  else if U = 'PUBLISH' then Result := ParseAdmin('PUBLISH', '')
+  else if U = 'SUBSCRIBE' then Result := ParseAdmin('SUBSCRIBE', '')
+  else if U = 'UNSUBSCRIBE' then Result := ParseAdmin('UNSUBSCRIBE', '')
+  else if U = 'POLL' then
+  begin
+    ExpectToken(T);
+    U2 := UpperCase(T);
+    if U2 <> 'EVENTS' then
+      raise EVDbException.CreateFmt(ecSyntaxError,
+        'POLL sonrasi EVENTS bekleniyor, "%s" geldi (%s)', [T, CurPos]);
+    Result := ParseAdmin('POLL', 'EVENTS');
+  end
   else if U = 'REFRESH' then
   begin
     // REFRESH MATERIALIZED VIEW [CONCURRENTLY] ad

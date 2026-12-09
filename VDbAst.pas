@@ -860,7 +860,9 @@ type
     { R-06: SHOW LOCKS - salt-okunur kilit teshisi. Esik/alarm YOK. }
     admShowLocks,
     // SK15-05: G4 bakim zamanlayicisi (isbirlikli; arka plan parcacigi YOK)
-    admCreateJob, admDropJob, admAlterJob, admShowJobs
+    admCreateJob, admDropJob, admAlterJob, admShowJobs,
+    // SK15-08: G5 ilk dilimi - kalici olay gunlugu (POLL tabanli; push YOK)
+    admPublish, admSubscribe, admUnsubscribe, admShowSubs, admPollEvents
   );
 
   TSqlAdminStmt = class(TSqlStmtNode)
@@ -900,6 +902,11 @@ type
     JobCommand: string;     // calistirilacak komut (ANALYZE/VACUUM/...)
     JobAction: string;      // ALTER JOB: ENABLE | DISABLE
     JobIntervalSec: Integer; // aralik (saniye)
+    // SK15-08: G5 kalici olay gunlugu
+    EvChannel: string;      // PUBLISH / SUBSCRIBE kanali
+    EvPayload: string;      // PUBLISH yuku (bos olabilir)
+    EvSubName: string;      // abonelik adi (SUBSCRIBE/UNSUBSCRIBE/POLL)
+    EvLimit: Integer;       // POLL LIMIT (0 = varsayilan)
     constructor Create(AKind: TAdminKind);
   end;
 
@@ -2157,6 +2164,10 @@ begin
   JobCommand := '';
   JobAction := '';
   JobIntervalSec := 0;
+  EvChannel := '';
+  EvPayload := '';
+  EvSubName := '';
+  EvLimit := 0;
 end;
 
 { TSqlJsonStmt }

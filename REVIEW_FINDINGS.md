@@ -134,6 +134,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | SK15-05 | ORTA | G4'un guvenli ilk dilimi YOKTU: kalici is defteri, `CREATE/DROP/ALTER JOB`, `SHOW JOBS` ve zamanlanmis bakim calistirma yolu. | UYGULANDI (§14.36): `VDbJobs.pas` (kalici defter + fail-closed komut siniri + `RunDue`), AST/Parser/Executor/TVTableDb yuzeyi. **Arka plan parcacigi YOK** (olculen kilit eksikligi nedeniyle); zamanlayici isbirlikli: host kendi thread'inden `RunDue` cagirir. SE7 39 kontrol (suite 172). Iki mutasyonla kirmizi 157/15 iki platformda birebir ayni, restore sonrasi 172/0; kapilar 11/11 + 9/9 |
 | SK15-06 | ORTA | `EXPLAIN`'in JOIN bolumu **yurutulen stratejiyi yanlis anlatiyordu**: her join icin `Nested Loop Join` + iki `Seq Scan` yaziliyordu. Gercekte `MergeStep` (VDbExecutor.pas:9571-9830) ON'da kolon=kolon esitligi + sag kolonda PK/indeks varsa **indeksli nested loop**, esitlik var ama indeks yolu yoksa **hash join**, aksi halde klasik nested loop kullaniyor. Plan metni ile yurutme celisiyordu (sessiz yanlis soz; SK15-01 ile ayni sinif). | DUZELTILDI (§14.37): `ExecExplain` join bolumu `MergeStep` ile ayni kosullari degerlendirip gercek stratejiyi yazar (`Index Scan using <pk>` / `Index Scan on <t> (join key)` / `Hash Join (build: t)` / klasik `Nested Loop Join`); eski sahte "istatistige gore satir sirasi degistirme" kaldirildi. Veri yolu DEGISMEDI. SE8 14 kontrol + SE6'daki yanlis beklenti duzeltildi (suite 186). Kirmizi: strateji tespiti kapatildi -> 181/5 iki platformda birebir ayni; restore sonrasi 186/0; kapilar 11/11 + 9/9 |
 | SK15-07 | ORTA | SK15-06 yalniz ILK join'i duzeltti; **coklu JOIN zinciri planda eksikti** (`sel.MoreJoins` tablolari hic yazilmiyordu, 3'lu join'de ucuncu tablo tamamen kayipti) ve **LEFT JOIN'de ilk adim yanlis etiketleniyordu** (`MergeStep` LEFT icin de indeks probe ederken plan klasik `Nested Loop Join` + iki `Seq Scan` diyordu). Ikisi de yurutme ile plan metninin celiskisi (SK15-01/06 ile ayni sinif). | DUZELTILDI (§14.38): `ExecExplain` join govdesi bastan yazildi; `JAccAppend`/`JClassify`/`JOnEq`/`JStepStrategy`/`AddSeq` yardimcilariyla `MergeStep` kurallari ADIM ADIM uygulanir. Zincir icin `step N: Index Scan using <t>_pkey` / `step N: Index Scan on <t> (join key)` / `step N: Hash Join (build: t)` / `step N: Seq Scan on <t>` yazilir; bilinmeyen sag tarafta `(method not reported)` (uydurma etiket yok). Ilk join bicimi geriye uyumlu korundu. Veri yolu DEGISMEDI. SE9 16 kontrol (suite 202). Kirmizi: `JStepStrategy` kapatildi -> 192/10 iki platformda birebir ayni; restore sonrasi 202/0; kapilar 11/11 + 9/9 |
+| SK15-08 | ORTA | **G5 (event/pub-sub) hic yoktu** (§14.35): `PUBLISH` yok, `SUBSCRIBE` yok, istemciye olay teslimi yok. G5'in dogal teslimati (PgWire'a push) **soket katmaninda guvenli degildi**: `VDbPgWire.pas`'ta baska thread'den sokete yazmayi koruyan kilit yok. | UYGULANDI (§14.39): kalici olay gunlugu + abonelik imleci (poll). Yeni birim `VDbEvents.pas` (`vdb_events.log` + `vdb_subs.txt`, `.tmp`/`.bak` + rename, fail-closed sinir kontrolleri, retansiyon dolunca REDDET, `Cursor >= nextSeq` reddi). SQL yuzeyi: `PUBLISH <kanal> [, '<payload>']`, `SUBSCRIBE <ad> TO <kanal>`, `UNSUBSCRIBE <ad>`, `POLL EVENTS FROM <ad> [LIMIT n]`, `SHOW SUBSCRIPTIONS`. Teslim sozlesmesi **en az bir kez**, abonelik oncesi olay teslim EDILMEZ. SE10 32 kontrol (suite 234). Kirmizi: gecmis teslim + kanal filtresi kapatildi -> 228/6 iki platformda birebir ayni; restore sonrasi 234/0; kapilar 11/11 + 9/9. **Push YOK** (bilincli), es zamanli yazar kilidi YOK |
 
 ---
 
@@ -6004,6 +6005,121 @@ alindi ("no differences encountered").
 restore sonrasi yesil 202/0; kapilar 11/11 + 9/9; plan metinleri ayrica
 `probe6` ile gozle dogrulandi; sonuc satirlari veri yolunun degismedigini
 kanitlar)
+
+### 14.39 SK15-08 - G5 ilk dilimi: kalici olay gunlugu + abonelik imleci (ORTA) - UYGULANDI
+
+**Durum:** UYGULANDI (iki platformda kirmizi→yesil: 228 PASS / 6 FAIL -> 234 PASS / 0 FAIL)
+
+**Bulgu.** G5 (event/pub-sub: `LISTEN`/`NOTIFY`/`PUBLISH`) **hic yoktu**
+(§14.35'te olculmustu). Projede oturum/istemci kaydi tutan bir katman olmadigi
+icin G5'in "dogal" teslimati PgWire uzerinden push olurdu; ancak `VDbPgWire.pas`
+incelendiginde **baska thread'den sokete yazmayi koruyan kilit bulunmadi**
+(`TVdbPgConn`/`TVdbPgServer` yalniz baglanti listesi icin kilit tutuyor). Bu
+yuzden push yazmak veri kaybi/bozuk cikti riski tasirdi. Secilen yol: **kalici
+olay gunlugu + abonelik imleci**; olay diske yazilir, abone kendi imlecinden
+`POLL` eder. Oturum, thread ve soket gerekmez.
+
+**Tasarim (yeni birim `VDbEvents.pas`, ~640 satir).**
+- `vdb_events.log` (baslik `VDBEVENTS 1`): her satir
+  `seq TAB channel TAB published_unix TAB payload`; `seq` kesin artan olmali.
+- `vdb_subs.txt` (baslik `VDBSUBS 1`): her satir
+  `name TAB channel TAB cursor_seq TAB created_unix TAB delivered TAB last_delivered_unix`.
+- Yazim `.tmp` -> mevcut dosya `.bak` -> `RenameFile` (VDbJobs.Save emsali);
+  `DeleteFile` yalniz kendi `.bak` dosyasi icin.
+- **Teslim = en az bir kez**: `Poll` imleci ancak `SaveSubs` basarili olursa
+  ilerletir; kayit basarisizsa bellek geri alinir ve olaylar `Res`e konmaz
+  (yanlis "teslim edildi" yok).
+- **Gecmis teslim edilmez**: `Subscribe` imleci `nextSeq - 1` yapar; abonelikten
+  onceki olaylar okunmaz (bilincli; geriye donuk akit yok).
+- **Fail-closed sinir kontrolleri**: bos/128'den uzun kanal, 4096'dan uzun
+  payload, bos/64'ten uzun abone adi, ayni adla ikinci abonelik, `Cursor >=
+  nextSeq` (gunlugun ilerisinde imlec) -> Turkce hata, yazim yok.
+- **Retansiyon**: `VDB_EVENTS_MAX = 100000`. Gunluk doldugunda **en eski olay
+  SILINMEZ**, yeni `PUBLISH` reddedilir (sessiz veri kaybi yok; kirpma yapan
+  surum, imleci kirpilan aralikta kalan aboneye "kayip" demek zorunda kalirdi).
+
+**Dosya/satir.**
+- `VDbEvents.pas` (yeni): `Load` 245, `SaveEvents` 424, `SaveSubs` 443,
+  `Publish` 464, `Subscribe` 519, `Unsubscribe` 574, `Poll` 593.
+- `VDbAst.pas`: `TAdminKind` += `admPublish, admSubscribe, admUnsubscribe,
+  admShowSubs, admPollEvents`; `TSqlAdminStmt` += `EvChannel, EvPayload,
+  EvSubName: string; EvLimit: Integer`.
+- `VDbParser.pas`: `ParseAdmin` icinde `PUBLISH`/`SUBSCRIBE`/`UNSUBSCRIBE`/
+  `POLL EVENTS` dallari + `SHOW SUBSCRIPTIONS`; `SHOW` hata metni guncellendi.
+- `VDbExecutor.pas`: `EventStorePath` 26753, `ExecPublish` 26758,
+  `ExecSubscribe` 26779, `ExecUnsubscribe` 26800, `ExecShowSubscriptions`
+  26820, `ExecPollEvents` 26859; dispatch (~26108).
+
+**SQL yuzeyi**
+| Cumle | Davranis |
+|---|---|
+| `PUBLISH <kanal> [, '<payload>']` | olayi gunluge yazar; `Affected=1`, mesajda `#<seq>` |
+| `SUBSCRIBE <ad> TO <kanal>` | imleci son olaya kurar (gecmis gelmez) |
+| `UNSUBSCRIBE <ad>` | aboneligi siler; yoksa `ecNotFound` |
+| `POLL EVENTS FROM <ad> [LIMIT n]` | 4 kolon: `seq, channel, published_unix, payload`; imleci ilerletir |
+| `SHOW SUBSCRIPTIONS` | 6 kolon: `name, channel, cursor_seq, delivered, created_unix, last_delivered_unix` |
+
+**Kapsam (SE10, 32 kontrol)**
+| Kontrol | Ne kanitlar |
+|---|---|
+| SE10 PUBLISH calisir / mesajda `#` | yayin yolu ve sira numarasi |
+| SE10 bos kanal reddedilir | fail-closed girdi kontrolu |
+| SE10 SUBSCRIBE calisir / ayni adi reddeder | abonelik defteri ve tekillik |
+| SE10 SHOW SUBSCRIPTIONS 6 kolon / abone satiri | SQL yuzeyi |
+| SE10 abonelik gecmisi teslim etmez (imlec son seq) | `Cursor := nextSeq-1` sozlesmesi |
+| SE10 ilk POLL bos | gecmis akitilmaz |
+| SE10 POLL yeni olayi teslim eder / 4 kolon / payload / kanal | teslim dogru |
+| SE10 ikinci POLL ayni olayi tekrar vermez | imlec ilerler (en az bir kez, sonsuz tekrar degil) |
+| SE10 LIMIT 1 tek satir, sirayla b1 sonra b2 | limit ve sirali teslim |
+| SE10 baska kanal teslim edilmez | kanal filtresi |
+| SE10 POLL sonrasi delivered=3 / imlec=4 | defter POLL ile guncellenir |
+| SE10 yuzde iceren payload aynen doner | `Esc`/`Unesc` round-trip (`a%Tb%%c`) |
+| SE10 payloadsiz PUBLISH bos payload teslim eder | opsiyonel payload |
+| SE10 128+ kanal / 4096+ payload reddedilir | boyut sinirlari |
+| SE10 kanal eslesmesi harf duyarsiz | `ORDERS` abonesi `orders` olayini alir |
+| SE10 bilinmeyen abone POLL hatasi | fail-closed |
+| SE10 UNSUBSCRIBE calisir / sonrasi POLL hata / bilinmeyen hata / tek abone kalir | silme yolu |
+| SE10 POLL LIMIT 0 ve negatif reddedilir | parser sinir kontrolu |
+
+**Kirmizi kanit (iki mutasyon: `Cursor := 0` + kanal filtresi kapali)**
+| Kosu | Sonuc |
+|---|---|
+| Windows (fpc 3.2.4) | **228 PASS / 6 FAIL** |
+| Linux (fpc 3.2.2) | **228 PASS / 6 FAIL** (birebir ayni; log `/tmp/vdb_skill15_ev_ev_events_red_YigHBy`) |
+
+Dusen 6 kontrol (iki platformda ayni): `SE10 abonelik gecmisi teslim etmez
+(imlec son seq)`, `SE10 ilk POLL bos (gecmis teslim edilmedi)`, `SE10 baska
+kanal teslim edilmez`, `SE10 POLL sonrasi delivered=3`, `SE10 POLL sonrasi imlec
+son orders seq (4)`, `SE10 kanal eslesmesi harf duyarsiz`. Mutasyon `copy /y` +
+`fc /b` ile geri alindi ("no differences encountered").
+
+**Yesil kanit (restore sonrasi)**
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows (fpc 3.2.4) | BUILD=0, RUN=0, **234 PASS / 0 FAIL** | `build/s9/ev/run.log` |
+| Linux (fpc 3.2.2) | BUILD=0, RUN=0, **234 PASS / 0 FAIL** | `/tmp/vdb_skill15_ev_ev_events_green_5seFhE` |
+| Kapilar (hedefli 11 / regresyon 9) | **11/11 PASS, 9/9 PASS** (sql_features 103/0, repl_v3 268/0) | `build/s9/gates_sk15j.log` / `reg_sk15j.log` |
+
+**Olculen sinirlar (gizlenmiyor)**
+- **Push YOK, istemciye async bildirim YOK**: istemci `POLL EVENTS` cagirmali.
+  Bu bilincli: soket katmaninda thread-guvenli yazma kilidi olmadan push yazmak
+  riskliydi (bkz. "Bulgu").
+- **Es zamanli yazar kilidi YOK**: iki ayri surec ayni anda `PUBLISH` ederse
+  **son yazan kazanir** (dosya butun olarak yeniden yazilir). Tek yazarlı
+  (uygulama ici) kullanim icin tasarlandi.
+- **Otomatik temizlik/retansiyon yok**: gunluk 100000 olayda dolup `PUBLISH`
+  reddeder; silme/arsivleme yolu henuz yok (fail-closed tercih edildi).
+- **`PUBLISH` bir job komutu olarak zamanlanamaz**: `VDbJobs` komut siniri
+  yalnizca ANALYZE/VACUUM/REINDEX/CHECKPOINT/BACKUP kabul eder.
+- **`POLL EVENTS` LIMIT tavani yok**: verilmezse executor 100 varsayar; buyuk
+  limit toplu okuma yapar, sayfa/sayfalama yok.
+- **Defterler duz metindir** (sifreleme yok), payload 4096 baytla sinirli.
+- **JOIN sirasi hala maliyete bakmiyor** (SK15-06/07 yalniz raporlamayi
+  duzeltti); bu bolum veri yoluna dokunmadi.
+
+**Guven:** yuksek (iki platformda iki mutasyonla kirmizi 228/6 birebir ayni,
+restore sonrasi yesil 234/0; kapilar 11/11 + 9/9; teslim sozlesmesi ve imlec
+davranisi SE10'da ayri ayri olculdu)
 
 
 

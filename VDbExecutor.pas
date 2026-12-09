@@ -26,7 +26,7 @@ uses
   VDbCore, VDbTable, VDbAst, VDbJson, VDbErr, VDbText, VDbXml, VDbSpatial,
   VDbRange, VDbParser, VDbTypes, VDbReplication, VDbParallel, VDbMonitor,
   VDbPlatform, VDbCost, VDbExtension, VDbVector, VDbArrow, VDbParquet,
-  VDbTrace, VDbChangeLog, VDbReplV3, VDbSpill, VDbDecimal, VDbJobs;
+  VDbTrace, VDbChangeLog, VDbReplV3, VDbSpill, VDbDecimal, VDbJobs, VDbEvents;
 
 const
   // F2-18: DISTINCT / UNION tekilleÅŸtirme sonucu ve set-op birlestirme
@@ -592,6 +592,15 @@ type
     procedure ExecAlterJob(Stmt: TSqlAdminStmt; out Res: TSqlResult);
     procedure ExecShowJobs(Stmt: TSqlAdminStmt; out Res: TSqlResult);
     function JobRegistryPath: string;
+    { SK15-08: G5 ilk dilimi. Kalici olay gunlugu (vdb_events.log) +
+      abonelik defteri (vdb_subs.txt). PUSH YOK: istemci POLL ile okur,
+      her abone kendi imlecini tasir. }
+    procedure ExecPublish(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+    procedure ExecSubscribe(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+    procedure ExecUnsubscribe(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+    procedure ExecShowSubscriptions(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+    procedure ExecPollEvents(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+    function EventStorePath: string;
     { ORDER BY tek kolon ve bu kolon indeksliyse, satirlar INDeks sirasiyla
       okunur; OFFSET/LIMIT erken uygulanir. "ORDER BY n LIMIT 10" 100.000
       satirlik tabloda ~900 ms yerine ~0 ms surer.
@@ -26097,6 +26106,12 @@ begin
     admDropJob:      ExecDropJob(Stmt, Res);
     admAlterJob:     ExecAlterJob(Stmt, Res);
     admShowJobs:     ExecShowJobs(Stmt, Res);
+    // SK15-08: G5 ilk dilimi - kalici olay gunlugu (POLL tabanli)
+    admPublish:      ExecPublish(Stmt, Res);
+    admSubscribe:    ExecSubscribe(Stmt, Res);
+    admUnsubscribe:  ExecUnsubscribe(Stmt, Res);
+    admShowSubs:     ExecShowSubscriptions(Stmt, Res);
+    admPollEvents:   ExecPollEvents(Stmt, Res);
   else
     Res.Affected := 0; Res.Msg := 'OK';
   end;
@@ -26726,6 +26741,157 @@ begin
     Res.Msg := IntToStr(reg.Count) + ' is';
   finally
     reg.Free;
+  end;
+end;
+
+{ ------------------------------------------------------------
+  SK15-08: G5 ilk dilimi - kalici olay gunlugu (POLL tabanli)
+    PUBLISH / SUBSCRIBE / UNSUBSCRIBE / POLL EVENTS / SHOW SUBSCRIPTIONS.
+    Diyalog yok, push yok: her abone kendi imlecinden okur. Hatalar
+    fail-closed (bos kanal, bozuk defter, dolu gunluk).
+  //---------------------------------------------------------- }
+function TVSqlExecutor.EventStorePath: string;
+begin
+  Result := FT.Dir;
+end;
+
+procedure TVSqlExecutor.ExecPublish(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+var
+  st: TVdbEventStore;
+  err: string;
+  seq: Int64;
+begin
+  st := TVdbEventStore.Create(EventStorePath + VDB_EVENTS_FILE,
+    EventStorePath + VDB_SUBS_FILE);
+  try
+    if not st.Load then
+      raise EVDbException.Create(ecIOError,
+        'olay gunlugu okunamadi: ' + st.LastError);
+    if not st.Publish(Stmt.EvChannel, Stmt.EvPayload, VdbEventNowUnix, seq, err) then
+      raise EVDbException.Create(ecInvalidArgument, err);
+    Res.Affected := 1;
+    Res.Msg := 'olay yayinlandi: ' + Stmt.EvChannel + ' #' + IntToStr(seq);
+  finally
+    st.Free;
+  end;
+end;
+
+procedure TVSqlExecutor.ExecSubscribe(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+var
+  st: TVdbEventStore;
+  err: string;
+begin
+  st := TVdbEventStore.Create(EventStorePath + VDB_EVENTS_FILE,
+    EventStorePath + VDB_SUBS_FILE);
+  try
+    if not st.Load then
+      raise EVDbException.Create(ecIOError,
+        'abonelik defteri okunamadi: ' + st.LastError);
+    if not st.Subscribe(Stmt.EvSubName, Stmt.EvChannel, VdbEventNowUnix, err) then
+      raise EVDbException.Create(ecInvalidArgument, err);
+    Res.Affected := 1;
+    Res.Msg := 'abonelik olusturuldu: ' + Stmt.EvSubName +
+      ' -> ' + Stmt.EvChannel;
+  finally
+    st.Free;
+  end;
+end;
+
+procedure TVSqlExecutor.ExecUnsubscribe(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+var
+  st: TVdbEventStore;
+begin
+  st := TVdbEventStore.Create(EventStorePath + VDB_EVENTS_FILE,
+    EventStorePath + VDB_SUBS_FILE);
+  try
+    if not st.Load then
+      raise EVDbException.Create(ecIOError,
+        'abonelik defteri okunamadi: ' + st.LastError);
+    if not st.Unsubscribe(Stmt.EvSubName) then
+      raise EVDbException.Create(ecNotFound,
+        'abonelik bulunamadi: ' + Stmt.EvSubName);
+    Res.Affected := 1;
+    Res.Msg := 'abonelik silindi: ' + Stmt.EvSubName;
+  finally
+    st.Free;
+  end;
+end;
+
+procedure TVSqlExecutor.ExecShowSubscriptions(Stmt: TSqlAdminStmt;
+  out Res: TSqlResult);
+var
+  st: TVdbEventStore;
+  sb: TVdbSubscription;
+  i: Integer;
+begin
+  st := TVdbEventStore.Create(EventStorePath + VDB_EVENTS_FILE,
+    EventStorePath + VDB_SUBS_FILE);
+  try
+    if not st.Load then
+      raise EVDbException.Create(ecIOError,
+        'abonelik defteri okunamadi: ' + st.LastError);
+    SetLength(Res.Fields, 6);
+    Res.Fields[0] := 'name';
+    Res.Fields[1] := 'channel';
+    Res.Fields[2] := 'cursor_seq';
+    Res.Fields[3] := 'delivered';
+    Res.Fields[4] := 'created_unix';
+    Res.Fields[5] := 'last_delivered_unix';
+    SetLength(Res.Rows, st.SubscriptionCount);
+    for i := 0 to st.SubscriptionCount - 1 do
+    begin
+      sb := st.GetSubscription(i);
+      SetLength(Res.Rows[i], 6);
+      Res.Rows[i][0] := sb.Name;
+      Res.Rows[i][1] := sb.Channel;
+      Res.Rows[i][2] := IntToStr(sb.Cursor);
+      Res.Rows[i][3] := IntToStr(sb.Delivered);
+      Res.Rows[i][4] := IntToStr(sb.CreatedUnix);
+      Res.Rows[i][5] := IntToStr(sb.LastDeliveredUnix);
+    end;
+    Res.Affected := st.SubscriptionCount;
+    Res.Msg := IntToStr(st.SubscriptionCount) + ' abonelik';
+  finally
+    st.Free;
+  end;
+end;
+
+procedure TVSqlExecutor.ExecPollEvents(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+var
+  st: TVdbEventStore;
+  err: string;
+  evs: TVdbEventArray;
+  cur: Int64;
+  lim, i: Integer;
+begin
+  lim := Stmt.EvLimit;
+  if lim <= 0 then lim := 100;
+  st := TVdbEventStore.Create(EventStorePath + VDB_EVENTS_FILE,
+    EventStorePath + VDB_SUBS_FILE);
+  try
+    if not st.Load then
+      raise EVDbException.Create(ecIOError,
+        'olay gunlugu okunamadi: ' + st.LastError);
+    if not st.Poll(Stmt.EvSubName, lim, VdbEventNowUnix, evs, cur, err) then
+      raise EVDbException.Create(ecNotFound, err);
+    SetLength(Res.Fields, 4);
+    Res.Fields[0] := 'seq';
+    Res.Fields[1] := 'channel';
+    Res.Fields[2] := 'published_unix';
+    Res.Fields[3] := 'payload';
+    SetLength(Res.Rows, Length(evs));
+    for i := 0 to High(evs) do
+    begin
+      SetLength(Res.Rows[i], 4);
+      Res.Rows[i][0] := IntToStr(evs[i].Seq);
+      Res.Rows[i][1] := evs[i].Channel;
+      Res.Rows[i][2] := IntToStr(evs[i].PublishedUnix);
+      Res.Rows[i][3] := evs[i].Payload;
+    end;
+    Res.Affected := Length(evs);
+    Res.Msg := IntToStr(Length(evs)) + ' olay (imlec ' + IntToStr(cur) + ')';
+  finally
+    st.Free;
   end;
 end;
 
