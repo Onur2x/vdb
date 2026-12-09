@@ -556,6 +556,10 @@ type
       Kaynak yoksa/okunamazsa -1. Tahmin URETMEZ; yalniz var olan sayimi
       kullanir. }
     function JoinRowCountViaIdx(const Td: TTableDef): Int64;
+    { SK15-11: coklu INNER JOIN'de yurutme SIRASINI maliyete baglar (kucuk
+      tablo once). Guvenlik sartlari saglanmazsa False -> yazilan sira. }
+    function ReorderJoinSteps(Stmt: TSqlSelectStmt;
+      out AOrder: TIntArray): Boolean;
     function NarrowRows(const Td: TTableDef; WhereClause: TSqlExprNode;
       const ColNames: TStrArray; const ColTypes: TByteArray;
       out Pks: TStrArray; out Rows: TStrMatrix;
@@ -6185,6 +6189,7 @@ var
   src: TIdxSource;
   j: Integer;
   ok: Boolean;
+  cnt: Int64;
 begin
   Result := -1;
   { PK indeksi varsa ondan: tam ve tekrarsiz sayim. }
@@ -6210,7 +6215,222 @@ begin
         if Result > 0 then Exit;
       end;
     end;
-  Result := -1;
+  { SK15-11: indeks yoksa (orn. kucuk yardimci tablo) yine de GERCEK sayim
+    gerekir; aksi halde siralama karari verilemez. Once KV onbellegi (ucuz),
+    yoksa backend sayimi. Ikisi de tahmin degil, gercek sayidir. }
+  if FT.Kv <> nil then
+  begin
+    if FT.Kv.TryGetTableRowCount(Td.TableId, cnt) and (cnt >= 0) then
+    begin
+      Result := cnt;
+      Exit;
+    end;
+  end;
+  if FT.Backend <> nil then
+    Result := FT.Backend.CountTable(Td.TableId);
+end;
+
+{ SK15-11: COKLU INNER JOIN ZINCIRINDE YURUTME SIRASI.
+  NEDEN: yurutme sorguda YAZILAN sirayla soldan saga birikimli ilerliyordu;
+  her adim ara sonucu ic tablo sayisiyla carpiyordu. OLCUM (build/s9/probe11b,
+  bigA/bigB 50000 satir, anahtar basina 1000 eslesme, tiny 1 satir):
+    bigA JOIN bigB JOIN tiny -> "JOIN sonucu cok buyuk (2M sinir)" HATASI
+    bigA JOIN tiny JOIN bigB -> 1.000.000 satir, 344 ms
+  Ayni sorgu, ayni sonuc; yalniz yazim sirasi farkli. Kucuk tabloyu once
+  birlestirmek ara sonucu 50 milyondan 1000'e indiriyor. Yani bu yalniz
+  hiz degil KULLANILABILIRLIK sorunu.
+  KURAL: en kucuk sag tablo once (GERCEK satir sayimi; tahmin yok).
+  GUVENLIK (fail-safe; biri saglanmazsa yazilan sira korunur):
+  en az 2 JOIN, TUM join'ler INNER, NATURAL/USING/LATERAL yok, SetOp yok,
+  RightSelect yok, AS OF yok, WITH/lateral alt sorgu yok, tum tablolar gercek
+  tablo (view/CTE/RLS degil), ON kosulu var ve yalnizca NITELIKLI kolonlara
+  atif yapiyor, SELECT listesi ACIK (SELECT * YOK -> cikti kolon SIRASI
+  degismez), tablo sayisi 62'yi asmiyor.
+  Adim ancak ON kosulu o ana kadar birlesmis tablolara + kendi tablosuna atif
+  yapiyorsa adaydir; aday yoksa reorder YAPILMAZ. }
+function TVSqlExecutor.ReorderJoinSteps(Stmt: TSqlSelectStmt;
+  out AOrder: TIntArray): Boolean;
+var
+  n, nj, i, j, t, picked: Integer;
+  td: TTableDef;
+  tdArr: array of TTableDef;
+  aliasArr: TStrArray;
+  refs: array of Int64;
+  acc, cand: Int64;
+  rowsNow, bestRows: Int64;
+  used: array of Boolean;
+  jc: TJoinClause;
+
+  function StepClause(AJoinIdx: Integer): TJoinClause;
+  begin
+    if AJoinIdx = 0 then Result := Stmt.Join
+    else Result := Stmt.MoreJoins[AJoinIdx - 1];
+  end;
+
+  { ON kosulundaki tablo atiflarini bit maskesine cevirir. Niteliksiz kolon,
+    bilinmeyen dugum veya alt sorgu -> False (muhafazakar: reorder yok). }
+  function CollectRefs(N: TSqlExprNode; var AMask: Int64): Boolean;
+  var
+    B: TSqlBinaryOpNode;
+    k, w: Integer;
+  begin
+    Result := False;
+    if N = nil then Exit(True);
+    if N is TSqlLiteralNode then Exit(True);
+    if N is TSqlColumnRefNode then
+    begin
+      if TSqlColumnRefNode(N).TableQualifier = '' then Exit;
+      for w := 0 to High(aliasArr) do
+        if SameText(TSqlColumnRefNode(N).TableQualifier, aliasArr[w]) then
+        begin
+          AMask := AMask or (Int64(1) shl w);
+          Exit(True);
+        end;
+      Exit;
+    end;
+    if N is TSqlBinaryOpNode then
+    begin
+      B := TSqlBinaryOpNode(N);
+      Exit(CollectRefs(B.Left, AMask) and CollectRefs(B.Right, AMask));
+    end;
+    if N is TSqlUnaryOpNode then
+      Exit(CollectRefs(TSqlUnaryOpNode(N).Operand, AMask));
+    if N is TSqlCastNode then
+      Exit(CollectRefs(TSqlCastNode(N).Expr, AMask));
+    if N is TSqlCollateNode then
+      Exit(CollectRefs(TSqlCollateNode(N).Inner, AMask));
+    if N is TSqlNullIfNode then
+      Exit(CollectRefs(TSqlNullIfNode(N).Arg1, AMask) and
+           CollectRefs(TSqlNullIfNode(N).Arg2, AMask));
+    if N is TSqlBetweenNode then
+      Exit(CollectRefs(TSqlBetweenNode(N).Expr, AMask) and
+           CollectRefs(TSqlBetweenNode(N).LowBound, AMask) and
+           CollectRefs(TSqlBetweenNode(N).HighBound, AMask));
+    if N is TSqlCoalesceNode then
+    begin
+      for k := 0 to TSqlCoalesceNode(N).Args.Count - 1 do
+        if not CollectRefs(TSqlCoalesceNode(N).Args[k], AMask) then Exit;
+      Exit(True);
+    end;
+    if N is TSqlInNode then
+    begin
+      if TSqlInNode(N).SubSelect <> nil then Exit;
+      if not CollectRefs(TSqlInNode(N).Expr, AMask) then Exit;
+      for k := 0 to TSqlInNode(N).List.Count - 1 do
+        if not CollectRefs(TSqlInNode(N).List[k], AMask) then Exit;
+      Exit(True);
+    end;
+    if N is TSqlCaseNode then
+    begin
+      if not CollectRefs(TSqlCaseNode(N).Operand, AMask) then Exit;
+      for k := 0 to TSqlCaseNode(N).Whens.Count - 1 do
+      begin
+        if not CollectRefs(TSqlCaseNode(N).Whens[k].Cond, AMask) then Exit;
+        if not CollectRefs(TSqlCaseNode(N).Whens[k].Value, AMask) then Exit;
+      end;
+      Exit(CollectRefs(TSqlCaseNode(N).ElseExpr, AMask));
+    end;
+    if N is TSqlFuncCallNode then
+    begin
+      if not CollectRefs(TSqlFuncCallNode(N).Arg, AMask) then Exit;
+      if not CollectRefs(TSqlFuncCallNode(N).Filter, AMask) then Exit;
+      if TSqlFuncCallNode(N).Args <> nil then
+        for k := 0 to TSqlFuncCallNode(N).Args.Count - 1 do
+          if not CollectRefs(TSqlFuncCallNode(N).Args[k], AMask) then Exit;
+      Exit(True);
+    end;
+  end;
+
+begin
+  Result := False;
+  SetLength(AOrder, 0);
+  if (Stmt.MoreJoins = nil) or (Stmt.MoreJoins.Count = 0) then Exit;
+  nj := 1 + Stmt.MoreJoins.Count;         // join adimi sayisi
+  n := nj + 1;                            // tablo sayisi (taban + her adim)
+  if n > 62 then Exit;
+  if Stmt.Columns.Count = 0 then Exit;    // SELECT *: kolon sirasi korunmali
+  if Stmt.SetOp <> sokNone then Exit;
+  if Stmt.RightSelect <> nil then Exit;
+  if Stmt.AsOf <> saoNone then Exit;
+  if (Stmt.WithQueries <> nil) and (Stmt.WithQueries.Count > 0) then Exit;
+  if (Stmt.LateralSubs <> nil) and (Stmt.LateralSubs.Count > 0) then Exit;
+  if (Stmt.JoinUsing <> nil) and (Stmt.JoinUsing.Count > 0) then Exit;
+
+  SetLength(tdArr, n);
+  SetLength(aliasArr, n);
+  SetLength(refs, n);
+  SetLength(used, n);
+
+  if not FT.TryGetTableDef(Stmt.FromTable, td) then Exit;
+  if td.IsView then Exit;
+  if FT.RlsApplies(Stmt.FromTable) then Exit;
+  tdArr[0] := td;
+  if Stmt.FromAlias <> '' then aliasArr[0] := Stmt.FromAlias
+  else aliasArr[0] := Stmt.FromTable;
+
+  { Tum join adimlari : 0 = Stmt.Join, i = MoreJoins[i-1]. Tablo 0 = FROM,
+    tablo i+1 = i. join'in sag tablosu. }
+  if Stmt.Join.JoinType <> jtInner then Exit;
+  if Stmt.Join.Natural then Exit;
+  if Stmt.Join.LateralIdx <> -1 then Exit;
+  if Stmt.Join.OnCondition = nil then Exit;
+  if not FT.TryGetTableDef(Stmt.Join.Table, td) then Exit;
+  if td.IsView then Exit;
+  if FT.RlsApplies(Stmt.Join.Table) then Exit;
+  tdArr[1] := td;
+  if Stmt.Join.Alias <> '' then aliasArr[1] := Stmt.Join.Alias
+  else aliasArr[1] := Stmt.Join.Table;
+
+  for i := 0 to Stmt.MoreJoins.Count - 1 do
+  begin
+    jc := Stmt.MoreJoins[i];
+    if jc.JoinType <> jtInner then Exit;
+    if jc.Natural then Exit;
+    if jc.LateralIdx <> -1 then Exit;
+    if jc.OnCondition = nil then Exit;
+    if not FT.TryGetTableDef(jc.Table, td) then Exit;
+    if td.IsView then Exit;
+    if FT.RlsApplies(jc.Table) then Exit;
+    tdArr[i + 2] := td;
+    if jc.Alias <> '' then aliasArr[i + 2] := jc.Alias
+    else aliasArr[i + 2] := jc.Table;
+  end;
+
+  { ON atiflari: adim i'nin kosulu refs[i+1] maskesine. }
+  for i := 0 to nj - 1 do
+    if not CollectRefs(StepClause(i).OnCondition, refs[i + 1]) then Exit;
+
+  acc := 1;                                // FROM birlesmis
+  SetLength(AOrder, nj);
+  picked := 0;
+  while picked < nj do
+  begin
+    j := -1;
+    bestRows := 0;
+    for t := 0 to nj - 1 do
+    begin
+      if used[t] then Continue;
+      cand := refs[t + 1] and not (acc or (Int64(1) shl (t + 1)));
+      if cand <> 0 then Continue;          // henuz birlesmemis tabloya atif
+      rowsNow := JoinRowCountViaIdx(tdArr[t + 1]);
+      if rowsNow < 0 then rowsNow := High(Int64) div 4;  // bilinmiyor: sona
+      if (j < 0) or (rowsNow < bestRows) then
+      begin
+        j := t;
+        bestRows := rowsNow;
+      end;
+    end;
+    if j < 0 then
+    begin
+      SetLength(AOrder, 0);
+      Exit;                                // dongusel/atipsiz: reorder yok
+    end;
+    used[j] := True;
+    acc := acc or (Int64(1) shl (j + 1));
+    AOrder[picked] := j;
+    Inc(picked);
+  end;
+  Result := True;
 end;
 
 function TVSqlExecutor.NarrowRows(const Td: TTableDef; WhereClause: TSqlExprNode;
@@ -9123,6 +9343,10 @@ var
   i, t: Integer;
   // v3.37: sol taraf daraltma icin gecici liste
   leftPreds: TList<TSqlExprNode>;
+  // SK15-11: maliyete bagli adim sirasi (dolu ise yazilan sira degil bu sira)
+  jOrder: TIntArray;
+  jc2: TJoinClause;
+  jUseOrd: Boolean;
 
   // Tek birlestirme adimi: birikmis sol (LR/LN/LT/Tabs) + sag tablo (JC).
   procedure MergeStep(var LR: TStrMatrix; var LN: TStrArray;
@@ -10524,11 +10748,29 @@ begin
   // Adim 1..n: her JOIN soldan derine uygulanir.
   // F-28: JoinUsing listesi MoreJoins ile ayni sira; ilk JOIN icin
   // indis 0, MoreJoins[i] icin i+1. Eksikse nil (USING yok).
-  MergeStep(LRows, LNames, LTypes, LTabs, Stmt.Join,
-    UsingAt(Stmt, 0), Stmt.WhereClause, RestPreservesLeft(0));
-  for t := 0 to Stmt.MoreJoins.Count - 1 do
-    MergeStep(LRows, LNames, LTypes, LTabs, Stmt.MoreJoins[t],
-      UsingAt(Stmt, t + 1), Stmt.WhereClause, RestPreservesLeft(t + 1));
+  { SK15-11: siralama mumkunse (tum join'ler INNER, guvenlik sartlari tamam)
+    adimlari KUCUK TABLO ONCE olacak sekilde uygula; DEGILSE yazilan sira.
+    ReorderJoinSteps yalniz tum join'ler INNER iken True doner, bu yuzden
+    ARestPreservesLeft her adimda True'dur. }
+  jUseOrd := ReorderJoinSteps(Stmt, jOrder);
+  if jUseOrd then
+  begin
+    for t := 0 to High(jOrder) do
+    begin
+      if jOrder[t] = 0 then jc2 := Stmt.Join
+      else jc2 := Stmt.MoreJoins[jOrder[t] - 1];
+      MergeStep(LRows, LNames, LTypes, LTabs, jc2,
+        UsingAt(Stmt, jOrder[t]), Stmt.WhereClause, True);
+    end;
+  end
+  else
+  begin
+    MergeStep(LRows, LNames, LTypes, LTabs, Stmt.Join,
+      UsingAt(Stmt, 0), Stmt.WhereClause, RestPreservesLeft(0));
+    for t := 0 to Stmt.MoreJoins.Count - 1 do
+      MergeStep(LRows, LNames, LTypes, LTabs, Stmt.MoreJoins[t],
+        UsingAt(Stmt, t + 1), Stmt.WhereClause, RestPreservesLeft(t + 1));
+  end;
   MergedRows := LRows;
   MergedColNames := LNames;
   MergedColTypes := LTypes;
@@ -24533,6 +24775,10 @@ var
   jUsingNow, jKnown, jHasSt, jChainUnknown: Boolean;
   // SK15-10: plan metni icin birikmis sol taraf satir sayisi (gercek sayim)
   jPlanOuter, jR: Int64;
+  // SK15-11: plan, yurutulen adim sirasini gostermeli
+  jOrd: TIntArray;
+  jUseOrd: Boolean;
+  ji: Integer;
   jSt: TVDbTableStats;
   // SK15-09: istatistiksiz yolda yurutmenin kendi kararini sormak icin
   // (NarrowRows sonda modu) gecici cikti parametreleri.
@@ -25095,9 +25341,14 @@ begin
       if jChainUnknown then jPlanOuter := 0
       else jPlanOuter := JoinRowCountViaIdx(jTdL);
 
+      { SK15-11: YURUTME sirasi ile AYNI sirada raporla. ExecJoinScan ayni
+        ReorderJoinSteps'i kullanir; siralama yoksa yazilan sira. }
+      jUseOrd := ReorderJoinSteps(sel, jOrd);
+
       for jStep := 1 to 1 + jMoreN do
       begin
-        if jStep = 1 then
+        if jUseOrd then ji := jOrd[jStep - 1] else ji := jStep - 1;
+        if ji = 0 then
         begin
           jJC := sel.Join;
           jUsingNow := (sel.JoinUsing <> nil) and (sel.JoinUsing.Count > 0) and
@@ -25105,10 +25356,10 @@ begin
         end
         else
         begin
-          jJC := sel.MoreJoins[jStep - 2];
+          jJC := sel.MoreJoins[ji - 1];
           jUsingNow := (sel.JoinUsing <> nil) and
-            (jStep - 1 <= sel.JoinUsing.Count - 1) and
-            (Length(sel.JoinUsing[jStep - 1].UsingCols) > 0);
+            (ji <= sel.JoinUsing.Count - 1) and
+            (Length(sel.JoinUsing[ji].UsingCols) > 0);
         end;
 
         { Sag taraf gercek tablo mu? Degilse (CTE/gorsel/LATERAL/alt sorgu)

@@ -16,7 +16,8 @@ program skill15_evidence;
     SE9  Join zinciri: coklu JOIN'de her tablo ve adim yontemi planda
     SE10 Olay gunlugu: PUBLISH/SUBSCRIBE/POLL kaliciligi
     SE11 ANALYZE'siz : maliyet karari gercek sayilarla verilir
-    SE12 Join maliyeti: indeks probe mu hash mi (olculmus bedeller) }
+    SE12 Join maliyeti: indeks probe mu hash mi (olculmus bedeller)
+    SE13 Join sirasi: kucuk tablo once (maliyete bagli adim sirasi) }
 {$mode delphi}{$H+}
 uses
   {$IFDEF UNIX}cthreads,{$ENDIF}
@@ -1049,6 +1050,115 @@ begin
   end;
 end;
 { ==================================================================== }
+{ SE13 - JOIN SIRASI MALIYETE BAKAR (SK15-11)                          }
+{   Olcum (build/s9/probe11b): 50000x50000, anahtar basina 1000 eslesme  }
+{   Sira "bigA x bigB x tiny" -> "JOIN sonucu cok buyuk (2M sinir)" HATASI}
+{   Sira "bigA x tiny x bigB" -> 1.000.000 satir, 344 ms. Ayni sorgu,     }
+{   ayni sonuc; yalniz yazim sirasi. Kucuk tablo once birlestirilir.      }
+{ ==================================================================== }
+procedure CaseJoinOrder;
+var
+  be: TVdbBackendV3;
+  tb: TVTableDb;
+  sq: TVSql;
+  dir, plan: string;
+  r: TSqlResult;
+  i: Integer;
+begin
+  dir := IncludeTrailingPathDelimiter(GetTempDir) + 'vdb_skill15_jord_' +
+    IntToStr(GetProcessID);
+  Wipe(dir);
+  be := TVdbBackendV3.Create(dir + 'jord.odb');
+  tb := nil;
+  sq := nil;
+  try
+    tb := TVTableDb.CreateBackend(be);
+    tb.Open(dir);
+    sq := TVSql.Create(tb);
+
+    sq.Exec('CREATE TABLE js1 (id INTEGER PRIMARY KEY, k INTEGER)');
+    sq.Exec('CREATE TABLE js2 (id INTEGER PRIMARY KEY, k INTEGER)');
+    for i := 1 to 5000 do
+    begin
+      sq.Exec('INSERT INTO js1 (id, k) VALUES (' + IntToStr(i) + ',' +
+        IntToStr(i mod 500) + ')');
+      sq.Exec('INSERT INTO js2 (id, k) VALUES (' + IntToStr(i) + ',' +
+        IntToStr(i mod 500) + ')');
+    end;
+    sq.Exec('CREATE TABLE jst (id INTEGER PRIMARY KEY, k INTEGER)');
+    sq.Exec('INSERT INTO jst (id, k) VALUES (1, 0)');
+    Chk('SE13 tablolar hazir', True);
+
+    { --- KUCUK TABLO YAZIMDA IKINCI OLMASINA RAGMEN ILK ADIM OLMALI --- }
+    plan := PlanText(sq.Exec(
+      'EXPLAIN SELECT js1.id FROM js1 JOIN js2 ON js1.k = js2.k ' +
+      'JOIN jst ON js1.k = jst.k'));
+    Chk('SE13 kucuk tablo ilk adim olarak raporlanir',
+      (Pos('Hash Join (build: jst)', plan) > 0) and
+      (Pos('Hash Join (build: jst)', plan) < Pos('Hash Join (build: js2)', plan)),
+      plan);
+    Chk('SE13 ikinci adim js2 uzerinde calisir',
+      Pos('step 2: Hash Join (build: js2)', plan) > 0, plan);
+    Chk('SE13 plan taban olarak FROM tablosunu tarar',
+      Pos('Seq Scan on js1', plan) > 0, plan);
+
+    { sonuc: jst k=0'a indirger -> 10 x 10 = 100 (siralama sonucu degistirmez) }
+    r := sq.Exec('SELECT js1.id FROM js1 JOIN js2 ON js1.k = js2.k ' +
+      'JOIN jst ON js1.k = jst.k');
+    Chk('SE13 sirali sorgu sonucu 100 satir', Length(r.Rows) = 100,
+      IntToStr(Length(r.Rows)));
+
+    { --- YAZILAN SIRA FARKLI, SONUC AYNI --- }
+    r := sq.Exec('SELECT js1.id FROM js1 JOIN jst ON js1.k = jst.k ' +
+      'JOIN js2 ON js1.k = js2.k');
+    Chk('SE13 iki yazim ayni sonucu verir (100)',
+      Length(r.Rows) = 100, IntToStr(Length(r.Rows)));
+
+    { --- SELECT * : kolon SIRASI korunmali -> reorder YAPILMAZ --- }
+    plan := PlanText(sq.Exec(
+      'EXPLAIN SELECT * FROM js1 JOIN js2 ON js1.k = js2.k ' +
+      'JOIN jst ON js1.k = jst.k'));
+    Chk('SE13 SELECT * yazilan sirayi korur (reorder yok)',
+      (Pos('Hash Join (build: js2)', plan) > 0) and
+      (Pos('Hash Join (build: js2)', plan) < Pos('Hash Join (build: jst)', plan)),
+      plan);
+    r := sq.Exec('SELECT * FROM js1 JOIN js2 ON js1.k = js2.k ' +
+      'JOIN jst ON js1.k = jst.k');
+    Chk('SE13 SELECT * alti kolon dondurur', Length(r.Fields) = 6,
+      IntToStr(Length(r.Fields)));
+
+    { --- LEFT JOIN zinciri: reorder YOK (semantik riski) --- }
+    plan := PlanText(sq.Exec(
+      'EXPLAIN SELECT js1.id FROM js1 LEFT JOIN js2 ON js1.k = js2.k ' +
+      'JOIN jst ON js1.k = jst.k'));
+    Chk('SE13 LEFT JOIN zincirinde reorder yok',
+      (Pos('Hash Join (build: js2)', plan) > 0) and
+      (Pos('Hash Join (build: js2)', plan) < Pos('Hash Join (build: jst)', plan)),
+      plan);
+
+    { --- PLAN ile YURUTME ayni: ANALYZE gercek satir sayisini verir --- }
+    plan := PlanText(sq.Exec(
+      'EXPLAIN ANALYZE SELECT js1.id FROM js1 JOIN js2 ON js1.k = js2.k ' +
+      'JOIN jst ON js1.k = jst.k'));
+    Chk('SE13 EXPLAIN ANALYZE kucuk tabloyu ilk adimda gosterir',
+      (Pos('Hash Join (build: jst)', plan) > 0) and
+      (Pos('Hash Join (build: jst)', plan) < Pos('Hash Join (build: js2)', plan)),
+      plan);
+    Chk('SE13 EXPLAIN ANALYZE gercek 100 satir',
+      Pos('Actual Rows: 100', plan) > 0, plan);
+
+    { --- tek join: reorder kapsami disinda, tek adim raporlanir --- }
+    plan := PlanText(sq.Exec(
+      'EXPLAIN SELECT js1.id FROM js1 JOIN js2 ON js1.k = js2.k'));
+    Chk('SE13 tek join tek adim raporlar',
+      (Pos('step 2', plan) = 0) and (Pos('Hash Join', plan) > 0), plan);
+  finally
+    if sq <> nil then sq.Free;
+    if tb <> nil then tb.Free;
+    be := nil;
+  end;
+end;
+{ ==================================================================== }
 { SE10 - Olay gunlugu (G5 ilk dilimi): PUBLISH/SUBSCRIBE/POLL          }
 { ==================================================================== }
 procedure CaseEvents;
@@ -1690,6 +1800,15 @@ begin
     begin
       Inc(GFail);
       WriteLn('FAIL SE11 beklenmeyen hata: ', E.ClassName, ': ', E.Message);
+    end;
+  end;
+  try
+    CaseJoinOrder;
+  except
+    on E: Exception do
+    begin
+      Inc(GFail);
+      WriteLn('FAIL SE13 beklenmeyen hata: ', E.ClassName, ': ', E.Message);
     end;
   end;
 

@@ -137,6 +137,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | SK15-08 | ORTA | **G5 (event/pub-sub) hic yoktu** (§14.35): `PUBLISH` yok, `SUBSCRIBE` yok, istemciye olay teslimi yok. G5'in dogal teslimati (PgWire'a push) **soket katmaninda guvenli degildi**: `VDbPgWire.pas`'ta baska thread'den sokete yazmayi koruyan kilit yok. | UYGULANDI (§14.39): kalici olay gunlugu + abonelik imleci (poll). Yeni birim `VDbEvents.pas` (`vdb_events.log` + `vdb_subs.txt`, `.tmp`/`.bak` + rename, fail-closed sinir kontrolleri, retansiyon dolunca REDDET, `Cursor >= nextSeq` reddi). SQL yuzeyi: `PUBLISH <kanal> [, '<payload>']`, `SUBSCRIBE <ad> TO <kanal>`, `UNSUBSCRIBE <ad>`, `POLL EVENTS FROM <ad> [LIMIT n]`, `SHOW SUBSCRIPTIONS`. Teslim sozlesmesi **en az bir kez**, abonelik oncesi olay teslim EDILMEZ. SE10 32 kontrol (suite 234). Kirmizi: gecmis teslim + kanal filtresi kapatildi -> 228/6 iki platformda birebir ayni; restore sonrasi 234/0; kapilar 11/11 + 9/9. **Push YOK** (bilincli), es zamanli yazar kilidi YOK |
 | SK15-09 | ORTA | **ANALYZE edilmemis tabloda maliyet karari YOKTU**: `NarrowRows`'daki indeks reddi yalniz `GetTableStats` basarili oldugunda calisiyordu; istatistiksiz tabloda WHERE'te indeksli kolon gorulunce indeks kosulsuz seciliyordu. Olcum (20.000 satir, ANALYZE yok): `WHERE v >= 0` indeksle **3421 ms**, tam tarama **16 ms** (~214 kat). EXPLAIN de ayni yonde yanlis yaziyordu. | DUZELTILDI (§14.40): istatistiksiz yol artik **gercek sayilarla** karar verir (`NoStatsIndexSelective`: indeksin gercek girdi sayisi + dilimin gercek satir sayisi -> `VdbIndexIsSelective`; partial/ifade indekste karar YOK, fail-safe). EXPLAIN, yurutmenin **kendi** kararini `FPlanProbe` sondasiyla alir (ikinci kopya mantik yok). Olcum sonrasi genis aralik **46 ms**; dar aralik indekste kaldi. SE11 16 kontrol (suite 250). Kirmizi `Exit(True)` -> 246/4 iki platformda birebir ayni; restore sonrasi 250/0; kapilar 11/11 + 9/9 |
 | SK15-10 | ORTA | **JOIN yolu maliyete bakmiyordu**: esitlikli JOIN'de sag tarafta PK/indeks varsa yurutme kosulsuz indeks probe ediyordu (uc yolda da maliyet karsilastirmasi yoktu; `HashOK` kosulu `JoinIdxCol2 < 0` oldugu icin indeks varken hash hic secilemiyordu). Olcum (5000x5000, ayni 50.000 satir sonuc): indeks **7203 ms**, hash **15-31 ms** (~480 kat); 1000x20000'de 547 vs 31 ms; yalniz 1 satirlik dis tarafta indeks basabas. | DUZELTILDI (§14.41): `VDbCost`'a olculmus sabitler (`VDB_C_JOIN_PROBE=960`, `VDB_C_JOIN_FETCH=96`, `VDB_JOIN_HASH_MAX_ROWS=200000`) + `VdbJoinPrefersHash`; `JoinRowCountViaIdx` gercek satir sayisi okur (PK dahil, tahmin yok). `TryJoinAgg`/`TryStreamJoin`/`MergeStep` ayni karari kullanir; `JStepStrategy` ile EXPLAIN de ayni karari yazar (plan == yurutme). SE12 12 kontrol, SE6/SE8/SE9 plan beklentileri guncellendi (suite 262). Kirmizi `VdbJoinPrefersHash` kapatildi -> 246/16 iki platformda birebir ayni (EXPLAIN ANALYZE ayrintisinda indeks 5188/454 ms); restore sonrasi 262/0; kapilar 11/11 + 9/9 |
+| SK15-11 | ORTA | **Coklu JOIN'de adim sirasi maliyete bakmiyordu**: adimlar yazim sirasinda yurutuluyordu ve ara sonuc sisiyordu. Olcum (`build/s9/probe11b`, 50000x50000, anahtar basina 1000 eslesme): `bigA JOIN bigB JOIN tiny` -> **`EVDbException: JOIN sonucu cok buyuk (2M sinir)`** (ara sonuc 50M satir, kullanilamaz); `bigA JOIN tiny JOIN bigB` -> 1.000.000 satir, 344 ms. Ayni sorgu, ayni sonuc; yalniz yazim sirasi. Yani bu yalniz yavaslik degil **kullanilabilirlik** kusuru. | DUZELTILDI (§14.42): yeni `ReorderJoinSteps` (acgozlu: ON kosulu birikmis tablolara bagli olan adaylardan GERCEK satir sayisi en kucuk olani once; `JoinRowCountViaIdx` indeks yoksa `Kv.TryGetTableRowCount`/`CountTable` yedegi). `ExecJoinScan` ve `ExecExplain` ayni sirayi kullanir (plan == yurutme). Fail-safe: tum join'ler INNER + nitelikli ON + `SELECT *` yok + USING/NATURAL/LATERAL/CTE/view/RLS yok; aksi halde yazilan sira korunur. SE13 12 kontrol (suite 274). Kirmizi `ReorderJoinSteps` kapatildi -> iki platformda birebir ayni 271/3; restore sonrasi 274/0; kapilar 11/11 + 9/9 |
 
 ---
 
@@ -6326,6 +6327,7 @@ Mutasyon `copy /y` + `fc /b` ile geri alindi ("no differences encountered").
 **Olculen sinirlar (gizlenmiyor)**
 - **JOIN SIRASI hala maliyete bakmiyor**: bu is yalniz *yolu* (indeks probe mu
   hash mi) maliyete bagladi. Hangi tablonun dis taraf olacagi hala sabit kural
+  -> **SK15-11 ile giderildi (bkz. §14.42).**
   (`TryJoinAgg` icinde `hasL/hasR`, WHERE tek tarafliligi, tablo sayisi) ile
   secilir; "kucuk tabloyu dis tarafa al" optimizasyonu YOK.
 - **Eslesme sayisi tahmin edilmiyor**: olcumde eslesme bilinmedigi icin indeks
@@ -6345,6 +6347,101 @@ Mutasyon `copy /y` + `fc /b` ile geri alindi ("no differences encountered").
 **Guven:** yuksek (ayni sonuc kumesi icin 7203 ms -> 31 ms; iki platformda ayni
 mutasyonla ayni 16 kontrol dustu; `EXPLAIN ANALYZE` plan ile yurutmeyi ayni
 gosterdi; kucuk dis taraf durumu indeksin hala kazanabildigini kanitliyor)
+
+
+---
+
+### 14.42 SK15-11 - JOIN sirasi maliyete bakmiyordu: ayni sorgu bir yazimda 2M sinirina carpiyordu (ORTA) - DUZELTILDI
+
+**Durum:** DUZELTILDI. Suite 262 -> **274** kontrol. Windows ve Linux'ta
+**274 PASS / 0 FAIL**; hedefli 11/11, regresyon 9/9. Kirmizi kanit iki
+platformda birebir ayni **271 PASS / 3 FAIL**.
+
+**Bulgu.** Coklu JOIN'de adim sirasi yazim sirasiyla sabitti (`ExecJoinScan`
+`Stmt.Join` -> `MoreJoins[0..]`). SK15-10 yalniz her adimin *yolunu*
+maliyete bagladi; *hangi tablonun ne zaman birlestirilecegi* hala yazara
+kalmisti. Ara sonuc sisince sonuc dogru olsa bile sorgu calismiyordu.
+
+**Olcum (`build/s9/probe11b`, commit edilmez).** bigA/bigB 50000 satir
+(`k = i mod 50`, anahtar basina 1000 eslesme), tiny 1 satir:
+
+| Yazim | Sonuc | Sure |
+|---|---|---|
+| `bigA JOIN bigB JOIN tiny` | **`EVDbException: JOIN sonucu cok buyuk (2M sinir)`** (ara sonuc 50.000.000 satir) | 375 ms'de hata |
+| `bigA JOIN tiny JOIN bigB` | 1.000.000 satir | 344 ms |
+| (duzeltme sonrasi) her iki yazim | 1.000.000 satir, ayni kume; plan `Hash Join (build: tiny)` + `step 2: Hash Join (build: bigb)` | ~344 ms |
+
+Kucuk olcekli kontrol (smA/smB 200 satir): iki yazim da ayni 400 satiri
+veriyor — **siralama sonucu degistirmiyor**, yalniz ara sonucun boyutunu.
+
+**Duzeltme (`VDbExecutor.pas`).**
+1. Yeni `function TVSqlExecutor.ReorderJoinSteps(Stmt: TSqlSelectStmt; out AOrder: TIntArray): Boolean;` (satir ~6251): acgozlu siralama. Taban FROM; her turda ON kosulu **o ana kadar birlesmis tablolara + kendi tablosuna** atif yapan adaylar arasindan `JoinRowCountViaIdx` ile olculen **gercek** satir sayisi en kucuk olani secilir. Baglilik bit maskesiyle izlenir (`Int64`, 62 tablo siniri); atif `CollectRefs` ile toplanir (Literal/ColumnRef/BinaryOp/Unary/Cast/Collate/NullIf/Between/Coalesce/In/Case/FuncCall yurur; niteliksiz kolon veya alt sorgu -> reorder yok).
+2. `JoinRowCountViaIdx` yedeklendi: indeks kaynagi yoksa `FT.Kv.TryGetTableRowCount`, o da yoksa `FT.Backend.CountTable`. Indekssiz kucuk tablonun sayisi bilinmedigi icin siralama karari verilemiyordu.
+3. `ExecJoinScan` (~10727) reorder varsa adimlari `AOrder` sirasina gore `MergeStep`'e verir (`RestPreservesLeft` yerine True — reorder yalniz tum join'ler INNER iken mumkun).
+4. `ExecExplain` ayni `ReorderJoinSteps` sonucunu kullanir; plan metni **yurutulen** sirayi gosterir (SK15-06/07/10 ilkesi).
+
+**Fail-safe (biri saglanmazsa yazilan sira korunur):** en az 2 join; `SELECT *`
+yok (kolon sirasi korunur); `SetOp=sokNone`, `RightSelect=nil`, `AsOf=saoNone`;
+CTE/LATERAL/USING yok; FROM ve tum sag tablolar gercek tablo (view/RLS yok);
+her join INNER, NATURAL degil, `LateralIdx=-1`, `OnCondition<>nil`; ON'daki
+tum kolonlar nitelikli; tablo sayisi <= 62.
+
+**Kapsam (SE13 `CaseJoinOrder`, 12 kontrol).** Tablolar `js1`/`js2` (5000
+satir, `k = i mod 500`) + `jst` (1 satir, k=0); `js1 JOIN js2 JOIN jst`:
+
+| Kontrol | Sonuc |
+|---|---|
+| kucuk tablo ilk adim olarak raporlanir (`jst` `js2`'den once) | DUZELTMENIN KANITI |
+| ikinci adim `js2` uzerinde calisir (`step 2: Hash Join (build: js2)`) | adim sirasi gercekten degisti |
+| taban `Seq Scan on js1` | FROM korunur |
+| sirali sorgu sonucu 100 satir; iki yazim ayni sonuc | **semantik degismedi** |
+| `SELECT *` yazilan sirayi korur + alti kolon | reorder devre disi |
+| LEFT JOIN zincirinde reorder yok | semantik riski yok |
+| `EXPLAIN ANALYZE` kucuk tabloyu ilk adimda gosterir + `Actual Rows: 100` | **plan == yurutme** |
+| tek join `step 2` raporlamaz | kapsam disi bozulmadi |
+
+**Kirmizi kanit (mutasyon: `ReorderJoinSteps` basina `SetLength(AOrder,0); Exit;`)**
+| Kosu | Sonuc |
+|---|---|
+| Windows (fpc 3.2.4) | **271 PASS / 3 FAIL** |
+| Linux (fpc 3.2.2) | **271 PASS / 3 FAIL** (`/tmp/vdb_skill15_ev_ev_joinorder_red_JoApoX`) |
+
+Dusen 3 kontrol iki platformda birebir ayni: kucuk tablo ilk adim, ikinci adim
+`js2`, `EXPLAIN ANALYZE` kucuk tabloyu ilk adimda gosterir. Kirmizi planda
+`Hash Join (build: js2)` ilk sirada, `step 2: Hash Join (build: jst)` ikinci
+sirada — yani yurutme/plan gercekten yazim sirasina donuyor. `SELECT *` ve
+LEFT JOIN kontrolleri kirmizida da PASS (onlarin isi reorder'in **kapali**
+kaldigini gostermek; negatif kontrol dogru davraniyor).
+Mutasyon `copy /y` + `fc /b` ile geri alindi ("no differences encountered").
+
+**Yesil kanit (restore sonrasi)**
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows (fpc 3.2.4) | BUILD=0, RUN=0, **274 PASS / 0 FAIL** | `build/s9/ev2/run.log` |
+| Linux (fpc 3.2.2) | BUILD=0, RUN=0, **274 PASS / 0 FAIL** | `/tmp/vdb_skill15_ev_ev_joinorder_green_JDwp7I` |
+| Kapilar (hedefli 11 / regresyon 9) | **11/11 PASS, 9/9 PASS** (sql_features 103/0, repl_v3 268/0) | `build/s9/gates_sk15j.log` / `reg_sk15j.log` |
+
+**Olculen sinirlar (gizlenmiyor)**
+- **Yalniz tum join'ler INNER iken** yeniden siralama yapilir. LEFT/RIGHT/FULL
+  zincirinde semantik riski nedeniyle yazilan sira korunur (SK15-09/10 ile ayni
+  fail-safe tutumu).
+- **`SELECT *` haric**: kolon sirasi kaynak sirasina bagli oldugu icin
+  `Columns.Count = 0` durumunda reorder YOK.
+- **Niteliksiz ON kolonu haric**: hangi tabloya ait oldugu belirsizse reorder YOK.
+- **USING/NATURAL/LATERAL/CTE/gorsel/RLS haric**; tablo sayisi 62 ile sinirli
+  (bit maskesi).
+- **Satir sayisi bilinmiyorsa sona atilir**: karar sirasinda `-1` donen tablo
+  en sona konur (indeks yok + KV sayaci yok durumunda).
+- **Acgozlu, tam optimal degil**: her adimda en kucuk *bagli* tablo secilir;
+  dort ve daha fazla tabloda optimal sirayi aramaz (maliyet/karmasiklik dengesi).
+- **Semantik degismez**: siralama yalniz birlesme *sirasini* degistirir; SQL
+  sonuc kumesi ve satir kumesi aynidir (SE13 iki yazimin ayni sonucu verdigini
+  ve satir sayisini dogruluyor).
+
+**Guven:** yuksek (ayni sorgu bir yazimda hata verirken digerinde 1.000.000
+satir donduruyordu; duzeltmeden sonra iki yazim ayni sonucu ayni surede veriyor;
+kirmizi kanit iki platformda birebir ayni 3 kontrolu dusurdu; kapilar yesil)
+
 
 
 
