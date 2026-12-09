@@ -133,6 +133,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | SK15-04 | ORTA | G4 (job/schedule) ve G5 (event/pub-sub) gercekten yok (Parser/AST/Executor/Storage'da tek eslesme yok). Uygulamayi bloke eden olculen gercek: `VDbSql.pas`/`VDbExecutor.pas` icinde hicbir kilit yok (kilitler yalniz alt katmanlarda) — arka plan parcacigindan `TVSql.Exec` cagirmak yaris uretir. | KAPSAM OLCULDU, UYGULANMADI (§14.35; bilincli karar). Dogru sira: komut serilestirme noktasi -> kalici `jobs` tablosu + `SHOW JOBS` -> yalniz kuyruktan calisan zamanlayici -> sonra G5. Onerilen guvenli ilk dilim: zamanlayici yalniz bakim komutlari (ANALYZE/VACUUM/REINDEX/checkpoint/BACKUP) calistirsin; kullanici SQL'i ikinci adim |
 | SK15-05 | ORTA | G4'un guvenli ilk dilimi YOKTU: kalici is defteri, `CREATE/DROP/ALTER JOB`, `SHOW JOBS` ve zamanlanmis bakim calistirma yolu. | UYGULANDI (§14.36): `VDbJobs.pas` (kalici defter + fail-closed komut siniri + `RunDue`), AST/Parser/Executor/TVTableDb yuzeyi. **Arka plan parcacigi YOK** (olculen kilit eksikligi nedeniyle); zamanlayici isbirlikli: host kendi thread'inden `RunDue` cagirir. SE7 39 kontrol (suite 172). Iki mutasyonla kirmizi 157/15 iki platformda birebir ayni, restore sonrasi 172/0; kapilar 11/11 + 9/9 |
 | SK15-06 | ORTA | `EXPLAIN`'in JOIN bolumu **yurutulen stratejiyi yanlis anlatiyordu**: her join icin `Nested Loop Join` + iki `Seq Scan` yaziliyordu. Gercekte `MergeStep` (VDbExecutor.pas:9571-9830) ON'da kolon=kolon esitligi + sag kolonda PK/indeks varsa **indeksli nested loop**, esitlik var ama indeks yolu yoksa **hash join**, aksi halde klasik nested loop kullaniyor. Plan metni ile yurutme celisiyordu (sessiz yanlis soz; SK15-01 ile ayni sinif). | DUZELTILDI (§14.37): `ExecExplain` join bolumu `MergeStep` ile ayni kosullari degerlendirip gercek stratejiyi yazar (`Index Scan using <pk>` / `Index Scan on <t> (join key)` / `Hash Join (build: t)` / klasik `Nested Loop Join`); eski sahte "istatistige gore satir sirasi degistirme" kaldirildi. Veri yolu DEGISMEDI. SE8 14 kontrol + SE6'daki yanlis beklenti duzeltildi (suite 186). Kirmizi: strateji tespiti kapatildi -> 181/5 iki platformda birebir ayni; restore sonrasi 186/0; kapilar 11/11 + 9/9 |
+| SK15-07 | ORTA | SK15-06 yalniz ILK join'i duzeltti; **coklu JOIN zinciri planda eksikti** (`sel.MoreJoins` tablolari hic yazilmiyordu, 3'lu join'de ucuncu tablo tamamen kayipti) ve **LEFT JOIN'de ilk adim yanlis etiketleniyordu** (`MergeStep` LEFT icin de indeks probe ederken plan klasik `Nested Loop Join` + iki `Seq Scan` diyordu). Ikisi de yurutme ile plan metninin celiskisi (SK15-01/06 ile ayni sinif). | DUZELTILDI (§14.38): `ExecExplain` join govdesi bastan yazildi; `JAccAppend`/`JClassify`/`JOnEq`/`JStepStrategy`/`AddSeq` yardimcilariyla `MergeStep` kurallari ADIM ADIM uygulanir. Zincir icin `step N: Index Scan using <t>_pkey` / `step N: Index Scan on <t> (join key)` / `step N: Hash Join (build: t)` / `step N: Seq Scan on <t>` yazilir; bilinmeyen sag tarafta `(method not reported)` (uydurma etiket yok). Ilk join bicimi geriye uyumlu korundu. Veri yolu DEGISMEDI. SE9 16 kontrol (suite 202). Kirmizi: `JStepStrategy` kapatildi -> 192/10 iki platformda birebir ayni; restore sonrasi 202/0; kapilar 11/11 + 9/9 |
 
 ---
 
@@ -5876,6 +5877,7 @@ alindi ("no differences encountered").
 - **Coklu join zinciri**: `MoreJoins` icin yalniz ilk join etiketi ayrintili
   yazilir; zincirin tamami tek satirlik `Nested Loop Join` basligi altinda
   raporlanir (adim adim strateji etiketi yok).
+  -> **SK15-07 ile giderildi (bkz. §14.38).**
 - **JOIN sirasi hala maliyete bakmiyor**: dis/ic tablo secimi sabit; ANALYZE
   edilmis tablolarda bile surucu degismez (§14.34'te "ayri ve riskli is" olarak
   birakildi). Bu bolum yalnizca YANLIS RAPORU duzeltti.
@@ -5885,6 +5887,123 @@ alindi ("no differences encountered").
 **Guven:** yuksek (iki platformda tek mutasyonla kirmizi 181/5 birebir ayni,
 restore sonrasi yesil 186/0; kapilar 11/11 + 9/9; veri yolunun degismedigi SE8
 sonuc satirlariyla ayrica kanitlandi)
+
+### 14.38 SK15-07 - Coklu JOIN zinciri planda eksikti; LEFT JOIN yanlis etiketleniyordu (ORTA) - DUZELTILDI
+
+**Durum:** DUZELTILDI (iki platformda kirmizi→yesil: 192 PASS / 10 FAIL -> 202 PASS / 0 FAIL)
+
+**Bulgu.** SK15-06 yalniz ILK join'i duzeltti; iki ayri hata kaldi:
+
+1. **Zincirdeki tablolar planda HIC gorunmuyordu.** `ExecExplain` yalniz
+   `sel.FromTable` ve `sel.Join.Table` yaziyordu; `sel.MoreJoins` listesindeki
+   her ek tablo sessizce atlaniyordu. Uc tablolu bir join'de plan "iki tablo"
+   anlatiyor, ucuncusu tamamen kayipti. Yurutme ise `MergeStep` dongusunde
+   (VDbExecutor.pas ~10375) zincirin tamamini isliyordu.
+2. **LEFT JOIN'de ilk adim yanlis etiketleniyordu.** SK15-06'daki karar blogu
+   yalniz `jtInner` icin calisiyordu. Oysa `MergeStep`'in indeksli nested loop
+   yolu `jtInner` VE `jtLeft` icin gecerlidir (RIGHT/FULL haric). Yani
+   `p LEFT JOIN q ON p.id = q.id` yurutmede `q_pkey` uzerinden probe ederken
+   plan klasik "Nested Loop Join + iki Seq Scan" diyordu - SK15-06 ile ayni
+   siniftan bir yanlis soz.
+
+**Dosya/satir**
+- `VDbExecutor.pas` - `ExecExplain` JOIN govdesi bastan yazildi (~24380-24560).
+  Yerel `type TJoinPlanTab` (AliasEff, ColStart, `Names`: `VDbNorm` edilmis
+  kolon adlari) + `const jpClassic=0; jpIndex=1; jpHash=2`.
+  Yardimcilar: `JAccAppend` (birikmis sol tarafa tablo/kolon ekler),
+  `JClassify` (`MergeStep.Taraf` ile ayni kural: nitelik varsa alias, yoksa tek
+  anlamli ad; 1 = birikmis sol, 2 = sag tablo), `JOnEq` (AND agacinda ilk
+  kolon=kolon esitligi), `JStepStrategy` (`MergeStep`'in `JoinIdxCol1/2`,
+  `JoinUsePk`, `HashOK` kosullariyla birebir: USING/NATURAL/ON=nil -> klasik;
+  esitlik yok -> klasik; tip uyusmazligi -> klasik; ek ON kosulu yok + CTE
+  degil + RIGHT/FULL degil + PK -> indeks; ayni kosullarda PK disi indeks ->
+  indeks; aksi halde INNER/LEFT -> hash), `AddSeq` (istatistik varsa
+  `VdbFormatCost(SeqEst(...))` ekler).
+- Zincir dongusu `for jStep := 1 to 1 + jMoreN` (`jMoreN :=
+  sel.MoreJoins.Count`, nil korumali); her adimda `jJC` = `sel.Join` ya da
+  `sel.MoreJoins[jStep-2]`, `jUsingNow` = ilgili `sel.JoinUsing[..].UsingCols`
+  uzunlugu > 0.
+- **Adim 1 bicimi geriye uyumlu korundu**: `Nested Loop Join` basligi +
+  `  -> Seq Scan on <ilk tablo>` + `  -> Index Scan ...` / `Hash Join (build: t)`
+  + iki `Seq Scan`. Adim >= 2 duz satir olarak yazilir:
+  `  step N: Index Scan using <t>_pkey on <t>`,
+  `  step N: Index Scan on <t>  (join key)`,
+  `  step N: Hash Join (build: <t>)`,
+  `  step N: Seq Scan on <t>` (+maliyet).
+- Bilinmeyen sag taraf (CTE/gorsel/LATERAL) icin uydurma etiket yerine
+  `  step N: join <t>  (method not reported)` / `Join on <t>  (method not
+  reported)` yazilir; **fail-closed raporlama**.
+- **Veri yolu DEGISMEDI**: `MergeStep` ve scan/probe kodu degismedi; yalniz
+  plan metni duzeltildi.
+
+**Olculen plan ciktilari (`build/s9/probe6.lpr`, build/ commit edilmez)**
+| Sorgu | Plan |
+|---|---|
+| 2-way `p.id = q.id` | `Nested Loop Join` / `-> Seq Scan on p` / `-> Index Scan using q_pkey on q` |
+| 2-way `p.k = q.k` (indekssiz) | `Hash Join (build: q)` + iki `Seq Scan` |
+| 3-way PK zinciri | `... / step 2: Index Scan using r_pkey on r` |
+| 3-way `q.k = r.k` | `step 2: Hash Join (build: r)`; sonuc 1000 |
+| 4-way PK zinciri | `step 3: Index Scan using s_pkey on s` |
+| `LEFT JOIN` + PK | `Index Scan using q_pkey on q` (eskiden klasik yaziyordu); sonuc 100 |
+| `r.k`'ye indeks eklendikten sonra | `step 2: Index Scan on r  (join key)` |
+
+**Kapsam (SE9, 16 kontrol)**
+| Kontrol | Ne kanitlar |
+|---|---|
+| SE9 3lu PK zinciri 2. adimi raporlar | zincir artik planda gorunuyor |
+| SE9 3lu PK zinciri 2. adim PK indeksi | `step 2: Index Scan using r_pkey on r` |
+| SE9 3lu PK zinciri Hash Join iddia etmez | celiskili etiket yok |
+| SE9 4lu zincirde 3. adim var / s tablosu planda | iki ek tablo da yazilir |
+| SE9 indekssiz zincir adimi Hash Join | `step 2: Hash Join (build: r)` |
+| SE9 indekssiz zincir adimi indeks iddia etmez | `Index Scan on r` yok |
+| SE9 3lu zincir sonucu 1000 satir | plan ile GERCEK sonuc tutarli |
+| SE9 esitliksiz zincir adimi klasik tarama | `p.k > r.k` -> `step 2: Seq Scan on r`, Hash yok |
+| SE9 LEFT JOIN plani indeks probe gosterir | LEFT icin yanlis etiket duzeldi |
+| SE9 LEFT JOIN sonucu 100 satir | sonuc dogru |
+| SE9 indeks eklenince adim indeks probe olur / Hash iddiasi kalkar | strateji degisimi plana yansir |
+| SE9 indeks sonrasi sonuc degismez (1000) | veri yolu bozulmadi |
+| SE9 tek join bicimi korunur | geriye uyumluluk: `Nested Loop Join` var, `step 2` yok |
+
+**Kirmizi kanit (tek mutasyon: `JStepStrategy` basinda `Exit;` -> her adim klasik)**
+| Kosu | Sonuc |
+|---|---|
+| Windows (fpc 3.2.4) | **192 PASS / 10 FAIL** |
+| Linux (fpc 3.2.2) | **192 PASS / 10 FAIL** (birebir ayni) |
+
+Dusen 10 kontrol (iki platformda ayni): `SE6 JOIN plani gercek indeks probe
+gosterir`, `SE8 indekssiz esitlik -> Hash Join`, `SE8 ON ek kosullu join ->
+Hash Join`, `SE8 indeksli join plani sag tarafta indeks probe gosterir`,
+`SE8 PK join plani PK indeks adini gosterir`, `SE9 3lu PK zinciri 2. adim PK
+indeksi`, `SE9 4lu zincirde s tablosu planda`, `SE9 indekssiz zincir adimi Hash
+Join`, `SE9 LEFT JOIN plani indeks probe gosterir`, `SE9 indeks eklenince
+zincir adimi indeks probe olur`. Linux log
+`/tmp/vdb_skill15_ev_ev_chain_red_Dxy9kj`. Mutasyon `copy /y` + `fc /b` ile geri
+alindi ("no differences encountered").
+
+**Yesil kanit (restore sonrasi)**
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows (fpc 3.2.4) | BUILD=0, RUN=0, **202 PASS / 0 FAIL** | `build/s9/ev/run.log` |
+| Linux (fpc 3.2.2) | BUILD=0, RUN=0, **202 PASS / 0 FAIL** | `/tmp/vdb_skill15_ev_ev_chain_green_INLEZy` |
+| Kapilar (hedefli 11 / regresyon 9) | **11/11 PASS, 9/9 PASS** (sql_features 103/0, repl_v3 268/0) | `build/s9/gates_sk15j.log` / `reg_sk15j.log` |
+
+**Olculen sinirlar (gizlenmiyor)**
+- **`step N:` bicimi yalnizca 2. adimdan itibaren**: ilk join SK15-06 bicimini
+  korur (geriye uyumluluk; eski ciktilarla calisan okuyucular kirilmaz).
+- **Adimlar duz satirdir**, ic ice agac girintisi yok: plan "hangi adim hangi
+  yontem" sorusunu yanitlar, tam bir agac gorseli uretmez.
+- **Bilinmeyen sag taraf** (CTE/gorsel/LATERAL) icin `(method not reported)`
+  yazilir - yanlis iddia yerine bilinmiyor; bu bilincli bir sinirdir.
+- **`FROM p JOIN (SELECT ...) z ON ...` alt sorgusu parser'da desteklenmiyor**
+  (`"ON" bekleniyor`), bu yuzden turetilmis tablo join'i test EDILMEDI.
+- **JOIN sirasi hala maliyete bakmiyor**: dis/ic tablo secimi sabit (sol
+  surucu); bu bolum yalnizca plan metnini duzeltti (§14.34'te "ayri ve riskli
+  is" olarak birakildi).
+
+**Guven:** yuksek (iki platformda tek mutasyonla kirmizi 192/10 birebir ayni,
+restore sonrasi yesil 202/0; kapilar 11/11 + 9/9; plan metinleri ayrica
+`probe6` ile gozle dogrulandi; sonuc satirlari veri yolunun degismedigini
+kanitlar)
 
 
 

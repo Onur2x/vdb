@@ -12,7 +12,8 @@ program skill15_evidence;
     SE5  TimeTravel : ParseSnapshotSpec, WAL gecmisi, SQL AS OF SEQUENCE
     SE6  CBO        : VDbCost modeli + EXPLAIN'in gercek scan secimi
     SE7  Jobs (G4)  : bakim zamanlayicisi - defter, due, RunDue, SQL yuzeyi
-    SE8  Join plani : EXPLAIN'in JOIN bolumu yurutulen stratejiyi anlatir }
+    SE8  Join plani : EXPLAIN'in JOIN bolumu yurutulen stratejiyi anlatir
+    SE9  Join zinciri: coklu JOIN'de her tablo ve adim yontemi planda }
 {$mode delphi}{$H+}
 uses
   {$IFDEF UNIX}cthreads,{$ENDIF}
@@ -819,6 +820,123 @@ begin
   end;
 end;
 
+{ ==================================================================== }
+{ SE9 - JOIN zinciri: tum tablolar ve her adimin yontemi planda mi?    }
+{ ==================================================================== }
+procedure CaseJoinChain;
+var
+  be: TVdbBackendV3;
+  tb: TVTableDb;
+  sq: TVSql;
+  dir, plan: string;
+  r: TSqlResult;
+  i: Integer;
+begin
+  dir := IncludeTrailingPathDelimiter(GetTempDir) + 'vdb_skill15_chain_' +
+    IntToStr(GetProcessID);
+  Wipe(dir);
+  be := TVdbBackendV3.Create(dir + 'chain.odb');
+  tb := nil;
+  sq := nil;
+  try
+    tb := TVTableDb.CreateBackend(be);
+    tb.Open(dir);
+    sq := TVSql.Create(tb);
+
+    sq.Exec('CREATE TABLE p (id INTEGER PRIMARY KEY, k INTEGER)');
+    sq.Exec('CREATE TABLE q (id INTEGER PRIMARY KEY, k INTEGER)');
+    sq.Exec('CREATE TABLE r (id INTEGER PRIMARY KEY, k INTEGER)');
+    sq.Exec('CREATE TABLE s (id INTEGER PRIMARY KEY, k INTEGER)');
+    for i := 1 to 100 do
+    begin
+      sq.Exec('INSERT INTO p (id, k) VALUES (' + IntToStr(i) + ',' +
+        IntToStr(i mod 10) + ')');
+      sq.Exec('INSERT INTO q (id, k) VALUES (' + IntToStr(i) + ',' +
+        IntToStr(i mod 10) + ')');
+      sq.Exec('INSERT INTO r (id, k) VALUES (' + IntToStr(i) + ',' +
+        IntToStr(i mod 10) + ')');
+      sq.Exec('INSERT INTO s (id, k) VALUES (' + IntToStr(i) + ',' +
+        IntToStr(i mod 10) + ')');
+    end;
+    Chk('SE9 dort tablo hazir', True);
+
+    { --- 3'lu zincir, hepsi PK: her adim indeks probe --- }
+    plan := PlanText(sq.Exec(
+      'EXPLAIN SELECT p.id FROM p JOIN q ON p.id = q.id ' +
+      'JOIN r ON q.id = r.id'));
+    Chk('SE9 3lu PK zinciri 2. adimi raporlar', Pos('step 2', plan) > 0, plan);
+    Chk('SE9 3lu PK zinciri 2. adim PK indeksi',
+      Pos('step 2: Index Scan using r_pkey on r', plan) > 0, plan);
+    Chk('SE9 3lu PK zinciri Hash Join iddia etmez',
+      Pos('Hash Join', plan) = 0, plan);
+
+    { --- zincirin sonrasi da gorunur (once tablo hic yazilmiyordu) --- }
+    plan := PlanText(sq.Exec(
+      'EXPLAIN SELECT p.id FROM p JOIN q ON p.id = q.id ' +
+      'JOIN r ON q.id = r.id JOIN s ON r.id = s.id'));
+    Chk('SE9 4lu zincirde 3. adim var', Pos('step 3', plan) > 0, plan);
+    Chk('SE9 4lu zincirde s tablosu planda',
+      Pos('step 3: Index Scan using s_pkey on s', plan) > 0, plan);
+
+    { --- esitlik var, indeks yok: adim hash --- }
+    plan := PlanText(sq.Exec(
+      'EXPLAIN SELECT p.id FROM p JOIN q ON p.id = q.id ' +
+      'JOIN r ON q.k = r.k'));
+    Chk('SE9 indekssiz zincir adimi Hash Join',
+      Pos('step 2: Hash Join (build: r)', plan) > 0, plan);
+    Chk('SE9 indekssiz zincir adimi indeks iddia etmez',
+      Pos('Index Scan on r', plan) = 0, plan);
+
+    { --- ayni sorgunun GERCEK sonucu: 100 x 10 = 1000 --- }
+    r := sq.Exec('SELECT p.id FROM p JOIN q ON p.id = q.id ' +
+      'JOIN r ON q.k = r.k');
+    Chk('SE9 3lu zincir sonucu 1000 satir', Length(r.Rows) = 1000,
+      IntToStr(Length(r.Rows)));
+
+    { --- esitliksiz zincir adimi: klasik tam tarama --- }
+    plan := PlanText(sq.Exec(
+      'EXPLAIN SELECT p.id FROM p JOIN q ON p.id = q.id ' +
+      'JOIN r ON p.k > r.k'));
+    Chk('SE9 esitliksiz zincir adimi klasik tarama',
+      (Pos('step 2: Seq Scan on r', plan) > 0) and
+      (Pos('step 2: Hash Join', plan) = 0), plan);
+
+    { --- LEFT JOIN + PK: yurutme indeks probe ediyor, plan da oyle demeli --- }
+    plan := PlanText(sq.Exec(
+      'EXPLAIN SELECT p.id FROM p LEFT JOIN q ON p.id = q.id'));
+    Chk('SE9 LEFT JOIN plani indeks probe gosterir',
+      Pos('Index Scan using q_pkey on q', plan) > 0, plan);
+    r := sq.Exec('SELECT p.id FROM p LEFT JOIN q ON p.id = q.id');
+    Chk('SE9 LEFT JOIN sonucu 100 satir', Length(r.Rows) = 100,
+      IntToStr(Length(r.Rows)));
+
+    { --- sonradan eklenen indeks zincir adimini degistirir (veri yolu ayni) --- }
+    sq.Exec('CREATE INDEX ix_r_k ON r (k)');
+    plan := PlanText(sq.Exec(
+      'EXPLAIN SELECT p.id FROM p JOIN q ON p.id = q.id ' +
+      'JOIN r ON q.k = r.k'));
+    Chk('SE9 indeks eklenince zincir adimi indeks probe olur',
+      Pos('step 2: Index Scan on r', plan) > 0, plan);
+    Chk('SE9 indeks eklenince Hash Join iddiasi kalkar',
+      Pos('step 2: Hash Join', plan) = 0, plan);
+    r := sq.Exec('SELECT p.id FROM p JOIN q ON p.id = q.id ' +
+      'JOIN r ON q.k = r.k');
+    Chk('SE9 indeks sonrasi sonuc degismez (1000)', Length(r.Rows) = 1000,
+      IntToStr(Length(r.Rows)));
+
+    { --- tek join metni geriye uyumlu kaldi --- }
+    plan := PlanText(sq.Exec(
+      'EXPLAIN SELECT p.id FROM p JOIN q ON p.id = q.id'));
+    Chk('SE9 tek join bicimi korunur',
+      (Pos('Nested Loop Join', plan) > 0) and (Pos('step 2', plan) = 0),
+      plan);
+  finally
+    if sq <> nil then sq.Free;
+    if tb <> nil then tb.Free;
+    be := nil;
+  end;
+end;
+
 var
   GJobRanCount: Integer;
   GJobRanCmd: string;
@@ -1166,6 +1284,15 @@ begin
     begin
       Inc(GFail);
       WriteLn('FAIL SE8 beklenmeyen hata: ', E.ClassName, ': ', E.Message);
+    end;
+  end;
+  try
+    CaseJoinChain;
+  except
+    on E: Exception do
+    begin
+      Inc(GFail);
+      WriteLn('FAIL SE9 beklenmeyen hata: ', E.ClassName, ': ', E.Message);
     end;
   end;
 

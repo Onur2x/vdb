@@ -24246,6 +24246,18 @@ end;
   secilecek yol raporlanir (PostgreSQL "QUERY PLAN" bicimi).
   //---------------------------------------------------------- }
 procedure TVSqlExecutor.ExecExplain(Stmt: TSqlExplainStmt; out Res: TSqlResult);
+type
+  // SK15-07: JOIN plan raporlamasi icin birikmis sol taraf tablosu.
+  TJoinPlanTab = record
+    AliasEff: string;
+    ColStart: Integer;
+    Names: TStrArray;   // VDbNorm edilmis kolon adlari
+  end;
+const
+  // SK15-07: join adimi yollari (MergeStep karsiliklari)
+  jpClassic = 0;
+  jpIndex   = 1;
+  jpHash    = 2;
 var
   plan: TStrArray;
   sel: TSqlSelectStmt;
@@ -24278,78 +24290,164 @@ var
   actualRows: Integer;
   // R-68: execMs 64-bit; 32-bit kirpma >24 gun tasmasina yol aciyordu.
   execMs: Int64;
-  // SK15-06: JOIN plan etiketi YURUTULEN stratejiyi anlatir (MergeStep ile
-  // ayni kosullar). Bunlar yalniz raporlama icin; hicbir veri yolunu degistirmez.
+  // SK15-06/07: JOIN plan etiketi YURUTULEN stratejiyi anlatir (MergeStep ile
+  // ayni kosullar) ve ZINCIRDEKI HER tabloyu gosterir. Bunlar yalniz raporlama
+  // icin; hicbir veri yolunu degistirmez.
   jTdL, jTdR: TTableDef;
   jAliasL, jAliasR, jIdxName: string;
   jEq, jOnExtra: Boolean;
-  jRelL, jRelR: Integer;
+  jRelL, jRelR, jStrat, jStep, jMoreN: Integer;
   jSrc: TIdxSource;
+  jAccT: TByteArray;                 // birikmis sol taraf: kolon tipleri
+  jTabs: array of TJoinPlanTab;      // birikmis sol taraf: tablo/kolon eslemesi
+  jJC: TJoinClause;
+  jUsingNow, jKnown, jHasSt, jChainUnknown: Boolean;
+  jSt: TVDbTableStats;
 
-  { SK15-06: ON kosulundaki kolon=kolon esitligini bulur ve iki kolonun
-    tablo-ici (0-tabanli) indekslerini dondurur. MergeStep'in JoinIdxCol1/2
-    hesabiyla ayni kural: nitelik varsa alias once, yoksa tek anlamli ad. }
-  procedure JoinClassifyRef(C: TSqlColumnRefNode; out ASide, ARel: Integer);
+  { SK15-07: birikmis sol tarafa bir tablo ekler (MergeStep'in Tabs/LN/LT
+    yapisinin raporlama kopyasi). }
+  procedure JAccAppend(const TD: TTableDef; const AAlias: string);
   var
-    nm: string;
-    k, hit: Integer;
+    k, n: Integer;
   begin
-    ASide := 0;
-    ARel := -1;
-    nm := VDbNorm(C.ColumnName);
-    if C.TableQualifier <> '' then
+    n := Length(jAccT);
+    SetLength(jTabs, Length(jTabs) + 1);
+    jTabs[High(jTabs)].AliasEff := AAlias;
+    jTabs[High(jTabs)].ColStart := n;
+    SetLength(jTabs[High(jTabs)].Names, Length(TD.Cols));
+    SetLength(jAccT, n + Length(TD.Cols));
+    for k := 0 to High(TD.Cols) do
     begin
-      if SameText(C.TableQualifier, jAliasR) then
-      begin
-        for k := 0 to High(jTdR.Cols) do
-          if VDbNorm(jTdR.Cols[k].Name) = nm then
-          begin ASide := 2; ARel := k; Exit; end;
-      end
-      else if SameText(C.TableQualifier, jAliasL) then
-      begin
-        for k := 0 to High(jTdL.Cols) do
-          if VDbNorm(jTdL.Cols[k].Name) = nm then
-          begin ASide := 1; ARel := k; Exit; end;
-      end;
-      Exit;
-    end;
-    hit := 0;
-    for k := 0 to High(jTdL.Cols) do
-      if VDbNorm(jTdL.Cols[k].Name) = nm then
-      begin ASide := 1; ARel := k; Inc(hit); end;
-    for k := 0 to High(jTdR.Cols) do
-      if VDbNorm(jTdR.Cols[k].Name) = nm then
-      begin ASide := 2; ARel := k; Inc(hit); end;
-    if hit <> 1 then
-    begin
-      ASide := 0;
-      ARel := -1;
+      jTabs[High(jTabs)].Names[k] := VDbNorm(TD.Cols[k].Name);
+      jAccT[n + k] := TD.Cols[k].Ctype;
     end;
   end;
 
-  function JoinFindEq(N: TSqlExprNode; out ARelL, ARelR: Integer): Boolean;
+  { SK15-07: bir kolon referansini "birikmis sol taraf" (1) ya da "sag taraf"
+    (2) olarak siniflandirir; APos birikmis/sag kolon indeksidir. Kural
+    MergeStep.Taraf ile ayni: nitelik varsa alias, yoksa tek anlamli ad. }
+  procedure JClassify(C: TSqlColumnRefNode; out ASide, APos: Integer);
+  var
+    nm: string;
+    k, w, hit, hitTab: Integer;
+  begin
+    ASide := 0;
+    APos := -1;
+    nm := VDbNorm(C.ColumnName);
+    if C.TableQualifier <> '' then
+    begin
+      hit := 0;
+      hitTab := -1;
+      for k := 0 to High(jTabs) do
+        if SameText(C.TableQualifier, jTabs[k].AliasEff) then
+        begin Inc(hit); hitTab := k; end;
+      if SameText(C.TableQualifier, jAliasR) then
+      begin Inc(hit); hitTab := -2; end;
+      if hit <> 1 then Exit;   // belirsiz ya da bilinmeyen nitelik
+      if hitTab = -2 then
+      begin
+        for w := 0 to High(jTdR.Cols) do
+          if VDbNorm(jTdR.Cols[w].Name) = nm then
+          begin ASide := 2; APos := w; Exit; end;
+      end
+      else
+        for w := 0 to High(jTabs[hitTab].Names) do
+          if jTabs[hitTab].Names[w] = nm then
+          begin ASide := 1; APos := jTabs[hitTab].ColStart + w; Exit; end;
+      Exit;
+    end;
+    hit := 0;
+    for k := 0 to High(jTabs) do
+      for w := 0 to High(jTabs[k].Names) do
+        if jTabs[k].Names[w] = nm then
+        begin Inc(hit); ASide := 1; APos := jTabs[k].ColStart + w; end;
+    for w := 0 to High(jTdR.Cols) do
+      if VDbNorm(jTdR.Cols[w].Name) = nm then
+      begin Inc(hit); ASide := 2; APos := w; end;
+    if hit <> 1 then
+    begin
+      ASide := 0;
+      APos := -1;
+    end;
+  end;
+
+  { SK15-07: AND agacinda ilk kolon=kolon esitligini bulur (MergeStep.OnEqNode). }
+  function JOnEq(N: TSqlExprNode): TSqlBinaryOpNode;
   var
     B: TSqlBinaryOpNode;
-    s1, s2, r1, r2: Integer;
   begin
-    Result := False;
+    Result := nil;
     if N = nil then Exit;
     if not (N is TSqlBinaryOpNode) then Exit;
     B := TSqlBinaryOpNode(N);
+    if (B.Op = sboEq) and (B.Left is TSqlColumnRefNode) and
+       (B.Right is TSqlColumnRefNode) then
+    begin
+      Result := B;
+      Exit;
+    end;
     if B.Op = sboAnd then
     begin
-      if JoinFindEq(B.Left, ARelL, ARelR) then Exit(True);
-      Exit(JoinFindEq(B.Right, ARelL, ARelR));
+      Result := JOnEq(B.Left);
+      if Result = nil then Result := JOnEq(B.Right);
     end;
-    if B.Op <> sboEq then Exit;
-    if (not (B.Left is TSqlColumnRefNode)) or
-       (not (B.Right is TSqlColumnRefNode)) then Exit;
-    JoinClassifyRef(TSqlColumnRefNode(B.Left), s1, r1);
-    JoinClassifyRef(TSqlColumnRefNode(B.Right), s2, r2);
+  end;
+
+  { SK15-07: BIR JOIN ADIMININ yurutulen yolunu tespit eder. Donus: 0 klasik
+    nested loop, 1 indeksli probe, 2 hash join. Kurallar MergeStep
+    (VDbExecutor.pas:9571-9620 + HashOK:9749) ile BIREBIR ayni tutulur. }
+  function JStepStrategy(JC: TJoinClause; const RDef: TTableDef;
+    const RIsCte: Boolean; const AUsing: Boolean; out AIdxName: string): Integer;
+  var
+    eqn: TSqlBinaryOpNode;
+    s1, s2, r1, r2: Integer;
+  begin
+    Result := 0;
+    AIdxName := '';
+    jRelL := -1;
+    jRelR := -1;
+    jEq := False;
+    jOnExtra := (JC.OnCondition is TSqlBinaryOpNode) and
+      (TSqlBinaryOpNode(JC.OnCondition).Op = sboAnd);
+    if AUsing or JC.Natural or (JC.OnCondition = nil) then Exit;
+    eqn := JOnEq(JC.OnCondition);
+    if eqn = nil then Exit;
+    if (not (eqn.Left is TSqlColumnRefNode)) or
+       (not (eqn.Right is TSqlColumnRefNode)) then Exit;
+    JClassify(TSqlColumnRefNode(eqn.Left), s1, r1);
+    JClassify(TSqlColumnRefNode(eqn.Right), s2, r2);
     if (s1 = 1) and (s2 = 2) then
-    begin ARelL := r1; ARelR := r2; Exit(True); end;
-    if (s1 = 2) and (s2 = 1) then
-    begin ARelL := r2; ARelR := r1; Exit(True); end;
+    begin jRelL := r1; jRelR := r2; end
+    else if (s1 = 2) and (s2 = 1) then
+    begin jRelL := r2; jRelR := r1; end
+    else
+      Exit;
+    if (jRelL < 0) or (jRelL > High(jAccT)) or
+       (jRelR < 0) or (jRelR > High(RDef.Cols)) then Exit;
+    jEq := jAccT[jRelL] = RDef.Cols[jRelR].Ctype;
+    if not jEq then Exit;
+
+    { (1) indeksli nested loop: sag kolonda PK/indeks, ek ON kosulu yok,
+        CTE degil, RIGHT/FULL degil. }
+    if (not jOnExtra) and (not RIsCte) and
+       (JC.JoinType <> jtRight) and (JC.JoinType <> jtFull) then
+    begin
+      if (RDef.TableId >= 0) and (RDef.PkIndex = jRelR) then
+      begin
+        AIdxName := JC.Table + '_pkey';
+        Exit(1);
+      end;
+      if (RDef.TableId >= 0) and
+         FT.TryGetIdxSource(RDef.TableId, jRelR, jSrc) then
+        Exit(1);
+    end;
+
+    { (2) hash join: esitlik var, INNER/LEFT (MergeStep HashOK ile ayni). }
+    if (JC.JoinType = jtInner) or (JC.JoinType = jtLeft) then
+      Exit(2);
+
+    { (3) klasik nested loop }
+    Result := 0;
   end;
 
   function SeqEst(RowCount: Int64): TVdbCostEstimate;
@@ -24364,6 +24462,15 @@ var
   begin
     SetLength(plan, Length(plan) + 1);
     plan[High(plan)] := L;
+  end;
+
+  { SK15-07: Seq Scan dugumu; istatistik varsa maliyet eklenir. }
+  procedure AddSeq(const L: string; AHas: Boolean; const ASt: TVDbTableStats);
+  begin
+    if AHas then
+      Add(L + '  ' + VdbFormatCost(SeqEst(ASt.RowCount)))
+    else
+      Add(L);
   end;
 
   { R-63: JSON dizesi kacisi. Plan satirlari VERBATIM tasinir; dugum
@@ -24711,71 +24818,116 @@ begin
       hasA := GetTableStats(sel.FromTable, stA);
       hasB := GetTableStats(sel.Join.Table, stB);
 
-      jEq := False;
-      jOnExtra := (sel.Join.OnCondition is TSqlBinaryOpNode) and
-        (TSqlBinaryOpNode(sel.Join.OnCondition).Op = sboAnd);
-      if (sel.Join.JoinType = jtInner) and (not sel.Join.Natural) and
-         (sel.Join.OnCondition <> nil) and (sel.Join.LateralIdx = -1) and
-         ((sel.JoinUsing = nil) or (sel.JoinUsing.Count = 0)) and
-         FT.TryGetTableDef(sel.FromTable, jTdL) and
-         FT.TryGetTableDef(sel.Join.Table, jTdR) and
-         (not jTdL.IsView) and (not jTdR.IsView) then
+      { SK15-07: birikmis sol tarafi kur (ilk tablo). Gorsel/CTE/alt-sorgu
+        tabanlarinda zincirin geri kalani "method not reported" olur; YANLIS
+        bir yol iddia etmektense bilinmedigini soylemek dogru. }
+      SetLength(jAccT, 0);
+      SetLength(jTabs, 0);
+      if FT.TryGetTableDef(sel.FromTable, jTdL) and (not jTdL.IsView) then
       begin
         if sel.FromAlias <> '' then jAliasL := sel.FromAlias
         else jAliasL := sel.FromTable;
-        if sel.Join.Alias <> '' then jAliasR := sel.Join.Alias
-        else jAliasR := sel.Join.Table;
-        if JoinFindEq(sel.Join.OnCondition, jRelL, jRelR) then
-          jEq := (jTdL.Cols[jRelL].Ctype = jTdR.Cols[jRelR].Ctype);
-      end;
-
-      if jEq and (not jOnExtra) and
-         ((jTdR.PkIndex = jRelR) or
-          FT.TryGetIdxSource(jTdR.TableId, jRelR, jSrc)) then
-      begin
-        { (1) indeksli nested loop: sol surucu, sagda probe }
-        Add('Nested Loop Join');
-        if jTdR.PkIndex = jRelR then jIdxName := jTdR.Name + '_pkey'
-        else jIdxName := '';
-        if hasA then
-          Add('  -> Seq Scan on ' + sel.FromTable + '  ' +
-            VdbFormatCost(SeqEst(stA.RowCount)))
-        else
-          Add('  -> Seq Scan on ' + sel.FromTable);
-        if jIdxName <> '' then
-          Add('  -> Index Scan using ' + jIdxName + ' on ' + sel.Join.Table)
-        else
-          Add('  -> Index Scan on ' + sel.Join.Table + '  (join key)');
-      end
-      else if jEq then
-      begin
-        { (2) hash join: sag taraf kovaya alinir, sol akitilir }
-        Add('Hash Join (build: ' + sel.Join.Table + ')');
-        if hasA then
-          Add('  -> Seq Scan on ' + sel.FromTable + '  ' +
-            VdbFormatCost(SeqEst(stA.RowCount)))
-        else
-          Add('  -> Seq Scan on ' + sel.FromTable);
-        if hasB then
-          Add('  -> Seq Scan on ' + sel.Join.Table + '  ' +
-            VdbFormatCost(SeqEst(stB.RowCount)))
-        else
-          Add('  -> Seq Scan on ' + sel.Join.Table);
+        jChainUnknown := False;
+        JAccAppend(jTdL, jAliasL);
       end
       else
+        jChainUnknown := True;
+
+      if sel.MoreJoins <> nil then jMoreN := sel.MoreJoins.Count
+      else jMoreN := 0;
+
+      for jStep := 1 to 1 + jMoreN do
       begin
-        { (3) klasik nested loop }
-        Add('Nested Loop Join');
-        if hasA then
-          Add('  -> Seq Scan on ' + sel.FromTable + '  ' +
-            VdbFormatCost(SeqEst(stA.RowCount)))
+        if jStep = 1 then
+        begin
+          jJC := sel.Join;
+          jUsingNow := (sel.JoinUsing <> nil) and (sel.JoinUsing.Count > 0) and
+            (Length(sel.JoinUsing[0].UsingCols) > 0);
+        end
         else
-          Add('  -> Seq Scan on ' + sel.FromTable);
-        if hasB then
-          Add('  -> Seq Scan on ' + sel.Join.Table + '  ' +
-            VdbFormatCost(SeqEst(stB.RowCount)))
+        begin
+          jJC := sel.MoreJoins[jStep - 2];
+          jUsingNow := (sel.JoinUsing <> nil) and
+            (jStep - 1 <= sel.JoinUsing.Count - 1) and
+            (Length(sel.JoinUsing[jStep - 1].UsingCols) > 0);
+        end;
+
+        { Sag taraf gercek tablo mu? Degilse (CTE/gorsel/LATERAL/alt sorgu)
+          hangi birlesim yonteminin kullanildigini BILMIYORUZ. }
+        if (not jChainUnknown) and (jJC.LateralIdx = -1) and
+           FT.TryGetTableDef(jJC.Table, jTdR) and (not jTdR.IsView) then
+        begin
+          if jJC.Alias <> '' then jAliasR := jJC.Alias
+          else jAliasR := jJC.Table;
+          jStrat := JStepStrategy(jJC, jTdR, False, jUsingNow, jIdxName);
+          jKnown := True;
+        end
         else
-          Add('  -> Seq Scan on ' + sel.Join.Table);
+        begin
+          jStrat := jpClassic;
+          jIdxName := '';
+          jKnown := False;
+          jChainUnknown := True;
+        end;
+
+        if jStep = 1 then
+        begin
+          if not jKnown then
+          begin
+            Add('Join on ' + jJC.Table + '  (method not reported)');
+            AddSeq('  -> Seq Scan on ' + sel.FromTable, hasA, stA);
+            AddSeq('  -> Seq Scan on ' + jJC.Table, hasB, stB);
+          end
+          else if jStrat = jpIndex then
+          begin
+            { (1) indeksli nested loop: sol surucu, sagda probe }
+            Add('Nested Loop Join');
+            AddSeq('  -> Seq Scan on ' + sel.FromTable, hasA, stA);
+            if jIdxName <> '' then
+              Add('  -> Index Scan using ' + jIdxName + ' on ' + jJC.Table)
+            else
+              Add('  -> Index Scan on ' + jJC.Table + '  (join key)');
+          end
+          else if jStrat = jpHash then
+          begin
+            { (2) hash join: sag taraf kovaya alinir, sol akitilir }
+            Add('Hash Join (build: ' + jJC.Table + ')');
+            AddSeq('  -> Seq Scan on ' + sel.FromTable, hasA, stA);
+            AddSeq('  -> Seq Scan on ' + jJC.Table, hasB, stB);
+          end
+          else
+          begin
+            { (3) klasik nested loop }
+            Add('Nested Loop Join');
+            AddSeq('  -> Seq Scan on ' + sel.FromTable, hasA, stA);
+            AddSeq('  -> Seq Scan on ' + jJC.Table, hasB, stB);
+          end;
+        end
+        else
+        begin
+          { Zincir adimlari: duz "step N" satiri. Ilk adimin agac bicimi
+            korunur (geriye uyum); burada her adim kendi yontemini soyler. }
+          jHasSt := GetTableStats(jJC.Table, jSt);
+          if not jKnown then
+            Add(Format('  step %d: join %s  (method not reported)',
+              [jStep, jJC.Table]))
+          else if jStrat = jpIndex then
+          begin
+            if jIdxName <> '' then
+              Add(Format('  step %d: Index Scan using %s on %s',
+                [jStep, jIdxName, jJC.Table]))
+            else
+              Add(Format('  step %d: Index Scan on %s  (join key)',
+                [jStep, jJC.Table]));
+          end
+          else if jStrat = jpHash then
+            Add(Format('  step %d: Hash Join (build: %s)', [jStep, jJC.Table]))
+          else
+            AddSeq(Format('  step %d: Seq Scan on %s', [jStep, jJC.Table]),
+              jHasSt, jSt);
+        end;
+
+        if jKnown then JAccAppend(jTdR, jAliasR);
       end;
     end
     else if TryCteOk(sel.FromTable) then
