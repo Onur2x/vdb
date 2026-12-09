@@ -39,6 +39,26 @@ const
   VDB_C_IDX_FETCH = 4.0;   // indeks -> tablo rastgele erisim
   VDB_C_IDX_ONLY  = 0.2;   // index-only: tabloya hic gidilmez
 
+  { SK15-10: JOIN yol secimi icin OLCULMUS sabitler. Tek tablo taramasi
+    icin yukaridaki sabitler yeterliydi, ama join'de her DIS satir icin
+    ayri bir indeks araligi acilir ve her eslesen satir icin tablodan
+    RASTGELE okunur; bunun bedeli olculdu (build/s9/probe9, probe9b):
+
+      5000 x 5000 (her anahtar 10 eslesme): indeks probe 7203 ms,
+        hash join 15 ms  -> ~480 kat
+      1000 x 20000: indeks 547 ms, hash 31 ms
+      100 x 100     : indeks 16 ms, hash 0 ms
+      10 x 20000    : indeks 15 ms, hash 16 ms  (basabas)
+
+    Sirali satir ~0.0015 ms oldugu icin (VDB_C_SEQ_ROW = 1.0 birim):
+    indeks araligi acma ~1.44 ms = ~960 birim, eslesen satiri rastgele
+    okuma ~0.144 ms = ~96 birim. Asagidaki degerler bu olcumun
+    yuvarlanmis halidir; uydurma esik degil. }
+  VDB_C_JOIN_PROBE = 960.0;   // dis satir basina indeks araligi acma
+  VDB_C_JOIN_FETCH = 96.0;    // eslesen satir basina rastgele tablo okuma
+  // Bellek emniyeti: hash tablosu sag tarafin tamamini tutar.
+  VDB_JOIN_HASH_MAX_ROWS = 200000;
+
 type
   { Planlayicinin secebilecegi tarama turleri. }
   TVdbPlanKind = (pkSeqScan, pkIndexScan, pkIndexOnlyScan, pkPkLookup);
@@ -77,6 +97,20 @@ function VdbChooseScanForRows(RowCount, EstRows: Int64;
 { Nested-loop JOIN'de LEFT (dis/driving tablo) solda mi olmali?
   Kucuk tablo dis tarafta olursa probe sayisi azalir. }
 function VdbJoinOuterFirst(LeftRows, RightRows: Int64): Boolean;
+
+{ SK15-10: Indeks probe yollu nested-loop'un maliyeti.
+  NOuter dis satir, NInner sag tablo satiri, EstMatches anahtar basina
+  beklenen eslesme (bilinmiyorsa 1 = indeks lehine en iyi varsayim). }
+function VdbJoinIndexCost(NOuter, NInner, EstMatches: Int64): Double;
+
+{ SK15-10: Sag tarafi kovaya alan hash join'in maliyeti (iki tam tarama). }
+function VdbJoinHashCost(NOuter, NInner: Int64): Double;
+
+{ SK15-10: Bu join icin hash yolu indeks probe'dan daha mi ucuz?
+  Sayilar bilinmiyorsa (<=0) veya sag taraf bellek sinirini asiyorsa
+  False doner: mevcut (indeks) davranis korunur. }
+function VdbJoinPrefersHash(NOuter, NInner, EstMatches: Int64;
+  UniqueKey: Boolean): Boolean;
 
 function VdbPlanKindName(K: TVdbPlanKind): string;
 function VdbFormatCost(const E: TVdbCostEstimate): string;
@@ -190,6 +224,35 @@ begin
   if LeftRows < 0 then LeftRows := 0;
   if RightRows < 0 then RightRows := 0;
   Result := LeftRows <= RightRows;
+end;
+
+function VdbJoinIndexCost(NOuter, NInner, EstMatches: Int64): Double;
+begin
+  if NOuter < 0 then NOuter := 0;
+  if NInner < 0 then NInner := 0;
+  if EstMatches < 1 then EstMatches := 1;
+  // Dis satir basina bir aralik acilir; her eslesen satir rastgele okunur.
+  Result := NOuter * VDB_C_JOIN_PROBE +
+            (NOuter * EstMatches) * VDB_C_JOIN_FETCH;
+end;
+
+function VdbJoinHashCost(NOuter, NInner: Int64): Double;
+begin
+  if NOuter < 0 then NOuter := 0;
+  if NInner < 0 then NInner := 0;
+  // Iki taraf da bir kez sirali okunur, sonra kova eslesmesi.
+  Result := (NOuter + NInner) * VDB_C_SEQ_ROW;
+end;
+
+function VdbJoinPrefersHash(NOuter, NInner, EstMatches: Int64;
+  UniqueKey: Boolean): Boolean;
+begin
+  Result := False;
+  if (NOuter <= 0) or (NInner <= 0) then Exit;     // bilinmiyor -> dokunma
+  if NInner > VDB_JOIN_HASH_MAX_ROWS then Exit;    // bellek emniyeti
+  if UniqueKey then EstMatches := 1;
+  Result := VdbJoinHashCost(NOuter, NInner) <
+            VdbJoinIndexCost(NOuter, NInner, EstMatches);
 end;
 
 function VdbPlanKindName(K: TVdbPlanKind): string;

@@ -136,6 +136,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | SK15-07 | ORTA | SK15-06 yalniz ILK join'i duzeltti; **coklu JOIN zinciri planda eksikti** (`sel.MoreJoins` tablolari hic yazilmiyordu, 3'lu join'de ucuncu tablo tamamen kayipti) ve **LEFT JOIN'de ilk adim yanlis etiketleniyordu** (`MergeStep` LEFT icin de indeks probe ederken plan klasik `Nested Loop Join` + iki `Seq Scan` diyordu). Ikisi de yurutme ile plan metninin celiskisi (SK15-01/06 ile ayni sinif). | DUZELTILDI (§14.38): `ExecExplain` join govdesi bastan yazildi; `JAccAppend`/`JClassify`/`JOnEq`/`JStepStrategy`/`AddSeq` yardimcilariyla `MergeStep` kurallari ADIM ADIM uygulanir. Zincir icin `step N: Index Scan using <t>_pkey` / `step N: Index Scan on <t> (join key)` / `step N: Hash Join (build: t)` / `step N: Seq Scan on <t>` yazilir; bilinmeyen sag tarafta `(method not reported)` (uydurma etiket yok). Ilk join bicimi geriye uyumlu korundu. Veri yolu DEGISMEDI. SE9 16 kontrol (suite 202). Kirmizi: `JStepStrategy` kapatildi -> 192/10 iki platformda birebir ayni; restore sonrasi 202/0; kapilar 11/11 + 9/9 |
 | SK15-08 | ORTA | **G5 (event/pub-sub) hic yoktu** (§14.35): `PUBLISH` yok, `SUBSCRIBE` yok, istemciye olay teslimi yok. G5'in dogal teslimati (PgWire'a push) **soket katmaninda guvenli degildi**: `VDbPgWire.pas`'ta baska thread'den sokete yazmayi koruyan kilit yok. | UYGULANDI (§14.39): kalici olay gunlugu + abonelik imleci (poll). Yeni birim `VDbEvents.pas` (`vdb_events.log` + `vdb_subs.txt`, `.tmp`/`.bak` + rename, fail-closed sinir kontrolleri, retansiyon dolunca REDDET, `Cursor >= nextSeq` reddi). SQL yuzeyi: `PUBLISH <kanal> [, '<payload>']`, `SUBSCRIBE <ad> TO <kanal>`, `UNSUBSCRIBE <ad>`, `POLL EVENTS FROM <ad> [LIMIT n]`, `SHOW SUBSCRIPTIONS`. Teslim sozlesmesi **en az bir kez**, abonelik oncesi olay teslim EDILMEZ. SE10 32 kontrol (suite 234). Kirmizi: gecmis teslim + kanal filtresi kapatildi -> 228/6 iki platformda birebir ayni; restore sonrasi 234/0; kapilar 11/11 + 9/9. **Push YOK** (bilincli), es zamanli yazar kilidi YOK |
 | SK15-09 | ORTA | **ANALYZE edilmemis tabloda maliyet karari YOKTU**: `NarrowRows`'daki indeks reddi yalniz `GetTableStats` basarili oldugunda calisiyordu; istatistiksiz tabloda WHERE'te indeksli kolon gorulunce indeks kosulsuz seciliyordu. Olcum (20.000 satir, ANALYZE yok): `WHERE v >= 0` indeksle **3421 ms**, tam tarama **16 ms** (~214 kat). EXPLAIN de ayni yonde yanlis yaziyordu. | DUZELTILDI (§14.40): istatistiksiz yol artik **gercek sayilarla** karar verir (`NoStatsIndexSelective`: indeksin gercek girdi sayisi + dilimin gercek satir sayisi -> `VdbIndexIsSelective`; partial/ifade indekste karar YOK, fail-safe). EXPLAIN, yurutmenin **kendi** kararini `FPlanProbe` sondasiyla alir (ikinci kopya mantik yok). Olcum sonrasi genis aralik **46 ms**; dar aralik indekste kaldi. SE11 16 kontrol (suite 250). Kirmizi `Exit(True)` -> 246/4 iki platformda birebir ayni; restore sonrasi 250/0; kapilar 11/11 + 9/9 |
+| SK15-10 | ORTA | **JOIN yolu maliyete bakmiyordu**: esitlikli JOIN'de sag tarafta PK/indeks varsa yurutme kosulsuz indeks probe ediyordu (uc yolda da maliyet karsilastirmasi yoktu; `HashOK` kosulu `JoinIdxCol2 < 0` oldugu icin indeks varken hash hic secilemiyordu). Olcum (5000x5000, ayni 50.000 satir sonuc): indeks **7203 ms**, hash **15-31 ms** (~480 kat); 1000x20000'de 547 vs 31 ms; yalniz 1 satirlik dis tarafta indeks basabas. | DUZELTILDI (§14.41): `VDbCost`'a olculmus sabitler (`VDB_C_JOIN_PROBE=960`, `VDB_C_JOIN_FETCH=96`, `VDB_JOIN_HASH_MAX_ROWS=200000`) + `VdbJoinPrefersHash`; `JoinRowCountViaIdx` gercek satir sayisi okur (PK dahil, tahmin yok). `TryJoinAgg`/`TryStreamJoin`/`MergeStep` ayni karari kullanir; `JStepStrategy` ile EXPLAIN de ayni karari yazar (plan == yurutme). SE12 12 kontrol, SE6/SE8/SE9 plan beklentileri guncellendi (suite 262). Kirmizi `VdbJoinPrefersHash` kapatildi -> 246/16 iki platformda birebir ayni (EXPLAIN ANALYZE ayrintisinda indeks 5188/454 ms); restore sonrasi 262/0; kapilar 11/11 + 9/9 |
 
 ---
 
@@ -6236,6 +6237,114 @@ encountered").
 **Guven:** yuksek (olcum once/sonra ayni makinede 3421 ms -> 46 ms; iki
 platformda ayni mutasyonla ayni 4 kontrol dustu; EXPLAIN ANALYZE ile plan ve
 yurutme ayni cikti; kapilar 11/11 + 9/9)
+
+### 14.41 SK15-10 - JOIN yolu maliyete bakmiyordu: indeks probe hash'ten ~480 kat yavas (ORTA) - DUZELTILDI
+
+**Durum:** DUZELTILDI. Suite 250 -> **262 kontrol** (SE12 12 kontrol; SE6/SE8/SE9
+plan beklentileri yeni maliyet kararina gore guncellendi).
+Windows fpc 3.2.4 ve WSL fpc 3.2.2: **262/0**; kirmizi 246/16 iki platformda
+birebir ayni. Kapilar: hedefli **11/11**, regresyon **9/9**.
+
+**Bulgu (kanit zinciri: Parser -> AST -> Executor -> Storage -> Test)**
+Esitlikli bir JOIN'de sag tarafta PK ya da indeks varsa yurutme **kosulsuz**
+indeks probe ediyordu (`TryJoinAgg` -> `TryStreamJoin` -> `MergeStep` zincirinde
+maliyet karsilastirmasi yoktu; `HashOK` kosulu `JoinIdxCol2 < 0` oldugu icin
+indeks varken hash yolu hic secilemiyordu). Bu bir *performans* hatasi, ama
+EXPLAIN ile birlikte **sessiz yanlis soz** de uretiyordu: plan "Nested Loop Join
++ Index Scan" diyor, yurutme gercekten o yolu kullaniyordu — yalniz o yol pahali
+oldugu icin yanlisti.
+
+**Olcum (build/s9/probe9 + probe9b, ayni makine, ayni sonuc kumesi)**
+Tablolar `id PK, k int`; `k = i mod N`; her anahtar 10 eslesme (5000x5000'de
+50.000 satir sonuc):
+| Durum | Once (indeks probe) | Sonra (hash) |
+|---|---|---|
+| 5000 x 5000, `ix_q_k(k)` VAR | **7203 ms** (tekrar 7204) | **31 ms** (tekrar 16) |
+| 5000 x 5000, indeks YOK | 15 / 31 ms | 15 / 16 ms |
+| 1000 x 20000 | 547 ms | 31 ms |
+| 100 x 100 | 16 ms | 0 ms |
+| 10 x 20000 (kucuk dis taraf) | 15 ms | 16 ms (basabas) |
+
+Olculen birim maliyet (sirali satir ~0.0015 ms = 1 birim): indeks araligi acma
+**~960 birim**, eslesen satiri rastgele okuma **~96 birim**. Yani indeks probe
+yalniz dis taraf sag tarafa gore cok kucukken (1 satir) kazaniyor; aksi halde
+hash hemen her zaman en az esit.
+
+**Duzeltme**
+1. `VDbCost.pas`: olculmus sabitler `VDB_C_JOIN_PROBE = 960.0`,
+   `VDB_C_JOIN_FETCH = 96.0`, `VDB_JOIN_HASH_MAX_ROWS = 200000` ve uc fonksiyon:
+   `VdbJoinIndexCost(NOuter, NInner, EstMatches)`,
+   `VdbJoinHashCost(NOuter, NInner)`, `VdbJoinPrefersHash(...)`. Hash ancak
+   **daha ucuzsa** ve sag taraf bellek sinirinin altindaysa secilir.
+2. `VDbExecutor.pas` `JoinRowCountViaIdx(const Td): Int64`: bir tablonun satir
+   sayisini **indeks kaynagindan gercek olarak** okur (PK varsa PK, yoksa ilk
+   normal indeks; `IdxSourceCountBounds` sinirsiz = tam sayi). Tahmin URETMEZ;
+   okunamazsa `-1` -> karar verilmez.
+3. Uc yurutme yolu da ayni karari kullanir: `TryJoinAgg` (lookup tarafi pahaliysa
+   `Result := False` ile genel yola birakir), `TryStreamJoin` (PK/indeks
+   dallarina `not Sk10Hash` guard'i), `MergeStep` (indeks secildikten sonra
+   maliyet karsilastirmasi).
+4. **EXPLAIN hizalamasi**: `JStepStrategy` ayni karsilastirmayi yapar; birikmis
+   sol taraf satir sayisi (`jPlanOuter`) adim adim guncellenir (hash -> toplam,
+   klasik -> carpim, indeks -> korunur). Boylece plan metni yine yurutmenin
+   kendisini anlatir (SK15-06/07 ilkesi).
+
+**Kapsam (SE12 - `CaseJoinCost`, 12 kontrol)**
+| Kontrol | Ne olcuyor |
+|---|---|
+| tablolar hazir (4000x4000 + 12000 + 100) | kurulum |
+| buyuk x buyuk indeksli -> Hash Join / indeks iddia etmez | duzeltmenin kendisi |
+| buyuk join sonucu 40000 satir | cevap degismedi |
+| buyuk PK join -> Hash Join; sonuc 4000 | PK yolu da maliyete bakar |
+| **1 satirlik** dis taraf x 12000 indeksli -> `Nested Loop Join` + `Index Scan on jt2 (join key)`; sonuc 12 | karar tek yonlu degil: indeks hala kazanabiliyor |
+| 100 satirlik dis taraf x 12000 -> Hash Join; sonuc 1200 | esik gercekten calisiyor |
+| EXPLAIN ANALYZE: Hash Join + `Actual Rows: 40000` | **plan == yurutme** |
+
+**Kirmizi kanit (mutasyon: `VdbJoinPrefersHash` basina `Result := False; Exit;`)**
+| Kosu | Sonuc |
+|---|---|
+| Windows (fpc 3.2.4) | **246 PASS / 16 FAIL** |
+| Linux (fpc 3.2.2) | **246 PASS / 16 FAIL** (`/tmp/vdb_skill15_ev_ev_joincost_red_FgAa2N`) |
+
+Dusen 16 kontrol iki platformda birebir ayni: SE6 iki JOIN plani kontrolu;
+SE8 uc (kucuk tabloda indeksli/PK join planlari); SE9 bes (zincir adimlari,
+LEFT JOIN, tek join bicimi); SE12 bes (buyuk join planlari, 100 satir dis taraf,
+EXPLAIN ANALYZE plani). `SE12 tek satirlik dis taraf -> Nested Loop Join` PASS
+kaldi — mutasyon yalniz "hash sec" kararini kapattigi icin indeks korunuyor;
+bu, testin tek yonlu olmadiginin kaniti. Kirmizi kosuda `EXPLAIN ANALYZE`
+ayrintisi indeks probe'un bedelini dogrudan gosterdi: Windows **5188 ms**,
+Linux **454 ms** (yesil kosuda ayni sorgu hash ile ~16-31 ms).
+Mutasyon `copy /y` + `fc /b` ile geri alindi ("no differences encountered").
+
+**Yesil kanit (restore sonrasi)**
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows (fpc 3.2.4) | BUILD=0, RUN=0, **262 PASS / 0 FAIL** | `build/s9/ev/run.log` |
+| Linux (fpc 3.2.2) | BUILD=0, RUN=0, **262 PASS / 0 FAIL** | `/tmp/vdb_skill15_ev_ev_joincost_green_v4dN4E` |
+| Kapilar (hedefli 11 / regresyon 9) | **11/11 PASS, 9/9 PASS** (sql_features 103/0, repl_v3 268/0) | `build/s9/gates_sk15j.log` / `reg_sk15j.log` |
+
+**Olculen sinirlar (gizlenmiyor)**
+- **JOIN SIRASI hala maliyete bakmiyor**: bu is yalniz *yolu* (indeks probe mu
+  hash mi) maliyete bagladi. Hangi tablonun dis taraf olacagi hala sabit kural
+  (`TryJoinAgg` icinde `hasL/hasR`, WHERE tek tarafliligi, tablo sayisi) ile
+  secilir; "kucuk tabloyu dis tarafa al" optimizasyonu YOK.
+- **Eslesme sayisi tahmin edilmiyor**: olcumde eslesme bilinmedigi icin indeks
+  LEHINE `1` varsayilir (en iyi durum). Anahtar cok tekrarlıysa indeks daha da
+  pahali olur; karar bu yuzden indekse comert davranir, yanlis tarafa sapmaz.
+- **Bellek siniri**: sag taraf `VDB_JOIN_HASH_MAX_ROWS` (200.000) satirdan
+  buyukse hash secilmez (bellek emniyeti); indeks yolu korunur.
+- **Sayilar okunamazsa karar verilmez**: PK'siz/indekssiz tablo, CTE, gorsel,
+  LATERAL sag taraf -> eski davranis (fail-safe).
+- **`JoinRowCountViaIdx` maliyeti**: indeks kaynagi yoksa/insa edilmemisse
+  O(indeks) bir tarama yapabilir; karar basina bir kez cagrilir, sorgu basina
+  sabit bir ek yuk (olcumde gorunur degil).
+- **EXPLAIN zincir tahmini**: ikinci ve sonraki adimlarda sol taraf satir sayisi
+  gercek akistan degil, adim adim **tahminle** biriktirilir (eslesme 1
+  varsayimi). Tek join'de girdi gercek sayimdir.
+
+**Guven:** yuksek (ayni sonuc kumesi icin 7203 ms -> 31 ms; iki platformda ayni
+mutasyonla ayni 16 kontrol dustu; `EXPLAIN ANALYZE` plan ile yurutmeyi ayni
+gosterdi; kucuk dis taraf durumu indeksin hala kazanabildigini kanitliyor)
 
 
 

@@ -551,6 +551,11 @@ type
     function NoStatsIndexSelective(const Td: TTableDef; AIdxCol: Integer;
       const ASrc: TIdxSource; const ALoVal, AHiVal: string;
       AHasLo, AHasHi, ALoInc, AHiInc, ACovAll: Boolean): Boolean;
+    { SK15-10: bir tablonun satir sayisini indeks kaynagindan GERCEK olarak
+      okur (PK varsa PK, yoksa ilk normal indeks). Sinir yok -> toplam sayi.
+      Kaynak yoksa/okunamazsa -1. Tahmin URETMEZ; yalniz var olan sayimi
+      kullanir. }
+    function JoinRowCountViaIdx(const Td: TTableDef): Int64;
     function NarrowRows(const Td: TTableDef; WhereClause: TSqlExprNode;
       const ColNames: TStrArray; const ColTypes: TByteArray;
       out Pks: TStrArray; out Rows: TStrMatrix;
@@ -6175,6 +6180,39 @@ begin
   Result := VdbIndexIsSelective(total, slice, ACovAll);
 end;
 
+function TVSqlExecutor.JoinRowCountViaIdx(const Td: TTableDef): Int64;
+var
+  src: TIdxSource;
+  j: Integer;
+  ok: Boolean;
+begin
+  Result := -1;
+  { PK indeksi varsa ondan: tam ve tekrarsiz sayim. }
+  if Td.PkIndex >= 0 then
+  begin
+    ok := FT.TryGetIdxSource(Td.TableId, Td.PkIndex, src);
+    if ok then
+    begin
+      Result := IdxSourceCountBounds(src, '', '', False, False, True, True);
+      if Result > 0 then Exit;
+    end;
+  end;
+  { Yoksa ilk normal (partial/ifade OLMAYAN) tek kolonlu indeks. Partial
+    indekste toplam TABLO satiri degildir -> aday bile edilmez. }
+  for j := 0 to High(Td.Idx) do
+    if (Td.Idx[j].Predicate = '') and (Td.Idx[j].ExprText = '') and
+       (not Td.Idx[j].Invalid) then
+    begin
+      ok := FT.TryGetIdxSource(Td.TableId, Td.Idx[j].Col, src);
+      if ok then
+      begin
+        Result := IdxSourceCountBounds(src, '', '', False, False, True, True);
+        if Result > 0 then Exit;
+      end;
+    end;
+  Result := -1;
+end;
+
 function TVSqlExecutor.NarrowRows(const Td: TTableDef; WhereClause: TSqlExprNode;
   const ColNames: TStrArray; const ColTypes: TByteArray;
   out Pks: TStrArray; out Rows: TStrMatrix; out IsExact: Boolean;
@@ -9139,6 +9177,10 @@ var
     // HashRrel: sag kolonun rRows icindeki 0-tabanli indeksi.
     HashL, HashRrel, x: Integer;
     HashOK: Boolean;
+    // SK15-10: indeks probe mi hash mi? (olculmus maliyet karsilastirmasi)
+    Sk10Cand, Sk10Uniq: Boolean;
+    Sk10In: Int64;
+    Sk10Ix: Integer;
     bk: TDictionary<string, TList<Integer>>;
     lst: TList<Integer>;
     kj: string;
@@ -9681,6 +9723,52 @@ var
         JoinUsePk := True
       else if not FT.TryGetIdxSource(rDef.TableId, JoinIdxCol2 - n1, JoinSrc) then
         JoinIdxCol2 := -1;   // indeks yok -> klasik yol
+    end;
+
+    { SK15-10: JOIN YOLU MALIYETE BAKAR.
+      OLCUM (build/s9/probe9, probe9b): indeks probe yolu her DIS satir icin
+      bir aralik acar ve her eslesen satiri tablodan RASTGELE okur; bunun
+      bedeli sirali okumanin ~960 (+96/eslesme) kati. Ayni sonuc kumesi icin
+        5000x5000 -> indeks 7203 ms / hash 15 ms (~480 kat)
+        1000x20000 -> 547 ms / 31 ms
+        100x100 -> 16 ms / 0 ms
+      Yani indeks probe yalniz dis taraf sag tarafa gore cok kucukken
+      basabas kaliyor. Karar GERCEK sayilarla verilir: dis taraf zaten
+      materyal (Length(LR)), sag taraf da indeksin kayit sayisi. Eslesme
+      sayisi bilinmedigi icin indeks LEHINE en iyi varsayim (1) kullanilir;
+      indeks o zaman bile ucuz degilse hash'e gecilir. Sayilar yoksa
+      (PK lazy indeks, partial/ifade indeks, CTE) MEVCUT davranis korunur:
+      fail-safe — burada asla tahminle yol degistirilmez. }
+    if JoinIdxCol2 >= 0 then
+    begin
+      Sk10Cand := (HashL >= 0) and (HashRrel >= 0) and
+        ((JC.JoinType = jtInner) or (JC.JoinType = jtLeft)) and
+        (not JC.Natural) and ((AUsing = nil) or (Length(AUsing) = 0)) and
+        (HashRrel <= High(rDef.Cols)) and (HashL <= High(LT)) and
+        (rDef.Cols[HashRrel].Ctype = LT[HashL]);
+      if Sk10Cand then
+      begin
+        Sk10In := JoinRowCountViaIdx(rDef);
+        if Sk10In > 0 then
+        begin
+          Sk10Uniq := JoinUsePk;
+          if not Sk10Uniq then
+            for Sk10Ix := 0 to High(rDef.Idx) do
+              if (rDef.Idx[Sk10Ix].Col = JoinIdxCol2 - n1) and
+                 (rDef.Idx[Sk10Ix].Predicate = '') and
+                 (rDef.Idx[Sk10Ix].ExprText = '') and
+                 (not rDef.Idx[Sk10Ix].Invalid) then
+              begin
+                Sk10Uniq := rDef.Idx[Sk10Ix].Uniq;
+                Break;
+              end;
+          if VdbJoinPrefersHash(Length(LR), Sk10In, 1, Sk10Uniq) then
+          begin
+            JoinIdxCol2 := -1;
+            JoinUsePk := False;   // hash yolu: sag taraf materyalize edilir
+          end;
+        end;
+      end;
     end;
 
     if JoinIdxCol2 >= 0 then
@@ -11912,6 +12000,9 @@ var
   lkRows: TStrMatrix;
   lkPreds: TList<TSqlExprNode>;
   lkMatchIdx: array of Integer;
+  // SK15-10: lookup tarafi indeks probe mu hash mi? (olculmus maliyet)
+  Sk10Hash: Boolean;
+  Sk10In, Sk10Out: Int64;
 
   function OnEqNode(N: TSqlExprNode): TSqlBinaryOpNode;
   var
@@ -12367,6 +12458,39 @@ begin
   SetLength(merged, nL + nR);
   matchCnt := 0;
   outN := 0;
+
+  { SK15-10: BU HIZLI YOLUN LOOKUP TARAFI MALIYETE BAKAR.
+    Olcum (build/s9/probe9): lookup tarafinda indeks varken her surucu satiri
+    icin aralik acilir (~960 sirali satir bedeli) ve eslesmeler rastgele
+    okunur (~96/eslesme). 5000x5000: indeks 7203 ms / hash 15 ms;
+    1000x20000: 547 / 31; 100x100: 16 / 0. Ayni sonuc kumesi icin hash iki
+    tarafi BIR kez sirali okur. Hash daha ucuzsa bu hizli yolu birak
+    (Result=False); cagiran genel yol hash join kurar. Sayilar okunamazsa
+    MEVCUT davranis korunur (fail-safe). }
+  if not scanLk then
+  begin
+    if DriveRight then
+    begin
+      Sk10In := JoinRowCountViaIdx(tdL);
+      Sk10Out := JoinRowCountViaIdx(tdR);
+    end
+    else
+    begin
+      Sk10In := JoinRowCountViaIdx(tdR);
+      Sk10Out := JoinRowCountViaIdx(tdL);
+    end;
+    if (Sk10In > 0) and (Sk10Out > 0) then
+    begin
+      if DriveRight then
+        Sk10Hash := VdbJoinPrefersHash(Sk10Out, Sk10In, 1,
+          (tdL.PkIndex = jColL))
+      else
+        Sk10Hash := VdbJoinPrefersHash(Sk10Out, Sk10In, 1,
+          (tdR.PkIndex = jColR));
+      if Sk10Hash then Exit;
+    end;
+  end;
+
   if not IsAgg then SetLength(outRows, 0);
   for j := 0 to High(drvRows) do
   begin
@@ -12793,6 +12917,9 @@ var
   tmpRows: TStrMatrix;
   tmpExact: Boolean;
   pksR: TStrArray;
+  // SK15-10: yol secimi maliyete baksin (indeks probe mu hash mi?)
+  Sk10Hash, Sk10Uniq: Boolean;
+  Sk10In, Sk10Out: Int64;
 
   function OnEqNode(N: TSqlExprNode): TSqlBinaryOpNode;
   var
@@ -13077,13 +13204,51 @@ begin
     ctx.UseIdx := False;
     ctx.UsePk := False;
     ctx.HashOn := False;
-    if (not OnHasExtra) and (tdR.PkIndex = jColR) then
+
+    { SK15-10: YOL SECIMI MALIYETE BAKAR. OLCUM (build/s9/probe9, probe9b):
+      indeks probe her DIS satir icin bir aralik acar (~960 sirali satir
+      bedeli) ve her eslesmeyi tablodan rastgele okur (~96). Hash ise iki
+      tarafi BIR kez sirali okur. Ayni sonuc kumesi icin
+        5000x5000 -> indeks 7203 ms / hash 15 ms (~480 kat)
+        1000x20000 -> 547 ms / 31 ms
+        100x100 -> 16 ms / 0 ms
+      Yani indeks probe yalniz dis taraf sag tarafa gore cok kucukken
+      basabas. Karar GERCEK sayilarla verilir (indeks kaynagindan okunan
+      satir sayilari); eslesme sayisi bilinmedigi icin indeks LEHINE en
+      iyi varsayim (1) kullanilir — buna ragmen indeks pahaliysa hash
+      secilir. Sayilar okunamazsa MEVCUT davranis korunur: fail-safe. }
+    Sk10Hash := False;
+    if not OnHasExtra then
+    begin
+      Sk10In := JoinRowCountViaIdx(tdR);
+      Sk10Out := JoinRowCountViaIdx(tdL);
+      if (Sk10In > 0) and (Sk10Out > 0) then
+      begin
+        if tdR.PkIndex = jColR then
+          Sk10Hash := VdbJoinPrefersHash(Sk10Out, Sk10In, 1, True)
+        else
+        begin
+          Sk10Uniq := False;
+          for j := 0 to High(tdR.Idx) do
+            if (tdR.Idx[j].Col = jColR) and (tdR.Idx[j].Predicate = '') and
+               (tdR.Idx[j].ExprText = '') and (not tdR.Idx[j].Invalid) then
+            begin
+              Sk10Uniq := tdR.Idx[j].Uniq;
+              Break;
+            end;
+          Sk10Hash := VdbJoinPrefersHash(Sk10Out, Sk10In, 1, Sk10Uniq);
+        end;
+      end;
+    end;
+
+    if (not Sk10Hash) and (not OnHasExtra) and (tdR.PkIndex = jColR) then
     begin
       ctx.UsePk := True;
       ctx.RTableName := tdR.Name;
       ctx.RColCnt := nR;
     end
-    else if (not OnHasExtra) and FT.TryGetIdxSource(tdR.TableId, jColR, ctx.JoinSrc) then
+    else if (not Sk10Hash) and (not OnHasExtra) and
+            FT.TryGetIdxSource(tdR.TableId, jColR, ctx.JoinSrc) then
     begin
       ctx.UseIdx := True;
       ctx.RTableName := tdR.Name;
@@ -24366,6 +24531,8 @@ var
   jTabs: array of TJoinPlanTab;      // birikmis sol taraf: tablo/kolon eslemesi
   jJC: TJoinClause;
   jUsingNow, jKnown, jHasSt, jChainUnknown: Boolean;
+  // SK15-10: plan metni icin birikmis sol taraf satir sayisi (gercek sayim)
+  jPlanOuter, jR: Int64;
   jSt: TVDbTableStats;
   // SK15-09: istatistiksiz yolda yurutmenin kendi kararini sormak icin
   // (NarrowRows sonda modu) gecici cikti parametreleri.
@@ -24468,10 +24635,12 @@ var
     nested loop, 1 indeksli probe, 2 hash join. Kurallar MergeStep
     (VDbExecutor.pas:9571-9620 + HashOK:9749) ile BIREBIR ayni tutulur. }
   function JStepStrategy(JC: TJoinClause; const RDef: TTableDef;
-    const RIsCte: Boolean; const AUsing: Boolean; out AIdxName: string): Integer;
+    const RIsCte: Boolean; const AUsing: Boolean; const AOuterRows: Int64;
+    out AIdxName: string): Integer;
   var
     eqn: TSqlBinaryOpNode;
     s1, s2, r1, r2: Integer;
+    jRightIn: Int64;
   begin
     Result := 0;
     AIdxName := '';
@@ -24503,6 +24672,20 @@ var
     if (not jOnExtra) and (not RIsCte) and
        (JC.JoinType <> jtRight) and (JC.JoinType <> jtFull) then
     begin
+      { SK15-10: YURUTME ile AYNI maliyet karsilastirmasi. Yurutme
+        (TryJoinAgg/TryStreamJoin/MergeStep) lookup tarafinda indeks varsa
+        bile hash daha ucuzsa hash'e gecer; plan metni bunu yansitmazsa
+        plan ile yurutme celisir. Girdiler ayni: sol taraf satir sayisi
+        (gercek sayim) + sag tarafin indeks kaynagindan okunan satir sayisi.
+        Sayilar okunamazsa eski davranis (indeks) korunur. }
+      if (AOuterRows > 0) and (RDef.TableId >= 0) then
+      begin
+        jRightIn := JoinRowCountViaIdx(RDef);
+        if (jRightIn > 0) and
+           VdbJoinPrefersHash(AOuterRows, jRightIn, 1,
+             RDef.PkIndex = jRelR) then
+          Exit(2);
+      end;
       if (RDef.TableId >= 0) and (RDef.PkIndex = jRelR) then
       begin
         AIdxName := JC.Table + '_pkey';
@@ -24907,6 +25090,11 @@ begin
       if sel.MoreJoins <> nil then jMoreN := sel.MoreJoins.Count
       else jMoreN := 0;
 
+      { SK15-10: plan maliyet girdisi - sol taraf satir sayisi (gercek
+        sayim; okunamazsa 0 = karar verilmez, fail-safe). }
+      if jChainUnknown then jPlanOuter := 0
+      else jPlanOuter := JoinRowCountViaIdx(jTdL);
+
       for jStep := 1 to 1 + jMoreN do
       begin
         if jStep = 1 then
@@ -24930,7 +25118,7 @@ begin
         begin
           if jJC.Alias <> '' then jAliasR := jJC.Alias
           else jAliasR := jJC.Table;
-          jStrat := JStepStrategy(jJC, jTdR, False, jUsingNow, jIdxName);
+          jStrat := JStepStrategy(jJC, jTdR, False, jUsingNow, jPlanOuter, jIdxName);
           jKnown := True;
         end
         else
@@ -24939,6 +25127,24 @@ begin
           jIdxName := '';
           jKnown := False;
           jChainUnknown := True;
+        end;
+
+        { SK15-10: bu adimdan cikan satir sayisi bir sonraki adimin maliyet
+          girdisidir. Indeks probe: satir sayisi kabaca korunur (eslesme
+          bilinmiyor); hash: iki taraf birlestirilir (ust sinir); klasik:
+          carpim. Bilinmiyorsa 0 -> sonraki adimda karar verilmez. }
+        if jPlanOuter > 0 then
+        begin
+          jR := JoinRowCountViaIdx(jTdR);
+          if jR > 0 then
+          begin
+            if jStrat = jpHash then Inc(jPlanOuter, jR)
+            else if jStrat = jpClassic then
+            begin
+              if jPlanOuter > (High(Int64) div jR) then jPlanOuter := 0
+              else jPlanOuter := jPlanOuter * jR;
+            end;
+          end;
         end;
 
         if jStep = 1 then

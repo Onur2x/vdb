@@ -15,7 +15,8 @@ program skill15_evidence;
     SE8  Join plani : EXPLAIN'in JOIN bolumu yurutulen stratejiyi anlatir
     SE9  Join zinciri: coklu JOIN'de her tablo ve adim yontemi planda
     SE10 Olay gunlugu: PUBLISH/SUBSCRIBE/POLL kaliciligi
-    SE11 ANALYZE'siz : maliyet karari gercek sayilarla verilir }
+    SE11 ANALYZE'siz : maliyet karari gercek sayilarla verilir
+    SE12 Join maliyeti: indeks probe mu hash mi (olculmus bedeller) }
 {$mode delphi}{$H+}
 uses
   {$IFDEF UNIX}cthreads,{$ENDIF}
@@ -806,15 +807,15 @@ begin
     Chk('SE6 esitlik sonucu 100 satir',
       Length(sq.Exec('SELECT id FROM c WHERE v = 5').Rows) = 100);
 
-    { SK15-06: JOIN plan etiketi YURUTULEN stratejiyi anlatir. c.id PK
-      oldugu icin MergeStep indeksli nested loop kullanir; ONCEDEN burada
-      yanlislikla iki "Seq Scan" yaziliyordu. }
+    { SK15-06/10: JOIN plan etiketi YURUTULEN stratejiyi anlatir. 1000x1000
+      self-join'de indeks probe bedeli (~960/dis satir) amorti edilmez;
+      SK15-10 maliyet karari hash join secer. ONCEDEN plan yalan soyluyordu. }
     plan := PlanText(sq.Exec(
       'EXPLAIN SELECT a.id FROM c a JOIN c b ON a.id = b.id'));
-    Chk('SE6 JOIN plani Nested Loop', Pos('Nested Loop Join', plan) > 0,
-      plan);
-    Chk('SE6 JOIN plani gercek indeks probe gosterir',
-      Pos('Index Scan using c_pkey', plan) > 0, plan);
+    Chk('SE6 JOIN plani Hash Join (maliyet karari)',
+      Pos('Hash Join (build: c)', plan) > 0, plan);
+    Chk('SE6 JOIN plani indeks probe iddia etmez',
+      Pos('Index Scan', plan) = 0, plan);
   finally
     if sq <> nil then sq.Free;
     if tb <> nil then tb.Free;
@@ -862,15 +863,17 @@ begin
     end;
     Chk('SE9 dort tablo hazir', True);
 
-    { --- 3'lu zincir, hepsi PK: her adim indeks probe --- }
+    { --- 3'lu zincir, hepsi PK: 100 satirlik tablolarda SK15-10 maliyet
+      karari her adimda hash secer (indeks araligi acma ~960 satir bedeli
+      100 satir icin asla amorti edilmez). --- }
     plan := PlanText(sq.Exec(
       'EXPLAIN SELECT p.id FROM p JOIN q ON p.id = q.id ' +
       'JOIN r ON q.id = r.id'));
     Chk('SE9 3lu PK zinciri 2. adimi raporlar', Pos('step 2', plan) > 0, plan);
-    Chk('SE9 3lu PK zinciri 2. adim PK indeksi',
-      Pos('step 2: Index Scan using r_pkey on r', plan) > 0, plan);
-    Chk('SE9 3lu PK zinciri Hash Join iddia etmez',
-      Pos('Hash Join', plan) = 0, plan);
+    Chk('SE9 3lu PK zinciri 2. adim Hash Join (maliyet)',
+      Pos('step 2: Hash Join (build: r)', plan) > 0, plan);
+    Chk('SE9 3lu PK zinciri indeks probe iddia etmez',
+      Pos('Index Scan', plan) = 0, plan);
 
     { --- zincirin sonrasi da gorunur (once tablo hic yazilmiyordu) --- }
     plan := PlanText(sq.Exec(
@@ -878,7 +881,7 @@ begin
       'JOIN r ON q.id = r.id JOIN s ON r.id = s.id'));
     Chk('SE9 4lu zincirde 3. adim var', Pos('step 3', plan) > 0, plan);
     Chk('SE9 4lu zincirde s tablosu planda',
-      Pos('step 3: Index Scan using s_pkey on s', plan) > 0, plan);
+      Pos('step 3: Hash Join (build: s)', plan) > 0, plan);
 
     { --- esitlik var, indeks yok: adim hash --- }
     plan := PlanText(sq.Exec(
@@ -903,24 +906,22 @@ begin
       (Pos('step 2: Seq Scan on r', plan) > 0) and
       (Pos('step 2: Hash Join', plan) = 0), plan);
 
-    { --- LEFT JOIN + PK: yurutme indeks probe ediyor, plan da oyle demeli --- }
+    { --- LEFT JOIN + PK, 100 satir: maliyet karari hash secer --- }
     plan := PlanText(sq.Exec(
       'EXPLAIN SELECT p.id FROM p LEFT JOIN q ON p.id = q.id'));
-    Chk('SE9 LEFT JOIN plani indeks probe gosterir',
-      Pos('Index Scan using q_pkey on q', plan) > 0, plan);
+    Chk('SE9 LEFT JOIN plani yurutulen hash yolunu gosterir',
+      Pos('Hash Join (build: q)', plan) > 0, plan);
     r := sq.Exec('SELECT p.id FROM p LEFT JOIN q ON p.id = q.id');
     Chk('SE9 LEFT JOIN sonucu 100 satir', Length(r.Rows) = 100,
       IntToStr(Length(r.Rows)));
 
-    { --- sonradan eklenen indeks zincir adimini degistirir (veri yolu ayni) --- }
+    { --- sonradan eklenen indeks KUCUK tabloda yolu degistirmez (maliyet) --- }
     sq.Exec('CREATE INDEX ix_r_k ON r (k)');
     plan := PlanText(sq.Exec(
       'EXPLAIN SELECT p.id FROM p JOIN q ON p.id = q.id ' +
       'JOIN r ON q.k = r.k'));
-    Chk('SE9 indeks eklenince zincir adimi indeks probe olur',
-      Pos('step 2: Index Scan on r', plan) > 0, plan);
-    Chk('SE9 indeks eklenince Hash Join iddiasi kalkar',
-      Pos('step 2: Hash Join', plan) = 0, plan);
+    Chk('SE9 kucuk tabloda indeks eklenince de Hash Join korunur',
+      Pos('step 2: Hash Join (build: r)', plan) > 0, plan);
     r := sq.Exec('SELECT p.id FROM p JOIN q ON p.id = q.id ' +
       'JOIN r ON q.k = r.k');
     Chk('SE9 indeks sonrasi sonuc degismez (1000)', Length(r.Rows) = 1000,
@@ -930,7 +931,7 @@ begin
     plan := PlanText(sq.Exec(
       'EXPLAIN SELECT p.id FROM p JOIN q ON p.id = q.id'));
     Chk('SE9 tek join bicimi korunur',
-      (Pos('Nested Loop Join', plan) > 0) and (Pos('step 2', plan) = 0),
+      (Pos('Hash Join (build: q)', plan) > 0) and (Pos('step 2', plan) = 0),
       plan);
   finally
     if sq <> nil then sq.Free;
@@ -939,6 +940,114 @@ begin
   end;
 end;
 
+{ ==================================================================== }
+{ SE12 - JOIN YOLU MALIYETE BAKAR (SK15-10)                            }
+{   Olcum (build/s9/probe9/probe9b): indeks probe her dis satir icin    }
+{   aralik acar (~960 sirali satir bedeli) + her eslesmeyi rastgele     }
+{   okur (~96). 4000x4000'de hash ~500 kat hizli; indeks yalniz dis      }
+{   taraf cok kucukken (1 satir) kazanir.                               }
+{ ==================================================================== }
+procedure CaseJoinCost;
+var
+  be: TVdbBackendV3;
+  tb: TVTableDb;
+  sq: TVSql;
+  dir, plan: string;
+  r: TSqlResult;
+  i: Integer;
+begin
+  dir := IncludeTrailingPathDelimiter(GetTempDir) + 'vdb_skill10_join_' +
+    IntToStr(GetProcessID);
+  Wipe(dir);
+  be := TVdbBackendV3.Create(dir + 'joincost.odb');
+  tb := nil;
+  sq := nil;
+  try
+    tb := TVTableDb.CreateBackend(be);
+    tb.Open(dir);
+    sq := TVSql.Create(tb);
+
+    sq.Exec('CREATE TABLE jo1 (id INTEGER PRIMARY KEY, k INTEGER)');
+    sq.Exec('CREATE TABLE jo2 (id INTEGER PRIMARY KEY, k INTEGER)');
+    for i := 1 to 4000 do
+    begin
+      sq.Exec('INSERT INTO jo1 (id, k) VALUES (' + IntToStr(i) + ',' +
+        IntToStr(i mod 400) + ')');
+      sq.Exec('INSERT INTO jo2 (id, k) VALUES (' + IntToStr(i) + ',' +
+        IntToStr(i mod 400) + ')');
+    end;
+    sq.Exec('CREATE INDEX ix_jo2_k ON jo2 (k)');
+
+    sq.Exec('CREATE TABLE jt1 (id INTEGER PRIMARY KEY, k INTEGER)');
+    sq.Exec('INSERT INTO jt1 (id, k) VALUES (1, 0)');
+    sq.Exec('CREATE TABLE jt2 (id INTEGER PRIMARY KEY, k INTEGER)');
+    for i := 1 to 12000 do
+      sq.Exec('INSERT INTO jt2 (id, k) VALUES (' + IntToStr(i) + ',' +
+        IntToStr(i mod 1000) + ')');
+    sq.Exec('CREATE INDEX ix_jt2_k ON jt2 (k)');
+
+    sq.Exec('CREATE TABLE jt3 (id INTEGER PRIMARY KEY, k INTEGER)');
+    for i := 1 to 100 do
+      sq.Exec('INSERT INTO jt3 (id, k) VALUES (' + IntToStr(i) + ',' +
+        IntToStr(i mod 1000) + ')');
+
+    Chk('SE12 tablolar hazir', True);
+
+    { --- BUYUK x BUYUK, indeksli: hash secilir --- }
+    plan := PlanText(sq.Exec(
+      'EXPLAIN SELECT jo1.id FROM jo1 JOIN jo2 ON jo1.k = jo2.k'));
+    Chk('SE12 buyuk x buyuk indeksli join -> Hash Join (maliyet)',
+      Pos('Hash Join (build: jo2)', plan) > 0, plan);
+    Chk('SE12 buyuk join plani indeks probe iddia etmez',
+      Pos('Index Scan', plan) = 0, plan);
+    r := sq.Exec('SELECT jo1.id FROM jo1 JOIN jo2 ON jo1.k = jo2.k');
+    Chk('SE12 buyuk join sonucu 40000 satir', Length(r.Rows) = 40000,
+      IntToStr(Length(r.Rows)));
+
+    { --- PK join buyuk tablolarda: hash (indeks probe bedeli amorti edilmez) --- }
+    plan := PlanText(sq.Exec(
+      'EXPLAIN SELECT jo1.id FROM jo1 JOIN jo2 ON jo1.id = jo2.id'));
+    Chk('SE12 buyuk PK join -> Hash Join (maliyet)',
+      Pos('Hash Join (build: jo2)', plan) > 0, plan);
+    r := sq.Exec('SELECT jo1.id FROM jo1 JOIN jo2 ON jo1.id = jo2.id');
+    Chk('SE12 buyuk PK join sonucu 4000 satir', Length(r.Rows) = 4000,
+      IntToStr(Length(r.Rows)));
+
+    { --- KUCUK dis taraf (1 satir) x COK BUYUK indeksli ic taraf:
+      indeks probe KORUNUR (960+96 < 1+12000). Bu, kararin tek yonlu
+      "her zaman hash" olmadigini kanitlar. --- }
+    plan := PlanText(sq.Exec(
+      'EXPLAIN SELECT jt1.id FROM jt1 JOIN jt2 ON jt1.k = jt2.k'));
+    Chk('SE12 tek satirlik dis taraf -> Nested Loop Join (indeks korunur)',
+      Pos('Nested Loop Join', plan) > 0, plan);
+    Chk('SE12 kucuk dis taraf plani indeks probe gosterir',
+      Pos('Index Scan on jt2  (join key)', plan) > 0, plan);
+    r := sq.Exec('SELECT jt1.id FROM jt1 JOIN jt2 ON jt1.k = jt2.k');
+    Chk('SE12 kucuk x buyuk sonucu 12 satir', Length(r.Rows) = 12,
+      IntToStr(Length(r.Rows)));
+
+    { --- 100 satir dis taraf x 12000 indeksli: artik hash (100*1056 > 12100) --- }
+    plan := PlanText(sq.Exec(
+      'EXPLAIN SELECT jt3.id FROM jt3 JOIN jt2 ON jt3.k = jt2.k'));
+    Chk('SE12 100 satirlik dis taraf -> Hash Join (maliyet)',
+      Pos('Hash Join (build: jt2)', plan) > 0, plan);
+    r := sq.Exec('SELECT jt3.id FROM jt3 JOIN jt2 ON jt3.k = jt2.k');
+    Chk('SE12 100 x 12000 sonucu 1200 satir', Length(r.Rows) = 1200,
+      IntToStr(Length(r.Rows)));
+
+    { --- plan metni ile GERCEK yurutme ayni: EXPLAIN ANALYZE --- }
+    plan := PlanText(sq.Exec(
+      'EXPLAIN ANALYZE SELECT jo1.id FROM jo1 JOIN jo2 ON jo1.k = jo2.k'));
+    Chk('SE12 EXPLAIN ANALYZE yurutulen Hash Join gosterir',
+      Pos('Hash Join (build: jo2)', plan) > 0, plan);
+    Chk('SE12 EXPLAIN ANALYZE gercek 40000 satir',
+      Pos('Actual Rows: 40000', plan) > 0, plan);
+  finally
+    if sq <> nil then sq.Free;
+    if tb <> nil then tb.Free;
+    be := nil;
+  end;
+end;
 { ==================================================================== }
 { SE10 - Olay gunlugu (G5 ilk dilimi): PUBLISH/SUBSCRIBE/POLL          }
 { ==================================================================== }
@@ -1444,25 +1553,29 @@ begin
     Chk('SE8 esitliksiz join sonucu 4500 satir', Length(r.Rows) = 4500,
       IntToStr(Length(r.Rows)));
 
-    { --- PK disi indeks: indeksli nested loop --- }
+    { --- PK disi indeks + KUCUK tablo: SK15-10 maliyet karari hash secer.
+      Olcum (probe9b): 100x100'de indeks 16 ms / hash 0 ms; indeks araligi
+      acma bedeli ~960 sirali satir, 100 satirlik dis taraf icin amorti
+      edilmez. ONCEDEN burada kosulsuz "indeks probe" yaziliyordu. }
     sq.Exec('CREATE INDEX ix_q_k ON q (k)');
     plan := PlanText(sq.Exec(
       'EXPLAIN SELECT p.id FROM p JOIN q ON p.k = q.k'));
-    Chk('SE8 indeksli esitlik -> Nested Loop Join',
-      Pos('Nested Loop Join', plan) > 0, plan);
-    Chk('SE8 indeksli join plani sag tarafta indeks probe gosterir',
-      Pos('Index Scan on q', plan) > 0, plan);
-    Chk('SE8 indeksli join plani Hash Join iddia etmez',
-      Pos('Hash Join', plan) = 0, plan);
+    Chk('SE8 kucuk tabloda indeksli join -> Hash Join (maliyet)',
+      Pos('Hash Join (build: q)', plan) > 0, plan);
+    Chk('SE8 maliyet karari indeks probe iddia etmez',
+      Pos('Index Scan', plan) = 0, plan);
     r := sq.Exec('SELECT p.id FROM p JOIN q ON p.k = q.k');
     Chk('SE8 indeksli join sonucu degismez (1000)', Length(r.Rows) = 1000,
       IntToStr(Length(r.Rows)));
 
-    { --- PK indeksli join: PK adi plana yazilir --- }
+    { --- PK join 100x100: ayni karsilastirma hash secer --- }
     plan := PlanText(sq.Exec(
       'EXPLAIN SELECT p.id FROM p JOIN q ON p.id = q.id'));
-    Chk('SE8 PK join plani PK indeks adini gosterir',
-      Pos('Index Scan using q_pkey', plan) > 0, plan);
+    Chk('SE8 PK join kucuk tabloda -> Hash Join (maliyet)',
+      Pos('Hash Join (build: q)', plan) > 0, plan);
+    r := sq.Exec('SELECT p.id FROM p JOIN q ON p.id = q.id');
+    Chk('SE8 PK join sonucu 100 satir', Length(r.Rows) = 100,
+      IntToStr(Length(r.Rows)));
   finally
     if sq <> nil then sq.Free;
     if tb <> nil then tb.Free;
@@ -1559,6 +1672,15 @@ begin
     begin
       Inc(GFail);
       WriteLn('FAIL SE10 beklenmeyen hata: ', E.ClassName, ': ', E.Message);
+    end;
+  end;
+  try
+    CaseJoinCost;
+  except
+    on E: Exception do
+    begin
+      Inc(GFail);
+      WriteLn('FAIL SE12 beklenmeyen hata: ', E.ClassName, ': ', E.Message);
     end;
   end;
   try
