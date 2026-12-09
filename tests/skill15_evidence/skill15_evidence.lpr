@@ -17,7 +17,8 @@ program skill15_evidence;
     SE10 Olay gunlugu: PUBLISH/SUBSCRIBE/POLL kaliciligi
     SE11 ANALYZE'siz : maliyet karari gercek sayilarla verilir
     SE12 Join maliyeti: indeks probe mu hash mi (olculmus bedeller)
-    SE13 Join sirasi: kucuk tablo once (maliyete bagli adim sirasi) }
+    SE13 Join sirasi: kucuk tablo once (maliyete bagli adim sirasi)
+    SE14 ADVISE <select>: sorguya ozel oneri, cumleyi YURUTMEDEN }
 {$mode delphi}{$H+}
 uses
   {$IFDEF UNIX}cthreads,{$ENDIF}
@@ -1159,6 +1160,130 @@ begin
   end;
 end;
 { ==================================================================== }
+{ SE14 - ADVISE <select>: sorguya ozel oneri, cumleyi YURUTMEDEN        }
+{ ==================================================================== }
+procedure CaseAdvise;
+var
+  be: TVdbBackendV3;
+  tb: TVTableDb;
+  sq: TVSql;
+  dir, plan, advisePlan: string;
+  r: TSqlResult;
+  i: Integer;
+  raised: Boolean;
+
+  { ADVISE sonucundaki 'plan' satirlarini EXPLAIN ile ayni bicimde birlestir. }
+  function PlanRowsOf(const A: TSqlResult): string;
+  var
+    k: Integer;
+  begin
+    Result := '';
+    for k := 0 to High(A.Rows) do
+      if (Length(A.Rows[k]) > 0) and (Trim(A.Rows[k][0]) = 'plan') then
+      begin
+        if Result <> '' then Result := Result + ' | ';
+        if Length(A.Rows[k]) > 1 then Result := Result + Trim(A.Rows[k][1]);
+      end;
+  end;
+
+  { Verilen topic/finding parcasini iceren satir var mi? }
+  function HasRow(const A: TSqlResult; const ATopic, AFindingPart: string): Boolean;
+  var
+    k: Integer;
+  begin
+    Result := False;
+    for k := 0 to High(A.Rows) do
+      if (Length(A.Rows[k]) > 1) and
+         SameText(Trim(A.Rows[k][0]), ATopic) and
+         (Pos(AFindingPart, A.Rows[k][1]) > 0) then
+        Exit(True);
+  end;
+
+begin
+  dir := IncludeTrailingPathDelimiter(GetTempDir) + 'vdb_skill15_adv_' +
+    IntToStr(GetProcessID);
+  Wipe(dir);
+  be := TVdbBackendV3.Create(dir + 'adv.odb');
+  tb := nil;
+  sq := nil;
+  try
+    tb := TVTableDb.CreateBackend(be);
+    tb.Open(dir);
+    sq := TVSql.Create(tb);
+
+    sq.Exec('CREATE TABLE adq (id INTEGER PRIMARY KEY, v INTEGER, pad TEXT)');
+    for i := 1 to 300 do
+      sq.Exec('INSERT INTO adq (id, v, pad) VALUES (' + IntToStr(i) + ',' +
+        IntToStr(i mod 50) + ',''p' + IntToStr(i mod 7) + ''')');
+    Chk('SE14 tablo hazir', True);
+
+    { --- cumle verilince plan uretilir, cumle YURUTULMEZ --- }
+    r := sq.Exec('ADVISE SELECT id FROM adq WHERE v = 7');
+    Chk('SE14 ADVISE SELECT uc kolon dondurur', Length(r.Fields) = 3,
+      IntToStr(Length(r.Fields)));
+    Chk('SE14 ADVISE SELECT plan satiri uretir',
+      Pos('Seq Scan on adq', PlanRowsOf(r)) > 0, PlanRowsOf(r));
+
+    { --- plan metni EXPLAIN ciktisiyla BIREBIR ayni olmali --- }
+    plan := PlanText(sq.Exec('EXPLAIN SELECT id FROM adq WHERE v = 7'));
+    advisePlan := PlanRowsOf(r);
+    Chk('SE14 ADVISE plani EXPLAIN ile birebir ayni', advisePlan = plan,
+      'advise=[' + advisePlan + '] explain=[' + plan + ']');
+
+    { --- oneriler: istatistik + indeks --- }
+    Chk('SE14 istatistiksiz tabloda ANALYZE onerisi',
+      HasRow(r, 'istatistik', 'ANALYZE edilmemis'), '');
+    Chk('SE14 indekssiz kolonda CREATE INDEX onerisi',
+      HasRow(r, 'indeks', 'indeks yok: adq.v'), '');
+    Chk('SE14 oneri cumleyi yurutmez (Affected satir sayisi degil)',
+      (Length(r.Fields) = 3) and (Pos('oneri (yalniz bilgi)',
+        r.Msg) > 0), r.Msg);
+
+    { --- PK kolonda indeks onerisi YOK (zaten indeksli) --- }
+    r := sq.Exec('ADVISE SELECT id FROM adq WHERE id = 5');
+    Chk('SE14 PK kolonda indeks onerisi yok',
+      not HasRow(r, 'indeks', 'indeks yok: adq.id'), PlanRowsOf(r));
+
+    { --- indeks eklenince oneri kalkar, plan indeks gosterir --- }
+    sq.Exec('CREATE INDEX ix_adq_v ON adq (v)');
+    r := sq.Exec('ADVISE SELECT id FROM adq WHERE v = 7');
+    Chk('SE14 indeks sonrasi indeks onerisi kalkar',
+      not HasRow(r, 'indeks', 'indeks yok: adq.v'), PlanRowsOf(r));
+    Chk('SE14 indeks sonrasi plan indeksi gosterir',
+      Pos('Index Scan using ix_adq_v', PlanRowsOf(r)) > 0, PlanRowsOf(r));
+    Chk('SE14 indeks sonrasi plan EXPLAIN ile ayni',
+      PlanRowsOf(r) = PlanText(sq.Exec('EXPLAIN SELECT id FROM adq WHERE v = 7')),
+      PlanRowsOf(r));
+
+    { --- ANALYZE sonrasi istatistik onerisi kalkar --- }
+    sq.Exec('ANALYZE adq');
+    r := sq.Exec('ADVISE SELECT id FROM adq WHERE v = 7');
+    Chk('SE14 ANALYZE sonrasi istatistik onerisi kalkar',
+      not HasRow(r, 'istatistik', 'ANALYZE edilmemis'), '');
+    Chk('SE14 ANALYZE sonrasi istatistik VAR olarak raporlanir',
+      HasRow(r, 'istatistik', 'istatistigi var'), '');
+
+    { --- cumlesiz ADVISE: eski genel davranis korunur --- }
+    r := sq.Exec('ADVISE');
+    Chk('SE14 cumlesiz ADVISE genel davranis korur',
+      (Length(r.Fields) = 3) and (PlanRowsOf(r) = ''), PlanRowsOf(r));
+
+    { --- yalniz SELECT kabul edilir --- }
+    raised := False;
+    try
+      sq.Exec('ADVISE INSERT INTO adq (id) VALUES (1)');
+    except
+      on E: Exception do raised := True;
+    end;
+    Chk('SE14 ADVISE INSERT parse hatasi verir', raised, '');
+  finally
+    if sq <> nil then sq.Free;
+    if tb <> nil then tb.Free;
+    be := nil;
+  end;
+end;
+
+{ ==================================================================== }
 { SE10 - Olay gunlugu (G5 ilk dilimi): PUBLISH/SUBSCRIBE/POLL          }
 { ==================================================================== }
 procedure CaseEvents;
@@ -1809,6 +1934,15 @@ begin
     begin
       Inc(GFail);
       WriteLn('FAIL SE13 beklenmeyen hata: ', E.ClassName, ': ', E.Message);
+    end;
+  end;
+  try
+    CaseAdvise;
+  except
+    on E: Exception do
+    begin
+      Inc(GFail);
+      WriteLn('FAIL SE14 beklenmeyen hata: ', E.ClassName, ': ', E.Message);
     end;
   end;
 

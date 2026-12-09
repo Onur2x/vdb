@@ -4680,8 +4680,22 @@ begin
   try
 
   // ---- R-65: ADVISE (salt okunur oneriler; esik/alarm YOK) ----
+  // SK15-12: ADVISE [SELECT ...] - cumle verilirse sorguya ozel oneri
+  // uretilir; cumle YURUTULMEZ (plan + indeks + istatistik).
   if Kw1 = 'ADVISE' then
-    Exit(TSqlAdminStmt.Create(admAdvise));
+  begin
+    st := TSqlAdminStmt.Create(admAdvise);
+    if PeekToken = 'SELECT' then
+    begin
+      NextToken(T);
+      st.AdviseSelect := ParseSelect;
+    end
+    else if PeekToken <> '' then
+      raise EVDbException.CreateFmt(ecSyntaxError,
+        'ADVISE sonrasi yalniz SELECT gelebilir, "%s" bulundu (%s)',
+        [PeekToken, CurPos]);
+    Exit(st);
+  end;
 
   // ---- R-17: STREAMING REPLICATION ----
   // START REPLICATION PRIMARY [DEST 'ship-dir' | TCP PORT n] SLOT 'slot'

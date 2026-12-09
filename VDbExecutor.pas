@@ -27008,11 +27008,119 @@ var
       Result := S;
   end;
 
+  { SK15-12: ADVISE SELECT ... - sorguya ozel oneri. Cumle YURUTULMEZ.
+    Plan metni ExecExplain'den gelir (plan == yurutme ilkesi, SK15-06/07/10/11);
+    indeks/istatistik onerileri semadan ve istatistik deposundan uretilir.
+    Hicbir oneri zorunlu degildir; arac otomatik islem YAPMAZ. }
+  procedure AdviseQuery(ASel: TSqlSelectStmt);
+  var
+    aexp: TSqlExplainStmt;
+    ares: TSqlResult;
+    i, idxSuggest: Integer;
+    al, ral: string;
+
+    function ColIdxOf(const Td: TTableDef; const AName: string): Integer;
+    var
+      c2, hit: Integer;
+    begin
+      Result := -1;
+      hit := 0;
+      for c2 := 0 to High(Td.Cols) do
+        if VDbNorm(Td.Cols[c2].Name) = VDbNorm(AName) then
+        begin
+          Result := c2;
+          Inc(hit);
+        end;
+      if hit <> 1 then Result := -1;   // belirsiz/eksik -> oneri yok
+    end;
+
+    procedure ConsiderPred(N: TSqlExprNode; const TblName, Alias: string;
+      const Td: TTableDef; const AQualRequired: Boolean);
+    var
+      B: TSqlBinaryOpNode;
+      CR: TSqlColumnRefNode;
+      ci: Integer;
+      src: TIdxSource;
+    begin
+      if (N = nil) or (idxSuggest >= 3) then Exit;
+      if not (N is TSqlBinaryOpNode) then Exit;
+      B := TSqlBinaryOpNode(N);
+      if B.Op = sboAnd then
+      begin
+        ConsiderPred(B.Left, TblName, Alias, Td, AQualRequired);
+        ConsiderPred(B.Right, TblName, Alias, Td, AQualRequired);
+        Exit;
+      end;
+      if not (B.Op in [sboEq, sboLt, sboLte, sboGt, sboGte]) then Exit;
+      if (not (B.Left is TSqlColumnRefNode)) or
+         (not (B.Right is TSqlLiteralNode)) then Exit;
+      CR := TSqlColumnRefNode(B.Left);
+      if CR.TableQualifier <> '' then
+      begin
+        if not SameText(CR.TableQualifier, Alias) then Exit;
+      end
+      else if AQualRequired then
+        Exit;   // capraz sorguda niteliksiz kolon -> belirsiz, oneri yok
+      ci := ColIdxOf(Td, CR.ColumnName);
+      if (ci < 0) or (ci > High(Td.Cols)) then Exit;
+      if FT.TryGetIdxSource(Td.TableId, ci, src) then Exit;  // indeks var
+      AddRow('indeks', 'indeks yok: ' + TblName + '.' + Td.Cols[ci].Name,
+        'CREATE INDEX ON ' + TblName + ' (' + Td.Cols[ci].Name +
+        ') degerlendirilebilir');
+      Inc(idxSuggest);
+    end;
+
+    procedure AdviseTable(const TblName, Alias: string;
+      const AQualRequired: Boolean);
+    var
+      Td2: TTableDef;
+      st2: TVDbTableStats;
+    begin
+      if not FT.TryGetTableDef(TblName, Td2) then Exit;
+      if Td2.IsView then Exit;
+      if GetTableStats(TblName, st2) then
+        AddRow('istatistik', 'tablo ' + TblName + ' istatistigi var (' +
+          IntToStr(st2.RowCount) + ' satir)', '')
+      else
+        AddRow('istatistik', 'tablo ' + TblName + ' ANALYZE edilmemis',
+          'ANALYZE ' + TblName + ' (maliyet karari daha isabetli olur)');
+      ConsiderPred(ASel.WhereClause, TblName, Alias, Td2, AQualRequired);
+    end;
+
+  begin
+    { 1) Plan: yurutmenin kullandigi ayni kaynaktan (ExecExplain). }
+    aexp := TSqlExplainStmt.Create;
+    try
+      aexp.Inner := ASel;   // gecici; sahiplik Stmt'te kalir
+      ExecExplain(aexp, ares);
+    finally
+      aexp.Inner := nil;
+      aexp.Free;
+    end;
+    for i := 0 to High(ares.Rows) do
+      if Length(ares.Rows[i]) > 0 then
+        AddRow('plan', ares.Rows[i][0], '');
+
+    { 2) Tablolar: istatistik + WHERE indeks onerisi. }
+    idxSuggest := 0;
+    al := ASel.FromAlias;
+    if al = '' then al := ASel.FromTable;
+    AdviseTable(ASel.FromTable, al, ASel.HasJoin);
+    if ASel.HasJoin and (ASel.Join.Table <> '') then
+    begin
+      ral := ASel.Join.Alias;
+      if ral = '' then ral := ASel.Join.Table;
+      AdviseTable(ASel.Join.Table, ral, True);
+    end;
+  end;
+
 begin
   SetLength(Res.Fields, 3);
   Res.Fields[0] := 'topic';
   Res.Fields[1] := 'finding';
   Res.Fields[2] := 'suggestion';
+  if (Stmt.AdviseSelect <> nil) and (Stmt.AdviseSelect is TSqlSelectStmt) then
+    AdviseQuery(TSqlSelectStmt(Stmt.AdviseSelect));
   dead := FT.Backend.GetDeadBytes;
   if dead > 0 then
     AddRow('depolama', 'olu bayt: ' + IntToStr(dead),

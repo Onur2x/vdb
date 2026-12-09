@@ -907,7 +907,12 @@ type
     EvPayload: string;      // PUBLISH yuku (bos olabilir)
     EvSubName: string;      // abonelik adi (SUBSCRIBE/UNSUBSCRIBE/POLL)
     EvLimit: Integer;       // POLL LIMIT (0 = varsayilan)
+    { SK15-12: ADVISE [SELECT ...]. Bos degilse ADVISE sorguya ozel
+      oneri uretir (plan + indeks + istatistik); YURUTULMEZ. Sahiplik
+      devralinir (Destroy serbest birakir). }
+    AdviseSelect: TSqlStmtNode;
     constructor Create(AKind: TAdminKind);
+    destructor Destroy; override;
   end;
 
   { R-18: RBAC / ROLES
@@ -2168,6 +2173,14 @@ begin
   EvPayload := '';
   EvSubName := '';
   EvLimit := 0;
+  AdviseSelect := nil;
+end;
+
+destructor TSqlAdminStmt.Destroy;
+begin
+  AdviseSelect.Free;
+  AdviseSelect := nil;
+  inherited Destroy;
 end;
 
 { TSqlJsonStmt }

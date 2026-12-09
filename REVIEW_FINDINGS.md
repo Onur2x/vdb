@@ -138,6 +138,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | SK15-09 | ORTA | **ANALYZE edilmemis tabloda maliyet karari YOKTU**: `NarrowRows`'daki indeks reddi yalniz `GetTableStats` basarili oldugunda calisiyordu; istatistiksiz tabloda WHERE'te indeksli kolon gorulunce indeks kosulsuz seciliyordu. Olcum (20.000 satir, ANALYZE yok): `WHERE v >= 0` indeksle **3421 ms**, tam tarama **16 ms** (~214 kat). EXPLAIN de ayni yonde yanlis yaziyordu. | DUZELTILDI (§14.40): istatistiksiz yol artik **gercek sayilarla** karar verir (`NoStatsIndexSelective`: indeksin gercek girdi sayisi + dilimin gercek satir sayisi -> `VdbIndexIsSelective`; partial/ifade indekste karar YOK, fail-safe). EXPLAIN, yurutmenin **kendi** kararini `FPlanProbe` sondasiyla alir (ikinci kopya mantik yok). Olcum sonrasi genis aralik **46 ms**; dar aralik indekste kaldi. SE11 16 kontrol (suite 250). Kirmizi `Exit(True)` -> 246/4 iki platformda birebir ayni; restore sonrasi 250/0; kapilar 11/11 + 9/9 |
 | SK15-10 | ORTA | **JOIN yolu maliyete bakmiyordu**: esitlikli JOIN'de sag tarafta PK/indeks varsa yurutme kosulsuz indeks probe ediyordu (uc yolda da maliyet karsilastirmasi yoktu; `HashOK` kosulu `JoinIdxCol2 < 0` oldugu icin indeks varken hash hic secilemiyordu). Olcum (5000x5000, ayni 50.000 satir sonuc): indeks **7203 ms**, hash **15-31 ms** (~480 kat); 1000x20000'de 547 vs 31 ms; yalniz 1 satirlik dis tarafta indeks basabas. | DUZELTILDI (§14.41): `VDbCost`'a olculmus sabitler (`VDB_C_JOIN_PROBE=960`, `VDB_C_JOIN_FETCH=96`, `VDB_JOIN_HASH_MAX_ROWS=200000`) + `VdbJoinPrefersHash`; `JoinRowCountViaIdx` gercek satir sayisi okur (PK dahil, tahmin yok). `TryJoinAgg`/`TryStreamJoin`/`MergeStep` ayni karari kullanir; `JStepStrategy` ile EXPLAIN de ayni karari yazar (plan == yurutme). SE12 12 kontrol, SE6/SE8/SE9 plan beklentileri guncellendi (suite 262). Kirmizi `VdbJoinPrefersHash` kapatildi -> 246/16 iki platformda birebir ayni (EXPLAIN ANALYZE ayrintisinda indeks 5188/454 ms); restore sonrasi 262/0; kapilar 11/11 + 9/9 |
 | SK15-11 | ORTA | **Coklu JOIN'de adim sirasi maliyete bakmiyordu**: adimlar yazim sirasinda yurutuluyordu ve ara sonuc sisiyordu. Olcum (`build/s9/probe11b`, 50000x50000, anahtar basina 1000 eslesme): `bigA JOIN bigB JOIN tiny` -> **`EVDbException: JOIN sonucu cok buyuk (2M sinir)`** (ara sonuc 50M satir, kullanilamaz); `bigA JOIN tiny JOIN bigB` -> 1.000.000 satir, 344 ms. Ayni sorgu, ayni sonuc; yalniz yazim sirasi. Yani bu yalniz yavaslik degil **kullanilabilirlik** kusuru. | DUZELTILDI (§14.42): yeni `ReorderJoinSteps` (acgozlu: ON kosulu birikmis tablolara bagli olan adaylardan GERCEK satir sayisi en kucuk olani once; `JoinRowCountViaIdx` indeks yoksa `Kv.TryGetTableRowCount`/`CountTable` yedegi). `ExecJoinScan` ve `ExecExplain` ayni sirayi kullanir (plan == yurutme). Fail-safe: tum join'ler INNER + nitelikli ON + `SELECT *` yok + USING/NATURAL/LATERAL/CTE/view/RLS yok; aksi halde yazilan sira korunur. SE13 12 kontrol (suite 274). Kirmizi `ReorderJoinSteps` kapatildi -> iki platformda birebir ayni 271/3; restore sonrasi 274/0; kapilar 11/11 + 9/9 |
+| SK15-12 | ORTA | **`ADVISE <select>` belgede var, kodda YOKTU**: parser `ADVISE` cumlesini hic okumuyordu (`ParseAdmin` icinde kosulsuz `Exit(TSqlAdminStmt.Create(admAdvise))`), yani `ADVISE SELECT ...` "anlasilamayan ek" hatasi veriyordu. `ExecAdvise` de yalniz depolama/gunluk/replikasyon/onbellek gibi **genel** olgulari listeliyordu; sorguya ozel plan/indeks/istatistik onerisi uretmiyordu. | UYGULANDI (§14.43): `TSqlAdminStmt.AdviseSelect` (+ `Destroy`) ve parser'da `ADVISE [SELECT ...]` (yalniz SELECT kabul edilir, cumle **YURUTULMEZ**). `ExecAdvise` artik `ExecExplain`'in **ayni** plan metnini `plan` satirlari olarak verir (plan == yurutme), tablo basina istatistik onerisi (`ANALYZE <t>`) ve WHERE esitlik/aralik predikatindaki indekssiz kolon icin en fazla 3 `CREATE INDEX` onerisi uretir; nitelik belirsizse oneri yok. SE14 15 kontrol (suite 289). Kirmizi `AdviseQuery` kapatildi -> iki platformda birebir ayni 282/7; restore sonrasi 289/0; kapilar 11/11 + 9/9 |
 
 ---
 
@@ -6441,6 +6442,112 @@ Mutasyon `copy /y` + `fc /b` ile geri alindi ("no differences encountered").
 **Guven:** yuksek (ayni sorgu bir yazimda hata verirken digerinde 1.000.000
 satir donduruyordu; duzeltmeden sonra iki yazim ayni sonucu ayni surede veriyor;
 kirmizi kanit iki platformda birebir ayni 3 kontrolu dusurdu; kapilar yesil)
+### 14.43 SK15-12 - `ADVISE <select>` belgede vardi, kodda yoktu (ORTA) - UYGULANDI
+
+**Durum:** UYGULANDI. Suite 274 -> **289** kontrol. Windows ve Linux'ta
+**289 PASS / 0 FAIL**; hedefli 11/11, regresyon 9/9. Kirmizi kanit iki
+platformda birebir ayni **282 PASS / 7 FAIL**.
+
+**Bulgu.** `VDB_V3_PRODUCTION_HARDENING_SKILL15.md` (G2 Advisor) `ADVISE
+<select>` cumlesini ornek olarak listeliyor. Parser ise `ADVISE` gorunce
+cumlenin geri kalanini HIC okumuyordu (`ParseAdmin` icinde kosulsuz
+`Exit(TSqlAdminStmt.Create(admAdvise))`), yani `ADVISE SELECT id FROM t ...`
+"anlasilamayan ek" hatasi veriyordu. `ExecAdvise` de yalniz depolama
+(`dead_bytes`, `auto_compact`), gunluk, replikasyon ve onbellek gibi **genel**
+olgulari listeliyordu; sorguya ozel plan/indeks/istatistik onerisi yoktu.
+
+**Duzeltme.**
+1. `VDbAst.pas`: `TSqlAdminStmt`'a `AdviseSelect: TSqlStmtNode` alani +
+   `destructor Destroy; override;` (sahiplik devralinir, serbest birakir).
+2. `VDbParser.pas` (`ParseAdmin`): `ADVISE` dali `ADVISE [SELECT ...]` bicimini
+   okur; `SELECT` disinda bir sozcuk gelirse net sozdizimi hatasi verir. Cumle
+   **YURUTULMEZ**, yalniz AST olarak tutulur.
+3. `VDbExecutor.pas` `ExecAdvise`: `AdviseQuery(ASel)` eklendi.
+   - Plan: `ExecExplain`'in **ayni** ciktisi `plan` topic'li satirlar olarak
+     eklenir (ikinci plan uretici yok -> plan == yurutme, SK15-06/07/10/11
+     ilkesi).
+   - Istatistik: her tablo icin `GetTableStats` varsa "istatistigi var
+     (N satir)", yoksa `ANALYZE <t>` onerisi.
+   - Indeks: WHERE'teki `kolon op literal` (Eq/Lt/Lte/Gt/Gte) predikatlarinda
+     `FT.TryGetIdxSource` False ise `CREATE INDEX ON <t> (<c>)` onerisi;
+     **en fazla 3** oneri. Nitelik belirsizse (capraz sorguda niteliksiz kolon,
+     ya da ayni ada sahip iki kolon) oneri URETILMEZ.
+   - Blok `Res.Fields` kurulumundan sonra calisir; genel olgular ardindan
+     aynen eklenir (cumlesiz `ADVISE` eski davranisini korur).
+
+**Olcum (`build/s9/probe12`/`probe12b`, commit edilmez), 300 satirli `av`:**
+
+| Cagri | Cikti |
+|---|---|
+| `ADVISE SELECT id FROM av WHERE v = 7` | `plan` = `Seq Scan on av  (Filter: (v = 7))`; `istatistik`: ANALYZE edilmemis; `indeks`: `indeks yok: av.v` -> `CREATE INDEX ON av (v)` |
+| ayni, nitelikli (`a.v = 7`) | ayni sonuclar |
+| `CREATE INDEX` sonrasi | `indeks yok` satiri kalkar, plan `Index Scan using ...` |
+| `ANALYZE` sonrasi | `ANALYZE edilmemis` kalkar, `istatistigi var (300 satir)` |
+
+**Kapsam (SE14 `CaseAdvise`, 15 kontrol).** Tablo `adq` (300 satir, `id` PK,
+`v`, `pad`); benzersiz ad (`GetTableStats` surec-global ve tablo adiyla
+anahtarli):
+
+| Kontrol | Sonuc |
+|---|---|
+| ADVISE SELECT 3 kolon + plan satiri | sorguya ozel oneri uretiliyor |
+| **plan satirlari EXPLAIN ciktisiyla birebir ayni** | plan == yurutme |
+| istatistiksiz tabloda ANALYZE onerisi; indekssiz kolonda CREATE INDEX onerisi | yeni yetenek |
+| oneri cumleyi YURUTMEZ (`Affected` satir sayisi degil, `'oneri (yalniz bilgi)'`) | salt okunur |
+| PK kolonda indeks onerisi YOK | zaten indeksli |
+| indeks sonrasi oneri kalkar + plan indeksi gosterir + EXPLAIN ile ayni | oneri guncel |
+| ANALYZE sonrasi istatistik onerisi kalkar, "istatistigi var" raporlanir | oneri guncel |
+| cumlesiz ADVISE genel davranisi korur | geriye uyum |
+| `ADVISE INSERT ...` parse hatasi | yalniz SELECT |
+
+**Kirmizi kanit (mutasyon: `AdviseQuery` basina `Exit;`)**
+| Kosu | Sonuc |
+|---|---|
+| Windows (fpc 3.2.4) | **282 PASS / 7 FAIL** |
+| Linux (fpc 3.2.2) | **282 PASS / 7 FAIL** (`/tmp/vdb_skill15_ev_ev_advise_red_ARfgEJ`) |
+
+Dusen 7 kontrol iki platformda birebir ayni: plan satiri uretir, plan EXPLAIN
+ile ayni, ANALYZE onerisi, CREATE INDEX onerisi, indeks sonrasi plan indeksi,
+indeks sonrasi plan EXPLAIN ayni, ANALYZE sonrasi istatistik VAR. "PK kolonda
+oneri yok", "cumlesiz ADVISE", "INSERT parse hatasi", "indeks sonrasi oneri
+kalkar", "ANALYZE sonrasi oneri kalkar" kontrolleri kirmizida da PASS — yani
+negatif/geriye-uyum kontrolleri dogru yonde calisiyor (mutasyon onlari
+etkilemiyor, cunku onlar "oneri YOK" iddiasini dogruluyor).
+Mutasyon `copy /y` + `fc /b` ile geri alindi ("no differences encountered";
+yedek `build/s9/sk15o_VDbExecutor.pas`).
+
+**Yesil kanit (restore sonrasi)**
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows (fpc 3.2.4) | BUILD=0, RUN=0, **289 PASS / 0 FAIL** | `build/s9/ev2/run.log` |
+| Linux (fpc 3.2.2) | BUILD=0, RUN=0, **289 PASS / 0 FAIL** | `/tmp/vdb_skill15_ev_ev_advise_green_jxCKa0` |
+| Kapilar (hedefli 11 / regresyon 9) | **11/11 PASS, 9/9 PASS** (sql_features 103/0, repl_v3 268/0) | `build/s9/gates_sk15j.log` / `reg_sk15j.log` |
+
+**Olculen sinirlar (gizlenmiyor)**
+- **Yalniz `ADVISE SELECT ...`**: baska cumle turu kabul edilmez (INSERT/
+  UPDATE/DELETE parse hatasi). `EXPLAIN`'in desteklemedigi bir SELECT de ayni
+  sekilde hata verir.
+- **Oneri advisory'dir**: `ADVISE` hicbir seyi DEGISTIRMEZ, indeks olusturmaz,
+  ANALYZE calistirmaz; yalniz metin uretir. Uygulamak kullaniciya kalmistir.
+- **Indeks onerisi sinirli**: yalniz WHERE'teki `kolon op literal` esitlik/
+  aralik predikatlari; JOIN ON kosullari, fonksiyon icindeki kolonlar,
+  OR dallari, `IN`, `LIKE` desenli aramalar icin oneri uretilmez. En fazla 3
+  oneri.
+- **Nitelik belirsizse oneri yok**: capraz sorguda niteliksiz kolon adi veya
+  iki tabloda ayni ad -> hangi tablo oldugu bilinmedigi icin sessiz tahmin
+  yerine oneri atlanir.
+- **Plan metni tablo sayisiyla sinirli**: coklu join planinda `step N` satirlari
+  SK15-07 bicimindedir; `ADVISE` bunlari oldugu gibi aktarir.
+- **`SHOW IMPROVEMENTS` ve `EXPLAIN XML/YAML` hala YOK**: bu tur yalniz
+  `ADVISE <select>` boslugunu kapatti; belgedeki diger G2/G3 maddeleri acik.
+- **Genel olgular degismedi**: `ADVISE` (cumlesiz) hala depolama/gunluk/
+  replikasyon/onbellek satirlarini uretir; bu tur onlarin mantigina dokunmadi.
+
+**Guven:** yuksek (oneri plani yurutmenin kendi `ExecExplain` ciktisindan
+geliyor, dolayisiyla plan ile yurutme ayrisamaz; SE14 plan esitligini birebir
+karsilastiriyor; kirmizi kanit iki platformda ayni 7 kontrolu dusurdu; kapilar
+yesil)
+
 
 
 
