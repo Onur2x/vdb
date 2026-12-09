@@ -135,6 +135,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | SK15-06 | ORTA | `EXPLAIN`'in JOIN bolumu **yurutulen stratejiyi yanlis anlatiyordu**: her join icin `Nested Loop Join` + iki `Seq Scan` yaziliyordu. Gercekte `MergeStep` (VDbExecutor.pas:9571-9830) ON'da kolon=kolon esitligi + sag kolonda PK/indeks varsa **indeksli nested loop**, esitlik var ama indeks yolu yoksa **hash join**, aksi halde klasik nested loop kullaniyor. Plan metni ile yurutme celisiyordu (sessiz yanlis soz; SK15-01 ile ayni sinif). | DUZELTILDI (§14.37): `ExecExplain` join bolumu `MergeStep` ile ayni kosullari degerlendirip gercek stratejiyi yazar (`Index Scan using <pk>` / `Index Scan on <t> (join key)` / `Hash Join (build: t)` / klasik `Nested Loop Join`); eski sahte "istatistige gore satir sirasi degistirme" kaldirildi. Veri yolu DEGISMEDI. SE8 14 kontrol + SE6'daki yanlis beklenti duzeltildi (suite 186). Kirmizi: strateji tespiti kapatildi -> 181/5 iki platformda birebir ayni; restore sonrasi 186/0; kapilar 11/11 + 9/9 |
 | SK15-07 | ORTA | SK15-06 yalniz ILK join'i duzeltti; **coklu JOIN zinciri planda eksikti** (`sel.MoreJoins` tablolari hic yazilmiyordu, 3'lu join'de ucuncu tablo tamamen kayipti) ve **LEFT JOIN'de ilk adim yanlis etiketleniyordu** (`MergeStep` LEFT icin de indeks probe ederken plan klasik `Nested Loop Join` + iki `Seq Scan` diyordu). Ikisi de yurutme ile plan metninin celiskisi (SK15-01/06 ile ayni sinif). | DUZELTILDI (§14.38): `ExecExplain` join govdesi bastan yazildi; `JAccAppend`/`JClassify`/`JOnEq`/`JStepStrategy`/`AddSeq` yardimcilariyla `MergeStep` kurallari ADIM ADIM uygulanir. Zincir icin `step N: Index Scan using <t>_pkey` / `step N: Index Scan on <t> (join key)` / `step N: Hash Join (build: t)` / `step N: Seq Scan on <t>` yazilir; bilinmeyen sag tarafta `(method not reported)` (uydurma etiket yok). Ilk join bicimi geriye uyumlu korundu. Veri yolu DEGISMEDI. SE9 16 kontrol (suite 202). Kirmizi: `JStepStrategy` kapatildi -> 192/10 iki platformda birebir ayni; restore sonrasi 202/0; kapilar 11/11 + 9/9 |
 | SK15-08 | ORTA | **G5 (event/pub-sub) hic yoktu** (§14.35): `PUBLISH` yok, `SUBSCRIBE` yok, istemciye olay teslimi yok. G5'in dogal teslimati (PgWire'a push) **soket katmaninda guvenli degildi**: `VDbPgWire.pas`'ta baska thread'den sokete yazmayi koruyan kilit yok. | UYGULANDI (§14.39): kalici olay gunlugu + abonelik imleci (poll). Yeni birim `VDbEvents.pas` (`vdb_events.log` + `vdb_subs.txt`, `.tmp`/`.bak` + rename, fail-closed sinir kontrolleri, retansiyon dolunca REDDET, `Cursor >= nextSeq` reddi). SQL yuzeyi: `PUBLISH <kanal> [, '<payload>']`, `SUBSCRIBE <ad> TO <kanal>`, `UNSUBSCRIBE <ad>`, `POLL EVENTS FROM <ad> [LIMIT n]`, `SHOW SUBSCRIPTIONS`. Teslim sozlesmesi **en az bir kez**, abonelik oncesi olay teslim EDILMEZ. SE10 32 kontrol (suite 234). Kirmizi: gecmis teslim + kanal filtresi kapatildi -> 228/6 iki platformda birebir ayni; restore sonrasi 234/0; kapilar 11/11 + 9/9. **Push YOK** (bilincli), es zamanli yazar kilidi YOK |
+| SK15-09 | ORTA | **ANALYZE edilmemis tabloda maliyet karari YOKTU**: `NarrowRows`'daki indeks reddi yalniz `GetTableStats` basarili oldugunda calisiyordu; istatistiksiz tabloda WHERE'te indeksli kolon gorulunce indeks kosulsuz seciliyordu. Olcum (20.000 satir, ANALYZE yok): `WHERE v >= 0` indeksle **3421 ms**, tam tarama **16 ms** (~214 kat). EXPLAIN de ayni yonde yanlis yaziyordu. | DUZELTILDI (§14.40): istatistiksiz yol artik **gercek sayilarla** karar verir (`NoStatsIndexSelective`: indeksin gercek girdi sayisi + dilimin gercek satir sayisi -> `VdbIndexIsSelective`; partial/ifade indekste karar YOK, fail-safe). EXPLAIN, yurutmenin **kendi** kararini `FPlanProbe` sondasiyla alir (ikinci kopya mantik yok). Olcum sonrasi genis aralik **46 ms**; dar aralik indekste kaldi. SE11 16 kontrol (suite 250). Kirmizi `Exit(True)` -> 246/4 iki platformda birebir ayni; restore sonrasi 250/0; kapilar 11/11 + 9/9 |
 
 ---
 
@@ -6120,6 +6121,122 @@ son orders seq (4)`, `SE10 kanal eslesmesi harf duyarsiz`. Mutasyon `copy /y` +
 **Guven:** yuksek (iki platformda iki mutasyonla kirmizi 228/6 birebir ayni,
 restore sonrasi yesil 234/0; kapilar 11/11 + 9/9; teslim sozlesmesi ve imlec
 davranisi SE10'da ayri ayri olculdu)
+
+### 14.40 SK15-09 - ANALYZE edilmemis tabloda maliyet karari yoktu: genis aralik ~214 kat yavas (ORTA) - DUZELTILDI
+
+**Durum:** DUZELTILDI. Suite 234 -> **250 kontrol** (SE11 16 kontrol).
+Windows fpc 3.2.4 ve WSL fpc 3.2.2: **250/0**; kirmizi 246/4 iki platformda
+birebir ayni. Kapilar: hedefli **11/11**, regresyon **9/9**.
+
+**Bulgu (kanit zinciri: Parser -> AST -> Executor -> Storage -> Test)**
+`NarrowRows` (VDbExecutor.pas) WHERE'den indeks dilimi cikarip yolu secer.
+Indeks secimini reddeden CBO kontrolu **yalnizca `GetTableStats` basarili
+oldugunda** calisiyordu:
+
+```
+if GetTableStats(Td.Name, st) then
+  ... VdbIndexIsSelective(st.RowCount, IdxSourceCountBounds(...), covAll) ...
+```
+
+`ANALYZE` edilmemis tabloda `hasStats = False` oldugu icin **hicbir maliyet
+karari verilmiyordu**: WHERE'te indeksli bir kolon goruldugu an indeks yolu
+kosulsuz seciliyordu. Ayni kor nokta EXPLAIN'de de vardi (kosulsuz
+`Index Scan using ...` yaziyordu), yani plan metni ile yurutme ayni yonde
+yanlis oluyordu (SK15-01/06/07 ile ayni sinif: sessiz yanlis soz).
+
+**Olcum (build/s9/probe8, 20.000 satir, `ix_c_v(v)`, ANALYZE YOK)**
+| Sorgu | Once | Sonra |
+|---|---|---|
+| `EXPLAIN ... WHERE v >= 0` (20000/20000 satir) | `Index Scan using ix_c_v` | `Seq Scan on c (Filter: ...)` |
+| ayni sorgunun yurutmesi | **3421 ms** (tekrar 3438) | **46 ms** (tekrar 47) |
+| `WHERE v >= 19990` (11 satir) | indeks, 0 ms | indeks, 0 ms (degismedi) |
+| kapsamayan indeks (`SELECT id, pad`) genis | 3469/3484 ms | 62/47 ms |
+| tam tarama referansi (`WHERE` yok) | 16 ms | 16 ms |
+
+Yani istatistiksiz genis aralikta indeks, tam taramadan **~214 kat** yavasti.
+Esik tahmini yok: karar, dilimin **gercek** satir sayisi ile indeksin **gercek**
+girdi sayisindan veriliyor.
+
+**Duzeltme (yalniz VDbExecutor.pas)**
+1. Yeni yardimci `NoStatsIndexSelective(const Td; AIdxCol; const ASrc;
+   ALoVal, AHiVal; AHasLo, AHasHi, ALoInc, AHiInc, ACovAll): Boolean`:
+   `total := FT.IdxEntryCount(Td.TableId, ixPos)`;
+   `slice := IdxSourceCountBounds(...)`;
+   `Result := VdbIndexIsSelective(total, slice, ACovAll)`.
+   **Fail-safe**: indeks konumu yok, indeks bellekte degil (`total <= 0`), ya da
+   indeks **partial/ifade** indeksi (`Predicate`/`ExprText` dolu; orada girdi
+   sayisi tablo satir sayisi degildir) ise karar **verilmez**, indeks korunur.
+2. `NarrowRows`: `if GetTableStats ... then <mevcut H8+secicilik>` **else**
+   `if not NoStatsIndexSelective(...) then Exit;` — istatistiksiz yol artik tam
+   taramaya donebiliyor.
+3. **EXPLAIN ile yurutme tek koddan beslenir**: yeni `FPlanProbe` alani. True
+   iken `NarrowRows` ayni karari verir ama **satir okumaz/materyalize etmez**;
+   PK nokta-arama ve PK `IN` yollari atlanir, karardan sonra `Exit(True)`.
+   `ExecExplain` istatistiksiz dalda plan metnini bu sondadan alir
+   (`Seq Scan ... (Filter: ...)` / `Index Scan using ...`). Ikinci bir kopya
+   karar mantigi YOK.
+   Once var olan sahte "istatistige gore satir sirasi degistirme" yok; burada
+   yalniz yol secimi raporlaniyor.
+
+**Kapsam (SE11 - `CaseNoStatsPlan`, 16 kontrol)**
+| Kontrol | Ne olcuyor |
+|---|---|
+| tablo+indeks hazir, ANALYZE yok | kurulum (2000 satir) |
+| genis aralik -> Seq Scan / indeks iddia etmez | duzeltmenin kendisi |
+| genis aralik sonucu 2000 satir | cevap degismedi |
+| EXPLAIN ANALYZE genis: Seq Scan + Actual Rows 2000 | **plan == yurutme** |
+| dar aralik -> Index Scan; sonuc 11; ANALYZE Actual 11 | indeks hala kazanir |
+| PK nokta aramasi `nsc_pkey` | PK yolu bozulmadi |
+| tekil esitlik (1/2000) hala indeks | esitlik secici |
+| kapsamayan indekste genis -> Seq Scan | index-only degil karar ayni |
+| indekssiz kolonda Seq Scan + 1 satir | aday yok -> tam tarama |
+| partial indeks yurutmede kullanilmaz + sonuc 200 | bkz. sinir #2 |
+
+**Kirmizi kanit (mutasyon: `NoStatsIndexSelective` basina `Exit(True)`)**
+| Kosu | Sonuc |
+|---|---|
+| Windows (fpc 3.2.4) | **246 PASS / 4 FAIL** |
+| Linux (fpc 3.2.2) | **246 PASS / 4 FAIL** (`/tmp/vdb_skill15_ev_ev_nostats_red_E97xZ3`) |
+
+Dusen 4 kontrol (iki platformda ayni): `SE11 istatistiksiz genis aralik ->
+Seq Scan`, `SE11 genis aralik plani indeks iddia etmez`, `SE11 EXPLAIN ANALYZE
+genis aralik Seq Scan yurutuyor` (ayrintida `Execution Time: 328 ms` — eski
+yavaslik dogrudan gorunuyor), `SE11 kapsamayan indekste genis aralik -> Seq
+Scan`. Mutasyon `copy /y` + `fc /b` ile geri alindi ("no differences
+encountered").
+
+**Yesil kanit (restore sonrasi)**
+| Kosu | Sonuc | Log |
+|---|---|---|
+| Windows (fpc 3.2.4) | BUILD=0, RUN=0, **250 PASS / 0 FAIL** | `build/s9/ev/run.log` |
+| Linux (fpc 3.2.2) | BUILD=0, RUN=0, **250 PASS / 0 FAIL** | `/tmp/vdb_skill15_ev_ev_nostats_green_lIEhjq` |
+| Kapilar (hedefli 11 / regresyon 9) | **11/11 PASS, 9/9 PASS** (sql_features 103/0, repl_v3 268/0) | `build/s9/gates_sk15j.log` / `reg_sk15j.log` |
+
+**Olculen sinirlar (gizlenmiyor)**
+- **Test izolasyonu dersi**: `GetTableStats` istatistikleri SUREC-GLOBAL listede
+  (`VDbMonitor.GTableStats`) ve **tablo adiyla** anahtarlanir; ayni surecte
+  baska bir test ayni adla tabloyu ANALYZE ettiginde istatistik sizar. SE11 bu
+  yuzden benzersiz adlar (`nsc`, `nspt`) kullanir. Bu, urun hatasi degil test
+  kosusu kirliligidir; **ama** ayni adli iki ayri veritabaninda istatistigin
+  karismasi gercek bir sinirdir (tek surec, tek ad alani varsayimi).
+- **Partial/ifade indeksleri yurutmede aday DEGIL**: `FT.TryGetIdxSource`
+  bunlari anahtarlamaz, dolayisiyla ne kullanilir ne de maliyet karari verilir.
+  SE11 bunu olcer (Seq Scan + dogru 200 satir). Yani "partial indeksle hizlanma"
+  bu motorda YOK; sessiz yanlis cevap da yok.
+- **Karar tek esikli**: index-only icin `E < 0.83*N`, tablo-erisimli indeks icin
+  `E < N/5` (VDbCost sabitleri). Esik ayari kullaniciya acik degil.
+- **Istatistik hala daha iyi**: ANALYZE varsa secicilik MCV/min-max'tan tahmin
+  edilir; SE11 yalnizca istatistik YOKKEN makul davranisi garanti eder.
+- **JOIN sirasi hala maliyete bakmiyor** (SK15-06/07 yalniz raporlama); bu
+  bolum join yoluna dokunmadi.
+- **`IdxEntryCount` tembel insa eder**: indeks bellekte degilse `-1` doner ve
+  karar verilmez (indeks korunur). Yani ilk sorguda karar verilemeyebilir;
+  sonraki sorgularda indeks hazir olur.
+
+**Guven:** yuksek (olcum once/sonra ayni makinede 3421 ms -> 46 ms; iki
+platformda ayni mutasyonla ayni 4 kontrol dustu; EXPLAIN ANALYZE ile plan ve
+yurutme ayni cikti; kapilar 11/11 + 9/9)
+
 
 
 

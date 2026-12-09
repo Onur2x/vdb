@@ -204,6 +204,11 @@ type
     // NarrowRows bu modda satir OKUMAZ, FCountResult'a sayiyi yazar.
     FCountOnly: Boolean;
     FCountResult: Int64;
+    // SK15-09: EXPLAIN icin "karar sondasi". True iken NarrowRows indeks
+    // yolunu SECER ama satir OKUMAZ/materyalize ETMEZ: yalnizca yurutmenin
+    // kendi kararini (indeks mi tam tarama mi) dondurur. Plan metni ile
+    // yurutme boylece AYNI koddan beslenir; ikinci bir kopya mantik yok.
+    FPlanProbe: Boolean;
     // P-CACHE: yurutucu AST'yi YERINDE degistirdiyse True (view yazimi,
     // INSERT OR REPLACE varsayilan esleme, CHECK katlama, govde sahiplik
     // devri). Boyle AST'ler plan onbellegine ALINMAZ: ikinci calistirma
@@ -537,6 +542,15 @@ type
       False donerse cagri tam tarama yapar.
       DONUMLERIN TAMAMI RowMatches ile yeniden dogrulanir; dilim yalnizca
       UST KUMEDIR, bu yuzden sonuc hicbir kosulda degismez. }
+    { SK15-09: ANALYZE istatistigi YOKKEN indeks diliminin secici olup
+      olmadigina GERCEK sayilarla karar verir: indeksin toplam girdi sayisi
+      (IdxEntryCount) ile dilimdeki girdi sayisi (IdxSourceCountBounds).
+      True = indeks kullanilsin. Karar verilemiyorsa (partial/ifade indeksi,
+      indeks bellekte degil, toplam<=0) True doner: fail-safe, davranis
+      eskisi gibi kalir. Tahmin URETILMEZ. }
+    function NoStatsIndexSelective(const Td: TTableDef; AIdxCol: Integer;
+      const ASrc: TIdxSource; const ALoVal, AHiVal: string;
+      AHasLo, AHasHi, ALoInc, AHiInc, ACovAll: Boolean): Boolean;
     function NarrowRows(const Td: TTableDef; WhereClause: TSqlExprNode;
       const ColNames: TStrArray; const ColTypes: TByteArray;
       out Pks: TStrArray; out Rows: TStrMatrix;
@@ -6139,6 +6153,28 @@ begin
   end;
 end;
 
+{ SK15-09: bkz. bildirim. Karar icin tahmin yok; iki GERCEK sayim var. }
+function TVSqlExecutor.NoStatsIndexSelective(const Td: TTableDef;
+  AIdxCol: Integer; const ASrc: TIdxSource; const ALoVal, AHiVal: string;
+  AHasLo, AHasHi, ALoInc, AHiInc, ACovAll: Boolean): Boolean;
+var
+  ixPos: Integer;
+  total, slice: Int64;
+begin
+  // Varsayilan: karar YOK -> indeks korunur (eski davranis).
+  Result := True;
+  ixPos := FT.IdxPosOfCol(Td.TableId, AIdxCol);
+  if (ixPos < 0) or (ixPos > High(Td.Idx)) then Exit;
+  // PARTIAL / IFADE indeksi: indeksteki girdi sayisi TABLO satir sayisi
+  // degildir; oran kurmak yaniltir. Karar verilmez (fail-safe).
+  if (Td.Idx[ixPos].Predicate <> '') or (Td.Idx[ixPos].ExprText <> '') then Exit;
+  total := FT.IdxEntryCount(Td.TableId, ixPos);
+  if total <= 0 then Exit;   // indeks bellekte degil: karar veremeyiz
+  slice := IdxSourceCountBounds(ASrc, ALoVal, AHiVal,
+    AHasLo, AHasHi, ALoInc, AHiInc);
+  Result := VdbIndexIsSelective(total, slice, ACovAll);
+end;
+
 function TVSqlExecutor.NarrowRows(const Td: TTableDef; WhereClause: TSqlExprNode;
   const ColNames: TStrArray; const ColTypes: TByteArray;
   out Pks: TStrArray; out Rows: TStrMatrix; out IsExact: Boolean;
@@ -6258,8 +6294,10 @@ begin
     if conj.Count = 0 then Exit;
 
     // --- 1) PK nokta aramasi (en degerli yol) ---
+    // SK15-09: sonda modunda (EXPLAIN) hicbir satir OKUNMAZ; PK yolu da atlanir.
     for i := 0 to conj.Count - 1 do
-      if AsSimple(conj[i], ci, pkVal, op) and (Td.PkIndex >= 0) and
+      if (not FPlanProbe) and AsSimple(conj[i], ci, pkVal, op) and
+         (Td.PkIndex >= 0) and
          (ci = Td.PkIndex) and
          (op = sboEq) then
       begin
@@ -6286,7 +6324,7 @@ begin
     // (PK'nin bellek indeksi yoktur; kucuk listelerde tek tek okumak
     //  tam taramadan kat kat hizlidir.)
     // NOT: alt sorgulu IN burada ele alinmaz (liste bossa bos donerdi).
-    if Td.PkIndex >= 0 then
+    if (not FPlanProbe) and (Td.PkIndex >= 0) then
       for i := 0 to conj.Count - 1 do
         if (conj[i] is TSqlInNode) and (not TSqlInNode(conj[i]).IsNot) and
            (TSqlInNode(conj[i]).SubSelect = nil) and
@@ -6517,10 +6555,10 @@ begin
     end;
 
     // ---- R-15 Full CBO: indeks dilimi secici degilse tam tarama ----
+    covPos := FT.IdxPosOfCol(Td.TableId, bestCol);
+    covAll := (covPos >= 0) and FT.IdxCoversAll(Td, covPos);
     if GetTableStats(Td.Name, st) then
     begin
-      covPos := FT.IdxPosOfCol(Td.TableId, bestCol);
-      covAll := (covPos >= 0) and FT.IdxCoversAll(Td, covPos);
       // H8: tek esitlikte MCV varsa dilimi saymadan karar ver. Boylece
       // 500k ayni degerli skew'te indeks girdilerini bosuna saymayiz.
       if (not hasIn) and hasLo and hasHi and bestLoInc and bestHiInc and
@@ -6532,6 +6570,23 @@ begin
         IdxSourceCountBounds(bestSrc, bestLoVal, bestHiVal,
           hasLo, hasHi, bestLoInc, bestHiInc), covAll) then
         Exit;  // False -> cagri FT.ScanRows ile tam tarama yapar
+    end
+    else
+    begin
+      // SK15-09: ANALYZE YOK -> tahmin yok, GERCEK sayilar var. Istatistiksiz
+      // tabloda eskiden HIC karar verilmiyordu: indeks her zaman kullanilir,
+      // tum satirlari kapsayan bir aralikta bile. Olculdu: 20k satir, genis
+      // aralik -> indeks 3421 ms, tam tarama 16 ms (214x).
+      if not NoStatsIndexSelective(Td, bestCol, bestSrc, bestLoVal, bestHiVal,
+        hasLo, hasHi, bestLoInc, bestHiInc, covAll) then
+        Exit;  // False -> cagri FT.ScanRows ile tam tarama yapar
+    end;
+
+    // SK15-09: EXPLAIN sondasi - karar verildi, satir okumadan don.
+    if FPlanProbe then
+    begin
+      Result := True;
+      Exit;
     end;
 
     // MaxRows asilirsa materyalizasyon yapmadan False doner. IdxSourceCountBounds
@@ -24312,6 +24367,13 @@ var
   jJC: TJoinClause;
   jUsingNow, jKnown, jHasSt, jChainUnknown: Boolean;
   jSt: TVDbTableStats;
+  // SK15-09: istatistiksiz yolda yurutmenin kendi kararini sormak icin
+  // (NarrowRows sonda modu) gecici cikti parametreleri.
+  ppNames: TStrArray;
+  ppTypes: TByteArray;
+  ppPks: TStrArray;
+  ppRows: TStrMatrix;
+  ppExact, planIdx: Boolean;
 
   { SK15-07: birikmis sol tarafa bir tablo ekler (MergeStep'in Tabs/LN/LT
     yapisinin raporlama kopyasi). }
@@ -25005,10 +25067,34 @@ begin
             base := 'Index Scan using ' + StripIdxMark(idxName) +
               ' on ' + sel.FromTable + '  ' + VdbFormatCost(est);
         end
-        else if covAll then
-          base := 'Index Only Scan using ' + StripIdxMark(idxName) + ' on ' + sel.FromTable
         else
-          base := 'Index Scan using ' + StripIdxMark(idxName) + ' on ' + sel.FromTable;
+        begin
+          { SK15-09: istatistik yok -> yurutmenin KENDI kararini sor. NarrowRows
+            "sonda" modunda ayni kodu calistirir ama satir OKUMAZ/materyalize
+            ETMEZ; yalnizca indeks mi tam tarama mi secildigini dondurur. Plan
+            metni ile yurutme boylece ayrisamaz (SK15-06/07 ile ayni ilke).
+            ONCEDEN burada kosulsuz indeks yaziliyordu; olcum: ANALYZE'siz
+            genis aralikta indeks tam taramadan ~214 kat yavasti. }
+          ppNames := nil;
+          ppTypes := nil;
+          FPlanProbe := True;
+          try
+            planIdx := NarrowRows(td, sel.WhereClause, ppNames, ppTypes,
+              ppPks, ppRows, ppExact, 0);
+          finally
+            FPlanProbe := False;
+          end;
+          if not planIdx then
+          begin
+            nonSeqPath := False;   // tam tarama: bolum pruning gecerli
+            base := 'Seq Scan on ' + sel.FromTable + '  (Filter: ' +
+              DescribeExpr(sel.WhereClause) + ')';
+          end
+          else if covAll then
+            base := 'Index Only Scan using ' + StripIdxMark(idxName) + ' on ' + sel.FromTable
+          else
+            base := 'Index Scan using ' + StripIdxMark(idxName) + ' on ' + sel.FromTable;
+        end;
         // R-14 Full: CBO indeksi reddedip Seq Scan sectiyse ve ORDER BY
         // buyuk kumeyi siraliyorsa dugum paralel isaretlenir; indeks
         // taramalari paralel degildir.

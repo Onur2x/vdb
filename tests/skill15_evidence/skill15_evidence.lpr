@@ -14,7 +14,8 @@ program skill15_evidence;
     SE7  Jobs (G4)  : bakim zamanlayicisi - defter, due, RunDue, SQL yuzeyi
     SE8  Join plani : EXPLAIN'in JOIN bolumu yurutulen stratejiyi anlatir
     SE9  Join zinciri: coklu JOIN'de her tablo ve adim yontemi planda
-    SE10 Olay gunlugu: PUBLISH/SUBSCRIBE/POLL kaliciligi }
+    SE10 Olay gunlugu: PUBLISH/SUBSCRIBE/POLL kaliciligi
+    SE11 ANALYZE'siz : maliyet karari gercek sayilarla verilir }
 {$mode delphi}{$H+}
 uses
   {$IFDEF UNIX}cthreads,{$ENDIF}
@@ -1092,6 +1093,107 @@ begin
   end;
 end;
 
+{ ==================================================================== }
+{ SE11 - ANALYZE edilmemis tabloda maliyet karari                      }
+{ ==================================================================== }
+procedure CaseNoStatsPlan;
+var
+  be: TVdbBackendV3;
+  tb: TVTableDb;
+  sq: TVSql;
+  dir, plan: string;
+  r: TSqlResult;
+  i: Integer;
+begin
+  dir := IncludeTrailingPathDelimiter(GetTempDir) + 'vdb_skill15_nostats_' +
+    IntToStr(GetProcessID);
+  Wipe(dir);
+  be := TVdbBackendV3.Create(dir + 'nostats.odb');
+  tb := nil;
+  sq := nil;
+  try
+    tb := TVTableDb.CreateBackend(be);
+    tb.Open(dir);
+    sq := TVSql.Create(tb);
+
+    sq.Exec('CREATE TABLE nsc (id INTEGER PRIMARY KEY, v INTEGER, pad TEXT)');
+    for i := 1 to 2000 do
+      sq.Exec('INSERT INTO nsc (id, v, pad) VALUES (' + IntToStr(i) + ',' +
+        IntToStr(i) + ',' + '''' + 'p' + IntToStr(i) + ''')');
+    sq.Exec('CREATE INDEX ix_nsc_v ON nsc (v)');
+    { ANALYZE BILEREK YAPILMIYOR: bu testin konusu istatistiksiz yol. }
+    Chk('SE11 tablo+indeks hazir, ANALYZE yok',
+      Length(sq.Exec('SELECT id FROM nsc').Rows) = 2000);
+
+    { --- genis aralik: indeks tam taramadan pahali -> Seq Scan --- }
+    plan := PlanText(sq.Exec('EXPLAIN SELECT id FROM nsc WHERE v >= 0'));
+    Chk('SE11 istatistiksiz genis aralik -> Seq Scan',
+      Pos('Seq Scan on nsc', plan) > 0, plan);
+    Chk('SE11 genis aralik plani indeks iddia etmez',
+      Pos('Index Scan', plan) = 0, plan);
+    r := sq.Exec('SELECT id FROM nsc WHERE v >= 0');
+    Chk('SE11 genis aralik sonucu degismedi (2000 satir)',
+      Length(r.Rows) = 2000, IntToStr(Length(r.Rows)));
+
+    { --- plan ile YURUTME ayni: EXPLAIN ANALYZE --- }
+    plan := PlanText(sq.Exec('EXPLAIN ANALYZE SELECT id FROM nsc WHERE v >= 0'));
+    Chk('SE11 EXPLAIN ANALYZE genis aralik Seq Scan yurutuyor',
+      Pos('Seq Scan on nsc', plan) > 0, plan);
+    Chk('SE11 EXPLAIN ANALYZE gercek 2000 satir',
+      Pos('Actual Rows: 2000', plan) > 0, plan);
+
+    { --- dar aralik: indeks kazanir --- }
+    plan := PlanText(sq.Exec('EXPLAIN SELECT id FROM nsc WHERE v >= 1990'));
+    Chk('SE11 istatistiksiz dar aralik -> Index Scan',
+      Pos('Index Scan using ix_nsc_v', plan) > 0, plan);
+    r := sq.Exec('SELECT id FROM nsc WHERE v >= 1990');
+    Chk('SE11 dar aralik sonucu 11 satir', Length(r.Rows) = 11,
+      IntToStr(Length(r.Rows)));
+    plan := PlanText(sq.Exec(
+      'EXPLAIN ANALYZE SELECT id FROM nsc WHERE v >= 1990'));
+    Chk('SE11 EXPLAIN ANALYZE dar aralik gercek 11 satir',
+      Pos('Actual Rows: 11', plan) > 0, plan);
+
+    { --- PK nokta aramasi ve tekil esitlik hala indeks --- }
+    plan := PlanText(sq.Exec('EXPLAIN SELECT id FROM nsc WHERE id = 7'));
+    Chk('SE11 PK nokta aramasi hala nsc_pkey kullanir',
+      Pos('Index Scan using nsc_pkey', plan) > 0, plan);
+    plan := PlanText(sq.Exec('EXPLAIN SELECT id FROM nsc WHERE v = 1500'));
+    Chk('SE11 istatistiksiz tekil esitlik hala indeks',
+      Pos('Index Scan using ix_nsc_v', plan) > 0, plan);
+
+    { --- kapsamayan indeks: tablo satiri cekilir, karar ayni --- }
+    plan := PlanText(sq.Exec('EXPLAIN SELECT id, pad FROM nsc WHERE v >= 0'));
+    Chk('SE11 kapsamayan indekste genis aralik -> Seq Scan',
+      Pos('Seq Scan on nsc', plan) > 0, plan);
+
+    { --- indekssiz kolon: aday indeks yok -> tam tarama (dogru cevap) --- }
+    plan := PlanText(sq.Exec('EXPLAIN SELECT id FROM nsc WHERE pad = ''p5'''));
+    Chk('SE11 indekssiz kolonda tam tarama',
+      Pos('Seq Scan on nsc', plan) > 0, plan);
+    r := sq.Exec('SELECT id FROM nsc WHERE pad = ''p5''');
+    Chk('SE11 indekssiz kolon sonucu 1 satir', Length(r.Rows) = 1,
+      IntToStr(Length(r.Rows)));
+
+    { --- sanal kanit: partial indeks yurutme adayi DEGIL (bkz. §14.40) --- }
+    sq.Exec('CREATE TABLE nspt (id INTEGER PRIMARY KEY, v INTEGER)');
+    for i := 1 to 200 do
+      sq.Exec('INSERT INTO nspt (id, v) VALUES (' + IntToStr(i) + ',' +
+        IntToStr(i mod 20) + ')');
+    sq.Exec('CREATE INDEX ix_pt_part ON nspt (v) WHERE v > 0');
+    plan := PlanText(sq.Exec('EXPLAIN SELECT id FROM nspt WHERE v >= 0'));
+    Chk('SE11 partial indeks yurutmede kullanilmaz (tam tarama dogru cevap)',
+      Pos('Seq Scan on nspt', plan) > 0, plan);
+    r := sq.Exec('SELECT id FROM nspt WHERE v >= 0');
+    Chk('SE11 partial indeksli tabloda sonuc dogru (200 satir)',
+      Length(r.Rows) = 200, IntToStr(Length(r.Rows)));
+  finally
+    if sq <> nil then sq.Free;
+    if tb <> nil then tb.Free;
+    be := nil;
+  end;
+end;
+
 var
   GJobRanCount: Integer;
   GJobRanCmd: string;
@@ -1457,6 +1559,15 @@ begin
     begin
       Inc(GFail);
       WriteLn('FAIL SE10 beklenmeyen hata: ', E.ClassName, ': ', E.Message);
+    end;
+  end;
+  try
+    CaseNoStatsPlan;
+  except
+    on E: Exception do
+    begin
+      Inc(GFail);
+      WriteLn('FAIL SE11 beklenmeyen hata: ', E.ClassName, ': ', E.Message);
     end;
   end;
 
