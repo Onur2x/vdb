@@ -314,9 +314,10 @@ build_gate repl_v3 "$ROOT/tests/repl_v3/repl_v3.lpr"
 build_gate repl_v3_stress "$ROOT/tests/repl_v3/repl_v3_stress.lpr"
 
 # SKILL16 §6: olay/job es zamanlilik, cokme kurtarma ve sifreleme paketi.
-# 16 senaryo, 91 kontrol: iki thread/surec PUBLISH, iki surec POLL, kill,
+# 18 senaryo, 105 kontrol: iki thread/surec PUBLISH, iki surec POLL, kill,
 # bozuk dosya/.bak, sifreli CANARY, yanlis anahtar, es zamanli Add/RunDue,
-# yazim hatasi fail-closed ve SQL yuzeyi.
+# yazim hatasi fail-closed, SQL yuzeyi, sifreli migration, kilit kaydinin
+# thread duzeyi (T17) ve bagimsiz yazimda taze yukleme (T18).
 build_gate events_jobs_concurrency "$ROOT/tests/events_jobs_concurrency/ejc.lpr"
 
 # SKILL14: kesin DECIMAL/NUMERIC. Cekirdek kutuphane kendi kendini dogrular;

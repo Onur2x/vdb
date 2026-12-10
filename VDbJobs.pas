@@ -112,12 +112,25 @@ type
     FRecoveredFromBak: Boolean;
     function IndexOf(const AName: string): Integer;
     procedure Seed;
+    { SKILL16: kilit yardimcilari ve "kilit ALINMISKEN" calisan cekirdekler.
+      Genel metotlar VDbStoreLockHeld ile "kilit zaten bende mi" bakar;
+      oyleyse cekirdegi kosar (ayni surecte ikinci dosya kilidi cakisir). }
+    function LockPath: string;
+    function AcquireLock(out AGuard: TVdbStoreLock; out AErr: string): Boolean;
+    procedure EndWrite(var AGuard: TVdbStoreLock);
+    function LoadCore: Boolean;
+    function SaveCore: Boolean;
+    function AddCore(const AName, ACommand: string; AIntervalSec: Integer;
+      out AErr: string): Boolean;
+    function RemoveCore(const AName: string): Boolean;
+    function SetEnabledCore(const AName: string; AEnabled: Boolean): Boolean;
   public
     constructor Create(const APath: string);
     { Defteri diskten okur. Dosya yoksa bos defter (hata degil). Bozuk
       satirlar sessizce atlanmaz: Load False doner ve LastError dolar.
       Ana defter okunamaz/bozuksa ".bak" taze sayilir ve oradan kurtarilir
-      (kurtarma LastError'a not edilir, True doner). }
+      (kurtarma LastError'a not edilir, True doner).
+      SKILL16: kilit ALTINDA okur. }
     function Load: Boolean;
     { Mutasyon blogu: <defter>.lock kilidini alir ve defteri diskten
       TAZE yukler. Basarida AGuard dolu doner; cagiran mutlaka
@@ -125,7 +138,8 @@ type
     function BeginWrite(out AGuard: TVdbStoreLock;
       out AErr: string): Boolean;
     { Defteri diske yazar (atomik: tmp + fsync + .bak + replace).
-      Cagiran BeginWrite kilidini tutuyor OLMALIDIR. False -> LastError. }
+      SKILL16: dogrudan cagrilirsa kilidi KENDISI alir; kilidi cagiran
+      tutuyorsa (BeginWrite/RunDue ici) cekirdek kosar.}
     function Save: Boolean;
     function LastError: string;
     function Count: Integer;
@@ -133,6 +147,10 @@ type
     { Ada gore kayit indeksi; yoksa -1. Ada gore arama buyuk/kucuk harf
       duyarsizdir (SQL tanimlayicisi gibi). }
     function Find(const AName: string): Integer;
+    { SKILL16: kilit yoksa Add/Remove/SetEnabled kilidi alip TAZE defter
+      uzerinde degisikligi uygular ve KENDISI kaydeder. Kilit zaten
+      tutuluyorsa yalniz bellek degisir (kalicilik cagiranin Save'ine
+      aittir) - boylece BeginWrite+Add+Save kalibi degismeden calisir. }
     function Add(const AName, ACommand: string; AIntervalSec: Integer;
       out AErr: string): Boolean;
     function Remove(const AName: string): Boolean;
@@ -207,7 +225,10 @@ begin
     n := 3600
   else
     Exit;
-  if num * n > VDB_JOB_MAX_INTERVAL_SEC then Exit;
+  { SKILL16 (duzeltme): once "num * n" yapiliyordu; Int64 tasmasi negatife
+    donup sinir kontrolunu atlatabiliyordu (or. 10^18 saat). Bolme ile
+    kontrol: tasma yok, ayni sinir. }
+  if num > VDB_JOB_MAX_INTERVAL_SEC div n then Exit;
   ASec := Integer(num * n);
   Result := True;
 end;
@@ -322,29 +343,73 @@ begin
   Result := IndexOf(AName);
 end;
 
-function TVdbJobRegistry.BeginWrite(out AGuard: TVdbStoreLock;
+function TVdbJobRegistry.LockPath: string;
+begin
+  Result := FPath + '.lock';
+end;
+
+function TVdbJobRegistry.AcquireLock(out AGuard: TVdbStoreLock;
   out AErr: string): Boolean;
 begin
   Result := False;
   AErr := '';
   AGuard := TVdbStoreLock.Create;
-  if not AGuard.Acquire(FPath + '.lock', VDB_JOBS_LOCK_TIMEOUT_MS, AErr) then
+  if not AGuard.Acquire(LockPath, VDB_JOBS_LOCK_TIMEOUT_MS, AErr) then
   begin
     FreeAndNil(AGuard);
     AErr := 'is defteri kilitlenemedi: ' + AErr;
     Exit;
   end;
+  Result := True;
+end;
+
+procedure TVdbJobRegistry.EndWrite(var AGuard: TVdbStoreLock);
+begin
+  if AGuard <> nil then
+  begin
+    AGuard.Release;
+    FreeAndNil(AGuard);
+  end;
+end;
+
+function TVdbJobRegistry.BeginWrite(out AGuard: TVdbStoreLock;
+  out AErr: string): Boolean;
+begin
+  Result := False;
+  AErr := '';
+  if not AcquireLock(AGuard, AErr) then Exit;
   { Kilit altinda diskteki SON defter gecerli kaynaktir. }
-  if not Load then
+  if not LoadCore then
   begin
     AErr := 'is defteri okunamadi: ' + FLastErr;
-    FreeAndNil(AGuard);
+    EndWrite(AGuard);
     Exit;
   end;
   Result := True;
 end;
 
 function TVdbJobRegistry.Load: Boolean;
+var
+  guard: TVdbStoreLock;
+  lerr: string;
+begin
+  { SKILL16 §3: Load de kilitten gecer; kilit zaten tutuluyorsa
+    (BeginWrite icinden) yalniz cekirdek kosar. }
+  if VDbStoreLockHeld(LockPath) then
+    Exit(LoadCore);
+  if not AcquireLock(guard, lerr) then
+  begin
+    FLastErr := lerr;
+    Exit(False);
+  end;
+  try
+    Result := LoadCore;
+  finally
+    EndWrite(guard);
+  end;
+end;
+
+function TVdbJobRegistry.LoadCore: Boolean;
 var
   recovered: Boolean;
 
@@ -482,6 +547,29 @@ end;
 
 function TVdbJobRegistry.Save: Boolean;
 var
+  guard: TVdbStoreLock;
+  lerr: string;
+begin
+  { SKILL16 §3: dogrudan cagrilirsa kilit alir; BeginWrite/RunDue icinden
+    cagrildiginda kilit zaten tutuldugu icin cekirdek kosar (ayni surecte
+    ikinci dosya kilidi cakisirdi). Tek basina Save bellegi YENIDEN
+    yuklemez: cagiran Once BeginWrite ile taze durumu almalidir. }
+  if VDbStoreLockHeld(LockPath) then
+    Exit(SaveCore);
+  if not AcquireLock(guard, lerr) then
+  begin
+    FLastErr := lerr;
+    Exit(False);
+  end;
+  try
+    Result := SaveCore;
+  finally
+    EndWrite(guard);
+  end;
+end;
+
+function TVdbJobRegistry.SaveCore: Boolean;
+var
   sl: TStringList;
   i: Integer;
   j: TVdbJob;
@@ -523,6 +611,43 @@ function TVdbJobRegistry.Add(const AName, ACommand: string;
   AIntervalSec: Integer; out AErr: string): Boolean;
 var
   j: TVdbJob;
+  guard: TVdbStoreLock;
+  lerr: string;
+begin
+  { SKILL16 §3: mutasyon kilidin ALTINDA, TAZE defter uzerinden yapilir.
+    Kilidi cagiran zaten tutuyorsa (BeginWrite+Add+Save kalibi) yalniz
+    bellek degisir; kalicilik cagiranin Save'ine aittir. }
+  if VDbStoreLockHeld(LockPath) then
+    Exit(AddCore(AName, ACommand, AIntervalSec, AErr));
+  if not AcquireLock(guard, lerr) then
+  begin
+    AErr := lerr;
+    Exit(False);
+  end;
+  try
+    if not LoadCore then
+    begin
+      AErr := 'is defteri okunamadi: ' + FLastErr;
+      Exit(False);
+    end;
+    Result := AddCore(AName, ACommand, AIntervalSec, AErr);
+    if Result then
+    begin
+      if not SaveCore then
+      begin
+        AErr := 'is defteri yazilamadi: ' + FLastErr;
+        Result := False;
+      end;
+    end;
+  finally
+    EndWrite(guard);
+  end;
+end;
+
+function TVdbJobRegistry.AddCore(const AName, ACommand: string;
+  AIntervalSec: Integer; out AErr: string): Boolean;
+var
+  j: TVdbJob;
 begin
   Result := False;
   AErr := '';
@@ -560,6 +685,37 @@ end;
 
 function TVdbJobRegistry.Remove(const AName: string): Boolean;
 var
+  guard: TVdbStoreLock;
+  lerr: string;
+begin
+  if VDbStoreLockHeld(LockPath) then
+    Exit(RemoveCore(AName));
+  if not AcquireLock(guard, lerr) then
+  begin
+    FLastErr := lerr;
+    Exit(False);
+  end;
+  try
+    Result := False;
+    if not LoadCore then
+    begin
+      FLastErr := 'is defteri okunamadi: ' + FLastErr;
+      Exit;
+    end;
+    if not RemoveCore(AName) then Exit;
+    if not SaveCore then
+    begin
+      FLastErr := 'is defteri yazilamadi: ' + FLastErr;
+      Exit(False);
+    end;
+    Result := True;
+  finally
+    EndWrite(guard);
+  end;
+end;
+
+function TVdbJobRegistry.RemoveCore(const AName: string): Boolean;
+var
   i, k: Integer;
 begin
   Result := False;
@@ -572,6 +728,38 @@ begin
 end;
 
 function TVdbJobRegistry.SetEnabled(const AName: string; AEnabled: Boolean): Boolean;
+var
+  guard: TVdbStoreLock;
+  lerr: string;
+begin
+  if VDbStoreLockHeld(LockPath) then
+    Exit(SetEnabledCore(AName, AEnabled));
+  if not AcquireLock(guard, lerr) then
+  begin
+    FLastErr := lerr;
+    Exit(False);
+  end;
+  try
+    Result := False;
+    if not LoadCore then
+    begin
+      FLastErr := 'is defteri okunamadi: ' + FLastErr;
+      Exit;
+    end;
+    if not SetEnabledCore(AName, AEnabled) then Exit;
+    if not SaveCore then
+    begin
+      FLastErr := 'is defteri yazilamadi: ' + FLastErr;
+      Exit(False);
+    end;
+    Result := True;
+  finally
+    EndWrite(guard);
+  end;
+end;
+
+function TVdbJobRegistry.SetEnabledCore(const AName: string;
+  AEnabled: Boolean): Boolean;
 var
   i: Integer;
 begin

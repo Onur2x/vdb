@@ -6793,8 +6793,11 @@ platformda ayni 12 kontrolu dusurdu; kapilar yesil).
 
 ## 15. SKILL16 - Events/Jobs es zamanlilik, dayaniklilik ve sifreleme
 
-**Durum:** UYGULANDI. Iki platformda yesil; iki mutasyonla kirmizi kanit alindi
-ve geri alindi. **Commit/push yapilmadi** (Sartname §9.7).
+**Durum:** UYGULANDI. Iki platformda yesil; **bes mutasyonla** kirmizi kanit
+alindi ve geri alindi. Sartname §9.7 "commit/push yapma" diyordu; kullanici
+acikca onayladi ("onayliyorum") ve ilk tur tek commit olarak `origin main`e
+gonderildi (`57fd65d`). Bu bolumdeki **inceleme turu 2 ve 3** duzeltmeleri
+ayri commit'tedir.
 
 ### 15.1 Kapsam ve tasarim karari
 
@@ -6831,6 +6834,10 @@ repl_v3) `VDbSync.VDbStoreWriteLines` uzerinden yazilir; mutasyon oncesi
    9'a `run_id`, `run_state` eklendi). `VDBJOBS 1` okunur, yazim her zaman V2.
    `RunDue` kilit altinda; is `running` isaretlenir, RunId yazilir; cokme
    sonrasi yarim is "yarim kaldi" olarak gorunur ve tekrar calismaz.
+   **Duzeltme (tur 2):** `RunId` bir **kimliktir**, tekillestirme mekanizmasi
+   DEGILDIR; kod onu yalniz yazar, karsilastirmaz. Cift calistirmayi
+   engelleyen sey **kilit + diskten taze yukleme**dir (ikinci host kilit
+   altinda `LastRunUnix`i guncel gorur). Sahte exactly-once iddiasi yoktur.
 6. **Bozuk defter sessizce ezilmez.** `Save` basligi gecersizse reddeder;
    tek istisna `.bak` kurtarma sonrasi onarimdir (`FRecoveredFromBak`).
 7. **Anahtar kaynagi.** `IVdbBackend` arayuzune metot **eklenmedi**; yeni
@@ -6841,24 +6848,92 @@ repl_v3) `VDbSync.VDbStoreWriteLines` uzerinden yazilir; mutasyon oncesi
    `BeginWrite` + mutate + `Save`; EventStore'un Publish/Subscribe/
    Unsubscribe/Poll yollari `BeginWrite` kilitlidir.
 
+#### 15.2.1 Inceleme turlari 2-3 (bagimsiz kod incelemesi + kendi incelemem)
+
+Sartname §1.1 "Load, Publish, Subscribe, Unsubscribe, Poll, **SaveEvents,
+SaveSubs**" ve §3 "Load/Add/Remove/SetEnabled/Save/RunDue" ifadelerini
+**harfiyen** istiyordu. Tur 1'de yalniz mutasyon yollari kilitliydi; asagidaki
+maddeler bu bosluk ve bagimsiz incelemede cikan gercek kusurlardir. 17 ve 18
+numarali maddeler tur 3'te (bu incelemenin devami) bulunup duzeltildi.
+
+9. **`Load`/`SaveEvents`/`SaveSubs`/`MigratePlaintext` kilitsizdi.** Artik
+   hepsi ortak kilidi alir. Ayni surecte kilit zaten tutuluyorsa (or.
+   `Publish` -> `SaveEvents`, `BeginWrite` -> `Load`) ikinci kez dosya kilidi
+   **alinmaz**: Windows `LockFileEx` tutamac basina, POSIX `flock` acik dosya
+   tanimi basina calisir; ayni surecten ikinci tutamac kendisiyle catisirdi.
+   Bunun icin `VDbSync.VDbStoreLockHeld(path)` eklendi (tutulan yollar
+   defteri). Boylece cagiranlar degismeden calisir, disaridan yapilan
+   `SaveEvents`/`Save` cagrilari da kilitlidir.
+10. **Job defteri `Load`/`Save`/`Add`/`Remove`/`SetEnabled` kilitsizdi.**
+    Artik her biri: kilit yoksa `kilit -> diskten taze yukle -> degistir ->
+    yaz -> birak`; kilit zaten tutuluyorsa yalniz bellegi degistirir
+    (cagiranin `Save`'i yazar). Bu, `VDbExecutor` ve testlerin
+    `BeginWrite + Add + Save` akisini bozmadan §3'u karsilar.
+11. **Surec ici kilit fazla kabadir (gercek kusur).** Once tek global kritik
+    bolum `Acquire`dan `Release`e kadar tutuluyordu; kilit altinda uzun suren
+    bir is (or. `VACUUM`) **ilgisiz** defterleri de sinirsiz bloke ediyordu
+    (10000 ms timeout yalniz surecler arasi dosya kilidi icin gecerliydi).
+    Artik kritik bolum **yol basina** (`GPathLocks`, 64 yuva, bosalan yuva
+    yeniden kullanilir). Olay gunlugu ile is defteri birbirini beklemez.
+12. **`CopyBak` tutamac sizintisi (gercek kusur).** Boyut uyusmazliginda
+    `Exit`, `src`/`dst` `Free`lerini atliyordu; Windows'ta acik tutamac
+    silinemeyen `.tmp` copu birakiyordu. Govde `try..finally` icine alindi.
+13. **`tmpOk` baslatilmiyordu.** Hata yolunda "tmp sil" karari cop degere
+    bagliydi (basarili yazimdan sonra dosya silinebiliyordu). `tmpOk := False`
+    ve `replaced := False` acikca atanir.
+14. **`VDbStoreWriteLines` O(n^2) biriktirme.** `data := data + satir` yerine
+    iki gecis (uzunluk toplami + `SetLength` + `Move`). Not: her `Publish`
+    yine tum gunlugu yeniden yazar (mimari sinir, VDB_EVENTS_MAX = 100000).
+    Linux'ta `LineEnding[1]` **derlenmez** (Unix RTL'de karakter sabiti);
+    bu yuzden `eol: string` yerel degiskeni kullanilir.
+15. **Migration duz metin `.bak` sizintisi (gercek kusur, guvenlik).**
+    `VDbStoreWriteLines` yeni dosyayi yazarken **onceki** ana dosyayi `.bak`a
+    kopyalar; ilk migration yaziminda onceki dosya hala duz metindir, yani
+    sifreli depoda `vdb_events.log.bak` duz metin kalirdi. Dosya silme
+    yasak oldugu icin `.bak` silinemez; `MigratePlaintextCore` ikinci bir
+    yazim yapar ve `.bak` sifreli ana dosyanin kopyasi olur. Test bunu
+    dogrular (T9, 4 yeni kontrol).
+16. **`VdbJobParseIntervalSec` Int64 tasmasi.** `num * n` tasip negatife
+    donerek ust siniri atlayabiliyordu; kontrol `num > MAX div n` oldu.
+17. **Tutulan kilit defteri SUREC duzeyindeydi, THREAD duzeyinde degil
+    (gercek yaris, tur 3).** A thread'i kilidi tutarken B thread'i public
+    `SaveEvents`/`SaveSubs`/`Load` cagirirsa "kilit bizde" sanip **kilitsiz**
+    yazardi; ayni defteri iki thread es zamanli bozabilirdi. Duzeltme:
+    `TVdbHeldLockRec`e `Owner: TThreadID` eklendi, `HeldLockAdd/Remove` sahibi
+    de karsilastirir, `VDbStoreLockHeld` yalniz **ayni thread** icin True doner.
+    Baska thread normal yoldan kilit ister (yol basina kritik bolumde bekler).
+18. **Bagimsiz `SaveEvents`/`SaveSubs` kilidi aliyor ama DISKTEN TAZE
+    YUKLEMIYORDU (gercek veri kaybi yolu, tur 3).** Cagiranin bayat (or. bos)
+    bellek goruntusu diski ezip sessiz kayip yaratabiliyordu; §1.1'in
+    "kilit -> taze yukle -> isle -> yaz" sirasini ihlal ediyordu. Duzeltme:
+    kilidi kendisi alan dal artik once `LoadCore(False)` calistirir. Kilit
+    zaten tutuluyorsa (`Publish`/`Subscribe` icinden) cekirdek dogrudan
+    calisir, davranis degismez.
+
 ### 15.3 Degisen dosyalar
 
 Pascal kaynaklari:
 - `VDbSync.pas` - `VDbTempPath`, `VDbReplaceFile`, `VDbStoreWriteLines`,
-  `TVdbStoreLock` (Acquire/Release), test kancalari
+  `TVdbStoreLock` (Acquire/Release), `VDbStoreLockHeld` (tutulan kilit yolu
+  defteri), yol basina kritik bolum yardimcilari (`PathLocksInit`,
+  `PathLockGet`, `PathLockPut`), test kancalari
   (`VdbStoreWriteFailBeforeReplace`, `VdbFlushDirForceFail`).
 - `VDbEvents.pas` - sifreleme katmani, `SaveOne`/`LoadOne`, `.bak` kurtarma,
-  `Load(AMigratePlain)`, `MigratePlaintext`, kilitli mutasyonlar,
-  `EvBytesStr` duzeltmesi.
+  `Load(AMigratePlain)`, `MigratePlaintext`, `LoadCore`/`SaveEventsCore`/
+  `SaveSubsCore`/`MigratePlaintextCore` (kilit alinmisken calisan cekirdekler),
+  kilitli mutasyonlar, `EvBytesStr` duzeltmesi.
 - `VDbJobs.pas` - V2 defter, `BeginWrite`, V1+V2 okuma, `.bak` kurtarma,
-  guard'li `Save`, kilitli `RunDue`, yarim is kurtarma.
+  guard'li `Save`, kilitli `RunDue`, yarim is kurtarma, `LoadCore`/`SaveCore`/
+  `AddCore`/`RemoveCore`/`SetEnabledCore`.
 - `VDbReplV3.pas` - yazim `VDbStoreWriteLines`e delege edildi.
 - `VDbBackendApi.pas` - `IVdbStoreKeyProvider`.
 - `VDbBackendV3.pas` - `GetStoreKey`.
 - `VDbExecutor.pas` - `EventStoreKey`, 5 Create cagrisi, job mutasyon kilidi.
 
 Test kaynaklari:
-- `tests/events_jobs_concurrency/ejc.lpr` - **yeni** paket (T1-T16).
+- `tests/events_jobs_concurrency/ejc.lpr` - **yeni** paket (T1-T18).
+  T17 kilit kaydinin thread duzeyinde olmasini, T18 bagimsiz `SaveEvents`in
+  yazmadan once diskten taze yuklemesini dogrular.
 - `tests/repl_v3/repl_v3_stress.lpr` - kisa deterministik `gate` modu
   (12 dongu + 4 es zamanli PUMP, 200 tasima).
 - `tests/run_gates.sh` - `repl_v3_stress` ve `events_jobs_concurrency`
@@ -6868,7 +6943,7 @@ Test kaynaklari:
 
 | Paket | Windows (fpc 3.2.4) | Linux/WSL (fpc 3.2.2) |
 |---|---|---|
-| `ejc.lpr` T1-T16 | BUILD=0, RUN=0, **91 PASS / 0 FAIL** | BUILD=0, RUN=0, **91 PASS / 0 FAIL** |
+| `ejc.lpr` T1-T18 | BUILD=0, RUN=0, **105 PASS / 0 FAIL** | BUILD=0, RUN=0, **105 PASS / 0 FAIL** |
 | Mevcut suite | **332 PASS / 0 FAIL** | **332 PASS / 0 FAIL** |
 | `repl_v3_stress gate` | RUN=0, **PASS** (loops ~303 ms) | RUN=0, **PASS** (loops ~3999 ms) |
 | Hedefli kapilar (11) | **11/11 PASS** | - |
@@ -6879,8 +6954,15 @@ Test kaynaklari:
 ve sifreli govde fail-closed (T6), sifreli CANARY + yanlis anahtar (T7/T8),
 es zamanli job Add (T9), iki host ayni isi ayni anda calistiramaz (T10), RunDue
 kill sonrasi yarim is (T11), yazim hatasi fail-closed (T12), bozuk job defteri
-uzerine yazilmaz (T13/T14), `.bak` kurtarma (T15), SQL yuzeyi (T16). SKIP/NOTRUN
-yoktur; 91 kontrolun tamami PASS.
+uzerine yazilmaz (T13/T14), `.bak` kurtarma (T15), SQL yuzeyi (T16),
+migration (duz metin -> sifreli, `.bak` dahil), kilit kaydinin thread
+kapsamasi (T17) ve bayat bellek ezmesi (T18) kontrolleri. SKIP/NOTRUN yoktur;
+105 kontrolun tamami PASS. Tur 1'de 91 kontrol vardi; tur 2'de migration
+`.bak` sizintisi icin 4, tur 3'te T17/T18 icin 10 kontrol eklendi.
+
+**Kapsam disi birakilan (durustce):** `tests/run_gates.sh` icindeki ~120 kapinin
+**tamami** uctan uca kosulmadi; yalniz iki yeni kapi + 11 hedefli + 9 regresyon
+kapisi kosuldu. Diger kapilar degismedi diye varsayilmadi, "kosulmadi" sayilir.
 
 ### 15.5 Kirmizi kanit (negatif kontroller)
 
@@ -6888,10 +6970,14 @@ yoktur; 91 kontrolun tamami PASS.
 |---|---|---|
 | `TVdbStoreLock.Acquire` basina `if True then Exit` (kilit devre disi) | T1 iki thread PUBLISH hatasiz, T1 50 olay kalici | **25 / 50**; "Dosya baska bir islem tarafindan kullaniliyor" |
 | `if not EvMacEqual(...)` -> `if False then` (MAC dogrulamasi kapali) | T6 sifreli govde bozulunca fail-closed; T8 degistirilmis dosya reddedilir; T8 tamper mesaji MAC | 3 FAIL |
+| `MigratePlaintextCore` ikinci yazim cifti `if False and not ...` (migration `.bak` korumasi kapali) | T9 olay .bak duz metin degil; T9 olay .bak sifreli baslik; T9 abonelik .bak duz metin degil | 3 FAIL (`.bak` olusuyor ama duz metin kaliyor) |
+| `VDbStoreLockHeld` sahiplik kontrolu kaldirildi (kilit defteri surec duzeyine indi) | T17 baska thread kilit BIZDE gormez | 1 FAIL (baska thread kilitsiz yazardi) |
+| Bagimsiz `SaveEvents`ten `LoadCore(False)` cikarildi (taze yukleme kapali) | T18 taze yuklemede 2 olay korunur | 1 FAIL (`[0 / 2]`; bos bellek diski ezdi) |
 
-Her iki mutasyon `copy /y` + `fc /b` ile geri alindi; restore sonrasi iki
-platformda 91/0 tekrar teyit edildi. Testler tek yonlu degildir: mutasyon
-sirasinda ilgisiz kontroller PASS kaldi.
+Bes mutasyon da geri alindi; restore sonrasi iki platformda **105/0** tekrar
+teyit edildi. Testler tek yonlu degildir: her mutasyonda ilgisiz kontroller
+PASS kaldi (ornegin migration mutasyonunda 92, T17/T18 mutasyonlarinda 104
+kontrol PASS'ti).
 
 ### 15.6 Olculen sinirlar (gizlenmiyor)
 
@@ -6905,6 +6991,29 @@ sirasinda ilgisiz kontroller PASS kaldi.
 - **`.bak` kurtarma sonrasi onarim istisnasi**: basligi gecersiz ana defter
   normalde ezilmez; yalniz `.bak`'tan basariyla kurtarilan defter onarim
   amaciyla yazilabilir.
+- **MAC hatasinda `.bak` denenmez (bilincli)**: `.bak` kurtarma yalniz
+  *basligi gecersiz* ana dosya icin devreye girer. Sifreli govde MAC
+  dogrulamasindan gecemezse bu **kurcalama** sayilir ve fail-closed'dur;
+  `.bak`a dusmek kurcalamayi gizlerdi (T8 tam olarak bunu yasaklar).
+- **Ana dosya YOKSA `.bak`tan kurtarma yoktur**: defter bos acilir. Atomik
+  replace ana dosyayi "kaybetmez"; dosyanin yoklugu disaridan silme/bozma
+  isaretidir, sessiz kurtarma yapilmaz.
+- **`EvHexQWord` gecersiz girdide 0 dondurur**: keyid ayristirmasi icin
+  zararsizdir cunku butunlugu MAC korur, ama taninmayan anahtar kimligi
+  "0" gibi gorunur.
+- **Olay gunlugu ve abonelik dosyasi ayni turetilmis anahtarlari ve nonce
+  uzayini paylasir**: ikisi de ayni DB anahtarindan amac etiketiyle turetilir;
+  ayni anahtar/nonce cifti iki dosyada da gorulebilir (CTR+HMAC altinda
+  guvenlik kaybi yaratmaz, ama tam bagimsizlik iddia edilmez).
+- **Her `Publish` tum gunlugu yeniden yazar**: yazim yolu butun dosyayi
+  uretir (VDB_EVENTS_MAX = 100000 satir). O(n^2) birlestirme kaldirildi ama
+  O(n) tam yeniden yazim mimari sinir olarak kalir.
+- **`MigratePlaintext` uretimde cagiran YOK (acik bosluk)**: yalniz Pascal
+  API'sidir; SQL/CLI yuzeyi eklenmedi. Sifreli depoya gecis bugun ancak
+  uygulama koduyla yapilabilir. Testleri (T9) vardir, kullanici erisimi yoktur.
+- **Yol basina kilit yuvasi 64'tur**: ayni anda 64 farkli defter yolu
+  kilitlenebilir; bosalan yuva yeniden kullanilir. 64'ten fazla *es zamanli*
+  farkli defter ayni surecte denenirse fail-closed hata verir.
 - **Sifreleme AES-256-CTR + HMAC-SHA256**; `VDbCryptoCore`da GCM yok. Nonce
   CSPRNG'dir; anahtar rotasyonu ve eski anahtarla okuma kapsam disidir.
   Anahtar yalniz `IVdbStoreKeyProvider`den gelir; anahtar yoksa duz metin depo

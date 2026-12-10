@@ -209,13 +209,22 @@ function VDbStoreWriteLines(const APath: string; const ALines: TStrings;
 
 { Ayni defter icin surec ici kritik bolum + surecler arasi TAM kilit.
   Acquire basarisizsa cagiran FAIL-CLOSED davranmalidir (kilit yoksa
-  yazmaz). ATimeoutMs=0 ise tek deneme yapilir. }
+  yazmaz). ATimeoutMs=0 ise tek deneme yapilir.
+
+  SKILL16 (duzeltme): surec ici kritik bolum artik YOL BASINADIR. Once tek
+  global kritik bolum vardi ve uzun suren bir islem (or. RunDue altinda
+  VACUUM) ILGISIZ defterleri de sinirsiz bloke ediyordu. Yol basina ayirma
+  ile olay gunlugu ile is defteri birbirini beklemez. }
 type
   TVdbStoreLock = class
   private
     FStream: THandleStream;
     FLocked: Boolean;
     FInCs: Boolean;
+    FLockPath: string;
+    { Yol basina kritik bolum kaydinin adresi (implementation'da
+      PVdbPathLock). Interface'de tip yok; sadece tasiyici. }
+    FPathSlot: Pointer;
   public
     constructor Create;
     destructor Destroy; override;
@@ -223,6 +232,14 @@ type
       out AErr: string): Boolean;
     procedure Release;
   end;
+
+{ SKILL16 (sertlestirme): BU SUREC bu yolda kilit tutuyor mu?
+  Ayni surecte ikinci bir handle ile dosya kilidi almak Windows'ta da
+  POSIX'te de CAKISIR; bu yuzden defter metotlari "kilidi zaten ben
+  tutuyorum" durumunu bu fonksiyonla ayirt eder ve ikinci kilit istemez.
+  Sorgu, kilit defteriyle ayni kritik bolumden gecer: baska bir thread
+  kilidi tutarken bu cagri bekler (BeginWrite da bekleyecekti). }
+function VDbStoreLockHeld(const ALockPath: string): Boolean;
 
 const
   { F3-3: POSIX flock bayraklari. Once dogrudan sayi yaziliyordu
@@ -1037,6 +1054,177 @@ begin
   GStoreCsInit := True;
 end;
 
+{ --- SKILL16 (duzeltme): YOL BASINA surec ici kritik bolum ---------------
+  Once kilit isleminin TAMAMI tek global kritik bolum (GStoreCs) altinda
+  yapiliyordu. Bunun bedeli: uzun suren bir islem (or. RunDue altinda
+  VACUUM) ILGISIZ defterleri de sinirsiz bloke ediyordu ve belgelenen
+  10 000 ms timeout yalnizca surecler arasi dosya kilidi icin gecerliydi.
+  Artik her defter yolu kendi kritik bolumune sahiptir; GStoreCs yalnizca
+  kisa defter (slot) islemleri icin kullanilir.
+
+  KILIT SIRASI: once slot CS, sonra GStoreCs. Ters yonde alinmaz; bu
+  yuzden kilitlenme (deadlock) olusmaz. VDbStoreLockHeld yalnizca GStoreCs
+  alir. }
+const
+  VDB_PATH_LOCK_SLOTS = 64;
+
+type
+  PVdbPathLock = ^TVdbPathLock;
+  TVdbPathLock = record
+    Path: string;
+    Cs: TRTLCriticalSection;
+    Users: Integer;
+    Ready: Boolean;
+  end;
+
+var
+  GPathLocks: array[0..VDB_PATH_LOCK_SLOTS - 1] of TVdbPathLock;
+  GPathLocksInit: Boolean = False;
+
+procedure PathLocksInit;
+begin
+  if GPathLocksInit then Exit;
+  FillChar(GPathLocks, SizeOf(GPathLocks), 0);
+  GPathLocksInit := True;
+end;
+
+{ GStoreCs ALTINDA cagrilir. Ayni yol icin kayit varsa kullanim sayaci
+  artar; yoksa bos slot acilir. Slot bulunamazsa nil doner ve cagiran
+  FAIL-CLOSED davranir (kilit yoksa yazilmaz). }
+function PathLockGet(const APath: string): PVdbPathLock;
+var
+  i, bos: Integer;
+begin
+  Result := nil;
+  bos := -1;
+  for i := 0 to VDB_PATH_LOCK_SLOTS - 1 do
+  begin
+    if GPathLocks[i].Ready and SameFileName(GPathLocks[i].Path, APath) then
+    begin
+      Inc(GPathLocks[i].Users);
+      Result := @GPathLocks[i];
+      Exit;
+    end;
+    if (not GPathLocks[i].Ready) and (bos < 0) then bos := i;
+  end;
+  if bos < 0 then Exit;
+  GPathLocks[bos].Path := APath;
+  InitCriticalSection(GPathLocks[bos].Cs);
+  GPathLocks[bos].Users := 1;
+  GPathLocks[bos].Ready := True;
+  Result := @GPathLocks[bos];
+end;
+
+{ GStoreCs ALTINDA cagrilir. Son kullanici cikinca slot birakilir ki 64'ten
+  fazla farkli defter yolu sirayla kullanilabilsin. Kayit ayni yolla
+  yeniden istenirse kritik bolum yeniden kurulur (maliyet onemsiz). }
+procedure PathLockPut(ASlot: PVdbPathLock);
+begin
+  if ASlot = nil then Exit;
+  Dec(ASlot^.Users);
+  if ASlot^.Users > 0 then Exit;
+  ASlot^.Users := 0;
+  ASlot^.Ready := False;
+  ASlot^.Path := '';
+  DoneCriticalSection(ASlot^.Cs);
+end;
+
+{ --- SKILL16: bu surecte tutulan defter kilitleri defteri ---------------
+  Erisim HER ZAMAN GStoreCs altinda: Acquire kilidi aldiktan sonra,
+  Release birakmadan once yazar; sorgu da ayni bolume girer. Ayri bir
+  kritik bolum GEREKMEZ (GStoreCs zaten kilit isleminin tamamini kapsar).
+  Kayit yolu TAM kilit dosyasi yoludur (<defter>.lock). }
+const
+  VDB_HELD_LOCK_SLOTS = 64;
+
+type
+  TVDbHeldLockRec = record
+    Path: string;
+    { SKILL16 (duzeltme): kilit defteri SUREK degil IS PARCACIGI (thread)
+      duzeyinde tutulur. Aksi halde A thread'i kilidi tutarken B thread'i
+      SaveEvents/Load gibi bir metodu dogrudan cagirdiginda "kilit bizde"
+      sanip KILITSIZ yazardi; iki thread'in ayni defteri es zamanli
+      bozmasi demek. Owner eslesmezse cagiran normal yoldan kilit ister. }
+    Owner: TThreadID;
+    Refs: Integer;
+  end;
+
+var
+  GHeldLocks: array[0..VDB_HELD_LOCK_SLOTS - 1] of TVDbHeldLockRec;
+
+{ FPC: Windows'ta GetCurrentThreadId, Unix'te TThread.CurrentThread.ThreadID
+  (VDbPageStore.pas ile ayni desen). }
+function VdbSyncThreadId: TThreadID;
+begin
+  {$IFDEF WINDOWS}
+  Result := GetCurrentThreadId;
+  {$ELSE}
+  Result := TThread.CurrentThread.ThreadID;
+  {$ENDIF}
+end;
+
+procedure HeldLockAdd(const APath: string; AOwner: TThreadID);
+var
+  i, bos: Integer;
+begin
+  bos := -1;
+  for i := 0 to VDB_HELD_LOCK_SLOTS - 1 do
+  begin
+    if (GHeldLocks[i].Refs > 0) and (GHeldLocks[i].Owner = AOwner) and
+      SameFileName(GHeldLocks[i].Path, APath) then
+    begin
+      Inc(GHeldLocks[i].Refs);
+      Exit;
+    end;
+    if (GHeldLocks[i].Refs = 0) and (bos < 0) then bos := i;
+  end;
+  if bos < 0 then Exit;   // 64 farkli defter kilidi ayni anda: pratikte yok
+  GHeldLocks[bos].Path := APath;
+  GHeldLocks[bos].Owner := AOwner;
+  GHeldLocks[bos].Refs := 1;
+end;
+
+procedure HeldLockRemove(const APath: string; AOwner: TThreadID);
+var
+  i: Integer;
+begin
+  for i := 0 to VDB_HELD_LOCK_SLOTS - 1 do
+    if (GHeldLocks[i].Refs > 0) and (GHeldLocks[i].Owner = AOwner) and
+      SameFileName(GHeldLocks[i].Path, APath) then
+    begin
+      Dec(GHeldLocks[i].Refs);
+      if GHeldLocks[i].Refs <= 0 then
+      begin
+        GHeldLocks[i].Refs := 0;
+        GHeldLocks[i].Path := '';
+      end;
+      Exit;
+    end;
+end;
+
+function VDbStoreLockHeld(const ALockPath: string): Boolean;
+var
+  i: Integer;
+  me: TThreadID;
+begin
+  Result := False;
+  if ALockPath = '' then Exit;
+  me := VdbSyncThreadId;
+  StoreCsInit;
+  EnterCriticalSection(GStoreCs);
+  try
+    for i := 0 to VDB_HELD_LOCK_SLOTS - 1 do
+      if (GHeldLocks[i].Refs > 0) and (GHeldLocks[i].Owner = me) and
+        SameFileName(GHeldLocks[i].Path, ALockPath) then
+      begin
+        Result := True;
+        Exit;
+      end;
+  finally
+    LeaveCriticalSection(GStoreCs);
+  end;
+end;
+
 function VDbTempPath(const APath: string): string;
 begin
   { InterLockedIncrement: ayni surecte iki thread ayni adi almaz; pid eki
@@ -1062,7 +1250,10 @@ var
   tmp, bak, bakTmp, dir: string;
   fs: TFileStream;
   data: AnsiString;
-  i: Integer;
+  { SKILL16: Unix RTL'de LineEnding karakter sabiti olabildigi icin
+    dogrudan indekslenemez ("Illegal qualifier"); yerel stringe alinir. }
+  eol: string;
+  i, total, pos: Integer;
   replaced, tmpOk: Boolean;
 
   function CopyBak(const ASrc, ADstTmp: string): Boolean;
@@ -1076,46 +1267,73 @@ var
     src := nil;
     dst := nil;
     total := 0;
+    { SKILL16 (duzeltme): once serbest birakma try'in SONUNDAYDI; boyut
+      uyusmazligi gibi bir "Exit" iki akisi da acik birakiyordu. Windows'ta
+      acik tanitici yuzunden yarim .tmp silinemiyor ve her hatali yazimda
+      tanitici siziyordu. Artik finally. }
     try
-      src := TFileStream.Create(ASrc, fmOpenRead or fmShareDenyNone);
-      dst := TFileStream.Create(ADstTmp, fmCreate);
-      repeat
-        n := src.Read(buf, SizeOf(buf));
-        if n <= 0 then Break;
-        dst.WriteBuffer(buf, n);
-        Inc(total, n);
-      until False;
-      if dst.Size <> src.Size then
-      begin
-        AErr := Format('yedek kopyasi eksik: kaynak %d, yazilan %d',
-          [src.Size, dst.Size]);
-        Exit;
+      try
+        src := TFileStream.Create(ASrc, fmOpenRead or fmShareDenyNone);
+        dst := TFileStream.Create(ADstTmp, fmCreate);
+        repeat
+          n := src.Read(buf, SizeOf(buf));
+          if n <= 0 then Break;
+          dst.WriteBuffer(buf, n);
+          Inc(total, n);
+        until False;
+        if dst.Size <> src.Size then
+        begin
+          AErr := Format('yedek kopyasi eksik: kaynak %d, yazilan %d',
+            [src.Size, dst.Size]);
+          Exit;
+        end;
+        VDbFlushStream(dst);
+        Result := True;
+      except
+        on E: Exception do
+        begin
+          AErr := 'yedek kopyasi yazilamadi: ' + E.Message;
+          Result := False;
+        end;
       end;
-      VDbFlushStream(dst);
-      Result := True;
-    except
-      on E: Exception do
-      begin
-        AErr := 'yedek kopyasi yazilamadi: ' + E.Message;
-        Result := False;
-      end;
+    finally
+      FreeAndNil(dst);
+      FreeAndNil(src);
     end;
-    dst.Free;
-    src.Free;
   end;
 
 begin
   Result := False;
   AErr := '';
+  { SKILL16: tanimsiz birakilirsa hata yolunda "tmp sil" karari cöp degere
+    bagli kalirdi; sonradan basarili yazimda artik dosya silinebiliyordu. }
+  tmpOk := False;
+  replaced := False;
   if APath = '' then
   begin
     AErr := 'bos dosya yolu';
     Exit;
   end;
   dir := ExtractFileDir(APath);
-  data := '';
+  { SKILL16 (duzeltme): "data := data + satir" kare maliyetliydi; her
+    Publish tum gunlugu yeniden kurdugu icin bu olcumle gorulur bir bedeldi.
+    Iki gecis: once toplam uzunluk, sonra tek SetLength + Move. }
+  total := 0;
+  eol := LineEnding;
   for i := 0 to ALines.Count - 1 do
-    data := data + ALines[i] + LineEnding;
+    Inc(total, Length(ALines[i]) + Length(eol));
+  SetLength(data, total);
+  pos := 1;
+  for i := 0 to ALines.Count - 1 do
+  begin
+    if Length(ALines[i]) > 0 then
+    begin
+      Move(ALines[i][1], data[pos], Length(ALines[i]));
+      Inc(pos, Length(ALines[i]));
+    end;
+    Move(eol[1], data[pos], Length(eol));
+    Inc(pos, Length(eol));
+  end;
 
   tmp := VDbTempPath(APath);
   fs := nil;
@@ -1219,6 +1437,7 @@ function TVdbStoreLock.Acquire(const ALockPath: string;
   ATimeoutMs: Cardinal; out AErr: string): Boolean;
 var
   waited: Cardinal;
+  slot: PVdbPathLock;
 begin
   Result := False;
   AErr := '';
@@ -1227,8 +1446,29 @@ begin
     Result := True;
     Exit;
   end;
+  if ALockPath = '' then
+  begin
+    AErr := 'kilit yolu bos';
+    Exit;
+  end;
   StoreCsInit;
+  PathLocksInit;
+  { Slot kaydi: GStoreCs yalnizca bu kisa bolum icin tutulur. }
+  slot := nil;
   EnterCriticalSection(GStoreCs);
+  try
+    slot := PathLockGet(ALockPath);
+  finally
+    LeaveCriticalSection(GStoreCs);
+  end;
+  if slot = nil then
+  begin
+    AErr := 'surec ici kilit defteri dolu (64 farkli defter yolu)';
+    Exit;
+  end;
+  FPathSlot := slot;
+  { Ayni yol icin surec ici serilestirme kilit DOSYASINDAN once gelir. }
+  EnterCriticalSection(slot^.Cs);
   FInCs := True;
   try
     try
@@ -1261,6 +1501,13 @@ begin
       Inc(waited, 2);
     end;
     FLocked := True;
+    FLockPath := ALockPath;
+    EnterCriticalSection(GStoreCs);
+    try
+      HeldLockAdd(ALockPath, VdbSyncThreadId);
+    finally
+      LeaveCriticalSection(GStoreCs);
+    end;
     Result := True;
   except
     on E: Exception do
@@ -1272,20 +1519,44 @@ begin
 end;
 
 procedure TVdbStoreLock.Release;
+var
+  slot: PVdbPathLock;
 begin
+  slot := PVdbPathLock(FPathSlot);
   if FStream <> nil then
   begin
     if FLocked then
     begin
       VDbUnlockStream(FStream);
       FLocked := False;
+      StoreCsInit;
+      EnterCriticalSection(GStoreCs);
+      try
+        HeldLockRemove(FLockPath, VdbSyncThreadId);
+      finally
+        LeaveCriticalSection(GStoreCs);
+      end;
+      FLockPath := '';
     end;
     FreeAndNil(FStream);
   end;
   if FInCs then
   begin
     FInCs := False;
-    LeaveCriticalSection(GStoreCs);
+    { Yol basina kritik bolum: yalnizca BU defteri bekleyenler uyanir. }
+    if slot <> nil then LeaveCriticalSection(slot^.Cs);
+  end;
+  if slot <> nil then
+  begin
+    FPathSlot := nil;
+    StoreCsInit;
+    PathLocksInit;
+    EnterCriticalSection(GStoreCs);
+    try
+      PathLockPut(slot);
+    finally
+      LeaveCriticalSection(GStoreCs);
+    end;
   end;
 end;
 

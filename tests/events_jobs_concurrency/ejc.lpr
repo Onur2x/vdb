@@ -18,6 +18,8 @@ program ejc;
    13) bozuk is defteri -> uzerine YAZILMAZ
    14) bozuk ana defter -> .bak'tan kurtarma
    15) SQL yuzeyi: komut siniri, PUBLISH/POLL, sifreli CANARY
+   16) kilit kaydinin THREAD duzeyinde olmasi (baska thread "bizde" gormez)
+   17) bagimsiz SaveEvents once DISKTEN taze yukler (bayat bellek diski ezmez)
 
   Surec testleri AYNI programi cocuk modda calistirir (ParamStr(0)).
   Her test kendi gecici dizininde calisir; eşik/sure yarisi YOK: beklenen
@@ -63,8 +65,50 @@ end;
 { ---------------------------------------------------------------- yardimci }
 
 procedure PrepDir(const ADir: string);
+
+  { Testler KENDI gecici dizinlerinde calisir; orada kalan onceki kosunun
+    dosyalari sessiz yanlis sonuc uretir (or. eski 100 olaylik defter ->
+    "100 / 50"). Bu yuzden dizin HER testte bosaltilir. }
+  procedure CleanDir(const AD: string);
+  var
+    sr: TSearchRec;
+    r: Integer;
+    p: string;
+  begin
+    p := IncludeTrailingPathDelimiter(AD);
+    r := FindFirst(p + '*', faAnyFile, sr);
+    while r = 0 do
+    begin
+      try
+        if (sr.Name <> '.') and (sr.Name <> '..') then
+        begin
+          if (sr.Attr and faDirectory) <> 0 then
+          begin
+            CleanDir(p + sr.Name);
+            RemoveDir(p + sr.Name);
+          end
+          else
+          begin
+            FileSetAttr(p + sr.Name, faAnyFile and not faReadOnly);
+            SysUtils.DeleteFile(p + sr.Name);
+          end;
+        end;
+      finally
+        r := FindNext(sr);
+      end;
+    end;
+    FindClose(sr);
+  end;
+
 begin
-  if not DirectoryExists(ADir) then ForceDirectories(ADir);
+  if DirectoryExists(ADir) then
+  begin
+    CleanDir(ADir);
+    { Bosaltma yarim kaldiysa (acik handle) temiz dizinle devam etmek
+      yanlis sonuc uretir; bu yuzden silip yeniden olusturulur. }
+    RemoveDir(ADir);
+  end;
+  ForceDirectories(ADir);
 end;
 
 function BytesHex(const B: TBytes): string;
@@ -490,6 +534,126 @@ begin
     for i := 1 to st.EventCount - 1 do
       if st.GetEvent(i).Seq <= st.GetEvent(i - 1).Seq then sorted := False;
     Chk('T1 seq benzersiz ve artan', sorted);
+  finally
+    st.Free;
+  end;
+end;
+
+{ SKILL16 T17/T18: iki ince kusurun kaniti.
+  T17: kilit kaydinin (VDbStoreLockHeld) SUREC degil THREAD duzeyinde
+  olmasi gerekir. Aksi halde A thread'i kilidi tutarken B thread'i
+  "kilit bizde" sanip KILITSIZ yazar. Kanit: ana thread kilidi tutarken
+  baslatilan prob thread'i "bizde" GORMEMELI. Zamanlama esigi YOK:
+  kilit prob baslamadan once alinir, prob bitince birakilir.
+  T18: bagimsiz SaveEvents/SaveSubs once DISKTEN taze yuklemeli; yoksa
+  cagiranin bayat (bos) bellek goruntusu diski ezip sessiz kayip yaratir. }
+type
+  TLockProbe = class(TThread)
+  private
+    FPath: string;
+    FDoAcquire: Boolean;
+    FHeldSeen: Boolean;
+    FAcquireOk: Boolean;
+    FErr: string;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(const APath: string; ADoAcquire: Boolean);
+    property HeldSeen: Boolean read FHeldSeen;
+    property AcquireOk: Boolean read FAcquireOk;
+    property Err: string read FErr;
+  end;
+
+constructor TLockProbe.Create(const APath: string; ADoAcquire: Boolean);
+begin
+  inherited Create(True);
+  FPath := APath;
+  FDoAcquire := ADoAcquire;
+  FHeldSeen := False;
+  FAcquireOk := False;
+  FErr := '';
+  FreeOnTerminate := False;
+end;
+
+procedure TLockProbe.Execute;
+var
+  guard: TVdbStoreLock;
+  err: string;
+begin
+  { Baska thread'in "kilit bizde" gormesi = kilitsiz yazma yetkisi. }
+  FHeldSeen := VDbStoreLockHeld(FPath);
+  if not FDoAcquire then Exit;
+  guard := TVdbStoreLock.Create;
+  try
+    FAcquireOk := guard.Acquire(FPath, 8000, err);
+    FErr := err;
+    if FAcquireOk then guard.Release;
+  finally
+    guard.Free;
+  end;
+end;
+
+procedure TestLockScope(const ARoot: string);
+var
+  dir, lpath: string;
+  guard: TVdbStoreLock;
+  probe: TLockProbe;
+  err: string;
+  st, st2: TVdbEventStore;
+  seq: Int64;
+begin
+  dir := ARoot + 't17' + PathDelim;
+  PrepDir(dir);
+  lpath := dir + VDB_EVENTS_FILE + '.lock';
+  guard := TVdbStoreLock.Create;
+  try
+    Chk('T17 kilit alinir', guard.Acquire(lpath, 5000, err), err);
+    Chk('T17 ayni thread kilit BIZDE gorur', VDbStoreLockHeld(lpath));
+    probe := TLockProbe.Create(lpath, False);
+    try
+      probe.Start;
+      probe.WaitFor;
+      Chk('T17 baska thread kilit BIZDE gormez', not probe.HeldSeen);
+    finally
+      probe.Free;
+    end;
+  finally
+    guard.Release;
+    guard.Free;
+  end;
+  Chk('T17 birakma sonrasi kilit BIZDE degil', not VDbStoreLockHeld(lpath));
+  { Ayni yol baska thread'den de alinabilmeli (kayit temiz kaldi). }
+  probe := TLockProbe.Create(lpath, True);
+  try
+    probe.Start;
+    probe.WaitFor;
+    Chk('T17 baska thread kilit alabilir', probe.AcquireOk, probe.Err);
+  finally
+    probe.Free;
+  end;
+
+  { T18: taze ornek (bellekte hic olay yok) bagimsiz SaveEvents cagirir.
+    Once diskten yukleme yapilmazsa diskteki olaylar silinir. }
+  st := TVdbEventStore.Create(dir + VDB_EVENTS_FILE, dir + VDB_SUBS_FILE);
+  try
+    Chk('T18 hazirlik yukleme', st.Load, st.LastError);
+    Chk('T18 hazirlik publish 1',
+      st.Publish('ch', 'A', VdbEventNowUnix, seq, err), err);
+    Chk('T18 hazirlik publish 2',
+      st.Publish('ch', 'B', VdbEventNowUnix, seq, err), err);
+  finally
+    st.Free;
+  end;
+  st2 := TVdbEventStore.Create(dir + VDB_EVENTS_FILE, dir + VDB_SUBS_FILE);
+  try
+    Chk('T18 bayat ornek bagimsiz SaveEvents', st2.SaveEvents, st2.LastError);
+  finally
+    st2.Free;
+  end;
+  st := TVdbEventStore.Create(dir + VDB_EVENTS_FILE, dir + VDB_SUBS_FILE);
+  try
+    Chk('T18 taze yuklemede 2 olay korunur',
+      st.Load and (st.EventCount = 2), Fmt(st.EventCount, 2));
   finally
     st.Free;
   end;
@@ -937,6 +1101,18 @@ begin
   raw := ReadAll(dir + VDB_EVENTS_FILE);
   Chk('T9 migration sonrasi duz metin yok', Pos('ESKI-1', raw) = 0);
   Chk('T9 migration sonrasi sifreli baslik', Pos(VDB_EVENTS_ENC_MAGIC, raw) > 0);
+  { SKILL16: .bak da sifreli olmali. VDbStoreWriteLines yeni dosyayi
+    yazarken onceki ana dosyayi .bak'a kopyalar; tek yazimda .bak DUZ METIN
+    kalirdi (sifreli depoda sizinti). Ikinci yazim bunu kapatir. }
+  raw := ReadAll(dir + VDB_EVENTS_FILE + '.bak');
+  Chk('T9 migration sonrasi olay .bak var', FileExists(dir + VDB_EVENTS_FILE + '.bak'));
+  Chk('T9 migration sonrasi olay .bak duz metin degil',
+    Pos('ESKI-1', raw) = 0, '');
+  Chk('T9 migration sonrasi olay .bak sifreli baslik',
+    Pos(VDB_EVENTS_ENC_MAGIC, raw) > 0, '');
+  raw := ReadAll(dir + VDB_SUBS_FILE + '.bak');
+  Chk('T9 migration sonrasi abonelik .bak duz metin degil',
+    Pos(VDB_SUBS_MAGIC, raw) = 0, '');
   { Cocuk surecle migration + kill: eski ya da yeni gecerli, kayip yok. }
   dir2 := ARoot + 't9b' + PathDelim;
   PrepDir(dir2);
@@ -1370,8 +1546,11 @@ begin
 
   GPass := 0;
   GFail := 0;
+  { SKILL16: PID yeniden kullanilabilir (Windows'ta ozellikle); sabit
+    "vdb_ejc_<pid>" dizini onceki kosunun kalintilariyla eslesip 13 testi
+    yanlislikla kirmizi yapabiliyordu. Zaman damgasi bunu kapatir. }
   root := IncludeTrailingPathDelimiter(GetTempDir) + 'vdb_ejc_' +
-    IntToStr(GetProcessID) + PathDelim;
+    IntToStr(GetProcessID) + '_' + IntToStr(DateTimeToUnix(Now)) + PathDelim;
   PrepDir(root);
   try
     TestThreadPublish(root);
@@ -1390,6 +1569,7 @@ begin
     TestJobCorrupt(root);
     TestJobBakRecovery(root);
     TestSqlSurface(root);
+    TestLockScope(root);
   finally
     Writeln;
     Writeln(Format('SONUC: %d PASS, %d FAIL', [GPass, GFail]));

@@ -104,7 +104,17 @@ type
     { SKILL16: mutasyonun TAMAMI ortak kilit altinda ve diskten TAZE
       yuklenmis durum uzerinden yapilir. Boylece iki surec/thread ayni
       seq'i uretemez ve birbirinin guncellemesini ezemez. }
+    function LockPath: string;
+    function AcquireLock(out AGuard: TVdbStoreLock; out AErr: string): Boolean;
+    procedure EndWrite(var AGuard: TVdbStoreLock);
     function BeginWrite(out AGuard: TVdbStoreLock; out AErr: string): Boolean;
+    { Kilit ALINMISKEN calisan cekirdekler. Genel metotlar "kilit zaten
+      bende mi" bakip gerekirse kilit alir; ic cagrilar daima cekirdegi
+      kullanir (ayni surecte ikinci dosya kilidi cakisir). }
+    function LoadCore(AMigratePlain: Boolean): Boolean;
+    function SaveEventsCore: Boolean;
+    function SaveSubsCore: Boolean;
+    function MigratePlaintextCore(out AErr: string): Boolean;
     { Iki dosya bicimini de cozer: duz metin (eski) veya sifreli zarf. }
     function SaveOne(const APath, APlainMagic, AEncMagic: string;
       SL: TStringList; out AErr: string): Boolean;
@@ -116,11 +126,16 @@ type
     { Iki dosyayi da okur. Dosya yoksa bos (hata degil). Bozuk satir,
       azalan seq veya gunlugun ilerisinde imlec -> False + LastError.
       Sifreli depoda duz metin dosya ancak AMigratePlain=True ise kabul
-      edilir (acik migration); aksi halde FAIL-CLOSED. }
+      edilir (acik migration); aksi halde FAIL-CLOSED.
+      SKILL16: kilit ALTINDA okur (yazmakta olan bir sureci beklemez,
+      yarim/eski karisik goruntu olusmaz). }
     function Load(AMigratePlain: Boolean = False): Boolean;
     { Acik migration: duz metin dosyalari okuyup sifreli bicimde yeniden
-      yazar. Basarisizlikta eski dosya DEGISMEZ (atomik yazim). }
+      yazar. Basarisizlikta eski dosya DEGISMEZ (atomik yazim).
+      SKILL16: migration'in TAMAMI tek kilit altinda. }
     function MigratePlaintext(out AErr: string): Boolean;
+    { SKILL16: dogrudan cagrildiginda da kilit alir; kilit zaten
+      tutuluyorsa (Publish/Migrate icinden) yalniz cekirdegi kosar. }
     function SaveEvents: Boolean;
     function SaveSubs: Boolean;
     function LastError: string;
@@ -446,24 +461,49 @@ begin
   Result := FLastErr;
 end;
 
-function TVdbEventStore.BeginWrite(out AGuard: TVdbStoreLock;
+function TVdbEventStore.LockPath: string;
+begin
+  { Olay gunlugu ve abonelik defteri TEK kilidi paylasir: iki dosya
+    birlikte tutarli olmali, ayri kilitler kilit sirasi dogururdu. }
+  Result := FEventsPath + '.lock';
+end;
+
+function TVdbEventStore.AcquireLock(out AGuard: TVdbStoreLock;
   out AErr: string): Boolean;
 begin
   Result := False;
   AErr := '';
   AGuard := TVdbStoreLock.Create;
-  if not AGuard.Acquire(FEventsPath + '.lock', VDB_STORE_LOCK_TIMEOUT_MS, AErr) then
+  if not AGuard.Acquire(LockPath, VDB_STORE_LOCK_TIMEOUT_MS, AErr) then
   begin
     FreeAndNil(AGuard);
     AErr := 'olay deposu kilitlenemedi: ' + AErr;
     Exit;
   end;
+  Result := True;
+end;
+
+procedure TVdbEventStore.EndWrite(var AGuard: TVdbStoreLock);
+begin
+  if AGuard <> nil then
+  begin
+    AGuard.Release;
+    FreeAndNil(AGuard);
+  end;
+end;
+
+function TVdbEventStore.BeginWrite(out AGuard: TVdbStoreLock;
+  out AErr: string): Boolean;
+begin
+  Result := False;
+  AErr := '';
+  if not AcquireLock(AGuard, AErr) then Exit;
   { Kilit altinda DISKTEN taze yukle: bellekteki bayat kopya uzerine
     yazmak kayip guncelleme demektir. }
-  if not Load then
+  if not LoadCore(False) then
   begin
     AErr := 'olay deposu okunamadi: ' + FLastErr;
-    FreeAndNil(AGuard);
+    EndWrite(AGuard);
     Exit;
   end;
   Result := True;
@@ -623,6 +663,27 @@ end;
 
 function TVdbEventStore.Load(AMigratePlain: Boolean): Boolean;
 var
+  guard: TVdbStoreLock;
+  lerr: string;
+begin
+  { SKILL16 §1.1: Load de ortak kilitten gecer. Kilit zaten bu surecte
+    tutuluyorsa (BeginWrite/Migrate icinden) ikinci kez istenmez. }
+  if VDbStoreLockHeld(LockPath) then
+    Exit(LoadCore(AMigratePlain));
+  if not AcquireLock(guard, lerr) then
+  begin
+    FLastErr := lerr;
+    Exit(False);
+  end;
+  try
+    Result := LoadCore(AMigratePlain);
+  finally
+    EndWrite(guard);
+  end;
+end;
+
+function TVdbEventStore.LoadCore(AMigratePlain: Boolean): Boolean;
+var
   sl, f: TStringList;
   i: Integer;
   ev: TVdbEvent;
@@ -749,6 +810,27 @@ end;
   oldugu icin yarida kalirsa ESKI gecerli dosya yerinde kalir; bir sonraki
   acilis yine "once acik migration gerekli" der (sessiz kabul yok). }
 function TVdbEventStore.MigratePlaintext(out AErr: string): Boolean;
+var
+  guard: TVdbStoreLock;
+  lerr: string;
+begin
+  { SKILL16 §2: migration'in tamami tek kilit altinda. Aksi halde arada
+    yayinlanan olay, okuma ile yazim arasinda KAYBOLURDU. }
+  if VDbStoreLockHeld(LockPath) then
+    Exit(MigratePlaintextCore(AErr));
+  if not AcquireLock(guard, lerr) then
+  begin
+    AErr := lerr;
+    Exit(False);
+  end;
+  try
+    Result := MigratePlaintextCore(AErr);
+  finally
+    EndWrite(guard);
+  end;
+end;
+
+function TVdbEventStore.MigratePlaintextCore(out AErr: string): Boolean;
 begin
   Result := False;
   AErr := '';
@@ -757,23 +839,38 @@ begin
     AErr := 'migration icin anahtar gerekli (depo duz metin)';
     Exit;
   end;
-  if not Load(True) then
+  if not LoadCore(True) then
   begin
     AErr := 'migration okunamadi: ' + FLastErr;
     Exit;
   end;
-  if not SaveEvents then
+  if not SaveEventsCore then
   begin
     AErr := 'migration yazilamadi: ' + FLastErr;
     Exit;
   end;
-  if not SaveSubs then
+  if not SaveSubsCore then
   begin
     AErr := 'migration yazilamadi: ' + FLastErr;
+    Exit;
+  end;
+  { SKILL16 (duzeltme): VDbStoreWriteLines yeni dosyayi yazarken ONCEKI ana
+    dosyayi ".bak"a kopyalar. Ilk yazimda onceki dosya HALA DUZ METIN
+    oldugu icin ".bak" sifreli depoda duz metin sizintisi olurdu (dosya
+    silme yok kurali geregi .bak da silinmez). Ikinci yazim ".bak"i sifreli
+    ana dosyanin kopyasi yapar; boylece depo butunuyle sifreli kalir. }
+  if not SaveEventsCore then
+  begin
+    AErr := 'migration yedegi yazilamadi: ' + FLastErr;
+    Exit;
+  end;
+  if not SaveSubsCore then
+  begin
+    AErr := 'migration yedegi yazilamadi: ' + FLastErr;
     Exit;
   end;
   { Yazimdan sonra sifreli bicimle yeniden okuyup dogrula. }
-  if not Load then
+  if not LoadCore(False) then
   begin
     AErr := 'migration dogrulanamadi: ' + FLastErr;
     Exit;
@@ -787,6 +884,35 @@ end;
   "tmp -> bak -> rename" kopyasi kaldirildi; iki uygulama riski yoktu. }
 
 function TVdbEventStore.SaveEvents: Boolean;
+var
+  guard: TVdbStoreLock;
+  lerr: string;
+begin
+  { SKILL16 §1.1: SaveEvents de ortak kilitten gecer. Kilit ALINMISKEN
+    (or. Publish icinden) cekirdek dogrudan calisir; kilidi biz almaliysak
+    sira "kilit -> DISKTEN taze yukle -> yaz"dir. Aksi halde BAYAT bellek
+    goruntusu (or. baska bir surecin ekledigi olaylari bilmeyen bos dizi)
+    diski ezer ve sessiz kayip olur. }
+  if VDbStoreLockHeld(LockPath) then
+    Exit(SaveEventsCore);
+  if not AcquireLock(guard, lerr) then
+  begin
+    FLastErr := lerr;
+    Exit(False);
+  end;
+  try
+    if not LoadCore(False) then
+    begin
+      FLastErr := 'olay deposu okunamadi: ' + FLastErr;
+      Exit(False);
+    end;
+    Result := SaveEventsCore;
+  finally
+    EndWrite(guard);
+  end;
+end;
+
+function TVdbEventStore.SaveEventsCore: Boolean;
 var
   sl: TStringList;
   i: Integer;
@@ -807,6 +933,32 @@ begin
 end;
 
 function TVdbEventStore.SaveSubs: Boolean;
+var
+  guard: TVdbStoreLock;
+  lerr: string;
+begin
+  { SKILL16 §1.1: SaveSubs de ortak kilitten gecer; bagimsiz cagrida
+    "kilit -> taze yukle -> yaz" (SaveEvents ile ayni gerekce). }
+  if VDbStoreLockHeld(LockPath) then
+    Exit(SaveSubsCore);
+  if not AcquireLock(guard, lerr) then
+  begin
+    FLastErr := lerr;
+    Exit(False);
+  end;
+  try
+    if not LoadCore(False) then
+    begin
+      FLastErr := 'olay deposu okunamadi: ' + FLastErr;
+      Exit(False);
+    end;
+    Result := SaveSubsCore;
+  finally
+    EndWrite(guard);
+  end;
+end;
+
+function TVdbEventStore.SaveSubsCore: Boolean;
 var
   sl: TStringList;
   i: Integer;
