@@ -20,6 +20,9 @@ program ejc;
    15) SQL yuzeyi: komut siniri, PUBLISH/POLL, sifreli CANARY
    16) kilit kaydinin THREAD duzeyinde olmasi (baska thread "bizde" gormez)
    17) bagimsiz SaveEvents once DISKTEN taze yukler (bayat bellek diski ezmez)
+    18) kilit birakma sonrasi kaydin temizlenmesi (T17), taze yukleme (T18)
+    19) SK20: MIGRATE EVENTS - duz metin gunluk sifreliye tasinir, sir kalmaz,
+        ikinci cagri idempotent, anahtarsiz DB reddedilir
 
   Surec testleri AYNI programi cocuk modda calistirir (ParamStr(0)).
   Her test kendi gecici dizininde calisir; eşik/sure yarisi YOK: beklenen
@@ -1512,6 +1515,124 @@ begin
   Chk('T16 sifreli DB sifreli baslik', Pos(VDB_EVENTS_ENC_MAGIC, raw) > 0);
 end;
 
+{ T19 (SK20): MIGRATE EVENTS - duz metin olay gunlugu sifreliye tasinir.
+  Onceden bu islev yalniz Pascal API'ydi (uretimde cagiran yoktu);
+  komutun gercekten veri tasidigini, ham dosyada sir kalmadigini ve
+  ikinci cagrinin idempotent oldugunu dogrular. }
+procedure TestMigrateSql(const ARoot: string);
+var
+  dir: string;
+  dir2: string;
+  be: TVdbBackendV3;
+  tb: TVTableDb;
+  sq: TVSql;
+  r: TSqlResult;
+  st: TVdbEventStore;
+  key: TBytes;
+  raw: string;
+  err: string;
+  seq: Int64;
+  raised: Boolean;
+begin
+  { (a) Duz metin depo hazirla: 1 olay + 1 abonelik. }
+  dir := ARoot + 't19' + PathDelim;
+  PrepDir(dir);
+  st := TVdbEventStore.Create(dir + VDB_EVENTS_FILE, dir + VDB_SUBS_FILE);
+  try
+    Chk('T19 duz metin depo yuklenir', st.Load, st.LastError);
+    Chk('T19 duz metin publish',
+      st.Publish('mig-ch', 'MIG19SECRET', VdbEventNowUnix, seq, err), err);
+    Chk('T19 duz metin abonelik',
+      st.Subscribe('mig-sub', 'mig-ch', VdbEventNowUnix, err), err);
+  finally
+    st.Free;
+  end;
+  raw := ReadAll(dir + VDB_EVENTS_FILE) + ReadAll(dir + VDB_SUBS_FILE);
+  Chk('T19 hazirlik duz metin baslik', Pos(VDB_EVENTS_MAGIC, raw) > 0);
+  Chk('T19 hazirlik sir ham dosyada', Pos('MIG19SECRET', raw) > 0);
+
+  { (b) Sifreli backend ile SQL komutu. }
+  key := TestKey('mig19');
+  be := TVdbBackendV3.CreateWithKey(dir + 'enc.odb', key, True);
+  tb := nil;
+  sq := nil;
+  try
+    tb := TVTableDb.CreateBackend(be);
+    tb.Open(dir);
+    sq := TVSql.Create(tb);
+    sq.Exec('CREATE TABLE t (id INTEGER PRIMARY KEY)');
+    r := sq.Exec('MIGRATE EVENTS');
+    Chk('T19 MIGRATE EVENTS calisir', r.Affected = 1, r.Msg);
+    { (d) Idempotent: ikinci cagri veriye dokunmaz. }
+    r := sq.Exec('MIGRATE EVENTS TO ENCRYPTED');
+    Chk('T19 ikinci cagri idempotent (Affected=0)', r.Affected = 0, r.Msg);
+    Chk('T19 ikinci cagri mesaji "zaten sifreli"',
+      Pos('zaten sifreli', r.Msg) > 0, r.Msg);
+  finally
+    sq.Free;
+    tb.Free;
+    be := nil;
+  end;
+
+  { (c) Ham dosyada sir yok, sifreli baslik var. }
+  raw := ReadAll(dir + VDB_EVENTS_FILE) + ReadAll(dir + VDB_SUBS_FILE);
+  Chk('T19 migration sonrasi sir ham dosyada YOK', Pos('MIG19SECRET', raw) = 0);
+  Chk('T19 migration sonrasi sifreli baslik',
+    Pos(VDB_EVENTS_ENC_MAGIC, raw) > 0);
+  Chk('T19 migration sonrasi abonelik sifreli baslik',
+    Pos(VDB_SUBS_ENC_MAGIC, raw) > 0);
+
+  { (e) Veri korunur: dogru anahtarla okunur. }
+  st := TVdbEventStore.Create(dir + VDB_EVENTS_FILE, dir + VDB_SUBS_FILE, key);
+  try
+    Chk('T19 migration sonrasi yuklenir', st.Load, st.LastError);
+    Chk('T19 migration sonrasi olay korunur', st.EventCount = 1,
+      Fmt(st.EventCount, 1));
+    Chk('T19 migration sonrasi yuk aynen',
+      (st.EventCount = 1) and (st.GetEvent(0).Payload = 'MIG19SECRET'),
+      st.LastError);
+    Chk('T19 migration sonrasi abonelik korunur', st.SubscriptionCount = 1,
+      Fmt(st.SubscriptionCount, 1));
+  finally
+    st.Free;
+  end;
+
+  { (f) Sifreli olmayan DB'de anahtar yok -> acik hata (fail-closed). }
+  dir2 := ARoot + 't19b' + PathDelim;
+  PrepDir(dir2);
+  st := TVdbEventStore.Create(dir2 + VDB_EVENTS_FILE, dir2 + VDB_SUBS_FILE);
+  try
+    st.Load;
+    st.Publish('ch', 'X', VdbEventNowUnix, seq, err);
+  finally
+    st.Free;
+  end;
+  be := TVdbBackendV3.Create(dir2 + 'plain.odb');
+  tb := nil;
+  sq := nil;
+  raised := False;
+  try
+    tb := TVTableDb.CreateBackend(be);
+    tb.Open(dir2);
+    sq := TVSql.Create(tb);
+    sq.Exec('CREATE TABLE t (id INTEGER PRIMARY KEY)');
+    try
+      sq.Exec('MIGRATE EVENTS');
+    except
+      raised := True;
+    end;
+    Chk('T19 anahtarsiz DB komutu reddeder', raised);
+  finally
+    sq.Free;
+    tb.Free;
+    be := nil;
+  end;
+  { Reddin ardindan dosya hala duz metin: yarim migration yok. }
+  raw := ReadAll(dir2 + VDB_EVENTS_FILE);
+  Chk('T19 reddedilen komut dosyayi degistirmez',
+    Pos(VDB_EVENTS_MAGIC, raw) > 0);
+end;
+
 { -------------------------------------------------------------------- main }
 
 var
@@ -1569,6 +1690,7 @@ begin
     TestJobCorrupt(root);
     TestJobBakRecovery(root);
     TestSqlSurface(root);
+    TestMigrateSql(root);
     TestLockScope(root);
   finally
     Writeln;

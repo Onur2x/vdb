@@ -4674,13 +4674,23 @@ begin
           'MIGRATE TO v3 ''<dosya>'' veya MIGRATE VERIFY ''<dosya>'' bekleniyor');
       w2 := UpperCase(w2);
       if w2 = 'VERIFY' then
-        Result := ExecMigrateVerify(Sql, pTest)
+      begin
+        Result := ExecMigrateVerify(Sql, pTest);
+        Exit;
+      end
       else if w2 = 'TO' then
-        Result := ExecMigrateTo(Sql, pTest)
-      else
+      begin
+        Result := ExecMigrateTo(Sql, pTest);
+        Exit;
+      end
+      { SK20: MIGRATE EVENTS [TO ENCRYPTED] bir SQL cumlesidir; AST +
+        yurutucu yolundan gider. Burada Exit YOKTUR: asagidaki genel yol
+        cumleyi parser'a verir. Ayirt edici ikinci sozcuktur, 'VERIFY' ve
+        'TO' ile cakismaz. }
+      else if w2 <> 'EVENTS' then
         raise EVDbException.Create(ecSyntaxError,
-          'MIGRATE VERIFY veya MIGRATE TO v3 bekleniyor (bulunan: ' + w2 + ')');
-      Exit;
+          'MIGRATE VERIFY, MIGRATE TO v3 veya MIGRATE EVENTS bekleniyor (bulunan: ' +
+          w2 + ')');
     end
     else if (w1 = 'CREATE') and Tok(Sql, pTest, w2) and (UpperCase(w2) = 'DATABASE') then
     begin

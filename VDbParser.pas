@@ -4926,6 +4926,27 @@ begin
     Exit(st);
   end;
 
+  // MIGRATE EVENTS [TO ENCRYPTED]
+  { SK20: duz metin olay gunlugunu sifreli bicime tasir. Komut YALNIZ
+    "sifrele" yonundedir; cozme (decrypt) yuzeyi bilincli olarak YOKTUR,
+    cunku guvenligi dusuren bir komut sunmak istenmez. Parolayi/anahtari
+    komut almaz: anahtar veritabanindan gelir (sifreli DB sart). }
+  if (Kw1 = 'MIGRATE') and (Kw2 = 'EVENTS') then
+  begin
+    st := TSqlAdminStmt.Create(admMigrateEvents);
+    { Istege bagli "TO ENCRYPTED" kuyrugu: amac zaten sifrelemek oldugu
+      icin tek kabul edilen hedef ENCRYPTED'dir; baska hedef acik hata. }
+    if PeekToken = 'TO' then
+    begin
+      NextToken(T);           // 'TO' tuket
+      ExpectToken(T);
+      if UpperCase(T) <> 'ENCRYPTED' then
+        raise EVDbException.CreateFmt(ecSyntaxError,
+          'MIGRATE EVENTS TO: yalniz ENCRYPTED desteklenir, "%s" geldi', [T]);
+    end;
+    Exit(st);
+  end;
+
   if Kw1 = 'SHOW' then
   begin
     if PeekToken = 'REPLICATION' then
@@ -5775,6 +5796,17 @@ begin
       raise EVDbException.CreateFmt(ecSyntaxError,
         'POLL sonrasi EVENTS bekleniyor, "%s" geldi (%s)', [T, CurPos]);
     Result := ParseAdmin('POLL', 'EVENTS');
+  end
+  // ---- SK20: olay gunlugu duz metin -> sifreli kontrollu gecis ----
+  // MIGRATE EVENTS [TO ENCRYPTED]
+  else if U = 'MIGRATE' then
+  begin
+    ExpectToken(T);
+    U2 := UpperCase(T);
+    if U2 <> 'EVENTS' then
+      raise EVDbException.CreateFmt(ecSyntaxError,
+        'MIGRATE sonrasi EVENTS bekleniyor, "%s" geldi (%s)', [T, CurPos]);
+    Result := ParseAdmin('MIGRATE', 'EVENTS');
   end
   else if U = 'REFRESH' then
   begin

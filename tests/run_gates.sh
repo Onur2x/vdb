@@ -313,11 +313,12 @@ build_gate repl_v3 "$ROOT/tests/repl_v3/repl_v3.lpr"
 # `duration` soak'i BURADA kosmaz, ayri komutla calistirilir.
 build_gate repl_v3_stress "$ROOT/tests/repl_v3/repl_v3_stress.lpr"
 
-# SKILL16 §6: olay/job es zamanlilik, cokme kurtarma ve sifreleme paketi.
-# 18 senaryo, 105 kontrol: iki thread/surec PUBLISH, iki surec POLL, kill,
+# SKILL16 §6 + SK20: olay/job es zamanlilik, cokme kurtarma ve sifreleme paketi.
+# 19 senaryo, 122 kontrol: iki thread/surec PUBLISH, iki surec POLL, kill,
 # bozuk dosya/.bak, sifreli CANARY, yanlis anahtar, es zamanli Add/RunDue,
 # yazim hatasi fail-closed, SQL yuzeyi, sifreli migration, kilit kaydinin
-# thread duzeyi (T17) ve bagimsiz yazimda taze yukleme (T18).
+# thread duzeyi (T17), bagimsiz yazimda taze yukleme (T18) ve
+# MIGRATE EVENTS uretim yuzeyi (T19).
 build_gate events_jobs_concurrency "$ROOT/tests/events_jobs_concurrency/ejc.lpr"
 
 # SKILL14: kesin DECIMAL/NUMERIC. Cekirdek kutuphane kendi kendini dogrular;

@@ -7025,6 +7025,129 @@ kontrol PASS'ti).
 - Windows'ta `cthreads` gerekmez; WSL ObjFPC'de `{$IFDEF UNIX} cthreads`
   zorunludur (yoksa "Runtime error 232").
 
+## 16. SK20 - Olay gunlugu sifreleme gecisi icin uretim yuzeyi (MIGRATE EVENTS)
+
+**Durum:** UYGULANDI. Iki platformda yesil (122/0). Bir mutasyonla kirmizi
+kanit alindi ve geri alindi. **Commit/push bu bolum icin ayrica onay ister**
+(kullanici onayi olmadan gonderilmedi).
+
+### 16.1 Bosluk (neden gerekliydi)
+
+§15.6'da durustce yazildigi gibi `TVdbEventStore.MigratePlaintext` yalniz
+Pascal API'siydi: ne SQL ne CLI yuzeyi vardi, tek cagiran test dosyasiydi.
+Yani duz metin bir veritabaninda olay gunlugu pratikte sifreliye
+alinamiyordu; SKILL16'nin sifreleme katmani ancak yeni (sifreli) DB'lerde
+isin goruyordu. SK20 bu boslugu kapatir.
+
+### 16.2 Yuzey ve sozdizimi
+
+```
+MIGRATE EVENTS
+MIGRATE EVENTS TO ENCRYPTED
+```
+
+- Ikinci bicim, acik niyeti zorunlu kilan esdeger yazimdir; `TO` sonrasi
+  yalniz `ENCRYPTED` kabul edilir, baska bir sozcuk `ecSyntaxError` verir.
+- Komut `TSqlAdminStmt` (`admMigrateEvents`) uzerinden AST + yurutucu
+  yolundan gecer; `TVSqlExecutor.ExecMigrateEvents` calisir.
+- Anahtar **veritabanindan** gelir (`EventStoreKey` -> `IVdbStoreKeyProvider`
+  -> `GetStoreKey`). Ek bir anahtar parametresi yoktur; boylece anahtar
+  SQL metnine ya da gunluge sizmaz.
+- **Cozme (decrypt) yuzeyi bilincli olarak YOKTUR**: guvenlik dusuren bir
+  komut sunulmaz.
+
+### 16.3 Fail-closed kurallari (gizlenmiyor)
+
+| Durum | Davranis |
+|---|---|
+| Veritabani sifreli degil (anahtar bos) | `ecInvalidArgument`: "olay gunlugu sifrelemesi icin veritabani anahtari gerekli (veritabani sifreli degil)" |
+| Depo zaten sifreli | `Affected = 0`, mesaj "olay gunlugu zaten sifreli; degisiklik yapilmadi" (idempotent) |
+| Migration basarisiz | `ecIOError`: "olay gunlugu tasinamadi: <neden>"; eski gecerli dosya korunur (T9 ayni sozlesmeyi dogrular) |
+| Basarili | `Affected = 1`, mesaj "olay gunlugu sifreliye tasindi (olay=N)" |
+| Duz metin fallback | YOKTUR; sifreli depo duz metni sessizce kabul etmez (T9) |
+
+Dosya var mi/yok mu ayrimi icin `TVdbEventStore.StoreEncrypted` eklendi:
+yalnizca `vdb_events.log` basligini (`VDBEVTENC 1`) okur; dosya yok ya da
+okunamiyorsa `False` doner ve komut normal migration yolunu dener (o yol da
+fail-closed'dur). Buyuk gunluk bellege alinmaz.
+
+### 16.4 Bu turda bulunan gercek kusur (SK20-01)
+
+Testler yazildiktan sonra `MIGRATE EVENTS` **calismadi**: yurutucuya hic
+ulasmadan
+
+```
+EVDbException: MIGRATE VERIFY veya MIGRATE TO v3 bekleniyor (bulunan: EVENTS)
+```
+
+hatasi geliyordu. Kok neden: `VDbSql.pas` icindeki **TVSql admin hizli yolu**
+(`TVSql.Exec`, ~satir 4670) `MIGRATE` sozcugunu AST/parser yolundan **once**
+yakaliyor ve yalniz `VERIFY` / `TO v3` bicimlerini kabul ediyordu. Parser'a
+eklenen dal bu yuzden SQL metni icin **erisilemezdi** (Pascal AST'si elle
+kurulsa calisirdi; bu da hatayi gizleyebilirdi).
+
+Duzeltme: `MIGRATE` dalinda her kabul edilen bicim kendi `Exit`'ini alir;
+`EVENTS` icin **Exit YOKTUR**, bloktan cikilir ve cumle genel yol (plan
+onbellegi + `FParser.ParseEx` + `FExecutor.Execute`) uzerinden yurutulur.
+Hata mesaji da guncellendi: "MIGRATE VERIFY, MIGRATE TO v3 veya MIGRATE
+EVENTS bekleniyor (bulunan: X)".
+
+Bu, "test gecmiyorsa once gercek kok nedeni bul" kuralinin somut ornegidir:
+test gevsetilmedi, parser degil **cagri zincirinin ustu** duzeltildi.
+
+### 16.5 Degisen dosyalar
+
+- `VDbAst.pas` - `TAdminKind`a `admMigrateEvents` (Turkce gerekce yorumuyla;
+  "cozme yuzeyi yoktur" notu dahil).
+- `VDbParser.pas` - ana deyim dagitimina `MIGRATE` dali (ikinci sozcuk
+  `EVENTS` olmak zorunda) + `ParseAdmin` icinde `MIGRATE EVENTS [TO ENCRYPTED]`.
+- `VDbSql.pas` - admin hizli yolundaki `MIGRATE` dali: `EVENTS` icin
+  AST yoluna birakma (SK20-01).
+- `VDbEvents.pas` - `TVdbEventStore.StoreEncrypted` (baslik okuma, fail-safe).
+- `VDbExecutor.pas` - `ExecMigrateEvents` bildirimi, dagitim kaydi ve govdesi.
+- `tests/events_jobs_concurrency/ejc.lpr` - **T19** (14 kontrol) + baslik
+  kapsam listesi (19 senaryo).
+
+### 16.6 Test sonuclari (ayri ayri)
+
+| Test | Windows (fpc 3.2.4, i386-win32) | Linux (fpc 3.2.2, x86_64, WSL) |
+|---|---|---|
+| `tests/events_jobs_concurrency/ejc.lpr` T1-T19 | BUILD=0, RUN=0, **122 PASS / 0 FAIL** | BUILD=0, RUN=0, **122 PASS / 0 FAIL** |
+
+T19 kontrolleri: duz metin hazirlik (yukleme/publish/abonelik/baslik/sir ham
+dosyada), `MIGRATE EVENTS` (Affected=1), ikinci cagri idempotent (Affected=0),
+"zaten sifreli" mesaji, migration sonrasi sirlarin ham dosyada **bulunmamasi**,
+sifreli basliklar (olay + abonelik), verinin korunmasi (olay/abonelik/yuk
+aynen), anahtarsiz DB'de komutun **reddedilmesi**, reddedilen komutun dosyayi
+**degistirmemesi**. SKIP/NOTRUN yoktur.
+
+### 16.7 Kirmizi kanit (negatif kontrol)
+
+| Mutasyon | Sonuc |
+|---|---|
+| `ExecMigrateEvents` icinde `if not st.MigratePlaintext(err)` -> `if False and not ...` (migration etkisiz) | **9 FAIL**: "ikinci cagri idempotent", "ikinci cagri mesaji zaten sifreli", "migration sonrasi sir ham dosyada YOK", "sifreli baslik", "abonelik sifreli baslik", "yuklenir", "olay korunur [0 / 1]", "yuk aynen", "abonelik korunur [0 / 1]"; 113 kontrol PASS kaldi |
+
+Mutasyon geri alindi; iki platformda yeniden **122/0** alindi. Ilgisiz
+kontrollerin PASS kalmasi testlerin tek yonlu olmadigini gosterir.
+
+### 16.8 Olculen sinirlar (gizlenmiyor)
+
+- Komut **veritabani dizini basina** calisir; her DB icin ayri kosulmalidir.
+  Toplu/otomatik gecis yoktur.
+- Anahtar yalniz backend'den gelir; sifreli olmayan DB'de komut **calismaz**
+  (bilincli). "Anahtarsiz sifrele" diye bir sey yoktur.
+- **Yetki kontrolu yoktur**: `PUBLISH`/`SUBSCRIBE` gibi mevcut olay
+  yuzeyleriyle ayni sekilde ayricalik istemez. Rol tabanli kisitlama bu
+  turda eklenmedi.
+- Migration **tek yonludur**; cozme komutu bilincli olarak sunulmaz.
+- Basarisizlikta eski dosya korunur (T9), ancak `.bak`taki duz metin riski
+  §15.2.1/15.6'da anlatildigi gibi ikinci yazimla kapatilmistir.
+- Migration surerken **surec oldurulurse** depo ya tamamen duz metin ya da
+  tamamen sifreli kalir (atomik replace); T9'un cocuk-surec kontrolu bunu
+  dogrular. Yarim/karisik bicim uretilmez.
+- Uzun gunluklerde migration tum dosyayi yeniden yazar (O(n)); ilerleme
+  gostergesi/parcali gecis yoktur.
+
 
 
 

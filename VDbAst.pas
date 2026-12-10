@@ -869,6 +869,9 @@ type
     admCreateJob, admDropJob, admAlterJob, admShowJobs,
     // SK15-08: G5 ilk dilimi - kalici olay gunlugu (POLL tabanli; push YOK)
     admPublish, admSubscribe, admUnsubscribe, admShowSubs, admPollEvents,
+    { SK20: olay gunlugu duz metin -> sifreli kontrollu gecis. Cozme yuzeyi
+      YOKTUR (guvenlik dusuren komut sunulmaz). }
+    admMigrateEvents,
     { SK15-14: SHOW BUFFERPOOL - yalniz onbellek/sayfa havuzu sayaclari.
       SHOW STATS'in alt kumesi; ayri komut cunku belgede bu adla geciyor. }
     admShowBufferPool

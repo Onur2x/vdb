@@ -134,6 +134,10 @@ type
       yazar. Basarisizlikta eski dosya DEGISMEZ (atomik yazim).
       SKILL16: migration'in TAMAMI tek kilit altinda. }
     function MigratePlaintext(out AErr: string): Boolean;
+    { SK20: depo ZATEN sifreli bicimde mi? (Yalniz baslik okunur; dosya
+      yok/okunamazsa False.) "MIGRATE EVENTS" komutunun idempotent
+      davranmasi icin gerekir: zaten sifreliyse veriye DOKUNULMAZ. }
+    function StoreEncrypted: Boolean;
     { SKILL16: dogrudan cagrildiginda da kilit alir; kilit zaten
       tutuluyorsa (Publish/Migrate icinden) yalniz cekirdegi kosar. }
     function SaveEvents: Boolean;
@@ -827,6 +831,33 @@ begin
     Result := MigratePlaintextCore(AErr);
   finally
     EndWrite(guard);
+  end;
+end;
+
+function TVdbEventStore.StoreEncrypted: Boolean;
+var
+  fs: TFileStream;
+  buf: AnsiString;
+  n: Integer;
+begin
+  Result := False;
+  if not FileExists(FEventsPath) then Exit;
+  { Yalniz baslik kadar okunur: buyuk gunlugu bellege almak gereksiz.
+    Basarisizlik "bilinmiyor" demektir; komut o zaman migration'i dener ve
+    migration da fail-closed davranir. }
+  fs := nil;
+  try
+    try
+      fs := TFileStream.Create(FEventsPath, fmOpenRead or fmShareDenyNone);
+      SetLength(buf, Length(VDB_EVENTS_ENC_MAGIC));
+      n := fs.Read(buf[1], Length(buf));
+      if n <> Length(buf) then Exit;
+      Result := buf = VDB_EVENTS_ENC_MAGIC;
+    finally
+      fs.Free;
+    end;
+  except
+    Result := False;
   end;
 end;
 

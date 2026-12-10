@@ -628,6 +628,9 @@ type
     procedure ExecUnsubscribe(Stmt: TSqlAdminStmt; out Res: TSqlResult);
     procedure ExecShowSubscriptions(Stmt: TSqlAdminStmt; out Res: TSqlResult);
     procedure ExecPollEvents(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+    { SK20: MIGRATE EVENTS - duz metin olay gunlugunu sifreli bicime tasir.
+      Anahtar veritabanindan gelir; sifreli olmayan DB'de acik hata. }
+    procedure ExecMigrateEvents(Stmt: TSqlAdminStmt; out Res: TSqlResult);
     function EventStorePath: string;
     { SKILL16: depo sifreliyse olay defteri icin ham anahtar; degilse nil. }
     function EventStoreKey: TBytes;
@@ -26763,6 +26766,8 @@ begin
     admUnsubscribe:  ExecUnsubscribe(Stmt, Res);
     admShowSubs:     ExecShowSubscriptions(Stmt, Res);
     admPollEvents:   ExecPollEvents(Stmt, Res);
+    // SK20: duz metin olay gunlugu -> sifreli kontrollu gecis
+    admMigrateEvents: ExecMigrateEvents(Stmt, Res);
   else
     Res.Affected := 0; Res.Msg := 'OK';
   end;
@@ -27754,6 +27759,53 @@ begin
     end;
     Res.Affected := Length(evs);
     Res.Msg := IntToStr(Length(evs)) + ' olay (imlec ' + IntToStr(cur) + ')';
+  finally
+    st.Free;
+  end;
+end;
+
+{ ------------------------------------------------------------
+  ExecMigrateEvents (SK20)
+    MIGRATE EVENTS [TO ENCRYPTED] -> vdb_events.log + vdb_subs.txt
+    duz metinden sifreli zarfa tasinir (SKILL16 sifreleme bicimi).
+
+  FAIL-CLOSED kurallari (gizlenmiyor):
+    * Veritabani sifreli DEGILSE anahtar yoktur -> acik hata. Duz metin
+      depoya "sifreli" susu verilmez.
+    * Zaten sifreli ise veriye DOKUNULMAZ (Affected=0, "zaten sifreli").
+    * Migration basarisizsa eski gecerli dosya YERINDE kalir (atomik yazim);
+      komut hata verir, sessiz basari yok.
+    * Cozme (decrypt) yuzeyi BILINCLI olarak yoktur.
+  //---------------------------------------------------------- }
+procedure TVSqlExecutor.ExecMigrateEvents(Stmt: TSqlAdminStmt;
+  out Res: TSqlResult);
+var
+  st: TVdbEventStore;
+  err: string;
+  key: TBytes;
+  n: Integer;
+begin
+  key := EventStoreKey;
+  if Length(key) = 0 then
+    raise EVDbException.Create(ecInvalidArgument,
+      'olay gunlugu sifrelemesi icin veritabani anahtari gerekli ' +
+      '(veritabani sifreli degil)');
+  st := TVdbEventStore.Create(EventStorePath + VDB_EVENTS_FILE,
+    EventStorePath + VDB_SUBS_FILE, key);
+  try
+    if st.StoreEncrypted then
+    begin
+      { Idempotent: ikinci cagri veriyi yeniden yazmaz. }
+      Res.Affected := 0;
+      Res.Msg := 'olay gunlugu zaten sifreli; degisiklik yapilmadi';
+      Exit;
+    end;
+    if not st.MigratePlaintext(err) then
+      raise EVDbException.Create(ecIOError,
+        'olay gunlugu tasinamadi: ' + err);
+    n := st.EventCount;
+    Res.Affected := 1;
+    Res.Msg := 'olay gunlugu sifreliye tasindi (olay=' + IntToStr(n) + ')';
   finally
     st.Free;
   end;
