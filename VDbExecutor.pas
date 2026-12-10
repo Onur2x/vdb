@@ -26,7 +26,8 @@ uses
   VDbCore, VDbTable, VDbAst, VDbJson, VDbErr, VDbText, VDbXml, VDbSpatial,
   VDbRange, VDbParser, VDbTypes, VDbReplication, VDbParallel, VDbMonitor,
   VDbPlatform, VDbCost, VDbExtension, VDbVector, VDbArrow, VDbParquet,
-  VDbTrace, VDbChangeLog, VDbReplV3, VDbSpill, VDbDecimal, VDbJobs, VDbEvents;
+  VDbTrace, VDbChangeLog, VDbReplV3, VDbSpill, VDbDecimal, VDbJobs, VDbEvents,
+  VDbSync;
 
 const
   // F2-18: DISTINCT / UNION tekilleÅŸtirme sonucu ve set-op birlestirme
@@ -628,6 +629,8 @@ type
     procedure ExecShowSubscriptions(Stmt: TSqlAdminStmt; out Res: TSqlResult);
     procedure ExecPollEvents(Stmt: TSqlAdminStmt; out Res: TSqlResult);
     function EventStorePath: string;
+    { SKILL16: depo sifreliyse olay defteri icin ham anahtar; degilse nil. }
+    function EventStoreKey: TBytes;
     { ORDER BY tek kolon ve bu kolon indeksliyse, satirlar INDeks sirasiyla
       okunur; OFFSET/LIMIT erken uygulanir. "ORDER BY n LIMIT 10" 100.000
       satirlik tabloda ~900 ms yerine ~0 ms surer.
@@ -27476,12 +27479,15 @@ end;
 procedure TVSqlExecutor.ExecCreateJob(Stmt: TSqlAdminStmt; out Res: TSqlResult);
 var
   reg: TVdbJobRegistry;
+  guard: TVdbStoreLock;
   err: string;
 begin
   reg := TVdbJobRegistry.Create(JobRegistryPath);
+  guard := nil;
   try
-    if not reg.Load then
-      raise EVDbException.Create(ecIOError, 'is defteri okunamadi: ' + reg.LastError);
+    { SKILL16: kilit altinda taze yukleme -> tek mantiksal mutasyon. }
+    if not reg.BeginWrite(guard, err) then
+      raise EVDbException.Create(ecIOError, err);
     if not reg.Add(Stmt.JobName, Stmt.JobCommand, Stmt.JobIntervalSec, err) then
       raise EVDbException.Create(ecInvalidArgument, err);
     if not reg.Save then
@@ -27489,6 +27495,11 @@ begin
     Res.Affected := 1;
     Res.Msg := 'is olusturuldu: ' + Stmt.JobName;
   finally
+    if guard <> nil then
+    begin
+      guard.Release;
+      guard.Free;
+    end;
     reg.Free;
   end;
 end;
@@ -27496,11 +27507,14 @@ end;
 procedure TVSqlExecutor.ExecDropJob(Stmt: TSqlAdminStmt; out Res: TSqlResult);
 var
   reg: TVdbJobRegistry;
+  guard: TVdbStoreLock;
+  err: string;
 begin
   reg := TVdbJobRegistry.Create(JobRegistryPath);
+  guard := nil;
   try
-    if not reg.Load then
-      raise EVDbException.Create(ecIOError, 'is defteri okunamadi: ' + reg.LastError);
+    if not reg.BeginWrite(guard, err) then
+      raise EVDbException.Create(ecIOError, err);
     if not reg.Remove(Stmt.JobName) then
       raise EVDbException.Create(ecNotFound, 'is bulunamadi: ' + Stmt.JobName);
     if not reg.Save then
@@ -27508,6 +27522,11 @@ begin
     Res.Affected := 1;
     Res.Msg := 'is silindi: ' + Stmt.JobName;
   finally
+    if guard <> nil then
+    begin
+      guard.Release;
+      guard.Free;
+    end;
     reg.Free;
   end;
 end;
@@ -27515,11 +27534,14 @@ end;
 procedure TVSqlExecutor.ExecAlterJob(Stmt: TSqlAdminStmt; out Res: TSqlResult);
 var
   reg: TVdbJobRegistry;
+  guard: TVdbStoreLock;
+  err: string;
 begin
   reg := TVdbJobRegistry.Create(JobRegistryPath);
+  guard := nil;
   try
-    if not reg.Load then
-      raise EVDbException.Create(ecIOError, 'is defteri okunamadi: ' + reg.LastError);
+    if not reg.BeginWrite(guard, err) then
+      raise EVDbException.Create(ecIOError, err);
     if not reg.SetEnabled(Stmt.JobName, Stmt.JobAction = 'ENABLE') then
       raise EVDbException.Create(ecNotFound, 'is bulunamadi: ' + Stmt.JobName);
     if not reg.Save then
@@ -27527,6 +27549,11 @@ begin
     Res.Affected := 1;
     Res.Msg := 'is guncellendi: ' + Stmt.JobName + ' ' + Stmt.JobAction;
   finally
+    if guard <> nil then
+    begin
+      guard.Release;
+      guard.Free;
+    end;
     reg.Free;
   end;
 end;
@@ -27580,6 +27607,18 @@ begin
   Result := FT.Dir;
 end;
 
+function TVSqlExecutor.EventStoreKey: TBytes;
+var
+  kp: IVdbStoreKeyProvider;
+  be: IVDbBackend;
+begin
+  Result := nil;
+  be := FT.Backend;
+  if be = nil then Exit;
+  if Supports(be, IVdbStoreKeyProvider, kp) then
+    Result := kp.GetStoreKey;
+end;
+
 procedure TVSqlExecutor.ExecPublish(Stmt: TSqlAdminStmt; out Res: TSqlResult);
 var
   st: TVdbEventStore;
@@ -27587,7 +27626,7 @@ var
   seq: Int64;
 begin
   st := TVdbEventStore.Create(EventStorePath + VDB_EVENTS_FILE,
-    EventStorePath + VDB_SUBS_FILE);
+    EventStorePath + VDB_SUBS_FILE, EventStoreKey);
   try
     if not st.Load then
       raise EVDbException.Create(ecIOError,
@@ -27607,7 +27646,7 @@ var
   err: string;
 begin
   st := TVdbEventStore.Create(EventStorePath + VDB_EVENTS_FILE,
-    EventStorePath + VDB_SUBS_FILE);
+    EventStorePath + VDB_SUBS_FILE, EventStoreKey);
   try
     if not st.Load then
       raise EVDbException.Create(ecIOError,
@@ -27627,7 +27666,7 @@ var
   st: TVdbEventStore;
 begin
   st := TVdbEventStore.Create(EventStorePath + VDB_EVENTS_FILE,
-    EventStorePath + VDB_SUBS_FILE);
+    EventStorePath + VDB_SUBS_FILE, EventStoreKey);
   try
     if not st.Load then
       raise EVDbException.Create(ecIOError,
@@ -27650,7 +27689,7 @@ var
   i: Integer;
 begin
   st := TVdbEventStore.Create(EventStorePath + VDB_EVENTS_FILE,
-    EventStorePath + VDB_SUBS_FILE);
+    EventStorePath + VDB_SUBS_FILE, EventStoreKey);
   try
     if not st.Load then
       raise EVDbException.Create(ecIOError,
@@ -27692,7 +27731,7 @@ begin
   lim := Stmt.EvLimit;
   if lim <= 0 then lim := 100;
   st := TVdbEventStore.Create(EventStorePath + VDB_EVENTS_FILE,
-    EventStorePath + VDB_SUBS_FILE);
+    EventStorePath + VDB_SUBS_FILE, EventStoreKey);
   try
     if not st.Load then
       raise EVDbException.Create(ecIOError,

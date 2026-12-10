@@ -212,7 +212,7 @@ type
   end;
 
   TVdbBackendV3 = class(TInterfacedObject, IVDbBackend,
-    IVDbStoreRefreshNotify, IVdbReplHost, IVdbDiagHost)
+    IVDbStoreRefreshNotify, IVdbReplHost, IVdbDiagHost, IVdbStoreKeyProvider)
   private
     type
       TBatchRec = record
@@ -831,6 +831,10 @@ type
       read FMaintenanceLockMs write FMaintenanceLockMs;
     { Sprint 3.4: sayfa sifreleme durumu ve anahtar parmak izi (8 hex). }
     property Encrypted: Boolean read GetEncrypted;
+    { SKILL16: IVdbStoreKeyProvider uygulamasi (arayuz listesinde). Ham
+      acilis anahtarini SALT OKUNUR verir; kopya uretir, cagiran serbest
+      birakir. Duz metin depoda bos dizi. }
+    function GetStoreKey: TBytes;
     function KeyFingerprint: string;
     { Checkpoint esigi (bayt). 0 = yalnizca kapanis/Flush'ta. }
     property CheckpointBytes: Int64 read FCheckpointBytes write FCheckpointBytes;
@@ -1152,6 +1156,14 @@ function TVdbBackendV3.KeyFingerprint: string;
 begin
   if FEng <> nil then Result := FEng.KeyFingerprint
   else Result := '';
+end;
+
+function TVdbBackendV3.GetStoreKey: TBytes;
+begin
+  Result := nil;
+  if not Encrypted then Exit;
+  SetLength(Result, Length(FKey));
+  if Length(FKey) > 0 then Move(FKey[0], Result[0], Length(FKey));
 end;
 
 procedure TVdbBackendV3.InitBackend(const ADbPath: string; ACreate: Boolean;

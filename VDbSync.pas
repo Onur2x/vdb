@@ -31,6 +31,12 @@ type
 var
   VdbFlushDirHook: TVdbFlushDirHook;
   VdbFlushDirForceFail: Boolean;
+  { SKILL16: test/kapi kancasi. True iken VDbStoreWriteLines gecici dosyayi
+    yazip fsync ettikten SONRA, replace ONCESI hata doner. Amac: "replace
+    basarisizliginda eski gecerli dosya korunur" sozlesmesini deterministik
+    sinamak ve yazim hatasi yollarini (is defteri) test etmek. Uretimde
+    False; kancasiz davranis degismez. }
+  VdbStoreWriteFailBeforeReplace: Boolean;
 function VDbFlushDir(const DirPath: string): Boolean;
 // Ayni dosyayi ikinci kez acmayi engeller (cift-yazma bozulmasina karsi).
 // Unix'te flock, Windows'ta LockFileEx. Kilit alinamazsa False.
@@ -168,6 +174,55 @@ function VDbFileIdentity(const APath: string; out AId: QWord): Boolean;
 // Dogru tipte (Exception) bir nesne gecmek zorunda oldugu icin bu
 // guvenli bir kisitlamadir.
 function VDbIsSharingViolation(const E: TObject): Boolean;
+
+{ SKILL16 (G4/G5): KALICI DEFTER dosyalari (olay gunlugu, abonelik defteri,
+  is defteri) icin ORTAK kilit + atomik yazim altyapisi.
+
+  IKINCI ALTYAPI KURULMAZ: surecler arasi kilit VDbLockStream (flock /
+  LockFileEx), fsync VDbFlushStream/VDbFlushDir, atomik degistirme
+  MoveFileExW(REPLACE_EXISTING|WRITE_THROUGH) / rename() uzerinden yapilir.
+  SKILL13'un VDbReplV3 icindeki ayni yardimcilari da bu tek uygulamaya
+  baglanmistir.
+
+  OLCULEN EKSIK (duzeltmeden once): defterler yukle-degistir-yaz arasinda
+  kilit tutmuyordu; iki surec ayni seq'i uretiyor ve biri digerinin
+  guncellemesini eziyordu. Ayrica sabit ".tmp" adi kullanildigi icin iki
+  yazar ayni gecici dosyaya yazabiliyordu ve fsync yoktu (crash sonrasi
+  "basarili" denilen yazim kaybolabiliyordu). }
+
+{ Benzersiz gecici yol: <yol>.<pid>.<sayac>.tmp. Sabit ".tmp" adina es
+  zamanli yazma boylece imkansizdir. }
+function VDbTempPath(const APath: string): string;
+
+{ Hedef HER ZAMAN ya eski ya yeni TAM dosyadir (kismi icerik gorunmez).
+  Windows: MoveFileEx(REPLACE_EXISTING|WRITE_THROUGH); POSIX: rename(). }
+function VDbReplaceFile(const ATmp, ADst: string): Boolean;
+
+{ Satirlari kalici + atomik yazar. Sira:
+    benzersiz tmp -> tam yazim (boy DOGRULANIR) -> fsync ->
+    eski gecerli surum .bak'a kopyalanir (fsync'li, atomik) ->
+    atomik replace -> dizin fsync.
+  Herhangi bir adim basarisizsa ana dosya ESKI haliyle kalir ve
+  False + AErr doner (basarisiz yazim basarili gosterilmez). }
+function VDbStoreWriteLines(const APath: string; const ALines: TStrings;
+  out AErr: string): Boolean;
+
+{ Ayni defter icin surec ici kritik bolum + surecler arasi TAM kilit.
+  Acquire basarisizsa cagiran FAIL-CLOSED davranmalidir (kilit yoksa
+  yazmaz). ATimeoutMs=0 ise tek deneme yapilir. }
+type
+  TVdbStoreLock = class
+  private
+    FStream: THandleStream;
+    FLocked: Boolean;
+    FInCs: Boolean;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    function Acquire(const ALockPath: string; ATimeoutMs: Cardinal;
+      out AErr: string): Boolean;
+    procedure Release;
+  end;
 
 const
   { F3-3: POSIX flock bayraklari. Once dogrudan sayi yaziliyordu
@@ -966,6 +1021,272 @@ begin
               Exception(E).Message.Contains('Device or resource busy');
   {$ENDIF}
   {$ENDIF}
+end;
+
+{ ---------------------------------------------------------------- SKILL16 }
+
+var
+  GStoreCs: TRTLCriticalSection;
+  GStoreCsInit: Boolean = False;
+  GStoreTmpSeq: LongInt = 0;
+
+procedure StoreCsInit;
+begin
+  if GStoreCsInit then Exit;
+  InitCriticalSection(GStoreCs);
+  GStoreCsInit := True;
+end;
+
+function VDbTempPath(const APath: string): string;
+begin
+  { InterLockedIncrement: ayni surecte iki thread ayni adi almaz; pid eki
+    surecler arasinda ayirir. }
+  Result := APath + '.' + VDbProcessToken + '.' +
+    IntToStr(InterLockedIncrement(GStoreTmpSeq)) + '.tmp';
+end;
+
+function VDbReplaceFile(const ATmp, ADst: string): Boolean;
+begin
+{$IFDEF WINDOWS}
+  Result := MoveFileExW(PWideChar(WideString(ATmp)),
+    PWideChar(WideString(ADst)),
+    MOVEFILE_REPLACE_EXISTING or MOVEFILE_WRITE_THROUGH);
+{$ELSE}
+  Result := fpRename(ATmp, ADst) = 0;
+{$ENDIF}
+end;
+
+function VDbStoreWriteLines(const APath: string; const ALines: TStrings;
+  out AErr: string): Boolean;
+var
+  tmp, bak, bakTmp, dir: string;
+  fs: TFileStream;
+  data: AnsiString;
+  i: Integer;
+  replaced, tmpOk: Boolean;
+
+  function CopyBak(const ASrc, ADstTmp: string): Boolean;
+  var
+    src, dst: TFileStream;
+    buf: array[0..65535] of Byte;
+    n: Int64;
+    total: Int64;
+  begin
+    Result := False;
+    src := nil;
+    dst := nil;
+    total := 0;
+    try
+      src := TFileStream.Create(ASrc, fmOpenRead or fmShareDenyNone);
+      dst := TFileStream.Create(ADstTmp, fmCreate);
+      repeat
+        n := src.Read(buf, SizeOf(buf));
+        if n <= 0 then Break;
+        dst.WriteBuffer(buf, n);
+        Inc(total, n);
+      until False;
+      if dst.Size <> src.Size then
+      begin
+        AErr := Format('yedek kopyasi eksik: kaynak %d, yazilan %d',
+          [src.Size, dst.Size]);
+        Exit;
+      end;
+      VDbFlushStream(dst);
+      Result := True;
+    except
+      on E: Exception do
+      begin
+        AErr := 'yedek kopyasi yazilamadi: ' + E.Message;
+        Result := False;
+      end;
+    end;
+    dst.Free;
+    src.Free;
+  end;
+
+begin
+  Result := False;
+  AErr := '';
+  if APath = '' then
+  begin
+    AErr := 'bos dosya yolu';
+    Exit;
+  end;
+  dir := ExtractFileDir(APath);
+  data := '';
+  for i := 0 to ALines.Count - 1 do
+    data := data + ALines[i] + LineEnding;
+
+  tmp := VDbTempPath(APath);
+  fs := nil;
+  try
+    try
+      fs := TFileStream.Create(tmp, fmCreate);
+      if Length(data) > 0 then
+        fs.WriteBuffer(data[1], Length(data));
+      if fs.Size <> Length(data) then
+      begin
+        AErr := Format('eksik yazim: beklenen %d bayt, yazilan %d',
+          [Length(data), fs.Size]);
+        Exit;
+      end;
+      VDbFlushStream(fs);
+      tmpOk := True;
+    except
+      on E: Exception do
+        AErr := 'gecici dosya yazilamadi: ' + E.Message;
+    end;
+  finally
+    fs.Free;
+    if not tmpOk then SysUtils.DeleteFile(tmp);
+  end;
+  if not tmpOk then Exit;
+
+  replaced := False;
+  { SKILL16: test/kapi kancasi. True iken REPLACE'TEN ONCE hata donulur:
+    "replace basarisizligi" yolunu deterministik sinar (eski gecerli dosya
+    korunmali). Uretimde False; davranis kancasiz degismez. }
+  if VdbStoreWriteFailBeforeReplace then
+  begin
+    SysUtils.DeleteFile(tmp);
+    AErr := 'replace oncesi hata enjeksiyonu (test kancasi)';
+    Exit;
+  end;
+  try
+    { Eski GECERLI surum once .bak'a tasinir; ana dosya bu ana kadar
+      yerinde kalir. }
+    if FileExists(APath) then
+    begin
+      bak := APath + '.bak';
+      bakTmp := VDbTempPath(bak);
+      if not CopyBak(APath, bakTmp) then
+      begin
+        SysUtils.DeleteFile(bakTmp);
+        SysUtils.DeleteFile(tmp);
+        Exit;
+      end;
+      if not VDbReplaceFile(bakTmp, bak) then
+      begin
+        SysUtils.DeleteFile(bakTmp);
+        SysUtils.DeleteFile(tmp);
+        AErr := 'yedek dosya yerine konulamadi: ' + bak;
+        Exit;
+      end;
+    end;
+
+    if not VDbReplaceFile(tmp, APath) then
+    begin
+      SysUtils.DeleteFile(tmp);
+      AErr := 'yeni surum yerine konulamadi: ' + APath;
+      Exit;
+    end;
+    replaced := True;
+
+    if not VDbFlushDir(dir) then
+    begin
+      { Dosya yerinde ama dizin girdisi kalici olmayabilir. Bunu BASARI
+        diye bildirmeyiz; cagiran fail-closed davranir ve bir sonraki
+        islem diskten taze yukledigi icin bellek/disk kendini duzeltir. }
+      AErr := 'dizin fsync basarisiz (kalicilik garanti edilemez): ' + dir;
+      Exit;
+    end;
+    Result := True;
+  except
+    on E: Exception do
+    begin
+      AErr := 'defter yazimi basarisiz: ' + E.Message;
+      if not replaced then SysUtils.DeleteFile(tmp);
+      Result := False;
+    end;
+  end;
+end;
+
+constructor TVdbStoreLock.Create;
+begin
+  inherited Create;
+  FStream := nil;
+  FLocked := False;
+  FInCs := False;
+end;
+
+destructor TVdbStoreLock.Destroy;
+begin
+  Release;
+  inherited Destroy;
+end;
+
+function TVdbStoreLock.Acquire(const ALockPath: string;
+  ATimeoutMs: Cardinal; out AErr: string): Boolean;
+var
+  waited: Cardinal;
+begin
+  Result := False;
+  AErr := '';
+  if FLocked then
+  begin
+    Result := True;
+    Exit;
+  end;
+  StoreCsInit;
+  EnterCriticalSection(GStoreCs);
+  FInCs := True;
+  try
+    try
+      { Sabit losyon dosyasi DEGIL: her defter kendi .lock dosyasini
+        kullanir, boylece olay gunlugu ile is defteri birbirini kilitlemez. }
+      if FileExists(ALockPath) then
+        FStream := VDbOpenStreamNoFlock(ALockPath, False, False, 'storelock')
+      else
+        FStream := VDbOpenStreamNoFlock(ALockPath, False, True, 'storelock');
+    except
+      on E: Exception do
+      begin
+        AErr := 'kilit dosyasi acilamadi: ' + E.Message;
+        Release;
+        Exit;
+      end;
+    end;
+
+    waited := 0;
+    while not VDbLockStream(FStream) do
+    begin
+      if waited >= ATimeoutMs then
+      begin
+        AErr := Format('defter kilidi alinamadi (%d ms beklenildi): %s',
+          [ATimeoutMs, ALockPath]);
+        Release;
+        Exit;
+      end;
+      Sleep(2);
+      Inc(waited, 2);
+    end;
+    FLocked := True;
+    Result := True;
+  except
+    on E: Exception do
+    begin
+      AErr := 'kilit alinamadi: ' + E.Message;
+      Release;
+    end;
+  end;
+end;
+
+procedure TVdbStoreLock.Release;
+begin
+  if FStream <> nil then
+  begin
+    if FLocked then
+    begin
+      VDbUnlockStream(FStream);
+      FLocked := False;
+    end;
+    FreeAndNil(FStream);
+  end;
+  if FInCs then
+  begin
+    FInCs := False;
+    LeaveCriticalSection(GStoreCs);
+  end;
 end;
 
 end.

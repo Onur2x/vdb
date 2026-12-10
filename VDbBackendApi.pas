@@ -107,6 +107,15 @@ type
       TableFilter: Integer);
   end;
 
+  { SKILL16: depo anahtarinin SALT OKUNUR saglayicisi. R-06 geregi
+    IVDbBackend'e metot EKLENMEZ; istege bagli yetenek AYRI arayuzdedir.
+    Sifreli olay defteri amac-bagli anahtar turetmek icin ham anahtari
+    buradan alir. Duz metin depoda bos dizi doner. }
+  IVdbStoreKeyProvider = interface
+    ['{7C1E4B92-3D5A-4F87-A6E2-9B0D5C3F8A21}']
+    function GetStoreKey: TBytes;
+  end;
+
   { Motorun SQL katmanina sundugu tam yuzey. VDbTable'in bugun TVDb
     uzerinden yaptigi cagrilarin tamami burada; boylece motor degisir,
     ust katman degismez. }

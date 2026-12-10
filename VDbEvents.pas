@@ -38,20 +38,37 @@ unit VDbEvents;
 interface
 
 uses
-  SysUtils, Classes, DateUtils;
+  SysUtils, Classes, DateUtils, VDbSync, VDbCryptoCore, VDbCryptoRandom,
+  VDbBase64;
 
 const
   VDB_EVENTS_FILE = 'vdb_events.log';
   VDB_EVENTS_MAGIC = 'VDBEVENTS 1';
   VDB_SUBS_FILE = 'vdb_subs.txt';
   VDB_SUBS_MAGIC = 'VDBSUBS 1';
+  { SKILL16 sifreli bicim (ayni dosya, farkli baslik). Ic ice duz metin
+    ayni eski bicimdir; sifreleme tum dosyayi sarar. }
+  VDB_EVENTS_ENC_MAGIC = 'VDBEVTENC 1';
+  VDB_SUBS_ENC_MAGIC = 'VDBSUBSENC 1';
+  VDB_EV_ENC_NONCE = 16;
+  VDB_EV_ENC_TAG = 32;
   { Retansiyon ust siniri: asilinca PUBLISH reddedilir (sessiz kirpma YOK). }
   VDB_EVENTS_MAX = 100000;
   VDB_EV_MAX_CHANNEL = 128;
   VDB_EV_MAX_PAYLOAD = 4096;
   VDB_EV_MAX_SUBNAME = 64;
+  { SKILL16: defter kilidi icin en fazla bekleme. Kilit alinamazsa islem
+    FAIL-CLOSED hata verir (kilitsiz yazim yok). }
+  VDB_STORE_LOCK_TIMEOUT_MS = 10000;
 
 type
+  { Amac-bagli anahtar turetimi (VDbChangeLog ile ayni desen). }
+  TVdbEvCrypto = record
+    Encrypted: Boolean;
+    EncKey: TBytes;
+    MacKey: TBytes;
+    KeyId: QWord;
+  end;
   TVdbEvent = record
     Seq: Int64;
     Channel: string;
@@ -79,13 +96,31 @@ type
     FLastErr: string;
     { Bir sonraki olaya verilecek seq. FEvents bos ise 1'dir. }
     FNextSeq: Int64;
+    { SKILL16: amac-bagli anahtar (bos = duz metin defter, eski davranis). }
+    FCrypto: TVdbEvCrypto;
+    FMigratedPlain: Boolean;
     function IndexOfSub(const AName: string): Integer;
     procedure Seed;
+    { SKILL16: mutasyonun TAMAMI ortak kilit altinda ve diskten TAZE
+      yuklenmis durum uzerinden yapilir. Boylece iki surec/thread ayni
+      seq'i uretemez ve birbirinin guncellemesini ezemez. }
+    function BeginWrite(out AGuard: TVdbStoreLock; out AErr: string): Boolean;
+    { Iki dosya bicimini de cozer: duz metin (eski) veya sifreli zarf. }
+    function SaveOne(const APath, APlainMagic, AEncMagic: string;
+      SL: TStringList; out AErr: string): Boolean;
+    function LoadOne(const APath, APlainMagic, AEncMagic: string;
+      AMigratePlain: Boolean; out ASL: TStringList; out AErr: string): Boolean;
   public
-    constructor Create(const AEventsPath, ASubsPath: string);
+    constructor Create(const AEventsPath, ASubsPath: string;
+      const AKey: TBytes = nil);
     { Iki dosyayi da okur. Dosya yoksa bos (hata degil). Bozuk satir,
-      azalan seq veya gunlugun ilerisinde imlec -> False + LastError. }
-    function Load: Boolean;
+      azalan seq veya gunlugun ilerisinde imlec -> False + LastError.
+      Sifreli depoda duz metin dosya ancak AMigratePlain=True ise kabul
+      edilir (acik migration); aksi halde FAIL-CLOSED. }
+    function Load(AMigratePlain: Boolean = False): Boolean;
+    { Acik migration: duz metin dosyalari okuyup sifreli bicimde yeniden
+      yazar. Basarisizlikta eski dosya DEGISMEZ (atomik yazim). }
+    function MigratePlaintext(out AErr: string): Boolean;
     function SaveEvents: Boolean;
     function SaveSubs: Boolean;
     function LastError: string;
@@ -181,11 +216,220 @@ begin
   Result.Add(cur);
 end;
 
-constructor TVdbEventStore.Create(const AEventsPath, ASubsPath: string);
+function EvStrBytes(const S: string): TBytes;
+var
+  i: Integer;
+begin
+  SetLength(Result, Length(S));
+  for i := 1 to Length(S) do
+    Result[i - 1] := Ord(S[i]);
+end;
+
+function EvBytesStr(const B: TBytes): string;
+var
+  i: Integer;
+begin
+  SetLength(Result, Length(B));
+  for i := 1 to Length(B) do
+    Result[i] := Chr(B[i - 1]);
+end;
+
+procedure EvDerive(const AKey: TBytes; out C: TVdbEvCrypto);
+var
+  master, h: TBytes;
+begin
+  FillChar(C, SizeOf(C), 0);
+  if Length(AKey) = 0 then Exit;
+  if Length(AKey) > 64 then
+    master := VDbSha256(AKey)
+  else
+  begin
+    SetLength(master, Length(AKey));
+    Move(AKey[0], master[0], Length(AKey));
+  end;
+  C.Encrypted := True;
+  { Amac bagi: olay deposu anahtari gunluk/replikasyon anahtarlarindan
+    AYRI turetilir (ayni ham anahtar farkli amaclarda kullanilmaz). }
+  C.EncKey := VDbHmacSha256(master, EvStrBytes('VDBEVT-ENC-v1'));
+  C.MacKey := VDbHmacSha256(master, EvStrBytes('VDBEVT-MAC-v1'));
+  h := VDbSha256(master);
+  Move(h[0], C.KeyId, 8);
+end;
+
+function EvMacEqual(const A, B: TBytes): Boolean;
+var
+  i, d: Integer;
+begin
+  Result := False;
+  if (Length(A) <> Length(B)) or (Length(A) = 0) then Exit;
+  d := 0;
+  for i := 0 to High(A) do
+    d := d or (A[i] xor B[i]);
+  Result := d = 0;
+end;
+
+{ Bozuk base64 istisna firlatabilir; cozme yolu FAIL-CLOSED. }
+function EvB64Dec(const S: string): TBytes;
+begin
+  Result := nil;
+  try
+    Result := VDbBase64Decode(S);
+  except
+    Result := nil;
+  end;
+end;
+
+{ 16 haneli onaltilik keyid -> QWord. Gecersizse 0 (hicbir gercek keyid 0
+  degildir: SHA-256'nin ilk 8 bayti 0 olabilir ama pratikte test edilir;
+  yanlis anahtar yine MAC'te reddedilir). }
+function EvHexQWord(const S: string): QWord;
+var
+  i: Integer;
+  d: Integer;
+begin
+  Result := 0;
+  if Length(S) <> 16 then Exit;
+  for i := 1 to 16 do
+  begin
+    case S[i] of
+      '0'..'9': d := Ord(S[i]) - Ord('0');
+      'a'..'f': d := Ord(S[i]) - Ord('a') + 10;
+      'A'..'F': d := Ord(S[i]) - Ord('A') + 10;
+    else
+      Exit;
+    end;
+    Result := (Result shl 4) or QWord(d);
+  end;
+end;
+
+{ Duz metin satirlarini sifreli zarfa cevirip ATOMİK yazar.
+  Zarf (tamamı ASCII):
+    <ENC_MAGIC>
+    keyid <16 hex>
+    nonce <b64>
+    tag   <b64>
+    <b64 sifreli govde>
+  MAC: keyid+nonce+govde satirlarinin ham baytlari uzerinde. Nonce her
+  yazimda CSPRNG'den gelir; ayni anahtar altinda tekrar ihtimali ihmal
+  edilebilir. Uretilemezse yazim FAIL-CLOSED. }
+function EvEncryptLines(const AEncMagic: string; SL: TStringList;
+  const C: TVdbEvCrypto; out ALines: TStringList; out AErr: string): Boolean;
+var
+  plain, nonce, ct, mac, macIn: TBytes;
+  ctx: TVdbAes256Ctr;
+begin
+  Result := False;
+  AErr := '';
+  ALines := nil;
+  plain := EvStrBytes(SL.Text);
+  nonce := nil;
+  if not VDbCryptoOsRandomBytes(nonce, VDB_EV_ENC_NONCE) then
+  begin
+    AErr := 'olay deposu: nonce uretilemedi (CSPRNG), sifreli yazim durduruldu';
+    Exit;
+  end;
+  SetLength(ct, Length(plain));
+  if Length(plain) > 0 then
+  begin
+    VDbAes256CtrInit(C.EncKey, @nonce[0], ctx);
+    VDbAes256CtrCrypt(ctx, @plain[0], @ct[0], Length(plain));
+  end;
+  { MAC girdisi: baslik (tag satiri haric) + govde. }
+  macIn := EvStrBytes(AEncMagic + #10 + 'keyid ' + IntToHex(C.KeyId, 16) +
+    #10 + 'nonce ' + string(VDbBase64Encode(nonce)) + #10);
+  SetLength(macIn, Length(macIn) + Length(ct));
+  if Length(ct) > 0 then
+    Move(ct[0], macIn[Length(macIn) - Length(ct)], Length(ct));
+  mac := VDbHmacSha256(C.MacKey, macIn);
+  ALines := TStringList.Create;
+  ALines.Add(AEncMagic);
+  ALines.Add('keyid ' + IntToHex(C.KeyId, 16));
+  ALines.Add('nonce ' + string(VDbBase64Encode(nonce)));
+  ALines.Add('tag ' + string(VDbBase64Encode(mac)));
+  ALines.Add(string(VDbBase64Encode(ct)));
+  Result := True;
+end;
+
+{ Sifreli zarfi cozer. Tag ONCE dogrulanir; yanlis anahtar, degistirilmis
+  veya kesilmis dosya -> False (duz metin sizintisi yok). }
+function EvDecryptLines(const AEncMagic: string; SL: TStringList;
+  const C: TVdbEvCrypto; out APlain: TStringList; out AErr: string): Boolean;
+var
+  i: Integer;
+  nonceB, tagB, ctB, mac, macIn: TBytes;
+  keyId: QWord;
+  ctx: TVdbAes256Ctr;
+  ctStr, nonceStr, keyIdStr: string;
+begin
+  Result := False;
+  AErr := '';
+  APlain := nil;
+  if SL.Count < 5 then
+  begin
+    AErr := 'olay deposu: sifreli dosya eksik/kesilmis';
+    Exit;
+  end;
+  if Trim(SL[0]) <> AEncMagic then
+  begin
+    AErr := 'olay deposu: sifreli baslik gecersiz';
+    Exit;
+  end;
+  keyIdStr := Copy(Trim(SL[1]), 7, 64);
+  nonceStr := Copy(Trim(SL[2]), 7, 4096);
+  if (not SameText(Copy(Trim(SL[1]), 1, 6), 'keyid ')) or
+     (not SameText(Copy(Trim(SL[2]), 1, 6), 'nonce ')) or
+     (not SameText(Copy(Trim(SL[3]), 1, 4), 'tag ')) then
+  begin
+    AErr := 'olay deposu: sifreli zarf alanlari gecersiz';
+    Exit;
+  end;
+  nonceB := EvB64Dec(nonceStr);
+  tagB := EvB64Dec(Copy(Trim(SL[3]), 5, 4096));
+  ctStr := '';
+  for i := 4 to SL.Count - 1 do
+    ctStr := ctStr + Trim(SL[i]);
+  ctB := EvB64Dec(ctStr);
+  if (Length(nonceB) <> VDB_EV_ENC_NONCE) or (Length(tagB) <> VDB_EV_ENC_TAG) then
+  begin
+    AErr := 'olay deposu: sifreli zarf uzunlugu gecersiz';
+    Exit;
+  end;
+  { Anahtar kimligi: yanlis anahtar erken ve NET reddedilir. }
+  keyId := EvHexQWord(keyIdStr);
+  if keyId <> C.KeyId then
+  begin
+    AErr := 'olay deposu: yanlis anahtar (keyid uyusmuyor)';
+    Exit;
+  end;
+  macIn := EvStrBytes(AEncMagic + #10 + Trim(SL[1]) + #10 + Trim(SL[2]) + #10);
+  SetLength(macIn, Length(macIn) + Length(ctB));
+  if Length(ctB) > 0 then
+    Move(ctB[0], macIn[Length(macIn) - Length(ctB)], Length(ctB));
+  mac := VDbHmacSha256(C.MacKey, macIn);
+  if not EvMacEqual(mac, tagB) then
+  begin
+    AErr := 'olay deposu: dosya degistirilmis veya anahtar yanlis (MAC uyusmuyor)';
+    Exit;
+  end;
+  SetLength(ctB, Length(ctB));
+  if Length(ctB) > 0 then
+  begin
+    VDbAes256CtrInit(C.EncKey, @nonceB[0], ctx);
+    VDbAes256CtrCrypt(ctx, @ctB[0], @ctB[0], Length(ctB));
+  end;
+  APlain := TStringList.Create;
+  APlain.Text := EvBytesStr(ctB);
+  Result := True;
+end;
+
+constructor TVdbEventStore.Create(const AEventsPath, ASubsPath: string;
+  const AKey: TBytes);
 begin
   inherited Create;
   FEventsPath := AEventsPath;
   FSubsPath := ASubsPath;
+  EvDerive(AKey, FCrypto);
+  FMigratedPlain := False;
   Seed;
 end;
 
@@ -200,6 +444,29 @@ end;
 function TVdbEventStore.LastError: string;
 begin
   Result := FLastErr;
+end;
+
+function TVdbEventStore.BeginWrite(out AGuard: TVdbStoreLock;
+  out AErr: string): Boolean;
+begin
+  Result := False;
+  AErr := '';
+  AGuard := TVdbStoreLock.Create;
+  if not AGuard.Acquire(FEventsPath + '.lock', VDB_STORE_LOCK_TIMEOUT_MS, AErr) then
+  begin
+    FreeAndNil(AGuard);
+    AErr := 'olay deposu kilitlenemedi: ' + AErr;
+    Exit;
+  end;
+  { Kilit altinda DISKTEN taze yukle: bellekteki bayat kopya uzerine
+    yazmak kayip guncelleme demektir. }
+  if not Load then
+  begin
+    AErr := 'olay deposu okunamadi: ' + FLastErr;
+    FreeAndNil(AGuard);
+    Exit;
+  end;
+  Result := True;
 end;
 
 function TVdbEventStore.EventCount: Integer;
@@ -242,37 +509,141 @@ begin
   Result := IndexOfSub(AName);
 end;
 
-function TVdbEventStore.Load: Boolean;
+function TVdbEventStore.SaveOne(const APath, APlainMagic, AEncMagic: string;
+  SL: TStringList; out AErr: string): Boolean;
+var
+  enc: TStringList;
+begin
+  Result := False;
+  AErr := '';
+  if not FCrypto.Encrypted then
+  begin
+    Result := VDbStoreWriteLines(APath, SL, AErr);
+    Exit;
+  end;
+  enc := nil;
+  try
+    if not EvEncryptLines(AEncMagic, SL, FCrypto, enc, AErr) then Exit;
+    Result := VDbStoreWriteLines(APath, enc, AErr);
+  finally
+    if enc <> nil then enc.Free;
+  end;
+end;
+
+function TVdbEventStore.LoadOne(const APath, APlainMagic, AEncMagic: string;
+  AMigratePlain: Boolean; out ASL: TStringList; out AErr: string): Boolean;
+var
+  raw: TStringList;
+  head: string;
+  bakOk: Boolean;
+begin
+  Result := False;
+  AErr := '';
+  ASL := nil;
+  if not FileExists(APath) then Exit(True);   // dosya yok = bos defter
+  raw := TStringList.Create;
+  try
+    try
+      raw.LoadFromFile(APath);
+    except
+      on E: Exception do
+      begin
+        AErr := 'defter okunamadi: ' + E.Message;
+        Exit;
+      end;
+    end;
+    if raw.Count = 0 then
+    begin
+      AErr := 'defter bos';
+      Exit;
+    end;
+    head := Trim(raw[0]);
+    if head = AEncMagic then
+    begin
+      { Sifreli dosya: anahtar YOKSA duz metne dusmek yerine reddet. }
+      if not FCrypto.Encrypted then
+      begin
+        AErr := 'defter sifreli ama anahtar verilmedi (duz metin fallback yok)';
+        Exit;
+      end;
+      Result := EvDecryptLines(AEncMagic, raw, FCrypto, ASL, AErr);
+      Exit;
+    end;
+    if head = APlainMagic then
+    begin
+      { Sifreli depoda duz metin ancak ACIK migration ile okunur. }
+      if FCrypto.Encrypted and (not AMigratePlain) then
+      begin
+        AErr := 'defter duz metin ama depo sifreli (once acik migration gerekli)';
+        Exit;
+      end;
+      ASL := TStringList.Create;
+      ASL.Assign(raw);
+      Result := True;
+      Exit;
+    end;
+    { SKILL16: ana dosya bozuksa .bak kurtarma ONCELIGI: ana gecerliyse
+      .bak'a dokunulmaz; ana bozuksa .bak okunur ve not dusulur. }
+    bakOk := False;
+    if FileExists(APath + '.bak') then
+    begin
+      raw.Clear;
+      try
+        raw.LoadFromFile(APath + '.bak');
+      except
+        bakOk := False;
+      end;
+      if (raw.Count > 0) and (Trim(raw[0]) = AEncMagic) then
+      begin
+        if FCrypto.Encrypted then
+          bakOk := EvDecryptLines(AEncMagic, raw, FCrypto, ASL, AErr);
+      end
+      else if (raw.Count > 0) and (Trim(raw[0]) = APlainMagic) then
+      begin
+        if (not FCrypto.Encrypted) or AMigratePlain then
+        begin
+          ASL := TStringList.Create;
+          ASL.Assign(raw);
+          bakOk := True;
+        end;
+      end;
+    end;
+    if bakOk then
+    begin
+      AErr := 'ana defter bozuk, ".bak" surumunden kurtarildi';
+      Result := True;
+      Exit;
+    end;
+    AErr := 'defter basligi gecersiz (beklenen "' + APlainMagic + '" veya "' +
+      AEncMagic + '")';
+  finally
+    raw.Free;
+  end;
+end;
+
+function TVdbEventStore.Load(AMigratePlain: Boolean): Boolean;
 var
   sl, f: TStringList;
   i: Integer;
   ev: TVdbEvent;
   sb: TVdbSubscription;
+  lerr: string;
 begin
   Result := False;
   FLastErr := '';
+  FMigratedPlain := False;
   Seed;
 
   { --- 1) olay gunlugu --- }
-  if FileExists(FEventsPath) then
+  if not LoadOne(FEventsPath, VDB_EVENTS_MAGIC, VDB_EVENTS_ENC_MAGIC,
+    AMigratePlain, sl, lerr) then
   begin
-    sl := TStringList.Create;
+    FLastErr := 'olay gunlugu: ' + lerr;
+    Exit(False);
+  end;
+  if sl <> nil then
+  begin
     try
-      try
-        sl.LoadFromFile(FEventsPath);
-      except
-        on E: Exception do
-        begin
-          FLastErr := 'olay gunlugu okunamadi: ' + E.Message;
-          Exit(False);
-        end;
-      end;
-      if (sl.Count = 0) or (Trim(sl[0]) <> VDB_EVENTS_MAGIC) then
-      begin
-        FLastErr := 'olay gunlugu basligi gecersiz (beklenen "' +
-          VDB_EVENTS_MAGIC + '")';
-        Exit(False);
-      end;
       for i := 1 to sl.Count - 1 do
       begin
         if Trim(sl[i]) = '' then Continue;
@@ -313,25 +684,15 @@ begin
   end;
 
   { --- 2) abonelik defteri --- }
-  if FileExists(FSubsPath) then
+  if not LoadOne(FSubsPath, VDB_SUBS_MAGIC, VDB_SUBS_ENC_MAGIC,
+    AMigratePlain, sl, lerr) then
   begin
-    sl := TStringList.Create;
+    FLastErr := 'abonelik defteri: ' + lerr;
+    Exit(False);
+  end;
+  if sl <> nil then
+  begin
     try
-      try
-        sl.LoadFromFile(FSubsPath);
-      except
-        on E: Exception do
-        begin
-          FLastErr := 'abonelik defteri okunamadi: ' + E.Message;
-          Exit(False);
-        end;
-      end;
-      if (sl.Count = 0) or (Trim(sl[0]) <> VDB_SUBS_MAGIC) then
-      begin
-        FLastErr := 'abonelik defteri basligi gecersiz (beklenen "' +
-          VDB_SUBS_MAGIC + '")';
-        Exit(False);
-      end;
       for i := 1 to sl.Count - 1 do
       begin
         if Trim(sl[i]) = '' then Continue;
@@ -384,42 +745,46 @@ begin
   Result := True;
 end;
 
-{ Ortak ".tmp -> .bak -> rename" yazimi. Tek bir dosya icin. }
-function VdbEventSaveFile(const APath: string; SL: TStringList;
-  out AErr: string): Boolean;
-var
-  tmp, bak: string;
+{ Acik migration: duz metin defterleri okuyup sifreli yaz. Yazim atomik
+  oldugu icin yarida kalirsa ESKI gecerli dosya yerinde kalir; bir sonraki
+  acilis yine "once acik migration gerekli" der (sessiz kabul yok). }
+function TVdbEventStore.MigratePlaintext(out AErr: string): Boolean;
 begin
   Result := False;
   AErr := '';
-  tmp := APath + '.tmp';
-  bak := APath + '.bak';
-  try
-    SL.SaveToFile(tmp);
-  except
-    on E: Exception do
-    begin
-      AErr := 'dosya yazilamadi: ' + E.Message;
-      Exit(False);
-    end;
-  end;
-  { Eski dosya silinmez, .bak olarak saklanir (veri kaybi yok). }
-  if FileExists(APath) then
+  if not FCrypto.Encrypted then
   begin
-    if FileExists(bak) then SysUtils.DeleteFile(bak);
-    if not RenameFile(APath, bak) then
-    begin
-      AErr := 'eski surum .bak yapilamadi: ' + APath;
-      Exit(False);
-    end;
+    AErr := 'migration icin anahtar gerekli (depo duz metin)';
+    Exit;
   end;
-  if not RenameFile(tmp, APath) then
+  if not Load(True) then
   begin
-    AErr := 'yeni surum yazilamadi: ' + APath;
-    Exit(False);
+    AErr := 'migration okunamadi: ' + FLastErr;
+    Exit;
   end;
+  if not SaveEvents then
+  begin
+    AErr := 'migration yazilamadi: ' + FLastErr;
+    Exit;
+  end;
+  if not SaveSubs then
+  begin
+    AErr := 'migration yazilamadi: ' + FLastErr;
+    Exit;
+  end;
+  { Yazimdan sonra sifreli bicimle yeniden okuyup dogrula. }
+  if not Load then
+  begin
+    AErr := 'migration dogrulanamadi: ' + FLastErr;
+    Exit;
+  end;
+  AErr := '';
   Result := True;
 end;
+
+{ SKILL16: yazim artik tek yol (VDbSync.VDbStoreWriteLines): benzersiz
+  tmp + fsync + .bak + atomik replace + dizin fsync. Eski yerel
+  "tmp -> bak -> rename" kopyasi kaldirildi; iki uygulama riski yoktu. }
 
 function TVdbEventStore.SaveEvents: Boolean;
 var
@@ -434,7 +799,8 @@ begin
     for i := 0 to High(FEvents) do
       sl.Add(IntToStr(FEvents[i].Seq) + #9 + Esc(FEvents[i].Channel) + #9 +
         IntToStr(FEvents[i].PublishedUnix) + #9 + Esc(FEvents[i].Payload));
-    Result := VdbEventSaveFile(FEventsPath, sl, FLastErr);
+    Result := SaveOne(FEventsPath, VDB_EVENTS_MAGIC, VDB_EVENTS_ENC_MAGIC, sl,
+      FLastErr);
   finally
     sl.Free;
   end;
@@ -455,7 +821,8 @@ begin
         IntToStr(FSubs[i].Cursor) + #9 + IntToStr(FSubs[i].CreatedUnix) + #9 +
         IntToStr(FSubs[i].Delivered) + #9 +
         IntToStr(FSubs[i].LastDeliveredUnix));
-    Result := VdbEventSaveFile(FSubsPath, sl, FLastErr);
+    Result := SaveOne(FSubsPath, VDB_SUBS_MAGIC, VDB_SUBS_ENC_MAGIC, sl,
+      FLastErr);
   finally
     sl.Free;
   end;
@@ -467,6 +834,8 @@ var
   ch: string;
   ev: TVdbEvent;
   n: Integer;
+  guard: TVdbStoreLock;
+  lerr: string;
 begin
   Result := False;
   ASeq := 0;
@@ -487,33 +856,44 @@ begin
     AErr := Format('olay yuku en fazla %d karakter olabilir', [VDB_EV_MAX_PAYLOAD]);
     Exit;
   end;
-  if Length(FEvents) >= VDB_EVENTS_MAX then
+  if not BeginWrite(guard, lerr) then
   begin
-    { Fail-closed: sessizce eski olayi dusurmek "kayip" demektir. }
-    AErr := Format('olay gunlugu dolu (%d olay): en eski olay silinmedi, ' +
-      'yeni olay REDDEDILDI', [VDB_EVENTS_MAX]);
+    AErr := lerr;
     Exit;
   end;
+  try
+    { SKILL16: kapasite karari TAZE durum uzerinden verilir. }
+    if Length(FEvents) >= VDB_EVENTS_MAX then
+    begin
+      { Fail-closed: sessizce eski olayi dusurmek "kayip" demektir. }
+      AErr := Format('olay gunlugu dolu (%d olay): en eski olay silinmedi, ' +
+        'yeni olay REDDEDILDI', [VDB_EVENTS_MAX]);
+      Exit;
+    end;
 
-  ev.Seq := FNextSeq;
-  ev.Channel := ch;
-  ev.Payload := APayload;
-  ev.PublishedUnix := ANowUnix;
+    ev.Seq := FNextSeq;
+    ev.Channel := ch;
+    ev.Payload := APayload;
+    ev.PublishedUnix := ANowUnix;
 
-  n := Length(FEvents);
-  SetLength(FEvents, n + 1);
-  FEvents[n] := ev;
-  Inc(FNextSeq);
-  if not SaveEvents then
-  begin
-    { Bellek/disk uyusmazligi birakma: eklenen olayi geri al. }
-    SetLength(FEvents, n);
-    Dec(FNextSeq);
-    AErr := 'olay gunlugu yazilamadi: ' + FLastErr;
-    Exit;
+    n := Length(FEvents);
+    SetLength(FEvents, n + 1);
+    FEvents[n] := ev;
+    Inc(FNextSeq);
+    if not SaveEvents then
+    begin
+      { Bellek/disk uyusmazligi birakma: eklenen olayi geri al. }
+      SetLength(FEvents, n);
+      Dec(FNextSeq);
+      AErr := 'olay gunlugu yazilamadi: ' + FLastErr;
+      Exit;
+    end;
+    ASeq := ev.Seq;
+    Result := True;
+  finally
+    guard.Release;
+    guard.Free;
   end;
-  ASeq := ev.Seq;
-  Result := True;
 end;
 
 function TVdbEventStore.Subscribe(const AName, AChannel: string;
@@ -521,6 +901,8 @@ function TVdbEventStore.Subscribe(const AName, AChannel: string;
 var
   nm, ch: string;
   sb: TVdbSubscription;
+  guard: TVdbStoreLock;
+  lerr: string;
 begin
   Result := False;
   AErr := '';
@@ -546,48 +928,75 @@ begin
     AErr := Format('kanal adi en fazla %d karakter olabilir', [VDB_EV_MAX_CHANNEL]);
     Exit;
   end;
-  if IndexOfSub(nm) >= 0 then
+  if not BeginWrite(guard, lerr) then
   begin
-    AErr := Format('"%s" adli abonelik zaten var', [nm]);
+    AErr := lerr;
     Exit;
   end;
+  try
+    { SKILL16: tekrar kontrolu ve imlec TAZE durumdan hesaplanir. }
+    if IndexOfSub(nm) >= 0 then
+    begin
+      AErr := Format('"%s" adli abonelik zaten var', [nm]);
+      Exit;
+    end;
 
-  sb.Name := nm;
-  sb.Channel := ch;
-  { Gecmis olaylar teslim edilmez: imlec = su anki son seq. }
-  sb.Cursor := FNextSeq - 1;
-  sb.CreatedUnix := ANowUnix;
-  sb.Delivered := 0;
-  sb.LastDeliveredUnix := 0;
+    sb.Name := nm;
+    sb.Channel := ch;
+    { Gecmis olaylar teslim edilmez: imlec = su anki son seq. }
+    sb.Cursor := FNextSeq - 1;
+    sb.CreatedUnix := ANowUnix;
+    sb.Delivered := 0;
+    sb.LastDeliveredUnix := 0;
 
-  SetLength(FSubs, Length(FSubs) + 1);
-  FSubs[High(FSubs)] := sb;
-  if not SaveSubs then
-  begin
-    SetLength(FSubs, Length(FSubs) - 1);
-    AErr := 'abonelik defteri yazilamadi: ' + FLastErr;
-    Exit;
+    SetLength(FSubs, Length(FSubs) + 1);
+    FSubs[High(FSubs)] := sb;
+    if not SaveSubs then
+    begin
+      SetLength(FSubs, Length(FSubs) - 1);
+      AErr := 'abonelik defteri yazilamadi: ' + FLastErr;
+      Exit;
+    end;
+    Result := True;
+  finally
+    guard.Release;
+    guard.Free;
   end;
-  Result := True;
 end;
 
 function TVdbEventStore.Unsubscribe(const AName: string): Boolean;
 var
   i, k: Integer;
+  guard: TVdbStoreLock;
+  lerr: string;
 begin
   Result := False;
   FLastErr := '';
-  i := IndexOfSub(AName);
-  if i < 0 then Exit;
-  for k := i to High(FSubs) - 1 do
-    FSubs[k] := FSubs[k + 1];
-  SetLength(FSubs, Length(FSubs) - 1);
-  if not SaveSubs then
+  if not BeginWrite(guard, lerr) then
   begin
-    FLastErr := 'abonelik defteri yazilamadi: ' + FLastErr;
-    Exit(False);
+    FLastErr := lerr;
+    Exit;
   end;
-  Result := True;
+  try
+    i := IndexOfSub(AName);
+    if i < 0 then
+    begin
+      FLastErr := 'abonelik bulunamadi: ' + AName;
+      Exit;
+    end;
+    for k := i to High(FSubs) - 1 do
+      FSubs[k] := FSubs[k + 1];
+    SetLength(FSubs, Length(FSubs) - 1);
+    if not SaveSubs then
+    begin
+      FLastErr := 'abonelik defteri yazilamadi: ' + FLastErr;
+      Exit(False);
+    end;
+    Result := True;
+  finally
+    guard.Release;
+    guard.Free;
+  end;
 end;
 
 function TVdbEventStore.Poll(const AName: string; ALimit: Integer;
@@ -598,6 +1007,8 @@ var
   oldCursor, oldLast: Int64;
   take: TVdbEventArray;
   newCursor: Int64;
+  guard: TVdbStoreLock;
+  lerr: string;
 begin
   Result := False;
   AErr := '';
@@ -608,54 +1019,67 @@ begin
     AErr := 'limit pozitif olmali';
     Exit;
   end;
-  si := IndexOfSub(AName);
-  if si < 0 then
+  if not BeginWrite(guard, lerr) then
   begin
-    AErr := 'abonelik bulunamadi: ' + AName;
+    AErr := lerr;
     Exit;
   end;
+  try
+    { SKILL16: imlec TAZE durumdan okunur. Iki surec ayni abonelikte
+      yarissa ikincisi ilerlemis imleci gorur; eski imlecle birbirinin
+      ilerlemesini EZEMEZ. Yazim basarisizsa imlec ilerlemez. }
+    si := IndexOfSub(AName);
+    if si < 0 then
+    begin
+      AErr := 'abonelik bulunamadi: ' + AName;
+      Exit;
+    end;
 
-  oldCursor := FSubs[si].Cursor;
-  newCursor := oldCursor;
-  cnt := 0;
-  SetLength(take, 0);
-  for i := 0 to High(FEvents) do
-  begin
-    if cnt >= ALimit then Break;
-    if FEvents[i].Seq <= oldCursor then Continue;
-    if not SameText(FEvents[i].Channel, FSubs[si].Channel) then Continue;
-    SetLength(take, cnt + 1);
-    take[cnt] := FEvents[i];
-    newCursor := FEvents[i].Seq;
-    Inc(cnt);
-  end;
+    oldCursor := FSubs[si].Cursor;
+    newCursor := oldCursor;
+    cnt := 0;
+    SetLength(take, 0);
+    for i := 0 to High(FEvents) do
+    begin
+      if cnt >= ALimit then Break;
+      if FEvents[i].Seq <= oldCursor then Continue;
+      if not SameText(FEvents[i].Channel, FSubs[si].Channel) then Continue;
+      SetLength(take, cnt + 1);
+      take[cnt] := FEvents[i];
+      newCursor := FEvents[i].Seq;
+      Inc(cnt);
+    end;
 
-  if cnt = 0 then
-  begin
-    { Teslim edilecek yeni olay yok: imlec/dosya degismez. }
-    ACursor := oldCursor;
+    if cnt = 0 then
+    begin
+      { Teslim edilecek yeni olay yok: imlec/dosya degismez. }
+      ACursor := oldCursor;
+      Result := True;
+      Exit;
+    end;
+
+    oldDelivered := FSubs[si].Delivered;
+    oldLast := FSubs[si].LastDeliveredUnix;
+    FSubs[si].Cursor := newCursor;
+    FSubs[si].Delivered := oldDelivered + cnt;
+    FSubs[si].LastDeliveredUnix := ANowUnix;
+    if not SaveSubs then
+    begin
+      { Imlec ilerletilemedi: satirlari teslim edilmis saymak YANLIS olurdu. }
+      FSubs[si].Cursor := oldCursor;
+      FSubs[si].Delivered := oldDelivered;
+      FSubs[si].LastDeliveredUnix := oldLast;
+      AErr := 'abonelik defteri yazilamadi: ' + FLastErr;
+      Exit;
+    end;
+
+    AEvents := take;
+    ACursor := newCursor;
     Result := True;
-    Exit;
+  finally
+    guard.Release;
+    guard.Free;
   end;
-
-  oldDelivered := FSubs[si].Delivered;
-  oldLast := FSubs[si].LastDeliveredUnix;
-  FSubs[si].Cursor := newCursor;
-  FSubs[si].Delivered := oldDelivered + cnt;
-  FSubs[si].LastDeliveredUnix := ANowUnix;
-  if not SaveSubs then
-  begin
-    { Imlec ilerletilemedi: satirlari teslim edilmis saymak YANLIS olurdu. }
-    FSubs[si].Cursor := oldCursor;
-    FSubs[si].Delivered := oldDelivered;
-    FSubs[si].LastDeliveredUnix := oldLast;
-    AErr := 'abonelik defteri yazilamadi: ' + FLastErr;
-    Exit;
-  end;
-
-  AEvents := take;
-  ACursor := newCursor;
-  Result := True;
 end;
 
 end.

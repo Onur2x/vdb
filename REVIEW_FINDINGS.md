@@ -6791,6 +6791,131 @@ skaleri testle dogrulandi; BUFFERPOOL sayaclari `SHOW STATS` ile ayni
 kaynaktan ve havuz sayfa sayisi esitligi kontrol edildi; kirmizi kanit iki
 platformda ayni 12 kontrolu dusurdu; kapilar yesil).
 
+## 15. SKILL16 - Events/Jobs es zamanlilik, dayaniklilik ve sifreleme
+
+**Durum:** UYGULANDI. Iki platformda yesil; iki mutasyonla kirmizi kanit alindi
+ve geri alindi. **Commit/push yapilmadi** (Sartname §9.7).
+
+### 15.1 Kapsam ve tasarim karari
+
+SKILL16 dort dilimden olusuyordu: (A) es zamanlilik + dayaniklilik, (B)
+sifreleme, (C) job sozlesmesi, (D) kalici test kapisi + rapor. Onceki turlarda
+G4 (job) ve G5 (event) icin ayrilan defterlerin **paylasilan bir yazim yolu ve
+surec kilidi yoktu**: iki thread/surec ayni dosyaya yazdiginda kayip guncelleme,
+yarim dosya ve sessiz veri kaybi mumkundu. Ayrica event verisi duz metindi.
+
+Karar: **tek yazim yolu + tek kilit**. Tum defterler (events, subs, jobs,
+repl_v3) `VDbSync.VDbStoreWriteLines` uzerinden yazilir; mutasyon oncesi
+`TVdbStoreLock` alinir ve defter **diskten taze** yuklenir.
+
+### 15.2 Bulgular ve duzeltmeler
+
+1. **Ortak yazim yolu (`VDbSync.pas`).** `VDbStoreWriteLines` (~1059):
+   benzersiz `.tmp` (`VDbTempPath`) + fsync + eski dosyayi `.bak` + atomik
+   `VDbReplaceFile` + dizin fsync. Events/Jobs/ReplV3 icindeki yerel
+   "tmp -> bak -> rename" kopyalari **kaldirildi** (iki uygulama riski yok).
+2. **Surec kilidi (`VDbSync.pas` `TVdbStoreLock`, ~1218).** `<defter>.lock`
+   dosyasi uzerinde; 10 000 ms timeout. Kilit alinamazsa **fail-closed**
+   (`BeginWrite` False, mutasyon yok). Kilit altinda `Load` ile taze durum
+   okunur; bellek/disk kendini duzeltir.
+3. **Events sifreleme (`VDbEvents.pas`).** Amac-bagli anahtar turetmeli
+   (`VDBEVT-ENC-v1` / `VDBEVT-MAC-v1`) **AES-256-CTR + HMAC-SHA256**
+   (encrypt-then-MAC). Zarf `VDBEVTENC 1` / `VDBSUBSENC 1`; `keyid`, CSPRNG
+   16 bayt nonce ve MAC satiri. **MAC once dogrulanir**, sonra cozulur; hata
+   fail-closed (duz metin fallback YOK). Sifreli depoda duz metin yalniz acik
+   `MigratePlaintext` ile okunur.
+4. **`EvBytesStr` hata (kritik).** `B[i]` (0 tabanli dizi) yerine `B[i-1]`
+   kullanilmaliydi; yoksa cozum ilk bayti kaybediyor ve baslik `DBEVENTS 1`
+   oluyordu. Duzeltildi; T7/T8/T9'daki 8 yanlis hatanin kaynagi buydu.
+5. **Job defteri V2 (`VDbJobs.pas`).** Baslik `VDBJOBS 2`, 11 alan (onceki
+   9'a `run_id`, `run_state` eklendi). `VDBJOBS 1` okunur, yazim her zaman V2.
+   `RunDue` kilit altinda; is `running` isaretlenir, RunId yazilir; cokme
+   sonrasi yarim is "yarim kaldi" olarak gorunur ve tekrar calismaz.
+6. **Bozuk defter sessizce ezilmez.** `Save` basligi gecersizse reddeder;
+   tek istisna `.bak` kurtarma sonrasi onarimdir (`FRecoveredFromBak`).
+7. **Anahtar kaynagi.** `IVdbBackend` arayuzune metot **eklenmedi**; yeni
+   `IVdbStoreKeyProvider` (GUID `{7C1E4B92-3D5A-4F87-A6E2-9B0D5C3F8A21}`)
+   ile `VDbBackendV3.GetStoreKey` alinir; `VDbExecutor` bunu event deposuna
+   gecirir.
+8. **Backend/executor kilit disiplini.** `Create/Drop/AlterJob`
+   `BeginWrite` + mutate + `Save`; EventStore'un Publish/Subscribe/
+   Unsubscribe/Poll yollari `BeginWrite` kilitlidir.
+
+### 15.3 Degisen dosyalar
+
+Pascal kaynaklari:
+- `VDbSync.pas` - `VDbTempPath`, `VDbReplaceFile`, `VDbStoreWriteLines`,
+  `TVdbStoreLock` (Acquire/Release), test kancalari
+  (`VdbStoreWriteFailBeforeReplace`, `VdbFlushDirForceFail`).
+- `VDbEvents.pas` - sifreleme katmani, `SaveOne`/`LoadOne`, `.bak` kurtarma,
+  `Load(AMigratePlain)`, `MigratePlaintext`, kilitli mutasyonlar,
+  `EvBytesStr` duzeltmesi.
+- `VDbJobs.pas` - V2 defter, `BeginWrite`, V1+V2 okuma, `.bak` kurtarma,
+  guard'li `Save`, kilitli `RunDue`, yarim is kurtarma.
+- `VDbReplV3.pas` - yazim `VDbStoreWriteLines`e delege edildi.
+- `VDbBackendApi.pas` - `IVdbStoreKeyProvider`.
+- `VDbBackendV3.pas` - `GetStoreKey`.
+- `VDbExecutor.pas` - `EventStoreKey`, 5 Create cagrisi, job mutasyon kilidi.
+
+Test kaynaklari:
+- `tests/events_jobs_concurrency/ejc.lpr` - **yeni** paket (T1-T16).
+- `tests/repl_v3/repl_v3_stress.lpr` - kisa deterministik `gate` modu
+  (12 dongu + 4 es zamanli PUMP, 200 tasima).
+- `tests/run_gates.sh` - `repl_v3_stress` ve `events_jobs_concurrency`
+  kalici kapilari.
+
+### 15.4 Test sonuclari (ayri ayri)
+
+| Paket | Windows (fpc 3.2.4) | Linux/WSL (fpc 3.2.2) |
+|---|---|---|
+| `ejc.lpr` T1-T16 | BUILD=0, RUN=0, **91 PASS / 0 FAIL** | BUILD=0, RUN=0, **91 PASS / 0 FAIL** |
+| Mevcut suite | **332 PASS / 0 FAIL** | **332 PASS / 0 FAIL** |
+| `repl_v3_stress gate` | RUN=0, **PASS** (loops ~303 ms) | RUN=0, **PASS** (loops ~3999 ms) |
+| Hedefli kapilar (11) | **11/11 PASS** | - |
+| Regresyon kapilari (9) | **9/9 PASS** (sql_features 105/0, repl_v3 268/0) | - |
+
+`ejc` kapsami: iki thread PUBLISH (T1), iki surec PUBLISH (T2), iki surec POLL
+(T3), PUBLISH sirasinda kill (T4), POLL sirasinda kill (T5), bozuk dosya/.bak
+ve sifreli govde fail-closed (T6), sifreli CANARY + yanlis anahtar (T7/T8),
+es zamanli job Add (T9), iki host ayni isi ayni anda calistiramaz (T10), RunDue
+kill sonrasi yarim is (T11), yazim hatasi fail-closed (T12), bozuk job defteri
+uzerine yazilmaz (T13/T14), `.bak` kurtarma (T15), SQL yuzeyi (T16). SKIP/NOTRUN
+yoktur; 91 kontrolun tamami PASS.
+
+### 15.5 Kirmizi kanit (negatif kontroller)
+
+| Mutasyon | Dusen kontroller | Sonuc |
+|---|---|---|
+| `TVdbStoreLock.Acquire` basina `if True then Exit` (kilit devre disi) | T1 iki thread PUBLISH hatasiz, T1 50 olay kalici | **25 / 50**; "Dosya baska bir islem tarafindan kullaniliyor" |
+| `if not EvMacEqual(...)` -> `if False then` (MAC dogrulamasi kapali) | T6 sifreli govde bozulunca fail-closed; T8 degistirilmis dosya reddedilir; T8 tamper mesaji MAC | 3 FAIL |
+
+Her iki mutasyon `copy /y` + `fc /b` ile geri alindi; restore sonrasi iki
+platformda 91/0 tekrar teyit edildi. Testler tek yonlu degildir: mutasyon
+sirasinda ilgisiz kontroller PASS kaldi.
+
+### 15.6 Olculen sinirlar (gizlenmiyor)
+
+- **Teslimat sozlesmesi at-least-once**, exactly-once DEGIL. Push yoktur;
+  abone kendi imlecinden POLL eder, ayni olay yeniden gelebilir.
+- **Kilit dosyalari kalicidir** (`vdb_events.log.lock`, `vdb_jobs.txt.lock`)
+  DB dizininde kalir; dizin icerigini tam listeleyen eski araclar etkilenebilir.
+- **Dir-fsync hatasi replace SONRASINA denk gelebilir**: yazim basarisiz
+  raporlanir ama yeni dosya yerinde kalabilir (atomik geri alma yok). Bu yuzden
+  "eski dosya kesin korunur" iddiasi yalniz replace ONCESI hata icin gecerlidir.
+- **`.bak` kurtarma sonrasi onarim istisnasi**: basligi gecersiz ana defter
+  normalde ezilmez; yalniz `.bak`'tan basariyla kurtarilan defter onarim
+  amaciyla yazilabilir.
+- **Sifreleme AES-256-CTR + HMAC-SHA256**; `VDbCryptoCore`da GCM yok. Nonce
+  CSPRNG'dir; anahtar rotasyonu ve eski anahtarla okuma kapsam disidir.
+  Anahtar yalniz `IVdbStoreKeyProvider`den gelir; anahtar yoksa duz metin depo
+  kullanilir (acik tercih), yanlis anahtar fail-closed'dur.
+- **Zamanlayici yok**: `RunDue` host tarafindan cagrilmalidir; motor kendi
+  kendine tetiklemez.
+- **Uzun soak ayri komuttur**: `run_gates.sh` yalniz kisa deterministik
+  `gate` modunu kosar (hiz esigi yok).
+- Windows'ta `cthreads` gerekmez; WSL ObjFPC'de `{$IFDEF UNIX} cthreads`
+  zorunludur (yoksa "Runtime error 232").
+
 
 
 

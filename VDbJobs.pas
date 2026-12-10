@@ -18,26 +18,46 @@ unit VDbJobs;
     tum komutlar REDDEDILIR. Amac: bir "is" taniminin, veriyi sessizce
     degistiren keyfi SQL'e donusmesini engellemek.
 
-  KALICILIK:
+  KALICILIK (SKILL16):
     Duz metin defter (varsayilan: <db dizini>vdb_jobs.txt). Bicim:
-      ilk satir  VDBJOBS 1
+      ilk satir  VDBJOBS 2
       sonra her is icin TAB ile ayrilmis alanlar:
         name, command, interval_sec, enabled(0/1), last_run_unix,
-        run_count, fail_count, last_status, last_error
-    Alan icindeki TAB/CR/LF ve '%' kacislanir. Yazim ".tmp" + eski dosyayi
-    ".bak" yapma + rename ile yapilir; yarim yazilmis defter birakilmaz. }
+        run_count, fail_count, last_status, last_error, run_id, run_state
+    Alan icindeki TAB/CR/LF ve '%' kacislanir. Eski "VDBJOBS 1" (9 alan)
+    defterler okunur (kontrollu gecis); yazim her zaman "VDBJOBS 2"dir.
+
+    YAZIM TEK YOL: VDbSync.VDbStoreWriteLines -> benzersiz gecici ad +
+    fsync + .bak + atomik replace + dizin fsync. Boylece yarim yazilmis
+    defter kalmaz ve onceki surum .bak olarak durur.
+
+    ESLESME KILIDI: <defter>.lock dosyasi uzerinde TVdbStoreLock. Tum
+    degistirici islemler kilidi alip defteri diskten TAZE yukler; iki
+    host sureci ayni isi ayni anda calistiramaz (bkz. RunDue).
+
+  YARIM IS SOZLESMESI (at-least-once, acikca):
+    Bir is calismadan ONCE run_state='running' + run_id diske yazilir.
+    Kosucu bitince run_state='ok'|'fail' yazilir. Surec bu arada cokerse
+    defterde 'running' kalir; sonraki RunDue bunu "yarim kaldi" olarak
+    isaretler (fail_count+1, last_status='fail'). Yani bir is en az bir
+    kez calisir; cokme aninda tam bir kez garantisi YOKTUR ve bu bilincli
+    bir tercihtir (sessiz kayip yerine gorunur tekrar). }
 
 {$mode delphi}{$H+}
 
 interface
 
 uses
-  SysUtils, Classes;
+  SysUtils, Classes, VDbSync;
 
 const
   VDB_JOBS_FILE = 'vdb_jobs.txt';
-  VDB_JOBS_MAGIC = 'VDBJOBS 1';
+  { Okunan eski bicim (9 alan) ve yazilan yeni bicim (11 alan). }
+  VDB_JOBS_MAGIC_V1 = 'VDBJOBS 1';
+  VDB_JOBS_MAGIC = 'VDBJOBS 2';
   VDB_JOB_MAX_INTERVAL_SEC = 365 * 86400;
+  { Defter kilidi icin bekleme ust siniri. Alinamazsa islem FAIL-CLOSED. }
+  VDB_JOBS_LOCK_TIMEOUT_MS = 10000;
 
 type
   TVdbJob = record
@@ -50,6 +70,8 @@ type
     FailCount: Integer;
     LastStatus: string;   // '' | 'ok' | 'fail'
     LastError: string;
+    LastRunId: string;    // son calistirmanin kimligi
+    RunState: string;     // '' | 'running' | 'ok' | 'fail'
   end;
   TVdbJobArray = array of TVdbJob;
 
@@ -58,6 +80,7 @@ type
     Command: string;
     Status: string;
     Error: string;
+    RunId: string;
   end;
   TVdbJobRunInfoArray = array of TVdbJobRunInfo;
 
@@ -83,14 +106,26 @@ type
     FPath: string;
     FJobs: TVdbJobArray;
     FLastErr: string;
+    { SKILL16: ana defter bozuk oldugu icin .bak'tan yuklendiyse True. Bu
+      durumda Save ana dosyanin uzerine yazabilir (onarim); aksi halde
+      bozuk defterin sessizce ezilmesi YASAK. }
+    FRecoveredFromBak: Boolean;
     function IndexOf(const AName: string): Integer;
     procedure Seed;
   public
     constructor Create(const APath: string);
     { Defteri diskten okur. Dosya yoksa bos defter (hata degil). Bozuk
-      satirlar sessizce atlanmaz: Load False doner ve FLoadError dolar. }
+      satirlar sessizce atlanmaz: Load False doner ve LastError dolar.
+      Ana defter okunamaz/bozuksa ".bak" taze sayilir ve oradan kurtarilir
+      (kurtarma LastError'a not edilir, True doner). }
     function Load: Boolean;
-    { Defteri diske yazar (.tmp + .bak + rename). False -> FLoadError. }
+    { Mutasyon blogu: <defter>.lock kilidini alir ve defteri diskten
+      TAZE yukler. Basarida AGuard dolu doner; cagiran mutlaka
+      AGuard.Release + AGuard.Free yapmalidir. Alinamazsa False + AErr. }
+    function BeginWrite(out AGuard: TVdbStoreLock;
+      out AErr: string): Boolean;
+    { Defteri diske yazar (atomik: tmp + fsync + .bak + replace).
+      Cagiran BeginWrite kilidini tutuyor OLMALIDIR. False -> LastError. }
     function Save: Boolean;
     function LastError: string;
     function Count: Integer;
@@ -245,6 +280,7 @@ constructor TVdbJobRegistry.Create(const APath: string);
 begin
   inherited Create;
   FPath := APath;
+  FRecoveredFromBak := False;
   Seed;
 end;
 
@@ -286,64 +322,160 @@ begin
   Result := IndexOf(AName);
 end;
 
+function TVdbJobRegistry.BeginWrite(out AGuard: TVdbStoreLock;
+  out AErr: string): Boolean;
+begin
+  Result := False;
+  AErr := '';
+  AGuard := TVdbStoreLock.Create;
+  if not AGuard.Acquire(FPath + '.lock', VDB_JOBS_LOCK_TIMEOUT_MS, AErr) then
+  begin
+    FreeAndNil(AGuard);
+    AErr := 'is defteri kilitlenemedi: ' + AErr;
+    Exit;
+  end;
+  { Kilit altinda diskteki SON defter gecerli kaynaktir. }
+  if not Load then
+  begin
+    AErr := 'is defteri okunamadi: ' + FLastErr;
+    FreeAndNil(AGuard);
+    Exit;
+  end;
+  Result := True;
+end;
+
 function TVdbJobRegistry.Load: Boolean;
 var
-  sl, f: TStringList;
-  i: Integer;
-  j: TVdbJob;
+  recovered: Boolean;
+
+  { Tek bir defter dosyasini FJobs'a cozer. Bicim eski (9 alan) veya yeni
+    (11 alan) olabilir. }
+  function LoadOne(const APath: string; out AWhy: string): Boolean;
+  var
+    k, nf: Integer;
+    jj: TVdbJob;
+    ff, f: TStringList;
+    head: string;
+  begin
+    Result := False;
+    AWhy := '';
+    f := nil;
+    SetLength(FJobs, 0);
+    ff := TStringList.Create;
+    try
+      try
+        ff.LoadFromFile(APath);
+      except
+        on E: Exception do
+        begin
+          AWhy := 'defter okunamadi: ' + E.Message;
+          Exit;
+        end;
+      end;
+      if ff.Count = 0 then
+      begin
+        AWhy := 'defter bos';
+        Exit;
+      end;
+      head := Trim(ff[0]);
+      if head = VDB_JOBS_MAGIC then nf := 11
+      else if head = VDB_JOBS_MAGIC_V1 then nf := 9
+      else
+      begin
+        AWhy := 'defter basligi gecersiz (beklenen "' + VDB_JOBS_MAGIC +
+          '" veya "' + VDB_JOBS_MAGIC_V1 + '")';
+        Exit;
+      end;
+      for k := 1 to ff.Count - 1 do
+      begin
+        if Trim(ff[k]) = '' then Continue;
+        if ff[k][1] = '#' then Continue;
+        f := SplitTab(ff[k]);
+        try
+          if f.Count <> nf then
+          begin
+            AWhy := Format('defter satiri %d: %d alan bekleniyordu, %d bulundu',
+              [k + 1, nf, f.Count]);
+            Exit;
+          end;
+          jj.Name := Unesc(f[0]);
+          jj.Command := Unesc(f[1]);
+          jj.IntervalSec := StrToIntDef(f[2], -1);
+          jj.Enabled := (Trim(f[3]) = '1');
+          jj.LastRunUnix := StrToInt64Def(f[4], 0);
+          jj.RunCount := StrToIntDef(f[5], 0);
+          jj.FailCount := StrToIntDef(f[6], 0);
+          jj.LastStatus := Unesc(f[7]);
+          jj.LastError := Unesc(f[8]);
+          if nf >= 11 then
+          begin
+            jj.LastRunId := Unesc(f[9]);
+            jj.RunState := Unesc(f[10]);
+          end
+          else
+          begin
+            jj.LastRunId := '';
+            jj.RunState := jj.LastStatus;
+          end;
+        finally
+          FreeAndNil(f);
+        end;
+        if (jj.Name = '') or (jj.IntervalSec <= 0) then
+        begin
+          AWhy := Format('defter satiri %d: ad/aralik gecersiz', [k + 1]);
+          Exit;
+        end;
+        SetLength(FJobs, Length(FJobs) + 1);
+        FJobs[High(FJobs)] := jj;
+      end;
+      Result := True;
+    finally
+      ff.Free;
+    end;
+  end;
+
 begin
   Result := False;
   FLastErr := '';
+  FRecoveredFromBak := False;
   Seed;
   if not FileExists(FPath) then Exit(True);   // defter yok = bos defter
+  recovered := False;
+  if not LoadOne(FPath, FLastErr) then
+  begin
+    { Ana defter bozuk: yarim/islevsiz defterle calismak yerine .bak'tan
+      kurtar. Kurtarma BASARISIZ olursa hata korunur (fail-closed). }
+    if FileExists(FPath + '.bak') then
+    begin
+      if LoadOne(FPath + '.bak', FLastErr) then
+      begin
+        recovered := True;
+        FRecoveredFromBak := True;
+        FLastErr := 'ana defter okunamadi, ".bak" surumunden kurtarildi';
+      end;
+    end;
+    if not recovered then Exit(False);
+  end;
+  Result := True;
+end;
+
+function VdbJobsHeadOk(const APath: string): Boolean;
+var
+  sl: TStringList;
+  h: string;
+begin
+  Result := False;
   sl := TStringList.Create;
-  f := nil;
   try
     try
-      sl.LoadFromFile(FPath);
+      sl.LoadFromFile(APath);
     except
-      on E: Exception do
-      begin
-        FLastErr := 'defter okunamadi: ' + E.Message;
-        Exit(False);
-      end;
+      Exit;
     end;
-    if (sl.Count = 0) or (Trim(sl[0]) <> VDB_JOBS_MAGIC) then
-    begin
-      FLastErr := 'defter basligi gecersiz (beklenen "' + VDB_JOBS_MAGIC + '")';
-      Exit(False);
-    end;
-    for i := 1 to sl.Count - 1 do
-    begin
-      if Trim(sl[i]) = '' then Continue;
-      if sl[i][1] = '#' then Continue;
-      f := SplitTab(sl[i]);
-      if f.Count <> 9 then
-      begin
-        FLastErr := Format('defter satiri %d: 9 alan bekleniyordu, %d bulundu',
-          [i + 1, f.Count]);
-        Exit(False);
-      end;
-      j.Name := Unesc(f[0]);
-      j.Command := Unesc(f[1]);
-      j.IntervalSec := StrToIntDef(f[2], -1);
-      j.Enabled := (Trim(f[3]) = '1');
-      j.LastRunUnix := StrToInt64Def(f[4], 0);
-      j.RunCount := StrToIntDef(f[5], 0);
-      j.FailCount := StrToIntDef(f[6], 0);
-      j.LastStatus := Unesc(f[7]);
-      j.LastError := Unesc(f[8]);
-      if (j.Name = '') or (j.IntervalSec <= 0) then
-      begin
-        FLastErr := Format('defter satiri %d: ad/aralik gecersiz', [i + 1]);
-        Exit(False);
-      end;
-      SetLength(FJobs, Length(FJobs) + 1);
-      FJobs[High(FJobs)] := j;
-    end;
-    Result := True;
+    if sl.Count = 0 then Exit;
+    h := Trim(sl[0]);
+    Result := (h = VDB_JOBS_MAGIC) or (h = VDB_JOBS_MAGIC_V1);
   finally
-    if f <> nil then f.Free;
     sl.Free;
   end;
 end;
@@ -353,10 +485,19 @@ var
   sl: TStringList;
   i: Integer;
   j: TVdbJob;
-  tmp, bak: string;
 begin
   Result := False;
   FLastErr := '';
+  { Bozuk defterin sessizce ezilmesi YASAK: ana dosya varsa ve basligi
+    gecerli degilse yazim REDDEDILIR. Tek istisna: Load .bak'tan kurtardi
+    (onarim amacli yazim). }
+  if (not FRecoveredFromBak) and FileExists(FPath) and
+     (not VdbJobsHeadOk(FPath)) then
+  begin
+    FLastErr := 'is defteri bozuk: uzerine yazilmadi (' + FPath +
+      '); once "vdb_jobs.txt.bak" dosyasindan kurtarim gerekli';
+    Exit;
+  end;
   sl := TStringList.Create;
   try
     sl.Add(VDB_JOBS_MAGIC);
@@ -367,35 +508,12 @@ begin
         IntToStr(j.IntervalSec) + #9 + IntToStr(Ord(j.Enabled)) + #9 +
         IntToStr(j.LastRunUnix) + #9 + IntToStr(j.RunCount) + #9 +
         IntToStr(j.FailCount) + #9 + Esc(j.LastStatus) + #9 +
-        Esc(j.LastError));
+        Esc(j.LastError) + #9 + Esc(j.LastRunId) + #9 +
+        Esc(j.RunState));
     end;
-    tmp := FPath + '.tmp';
-    bak := FPath + '.bak';
-    try
-      sl.SaveToFile(tmp);
-    except
-      on E: Exception do
-      begin
-        FLastErr := 'defter yazilamadi: ' + E.Message;
-        Exit(False);
-      end;
-    end;
-    { Eski defter silinmez, .bak olarak saklanir (veri kaybi yok). }
-    if FileExists(FPath) then
-    begin
-      if FileExists(bak) then SysUtils.DeleteFile(bak);
-      if not RenameFile(FPath, bak) then
-      begin
-        FLastErr := 'defter eski surumu .bak yapilamadi: ' + FPath;
-        Exit(False);
-      end;
-    end;
-    if not RenameFile(tmp, FPath) then
-    begin
-      FLastErr := 'defter yeni surumu yazilamadi: ' + FPath;
-      Exit(False);
-    end;
-    Result := True;
+    { Tek yazim yolu: benzersiz tmp + fsync + .bak + atomik replace. }
+    Result := VDbStoreWriteLines(FPath, sl, FLastErr);
+    if Result then FRecoveredFromBak := False;
   finally
     sl.Free;
   end;
@@ -486,12 +604,26 @@ end;
 function TVdbJobRegistry.RunDue(ANowUnix: Int64; ARunner: TVdbJobRunFn;
   out AReport: TVdbJobRunInfoArray; out AErr: string): Integer;
 var
-  i: Integer;
+  i, k: Integer;
   ok: Boolean;
   emsg: string;
   ri: TVdbJobRunInfo;
   any: Boolean;
   dueIdx: array of Integer;
+  guard: TVdbStoreLock;
+  lerr: string;
+  runId: string;
+
+  { Kilidi birakir ve hata varsa disariya tasir. }
+  procedure Done(AGuard: TVdbStoreLock);
+  begin
+    if AGuard <> nil then
+    begin
+      AGuard.Release;
+      AGuard.Free;
+    end;
+  end;
+
 begin
   Result := 0;
   AErr := '';
@@ -502,66 +634,103 @@ begin
     AErr := 'is kosucusu tanimli degil (RunDue icin bir runner gerekli)';
     Exit(-1);
   end;
-  { Due kumesi ONCE sabitlenir: kosucu defteri degistirse bile her is en
-    fazla bir kez calisir. }
-  SetLength(dueIdx, 0);
-  for i := 0 to High(FJobs) do
-    if VdbJobIsDue(FJobs[i], ANowUnix) then
-    begin
-      SetLength(dueIdx, Length(dueIdx) + 1);
-      dueIdx[High(dueIdx)] := i;
-    end;
-
-  any := False;
-  for i := 0 to High(dueIdx) do
+  { TUM calistirma tek kilit altinda: iki host sureci ayni isi ayni anda
+    calistiramaz. Kilit alinamazsa hicbir is calistirilmaz (fail-closed). }
+  guard := nil;
+  if not BeginWrite(guard, lerr) then
   begin
-    ok := False;
-    emsg := '';
-    try
-      ok := ARunner(FJobs[dueIdx[i]].Command, emsg);
-    except
-      on E: Exception do
-      begin
-        ok := False;
-        emsg := E.ClassName + ': ' + E.Message;
-      end;
-    end;
-    { Basarida hata metni birakmak celiski: hata sayilir. }
-    if ok and (Trim(emsg) <> '') then ok := False;
-    if not ok and (Trim(emsg) = '') then
-      emsg := 'kosucu basarisiz dondu (ayrinti vermedi)';
-
-    Inc(FJobs[dueIdx[i]].RunCount);
-    if ok then
-    begin
-      FJobs[dueIdx[i]].LastStatus := 'ok';
-      FJobs[dueIdx[i]].LastError := '';
-    end
-    else
-    begin
-      Inc(FJobs[dueIdx[i]].FailCount);
-      FJobs[dueIdx[i]].LastStatus := 'fail';
-      FJobs[dueIdx[i]].LastError := emsg;
-    end;
-    { Deneme yapildi: sonraki zamanlama buna gore hesaplanir. }
-    FJobs[dueIdx[i]].LastRunUnix := ANowUnix;
-    any := True;
-
-    ri.Name := FJobs[dueIdx[i]].Name;
-    ri.Command := FJobs[dueIdx[i]].Command;
-    if ok then ri.Status := 'ok' else ri.Status := 'fail';
-    ri.Error := emsg;
-    SetLength(AReport, Length(AReport) + 1);
-    AReport[High(AReport)] := ri;
+    AErr := lerr;
+    Exit(-1);
   end;
+  try
+    any := False;
+    { Onceki cokmeden kalan 'running' isaretleri: yarim is gorunur olur. }
+    for i := 0 to High(FJobs) do
+      if SameText(FJobs[i].RunState, 'running') then
+      begin
+        Inc(FJobs[i].FailCount);
+        FJobs[i].LastStatus := 'fail';
+        FJobs[i].LastError := 'yarim kaldi (onceki calisma tamamlanmadi)';
+        FJobs[i].RunState := 'fail';
+        any := True;
+      end;
 
-  if any then
-    if not Save then
+    { Due kumesi ONCE sabitlenir: kosucu defteri degistirse bile her is en
+      fazla bir kez calisir. }
+    SetLength(dueIdx, 0);
+    for i := 0 to High(FJobs) do
+      if VdbJobIsDue(FJobs[i], ANowUnix) then
+      begin
+        SetLength(dueIdx, Length(dueIdx) + 1);
+        dueIdx[High(dueIdx)] := i;
+      end;
+
+    for k := 0 to High(dueIdx) do
     begin
-      AErr := 'isler calisti ama defter yazilamadi: ' + FLastErr;
-      Exit(-1);
+      i := dueIdx[k];
+      { Calistirmadan ONCE 'running' yaz: cokme yarim is kaniti birakir. }
+      runId := VDbProcessToken + '-' + IntToStr(ANowUnix) + '-' + IntToStr(k);
+      FJobs[i].LastRunId := runId;
+      FJobs[i].RunState := 'running';
+      FJobs[i].LastRunUnix := ANowUnix;
+      if not Save then
+      begin
+        AErr := 'is baslatilamadi, defter yazilamadi: ' + FLastErr;
+        Exit(-1);
+      end;
+
+      ok := False;
+      emsg := '';
+      try
+        ok := ARunner(FJobs[i].Command, emsg);
+      except
+        on E: Exception do
+        begin
+          ok := False;
+          emsg := E.ClassName + ': ' + E.Message;
+        end;
+      end;
+      { Basarida hata metni birakmak celiski: hata sayilir. }
+      if ok and (Trim(emsg) <> '') then ok := False;
+      if not ok and (Trim(emsg) = '') then
+        emsg := 'kosucu basarisiz dondu (ayrinti vermedi)';
+
+      Inc(FJobs[i].RunCount);
+      if ok then
+      begin
+        FJobs[i].LastStatus := 'ok';
+        FJobs[i].LastError := '';
+        FJobs[i].RunState := 'ok';
+      end
+      else
+      begin
+        Inc(FJobs[i].FailCount);
+        FJobs[i].LastStatus := 'fail';
+        FJobs[i].LastError := emsg;
+        FJobs[i].RunState := 'fail';
+      end;
+      any := True;
+
+      ri.Name := FJobs[i].Name;
+      ri.Command := FJobs[i].Command;
+      if ok then ri.Status := 'ok' else ri.Status := 'fail';
+      ri.Error := emsg;
+      ri.RunId := runId;
+      SetLength(AReport, Length(AReport) + 1);
+      AReport[High(AReport)] := ri;
     end;
-  Result := Length(AReport);
+
+    { Kurtarma isaretleri de kalici olsun diye due bos olsa bile yaz. }
+    if any then
+      if not Save then
+      begin
+        AErr := 'isler calisti ama defter yazilamadi: ' + FLastErr;
+        Exit(-1);
+      end;
+    Result := Length(AReport);
+  finally
+    Done(guard);
+  end;
 end;
 
 end.

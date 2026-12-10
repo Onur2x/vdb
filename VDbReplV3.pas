@@ -325,21 +325,17 @@ var
 
 function ReplTempName(const APath: string): string;
 begin
-  Result := APath + '.' + IntToStr(GetProcessID) + '.' +
-    IntToStr(InterLockedIncrement(GReplTmpCounter)) + '.tmp';
+  { SKILL16: tek uygulama VDbSync.VDbTempPath. Replikasyon icin davranis
+    ayni: <yol>.<pid>.<sayac>.tmp. }
+  Result := VDbTempPath(APath);
 end;
 
 { Gercek atomik yer degistirme: hedef HER ZAMAN ya eski ya yeni TAM dosyadir.
-  Windows'da MoveFileEx(REPLACE_EXISTING|WRITE_THROUGH), POSIX'te rename(). }
+  SKILL16: tek uygulama VDbSync.VDbReplaceFile (Windows'da
+  MoveFileEx(REPLACE_EXISTING|WRITE_THROUGH), POSIX'te rename()). }
 function ReplReplaceFile(const ATmp, ADst: string): Boolean;
 begin
-{$IFDEF WINDOWS}
-  Result := MoveFileExW(PWideChar(WideString(ATmp)),
-    PWideChar(WideString(ADst)),
-    MOVEFILE_REPLACE_EXISTING or VDBREPL_MOVEFILE_WRITE_THROUGH);
-{$ELSE}
-  Result := fpRename(ATmp, ADst) = 0;
-{$ENDIF}
+  Result := VDbReplaceFile(ATmp, ADst);
 end;
 
 function ReplHostOf(ABe: IVdbBackend): IVdbReplHost;

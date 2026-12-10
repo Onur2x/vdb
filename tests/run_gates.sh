@@ -308,6 +308,17 @@ build_gate stream_spill "$ROOT/tests/stream_spill/stream_spill.lpr"
 # eski devir, bozuk CRC, bit-flip, yanlis anahtar) veri kabul etmemelidir.
 build_gate repl_v3 "$ROOT/tests/repl_v3/repl_v3.lpr"
 
+# SKILL16 §5: replikasyon stres programi artik kalici kapida. Kisa
+# deterministik `gate` modu (12 dongu + 4 es zamanli PUMP) kosar; uzun
+# `duration` soak'i BURADA kosmaz, ayri komutla calistirilir.
+build_gate repl_v3_stress "$ROOT/tests/repl_v3/repl_v3_stress.lpr"
+
+# SKILL16 §6: olay/job es zamanlilik, cokme kurtarma ve sifreleme paketi.
+# 16 senaryo, 91 kontrol: iki thread/surec PUBLISH, iki surec POLL, kill,
+# bozuk dosya/.bak, sifreli CANARY, yanlis anahtar, es zamanli Add/RunDue,
+# yazim hatasi fail-closed ve SQL yuzeyi.
+build_gate events_jobs_concurrency "$ROOT/tests/events_jobs_concurrency/ejc.lpr"
+
 # SKILL14: kesin DECIMAL/NUMERIC. Cekirdek kutuphane kendi kendini dogrular;
 # decimal_numeric motorun tam yolunu (tip, aritmetik, karsilastirma, kumeleme,
 # kalicilik, Arrow/Parquet gidis-donus) kapsar.
@@ -424,6 +435,11 @@ run_gate stream_spill "$WORK/stream_spill" stream_spill
 
 # SKILL13: replikasyon guvenlik kapisi (A-G, ~80 kontrol; cocuk surecler).
 run_gate repl_v3 "$WORK/repl_v3" repl_v3
+
+# SKILL16 §5: kisa deterministik replikasyon stres kapisi (gate modu).
+run_gate repl_v3_stress "$WORK/repl_v3_stress" repl_v3_stress gate
+
+run_gate events_jobs_concurrency "$WORK/events_jobs_concurrency" ejc
 
 # SKILL14: kesin DECIMAL. decimal_core saf kutuphane testidir (hizli);
 # decimal_numeric motorun SQL, kalicilik ve Arrow/Parquet DECIMAL yolunu

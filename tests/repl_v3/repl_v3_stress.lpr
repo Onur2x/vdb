@@ -4,6 +4,7 @@ program repl_v3_stress;
   Kapi degildir (CI'da 7200 s kosmaz); SKILL13 teslim raporundaki
   olcumleri uretir. Kullanim:
 
+    repl_v3_stress gate             KISA deterministik kapi (CI/run_gates)
     repl_v3_stress loops <N>        N tam replikasyon dongusu
     repl_v3_stress conc <N>         N es zamanli PUMP (ayni slot)
     repl_v3_stress duration <sec>   <sec> saniye kesintisiz dongu
@@ -509,6 +510,19 @@ begin
   end;
 end;
 
+{ SKILL16 §5: kalici test kapisi icin KISA ve DETERMINISTIK mod.
+  Uzun soak (duration) buraya GIRMEZ; ayri komutta kosar. Sabit kucuk
+  yuk: 12 tam dongu + 4 es zamanli PUMP (200 on-satir). Sure esigi YOK;
+  sozlesme (veri esitligi, Verify, bosluksuz sira, tek kez uygulama)
+  deterministik olarak kontrol edilir. }
+procedure RunGate;
+begin
+  WriteLn('--- gate: loops ---');
+  RunLoops(12);
+  WriteLn('--- gate: conc ---');
+  RunConc(4, 200);
+end;
+
 var
   mode: string;
   n: Integer;
@@ -517,28 +531,33 @@ begin
     PathDelim + 'repl_v3_stress' + PathDelim;
   ForceDirectories(GRoot);
   GFail := 0;
-  if ParamCount < 2 then
+  if ParamCount < 1 then
   begin
-    WriteLn('kullanim: repl_v3_stress loops|conc|duration <sayi>');
+    WriteLn('kullanim: repl_v3_stress gate | loops|conc|duration <sayi>');
     Halt(2);
   end;
   mode := ParamStr(1);
-  n := StrToIntDef(ParamStr(2), -1);
-  if n <= 0 then
-  begin
-    WriteLn('gecersiz sayi: ', ParamStr(2));
-    Halt(2);
-  end;
-  if mode = 'loops' then
-    RunLoops(n)
-  else if mode = 'conc' then
-    RunConc(n, 400)
-  else if mode = 'duration' then
-    RunDuration(n)
+  if mode = 'gate' then
+    RunGate
   else
   begin
-    WriteLn('bilinmeyen mod: ', mode);
-    Halt(2);
+    n := StrToIntDef(ParamStr(2), -1);
+    if n <= 0 then
+    begin
+      WriteLn('gecersiz sayi: ', ParamStr(2));
+      Halt(2);
+    end;
+    if mode = 'loops' then
+      RunLoops(n)
+    else if mode = 'conc' then
+      RunConc(n, 400)
+    else if mode = 'duration' then
+      RunDuration(n)
+    else
+    begin
+      WriteLn('bilinmeyen mod: ', mode);
+      Halt(2);
+    end;
   end;
   if GFail = 0 then
   begin
