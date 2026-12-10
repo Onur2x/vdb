@@ -7148,6 +7148,215 @@ kontrollerin PASS kalmasi testlerin tek yonlu olmadigini gosterir.
 - Uzun gunluklerde migration tum dosyayi yeniden yazar (O(n)); ilerleme
   gostergesi/parcali gecis yoktur.
 
+## 17. ONERILER_VE_HIZLANDIRMA2.md dogrulamasi (Sprint A-F)
+
+**Durum:** Belge kapsamindaki isler kod tabaninda **buyuk olcude ZATEN
+UYGULANMIS** durumda. Bu bolum, belgenin her basligini guncel koda karsi
+kontrol edip kanitini yazar. Yeni bir sertlestirme turu acilmadi; amac
+"belgede istenen yapildi mi?" sorusunu izlenebilir bicimde cevaplamak.
+
+Onemli not: belge `ONERILER_VE_HIZLANDIRMA2.md` **surum kontrolune dahil
+degildir** (untracked). Belgede onerilen isler onceki turlarda SPRINT A-F
+olarak uygulanmis, ancak `REVIEW_FINDINGS.md` icinde bu belgeye dair **tek
+bir kayit yoktu**; bu bolum o dokumantasyon boslugunu kapatir.
+
+### 17.1 Yontem
+
+1. Belgenin baslik listesi cikarildi (92 baslik, 19 ana bolum).
+2. Her bolum icin kaynakta **acik `Sprint X (n.m)` isaretleri ve/veya
+   dogrudan kod kaniti** arandi (`grep`), dosya:satir olarak kaydedildi.
+3. Belgenin §13/§14'te istedigi testlerin gercekten var olan kapilara ve
+   `tests/` dizinlerine karsilik gelip gelmedigi kontrol edildi.
+4. Iddia edilen davranisin **kaniti olmayan** yerler "dogrulanmadi" olarak
+   isaretlendi (asagida §17.4).
+
+Sinir (gizlenmiyor): bu, satir satir semantik bir denetim degildir. Kanit
+uc turdendir: (a) kodda amaca ozgu yorum/isaret + ilgili kod yolu,
+(b) o davranisi olcen test kapisinin varligi ve `tests/run_gates.sh`'e bagli
+olmasi, (c) tam kapi kosusunun sonucu.
+
+### 17.2 Bolum bolum dogrulama
+
+| Belge | Konu | Durum | Kanit (dosya:satir) |
+|---|---|---|---|
+| §3.1 | PGWire varsayilan kimlik acigi | KAPALI | `VDbPgWire.pas:3142` `FRequireTls := False`, `3146` `FBindHost := '127.0.0.1'` (varsayilan loopback), `3486-3506` `ExposureError` (kimlik dogrulama yok / TLS yok → hata), `3518-3532` `Start` hatada motoru/soketi ACMAZ, `3576-3577` `VdbResolveListenHost`; kapi `server_harden`, `auth_throttle` |
+| §3.2 | Ozel TCP SQL oturum atlama | KAPALI | `VDbSqlServer.pas:114` "SessionId ARTIK YETKI KAYNAGI DEGIL", `172` iki ayar zorunlu, `291` her baglanti kimlik dogrulanmamis baslar, `385/395/404` LOGIN/LOGOUT'ta set, `612/658/659` sabit `admin/admin123` KALDIRILDI; kapi `server_harden`, `sql_authorization` |
+| §3.3 | UPSERT UPDATE yetkisi | KAPALI | `VDbExecutor.pas:261-262,422` (ON CONFLICT DO UPDATE icin yetki/RLS/trigger), `23510+` ayni yol, `VDbTable.pas:63`, `15616` "catisma VARSA bu bir UPDATE'tir. Yazimdan ONCE", `15644` AFTER UPDATE ROW, `15658` INSERT WITH CHECK; kapi `sql_authorization`, `sql_atomicity` |
+| §3.4 | MERGE RLS + tetikleyici | KAPALI | `VDbExecutor.pas:22723,22920,23077,23112,23165,23207,23238` (RLS USING ile gizlenen satir, BEFORE/AFTER STATEMENT, UPDATE ROW + WITH CHECK, INSERT ROW); kapi `sql_atomicity` |
+| §3.5 | AFTER STATEMENT trigger commit sirasi | KAPALI | `VDbExecutor.pas:19114,19116,19173,19441,19503,19562,19708,19739,19909,21106,21159,22141,22368,22512,22570,22627,22636` ("COMMIT'ten ONCE" yorumlari, her yolun kendi batch'i); kapi `sql_atomicity` |
+| §4.1 | WAL-before-data siralamasi | KAPALI | `VDbPageEngine.pas:1996` `Checkpoint`: once `AwaitDurable(FWal.WrittenLsn)` (2110) → bariyer dogrulamasi (2119-2122) → `FStore.Flush(DoSync)` (2138) → `FWal.Truncate(FStore.LSN)` (2156); commit tarafinda `VDbBackendV3.pas:4865` `CommitNoSync` → `4885/4951` `AwaitDurable` (fsync hatasi YUTULMAZ, R2-C-2); kapi `wal_crash`, `checkpoint_view_consistency` |
+| §4.2 | Recovery sonrasi POISONED | KAPALI | `VDbPageEngine.pas:174,312,390,1230,1284,1463,1509` (kurtarma basarisizsa okuma VE yazma reddi), `VDbBackendV3.pas:683,1862`; kapi `wal_recovery`, `wal_crash` |
+| §5.1 | Double-free | KAPALI | `VDbPageStore.pas:4966` "DOUBLE-FREE korumasi", `4982` canli sayfa korumasi, `4633+` uyelik indeksi, `5111`; kapi `freelist`, `freelist_multiwriter` |
+| §5.2 | CollectFreePages dongu | KAPALI | `VDbPageStore.pas:4762` "VerifyFreeList ile AYNI kurallar", `4828` sayac/zincir karsilastirmasi sessizce gecilmez; kapi `freelist` |
+| §6.1 | Disk B+tree CRC | KAPALI | `VDbBTreeDisk.pas:615` (kisa okuma + CRC hatasi artik sessiz degil), `769` her okunan sayfa CRC'den gecer; kapi `btree_integrity`, `btree_disk` |
+| §6.2 | Yapisal dogrulama | KAPALI | `VDbBTreeDisk.pas:140,656` (slot offset/uzunluk, NKeys vb. CRC gecerli olsa bile dogrulanir) |
+| §6.3 | Commit ve hata guvenligi | KAPALI | `VDbBTreeDisk.pas:769` + `VDbPageStore` yazim yollari; kapi `btree_integrity`, `disk_index_crash` |
+| §7.1 | Frame sinirlari | KAPALI | `VDbPgWire.pas:235` "Sprint E (7.1+7.2+7.3)", `458` istek basina ag sinirlari; kapi `network_limits`, `net_fuzz` |
+| §7.2 | Slow client / zaman asimi | KAPALI | `VDbPgWire.pas:2611` (sessiz Break kaldirildi), `3073` zaman asimlari kabul aninda; `VDbNet.pas:129` baglanti basina okuma/yazma zaman asimi; kapi `network_limits` |
+| §7.3 | COPY FROM STDIN | KAPALI | `VDbPgWire.pas:1786` gecici dosya izinleri (Windows ACL / POSIX 0600); kapi `network_limits` |
+| §7.4 | Baglanti yasam dongusu | KAPALI | `VDbPgWire.pas:235,3073` + `VDbSqlServer` oturum durumu; kapi `server_failure`, `pg_client_matrix` |
+| §8.1 | Gercek streaming | KAPALI | `tests/region_stream`, `tests/stream_spill`, `tests/pg_portal_stream` kapilari; `VDbExecutor.pas:4155` sayisal cozumleme |
+| §8.2-8.3 | LIMIT/OFFSET, JOIN/MERGE olcegi | KAPALI | kapi `sql_scale`, `sql_index_scale`, `merge_hash` |
+| §8.4 | Recursive CTE | KAPALI | `VDbExecutor.pas:5087` iptal denetimi, `5140` satir tavani, `5150` "SESSIZ KESME YOK"; kapi `sql_scale` |
+| §8.5 | SQL sayisal dogruluk | KAPALI | `VDbExecutor.pas:2847` `-Low(Int64)`, `4155` once tam sayi, `VDbParser.pas:1514,2087` isaretli sayi birlikte, `VDbTable.pas:1858` tasma denetimi; kapi `decimal_core`, `decimal_numeric`, `sql_features` |
+| §9 | Transaction ve concurrency | KAPALI (kapi duzeyinde) | `tests/serializable_tx`, `tx_stress`, `txn_limit`, `multi_writer`, `multiproc`, `writer_reservation_liveness` |
+| §10 | Index/SQL storage butunlugu | KAPALI (kapi duzeyinde) | `tests/btree_integrity`, `disk_index_integration`, `disk_index_crash`, `sql_index_scale`, `page_corrupt`, `integrity_check` |
+| §11 | Crypto ve dosya sifreleme | KAPALI | `VDbCryptoCore.pas` (AES-256/SHA-256/HMAC), `VDbCrypt.pas`, backend sifreleme + `IVdbStoreKeyProvider`; kapi `crypto_core`, `crypto_kat`, `crypto_interop`, `repl_security` |
+| §12 | Bellek ve dosya kaynagi | KAPALI (kapi duzeyinde) | `tests/oom`, `limits`, `sql_memory`, `disk_full`, `spill_core` |
+| §13 | Test stratejisi (§13.1-13.7) | KAPALI | Asagidaki §17.3 tablosu |
+| §14 | Hata enjeksiyonu / crash testleri | KAPALI | `VDbPageEngine` `CrashPoint` sabitleri (`CP_BEFORE_RESERVE`, `CP_AFTER_RECOVER`, `CP_BEFORE_FLUSH`, `CP_AFTER_FLUSH`, `CP_BEFORE_TRUNC`, `CP_AFTER_TRUNC`...), `tests/crash_points`, `crash_stress`, `wal_crash` |
+
+### 17.3 Belgenin istedigi testlerin karsiligi (gercek kapilar)
+
+Belge §13.1-13.7 ve §14 icin test istiyor. Bunlarin tamami `tests/`
+altinda gercek dizin olarak var ve `tests/run_gates.sh` icinde **build_gate +
+run_gate** olarak baglidir:
+
+| Belge basligi | Test dizini / kapi | run_gates.sh |
+|---|---|---|
+| §13.1 Security | `server_harden`, `auth_throttle`, `sql_authorization`, `repl_security` | 273-275, 169, 185 |
+| §13.2 SQL atomicity | `sql_atomicity` | 170 |
+| §13.3 WAL ordering | `wal_crash`, `wal_recovery`, `checkpoint_view_consistency`, `wal_limit` | 156-172, 280 |
+| §13.4 Recovery poisoning | `wal_recovery` | 171 |
+| §13.5 Storage integrity | `page_integrity`, `btree_integrity`, `freelist`, `page_corrupt`, `integrity_check` | 156-172, 272 |
+| §13.6 Network limits | `network_limits`, `net_fuzz`, `server_failure` | 273-282 |
+| §13.7 SQL memory | `sql_memory`, `limits`, `oom`, `txn_limit` | 269-278 |
+| §14 Crash testleri | `crash_points`, `crash_stress`, `wal_crash`, `disk_index_crash` | 156+, 272 |
+
+### 17.4 Acik kalan / dogrulanmayan noktalar (gizlenmiyor)
+
+- §9, §10, §12 icin kanit **kapi duzeyindedir**: ilgili testler kosar ve
+  yesildir, ancak bu turda o bolumlerin tum kod yollari satir satir
+  denetlenmedi. Bu bir iddia degil, bir sinirdir.
+- §8.1 "gercek streaming" icin davranis testlerle dogrulanir; bellek
+  kullaniminin ust siniri bu turda olculmedi.
+- Belge §15'teki SPRINT G ("tam kaynak denetimi") bir **surectir**, tek bir
+  kodu yoktur; bu turdaki incelemeler (SKILL16 inceleme turlari 2-3, SK20 ve
+  bu bolum) o surecin parcasidir, "tamamlandi" diye isaretlenmez.
+- `ONERILER_VE_HIZLANDIRMA.md` (surum 1) bu turda ayrica incelenmedi;
+  yalniz `...2.md` dogrulandi.
+
+### 17.5 Tam kapi kosusu
+
+Bu bolum, depodaki ~120 kapilik kapi setinin **ilk kez uctan uca** kosulmasinin
+kaydidir. Onceki turlarda kapilar tek tek veya kismen kosulmustu; tam kosu
+yapilmadigi icin asagidaki iki kirmizi ancak simdi goruldu.
+
+**Komut ve ortam**
+
+```
+sh tests/run_gates.sh build/gates_full2      # sarmalayici: build/s9/full_gates2.sh
+```
+
+Windows, fpc 3.2.4 (i386-win32), WORK dizini `build/gates_full2`, log
+`build/s9/full_gates2.log`.
+
+**Sonuc (ikinci kosu, duzeltmelerden sonra)**
+
+| Olcum | Deger |
+| --- | --- |
+| Sure | 2164 s |
+| Kosan kapi | 90 |
+| PASS | 90 kapi (108 kontrol satiri) |
+| FAIL | 0 |
+| BUILD FAIL | 0 |
+| MISSING | 0 |
+| SKIP | 4 |
+
+`SONUC: PASS`, `GATES_RC=0`.
+
+**Ilk kosu (duzeltmelerden once), karsilastirma**
+
+`GATES_RC=1`, 2067 s, KOSAN KAPI 90, PASS 108, **FAIL 1**, BUILD FAIL 0,
+MISSING 0, SKIP 4. Tek kirmizi `disk_index_integration` (48 PASS / 1 FAIL)
+icine `FAIL D7b yeniden acilista DiskIdxHits>0  once=1 sonra=1` idi.
+
+**Kirmizi 1 — D7b, test sirasi kusuru (kaynak kusuru degil).**
+`tests/disk_index_integration/dji.lpr` icinde taban `hits := Tb.DiskIdxHits;`
+D6 sorgusundan **sonra** aliniyordu. Disk yolu tasarim geregi yalniz soguk
+oturumun ILK sorgusunda calisir (sicak skiplist varken `TryGetDiskIdx`
+cagrilmaz); D6 ilk sorgu oldugu icin sayaci 0 -> 1 yapiyor, taban 1 oluyor,
+D7 sorgusu sicak listeye dusup sayaci artirmiyordu. Duzeltme: taban D6'dan
+ONCE alinir (+ Turkce gerekce yorumu). Test iddiasi korundu, esik
+gevsetilmedi. Ayni FAIL `7f3812e` worktree'sinde birebir tekrarlandi; yani
+en az `ee5be42` (SKILL12) commit'inden beri kirmizi ve tam kosu yapilmadigi
+icin gorulmemis.
+
+**Kirmizi 2 — D8, gecersiz iddia (test kusuru).**
+`Chk('D8 yeniden acilista YENIDEN INSA YOK', Tb.DiskIdxBuilds = 0, ...)`
+yanlis olcuyordu: `DiskIdxBuilds` sayaci `TVTableDb` nesnesinin omru boyunca
+**kumulatiftir**, ayrica DDL sonrasi tablo kapsam damgasi ilerledigi icin
+DDL'i izleyen ilk soguk acilista indeks mesru olarak bir kez yeniden insa
+edilebilir. Iddia kalici sozlesmeye cevrildi: ucuncu acilis yapilir, taban
+`builds1 := Tb.DiskIdxBuilds;` ilk sorgudan once alinir ve
+`Tb.DiskIdxBuilds = builds1` olculur (`D8` sonuc dogrulugu + `D8b` yeniden
+insa yok). Kirmizi kanit alindi: iddia gecici olarak `builds1 + 1` yapilinca
+`FAIL D8b` goruldu, sonra dosya yedekten geri yuklendi (`cmp` esit).
+Windows'ta `disk_index_integration` **50 PASS / 0 FAIL**.
+
+**SKIP'ler (PASS sayilmaz)**
+
+| Kapi | Gerekce |
+| --- | --- |
+| `pg_client_matrix` | Gercek PostgreSQL istemcisi bulunamadi (`SKIP_REASON.txt`) |
+| `fixtures_openssl` | `VDB_CRYPTO_DLL` tanimli degil |
+| `selftest_openssl` | `VDB_CRYPTO_DLL` tanimli degil |
+| `tls_client` | TLS istemci kosulu saglanmadi |
+
+**Sinir.** Bu kosu kapilarin kostugunu ve yesil oldugunu gosterir; her kapinin
+icindeki her iddianin satir satir semantik denetimi degildir (bkz. §17.1).
+Ayrica ayni test Linux'ta (WSL, fpc 3.2.2) `D8b` icin **kirmizidir**; kok
+nedeni testte degil motorda olan bu bulgu §17.6'da ayrica kaydedilmistir.
+
+### 17.6 Acik bulgu: Linux'ta disk indeksi her acilista yeniden insa ediliyor
+
+Bu bolum bir **kirmizi bulgudur**, kapatilmadi. Testi gevseterek yesile
+boyamak yerine acikca kaydedilir.
+
+**Olcum (WSL, fpc 3.2.2 x86_64, `tests/disk_index_integration/dji.lpr`,
+`ScenarioAB`).** Gecici `WriteLn(StdErr, ...)` izleriyle (sonra temizlendi)
+su sira goruldu:
+
+```
+DBGPERSIST k=4294967297 stamp=1 builds=1          <- CREATE INDEX (oturum 1)
+DBGSTAMP   k=4294967297 expect=2 file=1 sigok=TRUE <- 2. acilis
+DBGPERSIST k=4294967297 stamp=2 builds=1          <- yeniden insa, damga 2
+DBGPERSIST k=4294967297 stamp=1 builds=1          <- 3. acilis: kapsam 2 -> 1
+DBGOPENFAIL k=4294967297 reason=EDixError: agac sayfasi 2 CRC bozuk
+DBGPERSIST k=4294967297 stamp=1 builds=1          <- CRC hatasi sonrasi insa
+DBGOPENFAIL k=4294967297 reason=EDixError: meta sayfalarinin ikisi de gecersiz
+```
+
+Iki ayri olgu:
+
+1. **Kapsam (scope) damgasi geri gidiyor.** `VDbPageStore` kapsam sayaci
+   tablo basina durabil bir sayactir; `.dix` yan dosyasi varken `.gen`
+   kapanista silinmez (`HasDiskIdxSidecar`). Buna ragmen 3. acilista
+   `ReadGenScope` 1 donuyor (onceki oturumda 2 idi), yani dosyadaki damga
+   2 iken beklenen damga 1 oluyor ve agac "bayat" sayilip yeniden insa
+   ediliyor. Bu `2 -> 1` gerilemesi, indeksin damgasinin **commit
+   oncesi** kapsam degerine yazilmasindan ayri bir ikinci kusur
+   gibi gorunuyor; kok neden bu turda kesinlestirilemedi (`.gen`
+   yazim/flush yolu, `Flush(True)`/`TrimToLogical`, iki handle ihtimali
+   incelendi; kesin kanit yok — bu yuzden "bulundu" denmiyor, "acik").
+2. **Yeniden insa edilen `.dix` sonraki acilista CRC hatasi veriyor.**
+   `TDixPageBuf` yaprak sayfasi CRC'si tutmuyor (`agac sayfasi 2 CRC
+   bozuk`), ardindan her iki meta sayfasi da gecersiz okunuyor. Yani Linux
+   tarafinda disk indeksi yazimi sonrasi guvenilir geri okunamiyor.
+
+**Gozlem (Windows).** Ayni damga uyusmazligi (`expect=2 file=1`) Windows'ta
+da en az bir kez olusuyor; ancak orada sonraki commit dosyayi tazeledigi
+icin testin olctugu aralikta yeniden insa gorunmuyor. Yani kusur Windows'ta
+"gorunmez", yoksa yok degil.
+
+**Test tarafi.** `dji.lpr` D8 iddiasi "`DiskIdxBuilds = 0`" yanlisti
+(sayac `TVTableDb` omru boyunca kumulatiftir ve DDL'i izleyen ilk soguk
+acilista mesru tek bir yeniden insa olabilir). Iddia, kalici sozlesmeye
+cevrildi: **tazelendikten sonra her acilis yeniden insa TETIKLEMEMELI**
+(D8 ayni sonucu, D8b `builds` degismedi). Windows'ta 50/0 yesil; Linux'ta
+D8b kirmizi. Kaynak duzeltmesi (kapsam kaliciligi + `.dix` flush/CRC) ayri
+bir is kalemidir.
+
 
 
 

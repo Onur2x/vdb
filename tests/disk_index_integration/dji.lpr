@@ -241,6 +241,7 @@ end;
 procedure ScenarioAB;
 var
   hits: Int64;
+  builds1: Int64;
   sz: Int64;
   rep: string;
 begin
@@ -272,15 +273,37 @@ begin
   { --- kapan / ac: indeks RAM'e yuklenmeden diskten gelmeli --- }
   CloseDb;
   OpenDb;
+  { Taze oturumda sayac 0'dir; taban ILK sorgudan ONCE alinmalidir. Disk
+    yolu tasarim geregi yalniz soguk oturumun ilk kullaniminda calisir
+    (sicak skiplist varken disk okunmaz; bkz. D3..D5 yorumu ve
+    TryGetIdxSource). Taban sonradan alinirsa ikinci sorgu sicak listeyi
+    kullanir ve kontrol yanlislikla kirmiziya doner. }
+  hits := Tb.DiskIdxHits;
   Chk('D6 yeniden acilista ayni sonuc',
     RowCountOf('SELECT id FROM t WHERE a = ''k7''') = 60);
-  hits := Tb.DiskIdxHits;
   Chk('D7 yeniden acilista diskten servis edildi',
     RowCountOf('SELECT id FROM t WHERE a = ''k7''') = 60, 'satir');
   Chk('D7b yeniden acilista DiskIdxHits>0', Tb.DiskIdxHits > hits,
     'once=' + IntToStr(hits) + ' sonra=' + IntToStr(Tb.DiskIdxHits));
-  Chk('D8 yeniden acilista YENIDEN INSA YOK', Tb.DiskIdxBuilds = 0,
-    'builds=' + IntToStr(Tb.DiskIdxBuilds));
+
+  { --- D8: YENIDEN INSA YOK (istikrar) ---
+    Indeks damgasi tablo kapsam sayacidir ve DDL sonrasi commit'ler onu
+    ILERLETIR: dosya son yazildigi damgada kalir. Bu yuzden DDL'i izleyen
+    ILK soguk acilisda indeks MESRU olarak bir kez yeniden insa edilebilir
+    (icerik ayni olsa da damga artik eskidir). Kalici sozlesme sudur:
+    indeks bir kez tazelendikten sonra her acilista yeniden insa ETMEZ;
+    aksi halde disk indeksi her acilista bosa kurek cekmis olurdu. Bu
+    yuzden taban, onceki acilisin (D6..D7b) oturmasiyla alinir ve UCUNCU
+    acilisin ilk sorgusundan ONCE olculur. DiskIdxBuilds TVTableDb omru
+    boyunca kumulatiftir; "= 0" iddiasi bu yuzden yanlisti. }
+  CloseDb;
+  OpenDb;
+  builds1 := Tb.DiskIdxBuilds;
+  Chk('D8 yeniden acilista YENIDEN INSA YOK',
+    RowCountOf('SELECT id FROM t WHERE a = ''k7''') = 60);
+  Chk('D8b tekrar acilis yeniden insa tetiklemedi',
+    Tb.DiskIdxBuilds = builds1,
+    'once=' + IntToStr(builds1) + ' sonra=' + IntToStr(Tb.DiskIdxBuilds));
 
   { aralik taramasi: sayisal (karsilastirma belirsizligi yok) }
   Chk('D9 aralik taramasi dogru', IntQ(
