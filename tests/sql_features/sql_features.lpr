@@ -331,8 +331,16 @@ begin
       (Pos('"execution_ms":null', j) = 0) and (Pos('"execution_ms":', j) > 0));
   end;
 
-  Chk('SF10 EXPLAIN FORMAT XML kontrollu hata',
-    not TryExec(Sq, 'EXPLAIN FORMAT XML SELECT id FROM q', err),
+  { SK15-14: XML artik DESTEKLENIR (eski davranis kontrollu hata idi).
+    Zarf gecerli olmali; desteklenmeyen bicim yine acikca reddedilir. }
+  ok := TryExec(Sq, 'EXPLAIN FORMAT XML SELECT id FROM q', err);
+  Chk('SF10 EXPLAIN FORMAT XML kabul edilir', ok, err);
+  if ok then
+    Chk('SF10 XML zarf gecerli',
+      Pos('<?xml', Trim(Sq.Exec('EXPLAIN FORMAT XML SELECT id FROM q').Rows[0][0])) = 1,
+      '');
+  Chk('SF10 EXPLAIN FORMAT CSV kontrollu hata',
+    not TryExec(Sq, 'EXPLAIN FORMAT CSV SELECT id FROM q', err),
     err);
   Chk('SF10 duz EXPLAIN hala metin (JSON degil)',
     Pos('{', Trim(Sq.Exec('EXPLAIN SELECT id FROM q').Rows[0][0])) <> 1);

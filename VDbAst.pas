@@ -626,14 +626,20 @@ type
 
   { F-20: EXPLAIN — sorgu planini dondurur (calistirmadan).
     Altinda yalniz SELECT/INSERT/UPDATE/DELETE olabilir. }
+  { SK15-14: plan cikti bicimi. efText = bugunku duz metin (varsayilan).
+    Digerleri AYNI plan satirlarini sozdizimsel olarak gecerli bir zarfta
+    tasir: dugum hiyerarsisi/maliyet agaci UYDURULMAZ, satirlar verbatim. }
+  TSqlExplainFormat = (efText, efJson, efXml, efYaml);
+
   TSqlExplainStmt = class(TSqlStmtNode)
   public
     Inner: TSqlStmtNode;   // aciklanacak cumle (sahiplik devralir)
     Analyze: Boolean;      // EXPLAIN ANALYZE: yurut + sureyi olc
     { R-63: EXPLAIN FORMAT JSON. Cikti YINE tek "QUERY PLAN" alanidir; deger
       tek satir JSON'dur. Plan satirlari AYNEN (verbatim) tasinir; bu surumde
-      uydurma maliyet agaci/dugum hiyerarsisi URETILMEZ. }
-    FormatJson: Boolean;
+      uydurma maliyet agaci/dugum hiyerarsisi URETILMEZ.
+      SK15-14: ayni sozlesme XML ve YAML icin de gecerli. }
+    Format: TSqlExplainFormat;
     constructor Create;
     destructor Destroy; override;
   end;
@@ -862,7 +868,10 @@ type
     // SK15-05: G4 bakim zamanlayicisi (isbirlikli; arka plan parcacigi YOK)
     admCreateJob, admDropJob, admAlterJob, admShowJobs,
     // SK15-08: G5 ilk dilimi - kalici olay gunlugu (POLL tabanli; push YOK)
-    admPublish, admSubscribe, admUnsubscribe, admShowSubs, admPollEvents
+    admPublish, admSubscribe, admUnsubscribe, admShowSubs, admPollEvents,
+    { SK15-14: SHOW BUFFERPOOL - yalniz onbellek/sayfa havuzu sayaclari.
+      SHOW STATS'in alt kumesi; ayri komut cunku belgede bu adla geciyor. }
+    admShowBufferPool
   );
 
   TSqlAdminStmt = class(TSqlStmtNode)
@@ -2088,7 +2097,7 @@ begin
   inherited Create;
   Inner := nil;
   Analyze := False;
-  FormatJson := False;
+  Format := efText;
 end;
 
 destructor TSqlExplainStmt.Destroy;

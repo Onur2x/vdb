@@ -19,7 +19,8 @@ program skill15_evidence;
     SE12 Join maliyeti: indeks probe mu hash mi (olculmus bedeller)
     SE13 Join sirasi: kucuk tablo once (maliyete bagli adim sirasi)
     SE14 ADVISE <select>: sorguya ozel oneri, cumleyi YURUTMEDEN
-    SE15 ADVISE join: coklu join'de TUM tablolar + join anahtarlari }
+    SE15 ADVISE join: coklu join'de TUM tablolar + join anahtarlari
+    SE16 Kapanis    : EXPLAIN FORMAT XML/YAML + SHOW BUFFERPOOL/IMPROVEMENTS }
 {$mode delphi}{$H+}
 uses
   {$IFDEF UNIX}cthreads,{$ENDIF}
@@ -1417,6 +1418,164 @@ begin
 end;
 
 { ==================================================================== }
+{ SE16 - Kapanis temizligi: EXPLAIN FORMAT XML/YAML + SHOW BUFFERPOOL  }
+{        + SHOW IMPROVEMENTS takma adi (SK15-14)                      }
+{ ==================================================================== }
+procedure CaseExplainFormats;
+var
+  be: TVdbBackendV3;
+  tb: TVTableDb;
+  sq: TVSql;
+  dir: string;
+  r, sr, ar: TSqlResult;
+  plain, jsonS, xmlS, yamlS, xmlEsc, xmlAna, emsg: string;
+  i: Integer;
+
+  function CountSub(const S, Sub: string): Integer;
+  var
+    k: Integer;
+  begin
+    Result := 0;
+    k := 1;
+    while True do
+    begin
+      k := Pos(Sub, S, k);
+      if k = 0 then Break;
+      Inc(Result);
+      Inc(k, Length(Sub));
+    end;
+  end;
+
+  { name|value sonucunda ada karsilik gelen degeri dondurur. }
+  function ValOf(const A: TSqlResult; const AName: string): string;
+  var
+    k: Integer;
+  begin
+    Result := '<yok>';
+    for k := 0 to High(A.Rows) do
+      if (Length(A.Rows[k]) > 1) and SameText(Trim(A.Rows[k][0]), AName) then
+        Exit(Trim(A.Rows[k][1]));
+  end;
+
+  function HasName(const A: TSqlResult; const AName: string): Boolean;
+  begin
+    Result := ValOf(A, AName) <> '<yok>';
+  end;
+
+begin
+  dir := IncludeTrailingPathDelimiter(GetTempDir) + 'vdb_skill15_fmt_' +
+    IntToStr(GetProcessID);
+  Wipe(dir);
+  be := TVdbBackendV3.Create(dir + 'fmt.odb');
+  tb := nil;
+  sq := nil;
+  try
+    tb := TVTableDb.CreateBackend(be);
+    tb.Open(dir);
+    sq := TVSql.Create(tb);
+    sq.Exec('CREATE TABLE e1 (id INTEGER PRIMARY KEY, v INTEGER)');
+    for i := 1 to 50 do
+      sq.Exec('INSERT INTO e1 (id, v) VALUES (' + IntToStr(i) + ',' +
+        IntToStr(i mod 10) + ')');
+    Chk('SE16 tablo hazir', True);
+
+    { --- duz EXPLAIN degismedi --- }
+    plain := PlanText(sq.Exec('EXPLAIN SELECT id FROM e1 WHERE v = 3'));
+    Chk('SE16 duz EXPLAIN plan uretir', plain <> '', plain);
+    Chk('SE16 duz EXPLAIN zarf icermez',
+      (Pos('<explain', plain) = 0) and (Pos('"format"', plain) = 0), plain);
+
+    { --- FORMAT JSON: eski tek satir zarf aynen korunur --- }
+    jsonS := Cell0(sq.Exec('EXPLAIN FORMAT JSON SELECT id FROM e1 WHERE v = 3'));
+    Chk('SE16 JSON format surumu',
+      Pos('"format":"vdb-explain-1"', jsonS) > 0, jsonS);
+    Chk('SE16 JSON analyze=false', Pos('"analyze":false', jsonS) > 0, '');
+    Chk('SE16 JSON plan satiri verbatim', Pos(plain, jsonS) > 0, jsonS);
+    Chk('SE16 JSON actual_rows null', Pos('"actual_rows":null', jsonS) > 0, '');
+
+    { --- FORMAT XML: gecerli zarf + kacis + verbatim satir --- }
+    xmlS := Cell0(sq.Exec('EXPLAIN FORMAT XML SELECT id FROM e1 WHERE v = 3'));
+    Chk('SE16 XML bildirim ile baslar',
+      Pos('<?xml version="1.0" encoding="UTF-8"?>', xmlS) = 1, xmlS);
+    Chk('SE16 XML explain zarfi',
+      Pos('<explain format="vdb-explain-1" analyze="false"', xmlS) > 0, '');
+    Chk('SE16 XML plan satiri verbatim',
+      Pos('<line>' + plain + '</line>', xmlS) > 0, xmlS);
+    Chk('SE16 XML tek plan satiri', CountSub(xmlS, '<line>') = 1,
+      IntToStr(CountSub(xmlS, '<line>')));
+
+    { --- XML kacisi: '<' ham kalmaz --- }
+    xmlEsc := Cell0(sq.Exec('EXPLAIN FORMAT XML SELECT id FROM e1 WHERE v < 3'));
+    Chk('SE16 XML "<" kacisi', Pos('v &lt; 3', xmlEsc) > 0, xmlEsc);
+    Chk('SE16 XML ham "< 3" kalmaz', Pos('v < 3', xmlEsc) = 0, xmlEsc);
+
+    { --- XML ANALYZE: gercek satir sayisi zarfta --- }
+    xmlAna := Cell0(sq.Exec('EXPLAIN ANALYZE FORMAT XML SELECT id FROM e1 WHERE v = 3'));
+    Chk('SE16 XML analyze=true', Pos('analyze="true"', xmlAna) > 0, '');
+    Chk('SE16 XML actual_rows niteligi', Pos('actual_rows="', xmlAna) > 0, '');
+    Chk('SE16 XML Actual Rows satiri',
+      Pos('<line>Actual Rows: ', xmlAna) > 0, xmlAna);
+
+    { --- FORMAT YAML: plan listesi, cift tirnakli skaler --- }
+    yamlS := Cell0(sq.Exec('EXPLAIN FORMAT YAML SELECT id FROM e1 WHERE v = 3'));
+    Chk('SE16 YAML format surumu ile baslar',
+      Pos('format: "vdb-explain-1"', yamlS) = 1, yamlS);
+    Chk('SE16 YAML plan listesi', Pos('plan:', yamlS) > 0, '');
+    Chk('SE16 YAML plan satiri cift tirnakli',
+      Pos('  - "' + plain + '"', yamlS) > 0, yamlS);
+
+    { --- desteklenmeyen bicim acikca reddedilir --- }
+    emsg := '';
+    try
+      sq.Exec('EXPLAIN FORMAT CSV SELECT id FROM e1');
+    except
+      on E: Exception do emsg := E.Message;
+    end;
+    Chk('SE16 FORMAT CSV reddedilir',
+      (emsg <> '') and (Pos('JSON, XML veya YAML', emsg) > 0), emsg);
+
+    { --- SHOW BUFFERPOOL: SHOW STATS'in onbellek alt kumesi --- }
+    r := sq.Exec('SHOW BUFFERPOOL');
+    sr := sq.Exec('SHOW STATS');
+    Chk('SE16 BUFFERPOOL iki kolon',
+      (Length(r.Fields) = 2) and SameText(r.Fields[0], 'name') and
+      SameText(r.Fields[1], 'value'), IntToStr(Length(r.Fields)));
+    Chk('SE16 BUFFERPOOL 10 gercek sayac', Length(r.Rows) = 10,
+      IntToStr(Length(r.Rows)));
+    Chk('SE16 BUFFERPOOL adlari STATS alt kumesi',
+      HasName(sr, 'cache_hits') and HasName(sr, 'cache_misses') and
+      HasName(sr, 'cache_pool_pages') and HasName(sr, 'page_flush_pages'), '');
+    Chk('SE16 BUFFERPOOL havuz sayfa sayisi STATS ile ayni',
+      (ValOf(r, 'cache_pool_pages') <> '<yok>') and
+      (ValOf(r, 'cache_pool_pages') = ValOf(sr, 'cache_pool_pages')),
+      ValOf(r, 'cache_pool_pages') + ' / ' + ValOf(sr, 'cache_pool_pages'));
+    Chk('SE16 BUFFERPOOL isabet orani kendi sayaclarindan',
+      ValOf(r, 'cache_hit_ratio') =
+        FormatFloat('0.0000', StrToInt64Def(ValOf(r, 'cache_hits'), 0) /
+          (StrToInt64Def(ValOf(r, 'cache_hits'), 0) +
+           StrToInt64Def(ValOf(r, 'cache_misses'), 1))),
+      ValOf(r, 'cache_hit_ratio'));
+
+    { --- SHOW IMPROVEMENTS: ADVISE ile ayni veri, yeni komut yok --- }
+    r := sq.Exec('SHOW IMPROVEMENTS');
+    ar := sq.Exec('ADVISE');
+    Chk('SE16 IMPROVEMENTS uc kolon',
+      (Length(r.Fields) = 3) and SameText(r.Fields[0], 'topic') and
+      SameText(r.Fields[1], 'finding') and SameText(r.Fields[2], 'suggestion'),
+      IntToStr(Length(r.Fields)));
+    Chk('SE16 IMPROVEMENTS ADVISE ile ayni satir sayisi',
+      Length(r.Rows) = Length(ar.Rows),
+      IntToStr(Length(r.Rows)) + ' / ' + IntToStr(Length(ar.Rows)));
+    Chk('SE16 IMPROVEMENTS oneri mesaji', Pos('oneri (yalniz bilgi)', r.Msg) > 0,
+      r.Msg);
+  finally
+    if sq <> nil then sq.Free;
+    if tb <> nil then tb.Free;
+    be := nil;
+  end;
+end;
+
+{ ==================================================================== }
 { SE10 - Olay gunlugu (G5 ilk dilimi): PUBLISH/SUBSCRIBE/POLL          }
 { ==================================================================== }
 procedure CaseEvents;
@@ -2085,6 +2244,15 @@ begin
     begin
       Inc(GFail);
       WriteLn('FAIL SE15 beklenmeyen hata: ', E.ClassName, ': ', E.Message);
+    end;
+  end;
+  try
+    CaseExplainFormats;
+  except
+    on E: Exception do
+    begin
+      Inc(GFail);
+      WriteLn('FAIL SE16 beklenmeyen hata: ', E.ClassName, ': ', E.Message);
     end;
   end;
 

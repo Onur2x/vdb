@@ -140,6 +140,7 @@ Alt ajan okumalari (Bolum 13.18, hepsi **STATIK**):
 | SK15-11 | ORTA | **Coklu JOIN'de adim sirasi maliyete bakmiyordu**: adimlar yazim sirasinda yurutuluyordu ve ara sonuc sisiyordu. Olcum (`build/s9/probe11b`, 50000x50000, anahtar basina 1000 eslesme): `bigA JOIN bigB JOIN tiny` -> **`EVDbException: JOIN sonucu cok buyuk (2M sinir)`** (ara sonuc 50M satir, kullanilamaz); `bigA JOIN tiny JOIN bigB` -> 1.000.000 satir, 344 ms. Ayni sorgu, ayni sonuc; yalniz yazim sirasi. Yani bu yalniz yavaslik degil **kullanilabilirlik** kusuru. | DUZELTILDI (§14.42): yeni `ReorderJoinSteps` (acgozlu: ON kosulu birikmis tablolara bagli olan adaylardan GERCEK satir sayisi en kucuk olani once; `JoinRowCountViaIdx` indeks yoksa `Kv.TryGetTableRowCount`/`CountTable` yedegi). `ExecJoinScan` ve `ExecExplain` ayni sirayi kullanir (plan == yurutme). Fail-safe: tum join'ler INNER + nitelikli ON + `SELECT *` yok + USING/NATURAL/LATERAL/CTE/view/RLS yok; aksi halde yazilan sira korunur. SE13 12 kontrol (suite 274). Kirmizi `ReorderJoinSteps` kapatildi -> iki platformda birebir ayni 271/3; restore sonrasi 274/0; kapilar 11/11 + 9/9 |
 | SK15-12 | ORTA | **`ADVISE <select>` belgede var, kodda YOKTU**: parser `ADVISE` cumlesini hic okumuyordu (`ParseAdmin` icinde kosulsuz `Exit(TSqlAdminStmt.Create(admAdvise))`), yani `ADVISE SELECT ...` "anlasilamayan ek" hatasi veriyordu. `ExecAdvise` de yalniz depolama/gunluk/replikasyon/onbellek gibi **genel** olgulari listeliyordu; sorguya ozel plan/indeks/istatistik onerisi uretmiyordu. | UYGULANDI (§14.43): `TSqlAdminStmt.AdviseSelect` (+ `Destroy`) ve parser'da `ADVISE [SELECT ...]` (yalniz SELECT kabul edilir, cumle **YURUTULMEZ**). `ExecAdvise` artik `ExecExplain`'in **ayni** plan metnini `plan` satirlari olarak verir (plan == yurutme), tablo basina istatistik onerisi (`ANALYZE <t>`) ve WHERE esitlik/aralik predikatindaki indekssiz kolon icin en fazla 3 `CREATE INDEX` onerisi uretir; nitelik belirsizse oneri yok. SE14 15 kontrol (suite 289). Kirmizi `AdviseQuery` kapatildi -> iki platformda birebir ayni 282/7; restore sonrasi 289/0; kapilar 11/11 + 9/9 |
 | SK15-13 | ORTA | **ADVISE coklu JOIN'de sessizce eksikti**: `AdviseQuery` yalniz `FromTable` ve `Join.Table` icin `AdviseTable` cagiriyordu; **`MoreJoins` zincirindeki tablolar hic degerlendirilmiyordu** (3 tablolu sordugunda ucuncu tablo hakkinda tek satir yok) ve **join anahtarlarinin indeks durumu hic konusulmuyordu**. Yani SK15-12'nin yeni ozelligi kendi kapsaminda yanlis/eksik bilgi uretiyordu. | DUZELTILDI (§14.44): `MoreJoins` dongusu eklendi (her sag tablo icin istatistik + WHERE onerisi) ve yeni `ConsiderJoinKey` ON'daki `sag.kolon = ...` esitligi icin PK/indeks durumunu raporlar. Join onerisi **bilerek "CREATE INDEX" demez**: maliyet karsilastirmasi (SK15-10) cogu zaman hash'i sectigi icin yalniz "indeks tek basina yol degistirmez" der. SE15 15 kontrol (suite 304). Kirmizi `ConsiderJoinKey` + MoreJoins dongusu kapatildi -> iki platformda birebir ayni 298/6; restore sonrasi 304/0; kapilar 11/11 + 9/9 |
+| SK15-14 | DUSUK | **Kapanis bosluklari**: belge `EXPLAIN FORMAT XML/YAML` ve `SHOW BUFFERPOOL`/`SHOW IMPROVEMENTS` adlarini aniyordu, kod yalniz `FORMAT JSON` ve `SHOW STATS`/`ADVISE` sunuyordu. Yeni davranis/olcum gerekmiyordu; eksik olan adlarin **ayni veriye** baglanmasiydi. | UYGULANDI (§14.45): `TSqlExplainFormat = (efText, efJson, efXml, efYaml)`; XML/YAML/JSON **ayni plan satirlarini verbatim** tasir (`format:"vdb-explain-1"`, dugum agaci yok). `SHOW BUFFERPOOL` = `SHOW STATS`in `cache_*`/`page_flush_*` alt kumesi (ayni `GetCacheStats`); motor desteklemiyorsa uydurma sifir yerine `ecUnsupported`. `SHOW IMPROVEMENTS` = `ADVISE` (yeni komut yok). SE16 28 kontrol (suite 332); `sql_features` SF10 eski "XML hata" beklentisi yeni sozlesmeye guncellendi (102 -> 105). Kirmizi XML/YAML dallari JSON'a yonlendirildi -> iki platformda birebir ayni 320/12; restore sonrasi 332/0; kapilar 11/11 + 9/9 |
 
 ---
 
@@ -6652,6 +6653,144 @@ Yedek `build/s9/sk15p_VDbExecutor.pas`; restore `copy /y` + `fc /b` ->
 bilincli olarak yanlis tavsiye vermiyor; plan satirlari yine yurutmenin kendi
 `ExecExplain` ciktisi; SE15 plan esitligini birebir karsilastiriyor; kirmizi
 kanit iki platformda ayni 6 kontrolu dusurdu; kapilar yesil)
+
+
+
+### 14.45 SK15-14 - Kapanis temizligi: EXPLAIN FORMAT XML/YAML + SHOW BUFFERPOOL/IMPROVEMENTS (DUSUK) - UYGULANDI
+
+**Durum:** once 304 kontrol / 0 FAIL, sonra 332 / 0.
+Kirmizi: 320 PASS / 12 FAIL (Windows ve Linux birebir ayni).
+
+**Bulgu.** SKILL15 belgesi `EXPLAIN FORMAT XML`, `EXPLAIN FORMAT YAML`,
+`SHOW BUFFERPOOL` ve `SHOW IMPROVEMENTS` adlarini geciyordu; kod bunlari
+sunmuyordu:
+
+1. `TSqlExplainStmt` yalniz `FormatJson: Boolean` tasiyordu, yani ikinci bir
+   bicim eklemek alan eklemeyi gerektiriyordu; `EXPLAIN FORMAT XML` ve
+   `FORMAT YAML` sozdizimi hatasi veriyordu. `tests/sql_features` SF10 bu eski
+   davranisi "kontrollu hata" olarak SABITLEMISTI.
+2. `SHOW BUFFERPOOL` parser'da yoktu; `SHOW STATS` icindeki `cache_*` /
+   `page_flush_*` satirlari ayni bilgiyi tasidiği halde belgede gecen adla
+   erisilemiyordu.
+3. `SHOW IMPROVEMENTS` parser'da yoktu; `ADVISE` ayni veriyi uretiyordu.
+
+Bu bir yanlis soz degil, **eksik yuzeydir**; yeni davranis/olcum gerekmez.
+Bu yuzden kapsam "ayni veriye en az kodla bagla" olarak tutuldu.
+
+**Dosya/satir**
+- `VDbAst.pas`: yeni `TSqlExplainFormat = (efText, efJson, efXml, efYaml)`;
+  `TSqlExplainStmt.Format` (`FormatJson` kaldirildi); `TAdminKind`a
+  `admShowBufferPool`.
+- `VDbParser.pas`: `EXPLAIN FORMAT JSON|XML|YAML` (baska bicim acik hata);
+  `SHOW BUFFERPOOL`; `SHOW IMPROVEMENTS` -> `admAdvise`; SHOW hata metni
+  guncellendi.
+- `VDbExecutor.pas`: `XmlE`, `YamlQ`, `BuildXml`, `BuildYaml`, `BuildJson`;
+  `ExecShowBufferPool` (+ dispatch); `ExecExplain` bicim dali.
+- `tests/skill15_evidence/skill15_evidence.lpr`: SE16 `CaseExplainFormats`.
+- `tests/sql_features/sql_features.lpr`: SF10 XML beklentisi guncellendi.
+
+**Duzeltme**
+1. `FormatJson` yerine `Format: TSqlExplainFormat`. Uc bicim de **ayni** plan
+   satirlarini verbatim tasir; dugum agaci, tahmini cost veya ikinci bir plan
+   kopyasi URETILMEZ. JSON zarfi degismedi (`format:"vdb-explain-1"`), eski
+   JSON ciktisi birebir korunur.
+2. XML zarf: `<?xml version="1.0" encoding="UTF-8"?>` + tek
+   `<explain format="vdb-explain-1" analyze="true|false" ...>` belgesi; her
+   plan satiri bir `<line>` ogesi. `& < > " '` kacilir; XML 1.0'da gecersiz
+   denetim karakterleri (tab/LF/CR disinda `< 32`) bosluga cevrilir. ANALYZE
+   sayilari yoksa `actual_rows`/`execution_ms` niteligi YAZILMAZ (XML'de null
+   yoktur); bunun yerine `analyze="false"` durur.
+3. YAML zarf: `format:`, `analyze:`, `actual_rows:`/`execution_ms:` (`null`
+   olabilir) ve `plan:` listesi. Her plan satiri cift tirnakli skaler olarak
+   yazilir (JSON kacis kurallari), boylece `:` / `-` / `#` plan metnini
+   bozamaz.
+4. `SHOW BUFFERPOOL`: `name|value` iki kolon, `SHOW STATS`in v3 dalindaki
+   `cache_hits`, `cache_misses`, `cache_hit_ratio`, `cache_pool_pages`,
+   `cache_pool_used`, `cache_dirty_pages`, `page_flushes`, `page_flush_pages`,
+   `page_flush_last_ms`, `page_flush_duration_ms_total` satirlari (10).
+   **Ayni `GetCacheStats`** kaynagi; ikinci olcum yok. `Supported=False` ise
+   uydurma sifir yerine `ecUnsupported`.
+5. `SHOW IMPROVEMENTS`: yeni komut/olcum EKLENMEZ; parser'da `admAdvise`ya
+   eslenir, `ADVISE` ile ayni `topic|finding|suggestion` ciktisini verir.
+
+**Kapsam (SE16 `CaseExplainFormats`, 28 kontrol)**
+Tablo `e1` (id PK, v), 50 satir; `WHERE v = 3`.
+
+| Kontrol | Beklenen |
+|---|---|
+| tablo hazir | True |
+| duz EXPLAIN plan uretir | bos degil |
+| duz EXPLAIN zarf icermez | `<explain` ve `"format"` YOK |
+| JSON format surumu | `"format":"vdb-explain-1"` |
+| JSON analyze=false | var |
+| JSON plan satiri verbatim | duz plan metni JSON icinde aynen |
+| JSON actual_rows null | var |
+| XML bildirim ile baslar | `<?xml ...?>` konum 1 |
+| XML explain zarfi | `<explain format="vdb-explain-1" analyze="false"` |
+| XML plan satiri verbatim | `<line>` + duz plan + `</line>` |
+| XML tek plan satiri | `<line>` sayisi 1 |
+| XML `"<"` kacisi | `v &lt; 3` |
+| XML ham `"< 3"` kalmaz | ham dizi YOK |
+| XML analyze=true | var |
+| XML actual_rows niteligi | var |
+| XML Actual Rows satiri | `<line>Actual Rows: ` |
+| YAML format surumu ile baslar | `format: "vdb-explain-1"` konum 1 |
+| YAML plan listesi | `plan:` |
+| YAML plan satiri cift tirnakli | `  - "<duz plan>"` |
+| FORMAT CSV reddedilir | hata metni `JSON, XML veya YAML` |
+| BUFFERPOOL iki kolon | name/value |
+| BUFFERPOOL 10 gercek sayac | 10 satir |
+| BUFFERPOOL adlari STATS alt kumesi | cache_/page_flush_ adlari STATS'da var |
+| BUFFERPOOL havuz sayfa sayisi STATS ile ayni | deger esit |
+| BUFFERPOOL isabet orani kendi sayaclarindan | hits/misses -> `0.0000` |
+| IMPROVEMENTS uc kolon | topic/finding/suggestion |
+| IMPROVEMENTS ADVISE ile ayni satir sayisi | esit |
+| IMPROVEMENTS oneri mesaji | `oneri (yalniz bilgi)` |
+
+**Kirmizi kanit.** `ExecExplain` bicim dalinda `efXml` ve `efYaml` dallari
+`BuildJson`a yonlendirildi (iki satirlik mutasyon).
+Windows ve Linux **birebir ayni 320 PASS / 12 FAIL**. Dusenler: XML bildirim
+ile baslar; XML explain zarfi; XML plan satiri verbatim; XML tek plan satiri;
+XML "<" kacisi; XML ham "< 3" kalmaz; XML analyze=true; XML actual_rows
+niteligi; XML Actual Rows satiri; YAML format surumu ile baslar; YAML plan
+listesi; YAML plan satiri cift tirnakli.
+Negatif/ailesi farkli kontroller (JSON zarfi, CSV reddi, BUFFERPOOL 5,
+IMPROVEMENTS 3, duz EXPLAIN 3) kirmizida da PASS — testin tek yonlu olmadigi
+kaniti. Linux log: `/tmp/vdb_skill15_ev_red16_rCDIBO`.
+Yedek `build/s9/VDbExecutor.pas.bak_sk1514`; restore `copy /y` + `fc /b` ->
+"no differences encountered".
+
+**Yesil**
+
+| Kosu | Sonuc |
+|---|---|
+| Windows (`build/s9/ev_run2.sh`, fpc 3.2.4) | BUILD=0 RUN=0 **332 PASS / 0 FAIL** |
+| Linux (`ev_linux.sh close_green16`, fpc 3.2.2) | **332 / 0** (`/tmp/vdb_skill15_ev_close_green16_uiFtor`) |
+| Kapilar `build/s9/sk15j_gates.sh` | hedefli **11/11**, regresyon **9/9** (sql_features 105/0, repl_v3 268/0) |
+
+**Olculen sinirlar**
+- **Dugum agaci yok.** Uc bicim de ayni duz plan satirlarini tasir; XML/YAML
+  "gercek plan agaci" izlenimi vermez, `format` surumu `vdb-explain-1` kalir.
+- **XML tek belge**: kok `<explain>`; plan satiri metni VERBATIM, yalniz XML
+  kacisi uygulanir. ANALYZE yokken `actual_rows` niteligi yoktur.
+- **YAML cift tirnakli skaler**: JSON kacis kurallari kullanilir; tum plan
+  satirlari guvenli. `actual_rows`/`execution_ms` ANALYZE yokken `null`.
+- **BUFFERPOOL ikinci olcum acmaz**: `SHOW STATS` ile ayni `GetCacheStats`
+  degerlerini okur. Motor desteklemiyorsa (v2) sifir uydurmaz, acik hata verir.
+  `zone_pruned_pages` ve plan/auto-analyze sayaclari BUFFERPOOL kapsaminda
+  DEGILDIR (onbellek/sayfa havuzu degil).
+- **IMPROVEMENTS yeni komut degil**: `ADVISE`nin takma adi; cikti ve mesaj
+  birebir ayni kaynaktan.
+- **Eski beklenti degisti**: `sql_features` SF10 artik XML'in kabul edildigini
+  ve `FORMAT CSV`nin reddedildigini dogrular (eski "XML hata" beklentisi
+  sozlesme degisikligiyle guncellendi; test gevsetilmedi, tersine 1 -> 3
+  kontrol).
+
+**Guven:** yuksek (uc bicim ayni plan satirlarini tasiyor; XML kacisi ve YAML
+skaleri testle dogrulandi; BUFFERPOOL sayaclari `SHOW STATS` ile ayni
+kaynaktan ve havuz sayfa sayisi esitligi kontrol edildi; kirmizi kanit iki
+platformda ayni 12 kontrolu dusurdu; kapilar yesil).
+
 
 
 

@@ -594,6 +594,10 @@ type
     procedure ExecShowPartitions(Stmt: TSqlAdminStmt; out Res: TSqlResult);
     { R-24 (2026-10-13): SHOW STATS / SHOW STATS TABLE t yurutmesi. }
     procedure ExecShowStats(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+    { SK15-14: SHOW BUFFERPOOL - SHOW STATS'in onbellek alt kumesi, ayni
+      sayaclardan. Yeni olcum yok; motor desteklemiyorsa uydurma sifir
+      yerine acik hata verilir. }
+    procedure ExecShowBufferPool(Stmt: TSqlAdminStmt; out Res: TSqlResult);
     { R-64: salt-okunur teshis yuzeyleri. Dosya yolu ve sayfa icerigi
       DONDURULMEZ; yalniz sayi/durum. Esik/alarm uretmez. }
     procedure ExecShowWal(Stmt: TSqlAdminStmt; out Res: TSqlResult);
@@ -25002,6 +25006,93 @@ var
     Result := Result + '"';
   end;
 
+  { SK15-14: XML kacisi. Plan satirlari VERBATIM tasinir; dugum agaci
+    UYDURULMAZ. XML 1.0'da gecersiz denetim karakterleri plan metnine
+    giremez ama yine de savunmaci davranilir (yerine bosluk). }
+  function XmlE(const S: string): string;
+  var
+    k: Integer;
+    c: Char;
+  begin
+    Result := '';
+    for k := 1 to Length(S) do
+    begin
+      c := S[k];
+      case c of
+        '&': Result := Result + '&amp;';
+        '<': Result := Result + '&lt;';
+        '>': Result := Result + '&gt;';
+        '"': Result := Result + '&quot;';
+        '''': Result := Result + '&apos;';
+        #9, #10, #13: Result := Result + c;
+      else
+        if Ord(c) < 32 then Result := Result + ' ' else Result := Result + c;
+      end;
+    end;
+  end;
+
+  { SK15-14: YAML cift-tirnakli skaler. Kacis kurallari JSON ile ayni;
+    tek fark: YAML'de tek tirnak kacisi gerekmez. }
+  function YamlQ(const S: string): string;
+  begin
+    Result := JsonQ(S);
+  end;
+
+  { SK15-14: XML zarf. Sozdizimsel olarak gecerli tek belge; her plan satiri
+    bir <line> ogesi. ANALYZE sayilari yoksa "null" niteligi YAZILMAZ
+    (XML'de null yoktur) - bunun yerine analyze="false". }
+  function BuildXml: string;
+  var
+    k: Integer;
+    ar, ms: string;
+  begin
+    if Stmt.Analyze then
+    begin
+      ar := IntToStr(actualRows);
+      ms := IntToStr(execMs);
+    end
+    else
+    begin
+      ar := '';
+      ms := '';
+    end;
+    Result := '<?xml version="1.0" encoding="UTF-8"?>' + #10;
+    Result := Result + '<explain format="vdb-explain-1" analyze="';
+    if Stmt.Analyze then Result := Result + 'true' else Result := Result + 'false';
+    Result := Result + '"';
+    if ar <> '' then Result := Result + ' actual_rows="' + ar + '"';
+    if ms <> '' then Result := Result + ' execution_ms="' + ms + '"';
+    Result := Result + '>' + #10 + '  <plan>' + #10;
+    for k := 0 to High(plan) do
+      Result := Result + '    <line>' + XmlE(plan[k]) + '</line>' + #10;
+    Result := Result + '  </plan>' + #10 + '</explain>';
+  end;
+
+  { SK15-14: YAML zarf. Satirlar cift-tirnakli skaler olarak yazilir; boylece
+    ':' / '-' / '#' gibi YAML metasembolleri plan metnini bozamaz. }
+  function BuildYaml: string;
+  var
+    k: Integer;
+    ar, ms: string;
+  begin
+    if Stmt.Analyze then
+    begin
+      ar := IntToStr(actualRows);
+      ms := IntToStr(execMs);
+    end
+    else
+    begin
+      ar := 'null';
+      ms := 'null';
+    end;
+    Result := 'format: "vdb-explain-1"' + #10 + 'analyze: ';
+    if Stmt.Analyze then Result := Result + 'true' else Result := Result + 'false';
+    Result := Result + #10 + 'actual_rows: ' + ar + #10 +
+      'execution_ms: ' + ms + #10 + 'plan:' + #10;
+    for k := 0 to High(plan) do
+      Result := Result + '  - ' + YamlQ(plan[k]) + #10;
+  end;
+
   function BuildJson: string;
   var
     k: Integer;
@@ -25610,16 +25701,28 @@ begin
   end;
 
   { R-63: FORMAT JSON — tek satir, tek hucre. Duz metin plan ciktisi
-    (asagidaki yol) DEGISMEZ. }
-  if Stmt.FormatJson then
+    (asagidaki yol) DEGISMEZ.
+    SK15-14: XML ve YAML da ayni sekilde tek satir; uc bicim de ayni plan
+    satirlarini tasir, yalniz zarf degisir. }
+  if Stmt.Format <> efText then
   begin
     SetLength(Res.Fields, 1);
     Res.Fields[0] := 'QUERY PLAN';
     SetLength(Res.Rows, 1);
     SetLength(Res.Rows[0], 1);
-    Res.Rows[0][0] := BuildJson;
+    case Stmt.Format of
+      efXml: Res.Rows[0][0] := BuildXml;
+      efYaml: Res.Rows[0][0] := BuildYaml;
+    else
+      Res.Rows[0][0] := BuildJson;
+    end;
     Res.Affected := 1;
-    Res.Msg := '1 plan satiri (JSON)';
+    case Stmt.Format of
+      efXml: Res.Msg := '1 plan satiri (XML)';
+      efYaml: Res.Msg := '1 plan satiri (YAML)';
+    else
+      Res.Msg := '1 plan satiri (JSON)';
+    end;
     Exit;
   end;
 
@@ -26637,6 +26740,8 @@ begin
     admShowPartitions: ExecShowPartitions(Stmt, Res);
     // R-24 (2026-10-13): SHOW STATS / SHOW STATS TABLE t
     admShowStats: ExecShowStats(Stmt, Res);
+    // SK15-14: SHOW BUFFERPOOL (SHOW STATS'in onbellek alt kumesi)
+    admShowBufferPool: ExecShowBufferPool(Stmt, Res);
     // R-64: salt-okunur teshis yuzeyleri
     admShowWal: ExecShowWal(Stmt, Res);
     admShowPage: ExecShowPage(Stmt, Res);
@@ -27613,6 +27718,53 @@ begin
   finally
     st.Free;
   end;
+end;
+
+
+{ ------------------------------------------------------------
+  ExecShowBufferPool (SK15-14)
+    SHOW BUFFERPOOL -> onbellek/sayfa havuzu sayaclari (name|value)
+    SHOW STATS'in cache_* satirlariyla AYNI kaynaktan (GetCacheStats)
+    uretilir; ikinci bir olcum acilmaz. Motor desteklemiyorsa (v2)
+    sifir uydurmak yerine ecUnsupported verilir.
+  //---------------------------------------------------------- }
+procedure TVSqlExecutor.ExecShowBufferPool(Stmt: TSqlAdminStmt;
+  out Res: TSqlResult);
+var
+  cs: TVdbCacheStats;
+
+  procedure AddRow(const N, V: string);
+  begin
+    SetLength(Res.Rows, Length(Res.Rows) + 1);
+    SetLength(Res.Rows[High(Res.Rows)], 2);
+    Res.Rows[High(Res.Rows)][0] := N;
+    Res.Rows[High(Res.Rows)][1] := V;
+  end;
+
+begin
+  cs := FT.Backend.GetCacheStats;
+  if not cs.Supported then
+    raise EVDbException.Create(ecUnsupported,
+      'SHOW BUFFERPOOL: motor onbellek sayaclarini raporlamiyor');
+  SetLength(Res.Fields, 2);
+  Res.Fields[0] := 'name';
+  Res.Fields[1] := 'value';
+  Res.Rows := nil;
+  AddRow('cache_hits', IntToStr(cs.Hits));
+  AddRow('cache_misses', IntToStr(cs.Misses));
+  if (cs.Hits + cs.Misses) > 0 then
+    AddRow('cache_hit_ratio', FormatFloat('0.0000', cs.Hits / (cs.Hits + cs.Misses)))
+  else
+    AddRow('cache_hit_ratio', '0.0000');
+  AddRow('cache_pool_pages', IntToStr(cs.PoolPages));
+  AddRow('cache_pool_used', IntToStr(cs.PoolUsed));
+  AddRow('cache_dirty_pages', IntToStr(cs.DirtyPages));
+  AddRow('page_flushes', IntToStr(cs.FlushCount));
+  AddRow('page_flush_pages', IntToStr(cs.FlushPages));
+  AddRow('page_flush_last_ms', IntToStr(cs.FlushLastMs));
+  AddRow('page_flush_duration_ms_total', IntToStr(cs.FlushTotalMs));
+  Res.Affected := Length(Res.Rows);
+  Res.Msg := IntToStr(Res.Affected) + ' onbellek sayaci';
 end;
 
 

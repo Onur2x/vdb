@@ -4987,6 +4987,12 @@ begin
     if U = 'JOBS' then begin NextToken(T); Exit(TSqlAdminStmt.Create(admShowJobs)); end;
     // SK15-08: SHOW SUBSCRIPTIONS - olay abonelikleri (salt okunur)
     if U = 'SUBSCRIPTIONS' then begin NextToken(T); Exit(TSqlAdminStmt.Create(admShowSubs)); end;
+    { SK15-14: SHOW BUFFERPOOL - onbellek/sayfa havuzu sayaclari (SHOW STATS'in
+      onbellek alt kumesi; belgede bu adla geciyor). }
+    if U = 'BUFFERPOOL' then begin NextToken(T); Exit(TSqlAdminStmt.Create(admShowBufferPool)); end;
+    { SK15-14: SHOW IMPROVEMENTS - ADVISE ile AYNI veri; yeni komut/olcum
+      eklenmez, belgede gecen ada en az kodla eslenir. }
+    if U = 'IMPROVEMENTS' then begin NextToken(T); Exit(TSqlAdminStmt.Create(admAdvise)); end;
     if U = 'DATABASES' then begin NextToken(T); Exit(TSqlAdminStmt.Create(admListDbs)); end;
     // R-21: SHOW EXTENSIONS — yuklu extension listesi
     if U = 'EXTENSIONS' then begin NextToken(T); Exit(TSqlAdminStmt.Create(admShowExtensions)); end;
@@ -5045,7 +5051,7 @@ begin
       Exit(st);
     end;
     raise EVDbException.CreateFmt(ecSyntaxError,
-      '"%s" sonrasi TABLES, DATABASES, INDEXES, PARTITIONS, STATS, WAL, PAGE, HOTSPOTS, HEALTH, LOCKS, JOBS, SUBSCRIPTIONS veya CREATE TABLE bekleniyor', [Kw1]);
+      '"%s" sonrasi TABLES, DATABASES, INDEXES, PARTITIONS, STATS, BUFFERPOOL, IMPROVEMENTS, WAL, PAGE, HOTSPOTS, HEALTH, LOCKS, JOBS, SUBSCRIPTIONS veya CREATE TABLE bekleniyor', [Kw1]);
   end;
 
   // 2026-10-04: DESCRIBE t  /  DESC t   (MySQL/PostgreSQL uyumu)
@@ -5496,16 +5502,20 @@ begin
       end;
       { R-63: FORMAT JSON (ANALYZE'dan sonra, ic cumleden once).
         "EXPLAIN (FORMAT JSON)" sozdizimi DESTEKLENMEZ; destek
-        EXPLAIN [ANALYZE] FORMAT JSON <cumle> bicimidir. }
+        EXPLAIN [ANALYZE] FORMAT JSON <cumle> bicimidir.
+        SK15-14: JSON yaninda XML ve YAML da kabul edilir; uc bicim de
+        AYNI plan satirlarini verbatim tasir (dugum agaci uydurulmaz). }
       if PeekToken = 'FORMAT' then
       begin
         NextToken(T);
         NextToken(T2);
-        if UpperCase(T2) <> 'JSON' then
+        if UpperCase(T2) = 'JSON' then expStmt.Format := efJson
+        else if UpperCase(T2) = 'XML' then expStmt.Format := efXml
+        else if UpperCase(T2) = 'YAML' then expStmt.Format := efYaml
+        else
           raise EVDbException.CreateFmt(ecSyntaxError,
-            'EXPLAIN FORMAT yalniz JSON destekler, "%s" bulundu (%s)',
+            'EXPLAIN FORMAT yalniz JSON, XML veya YAML destekler, "%s" bulundu (%s)',
             [T2, CurPos]);
-        expStmt.FormatJson := True;
       end;
       // ic cumle: SELECT / WITH / INSERT / UPDATE / DELETE
       ExpectToken(T); U := UpperCase(T);
