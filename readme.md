@@ -335,7 +335,9 @@ docs/               Architecture, engineering, security and migration notes
 
 ## Requirements
 
-- Lazarus 4.6+ / Free Pascal 3.2.4
+- Lazarus 4.6+ / Free Pascal 3.2.4 (recommended); sources also compile with
+  FPC 3.2.2 (the Windows unit there lacks `MOVEFILE_WRITE_THROUGH`, which
+  `VDbSync.pas` defines locally)
 - No third-party crypto dependency: AES-256, SHA-256, HMAC, PBKDF2 and
   Argon2id are implemented in pure Object Pascal inside the repository
   (`VDbCryptoCore.pas`, `VDbKdf.pas`). No external DLL is required.

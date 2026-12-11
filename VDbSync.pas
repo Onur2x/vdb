@@ -267,6 +267,14 @@ const
 function GetFinalPathNameByHandleW(hFile: THandle; lpszFilePath: PWideChar;
   cchFilePath: DWORD; dwFlags: DWORD): DWORD; stdcall;
   external 'kernel32.dll' name 'GetFinalPathNameByHandleW';
+
+const
+  { FPC 3.2.2'nin Windows biriminde MOVEFILE_WRITE_THROUGH YOK; 3.2.4'te
+    var. Degerler Win32 API sozlesmesinde sabittir (winbase.h), bu yuzden
+    RTL'in sabitlerine bagimli olmadan burada tanimlanir: kaynak hem 3.2.2
+    hem 3.2.4 ile derlenir (3.2.2'de derleme hatasi veriyordu). }
+  VDB_MOVEFILE_REPLACE_EXISTING = $00000001;
+  VDB_MOVEFILE_WRITE_THROUGH    = $00000008;
 {$ENDIF}
 
 type
@@ -1238,7 +1246,7 @@ begin
 {$IFDEF WINDOWS}
   Result := MoveFileExW(PWideChar(WideString(ATmp)),
     PWideChar(WideString(ADst)),
-    MOVEFILE_REPLACE_EXISTING or MOVEFILE_WRITE_THROUGH);
+    VDB_MOVEFILE_REPLACE_EXISTING or VDB_MOVEFILE_WRITE_THROUGH);
 {$ELSE}
   Result := fpRename(ATmp, ADst) = 0;
 {$ENDIF}
