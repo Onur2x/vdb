@@ -4931,6 +4931,22 @@ begin
     "sifrele" yonundedir; cozme (decrypt) yuzeyi bilincli olarak YOKTUR,
     cunku guvenligi dusuren bir komut sunmak istenmez. Parolayi/anahtari
     komut almaz: anahtar veritabanindan gelir (sifreli DB sart). }
+  // ACK EVENTS <ad> DELIVERY <id>
+  { SKILL21 §1: teslimat onayi. POLL'un dondurdugu delivery_id ile cagrilir;
+    imlec ancak bu onaydan sonra ilerler. Tekrar ACK idempotenttir. }
+  if (Kw1 = 'ACK') and (Kw2 = 'EVENTS') then
+  begin
+    st := TSqlAdminStmt.Create(admAckEvents);
+    ExpectToken(T); st.EvSubName := VDbNorm(T);
+    Expect('DELIVERY');
+    ExpectToken(T);
+    st.EvDeliveryId := StrToInt64Def(T, -1);
+    if st.EvDeliveryId <= 0 then
+      raise EVDbException.CreateFmt(ecSyntaxError,
+        'ACK EVENTS: DELIVERY icin pozitif tam sayi gerekir, "%s" bulundu', [T]);
+    Exit(st);
+  end;
+
   if (Kw1 = 'MIGRATE') and (Kw2 = 'EVENTS') then
   begin
     st := TSqlAdminStmt.Create(admMigrateEvents);
@@ -5796,6 +5812,16 @@ begin
       raise EVDbException.CreateFmt(ecSyntaxError,
         'POLL sonrasi EVENTS bekleniyor, "%s" geldi (%s)', [T, CurPos]);
     Result := ParseAdmin('POLL', 'EVENTS');
+  end
+  // ---- SKILL21 §1: ACK EVENTS <abone> DELIVERY <id> ----
+  else if U = 'ACK' then
+  begin
+    ExpectToken(T);
+    U2 := UpperCase(T);
+    if U2 <> 'EVENTS' then
+      raise EVDbException.CreateFmt(ecSyntaxError,
+        'ACK sonrasi EVENTS bekleniyor, "%s" geldi (%s)', [T, CurPos]);
+    Result := ParseAdmin('ACK', 'EVENTS');
   end
   // ---- SK20: olay gunlugu duz metin -> sifreli kontrollu gecis ----
   // MIGRATE EVENTS [TO ENCRYPTED]

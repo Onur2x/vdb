@@ -628,6 +628,8 @@ type
     procedure ExecUnsubscribe(Stmt: TSqlAdminStmt; out Res: TSqlResult);
     procedure ExecShowSubscriptions(Stmt: TSqlAdminStmt; out Res: TSqlResult);
     procedure ExecPollEvents(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+    { SKILL21 §1: ACK EVENTS <abone> DELIVERY <id> - teslimati onaylar. }
+    procedure ExecAckEvents(Stmt: TSqlAdminStmt; out Res: TSqlResult);
     { SK20: MIGRATE EVENTS - duz metin olay gunlugunu sifreli bicime tasir.
       Anahtar veritabanindan gelir; sifreli olmayan DB'de acik hata. }
     procedure ExecMigrateEvents(Stmt: TSqlAdminStmt; out Res: TSqlResult);
@@ -26766,6 +26768,7 @@ begin
     admUnsubscribe:  ExecUnsubscribe(Stmt, Res);
     admShowSubs:     ExecShowSubscriptions(Stmt, Res);
     admPollEvents:   ExecPollEvents(Stmt, Res);
+    admAckEvents:    ExecAckEvents(Stmt, Res);
     // SK20: duz metin olay gunlugu -> sifreli kontrollu gecis
     admMigrateEvents: ExecMigrateEvents(Stmt, Res);
   else
@@ -27699,24 +27702,29 @@ begin
     if not st.Load then
       raise EVDbException.Create(ecIOError,
         'abonelik defteri okunamadi: ' + st.LastError);
-    SetLength(Res.Fields, 6);
+    SetLength(Res.Fields, 8);
     Res.Fields[0] := 'name';
     Res.Fields[1] := 'channel';
     Res.Fields[2] := 'cursor_seq';
     Res.Fields[3] := 'delivered';
     Res.Fields[4] := 'created_unix';
     Res.Fields[5] := 'last_delivered_unix';
+    { SKILL21 §1: acik (ACK bekleyen) teslimat ve lease bitisi. }
+    Res.Fields[6] := 'pending_delivery';
+    Res.Fields[7] := 'lease_expires';
     SetLength(Res.Rows, st.SubscriptionCount);
     for i := 0 to st.SubscriptionCount - 1 do
     begin
       sb := st.GetSubscription(i);
-      SetLength(Res.Rows[i], 6);
+      SetLength(Res.Rows[i], 8);
       Res.Rows[i][0] := sb.Name;
       Res.Rows[i][1] := sb.Channel;
       Res.Rows[i][2] := IntToStr(sb.Cursor);
       Res.Rows[i][3] := IntToStr(sb.Delivered);
       Res.Rows[i][4] := IntToStr(sb.CreatedUnix);
       Res.Rows[i][5] := IntToStr(sb.LastDeliveredUnix);
+      Res.Rows[i][6] := IntToStr(sb.PendId);
+      Res.Rows[i][7] := IntToStr(sb.PendExpires);
     end;
     Res.Affected := st.SubscriptionCount;
     Res.Msg := IntToStr(st.SubscriptionCount) + ' abonelik';
@@ -27730,7 +27738,7 @@ var
   st: TVdbEventStore;
   err: string;
   evs: TVdbEventArray;
-  cur: Int64;
+  cur, did, lease: Int64;
   lim, i: Integer;
 begin
   lim := Stmt.EvLimit;
@@ -27741,24 +27749,61 @@ begin
     if not st.Load then
       raise EVDbException.Create(ecIOError,
         'olay gunlugu okunamadi: ' + st.LastError);
-    if not st.Poll(Stmt.EvSubName, lim, VdbEventNowUnix, evs, cur, err) then
+    if not st.Poll(Stmt.EvSubName, lim, VdbEventNowUnix, evs, cur, did, lease,
+      err) then
       raise EVDbException.Create(ecNotFound, err);
-    SetLength(Res.Fields, 4);
+    SetLength(Res.Fields, 6);
     Res.Fields[0] := 'seq';
     Res.Fields[1] := 'channel';
     Res.Fields[2] := 'published_unix';
     Res.Fields[3] := 'payload';
+    { SKILL21 §1: teslimat kimligi ve lease bitisi. Imlec ACK gelene
+      kadar ILERLEMEZ; ayni teslimat yeniden istendiginde ayni kimlik
+      doner. }
+    Res.Fields[4] := 'delivery_id';
+    Res.Fields[5] := 'lease_expires_unix';
     SetLength(Res.Rows, Length(evs));
     for i := 0 to High(evs) do
     begin
-      SetLength(Res.Rows[i], 4);
+      SetLength(Res.Rows[i], 6);
       Res.Rows[i][0] := IntToStr(evs[i].Seq);
       Res.Rows[i][1] := evs[i].Channel;
       Res.Rows[i][2] := IntToStr(evs[i].PublishedUnix);
       Res.Rows[i][3] := evs[i].Payload;
+      Res.Rows[i][4] := IntToStr(did);
+      Res.Rows[i][5] := IntToStr(lease);
     end;
     Res.Affected := Length(evs);
-    Res.Msg := IntToStr(Length(evs)) + ' olay (imlec ' + IntToStr(cur) + ')';
+    if did > 0 then
+      Res.Msg := IntToStr(Length(evs)) + ' olay (imlec ' + IntToStr(cur) +
+        ', teslimat ' + IntToStr(did) + ')'
+    else
+      Res.Msg := '0 olay (imlec ' + IntToStr(cur) + ')';
+  finally
+    st.Free;
+  end;
+end;
+
+procedure TVSqlExecutor.ExecAckEvents(Stmt: TSqlAdminStmt; out Res: TSqlResult);
+var
+  st: TVdbEventStore;
+  err: string;
+  acked: Boolean;
+begin
+  st := TVdbEventStore.Create(EventStorePath + VDB_EVENTS_FILE,
+    EventStorePath + VDB_SUBS_FILE, EventStoreKey);
+  try
+    if not st.Load then
+      raise EVDbException.Create(ecIOError,
+        'abonelik defteri okunamadi: ' + st.LastError);
+    if not st.Ack(Stmt.EvSubName, Stmt.EvDeliveryId, VdbEventNowUnix, acked,
+      err) then
+      raise EVDbException.Create(ecNotFound, err);
+    Res.Affected := Ord(acked);
+    if acked then
+      Res.Msg := 'teslimat ' + IntToStr(Stmt.EvDeliveryId) + ' onaylandi'
+    else
+      Res.Msg := 'teslimat ' + IntToStr(Stmt.EvDeliveryId) + ' zaten onaylanmis';
   finally
     st.Free;
   end;

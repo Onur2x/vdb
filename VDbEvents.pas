@@ -60,6 +60,10 @@ const
   { SKILL16: defter kilidi icin en fazla bekleme. Kilit alinamazsa islem
     FAIL-CLOSED hata verir (kilitsiz yazim yok). }
   VDB_STORE_LOCK_TIMEOUT_MS = 10000;
+  { SKILL21 §1: POLL teslimati ACK gelene kadar "acik" kalir. Teslimat
+    paketinin (lease) gecerlilik suresi; sure dolunca olaylar YENI kimlikle
+    yeniden teslim edilir (at-least-once). }
+  VDB_EV_DELIVERY_LEASE_SEC = 60;
 
 type
   { Amac-bagli anahtar turetimi (VDbChangeLog ile ayni desen). }
@@ -80,10 +84,18 @@ type
   TVdbSubscription = record
     Name: string;
     Channel: string;
-    Cursor: Int64;          // son TESLIM EDILEN seq (0 = hicbiri)
+    Cursor: Int64;          // ACK edilmis son seq (0 = hicbiri)
     CreatedUnix: Int64;
-    Delivered: Integer;
+    Delivered: Integer;     // ACK edilmis teslimat sayisi
     LastDeliveredUnix: Int64;
+    { SKILL21 §1: ACK tabanli teslimat durumu. Hepsi tek abonelik
+      dosyasinda tutulur; tek atomik replace ile yazilir. }
+    DSeq: Int64;            // bu abonelik icin teslimat kimligi sayaci
+    PendId: Int64;          // acik (ACK bekleyen) teslimat kimligi; 0 = yok
+    PendFrom: Int64;        // acik teslimatin ilk seq'i (dahil)
+    PendUpTo: Int64;        // acik teslimatin son seq'i (dahil)
+    PendExpires: Int64;     // lease bitis unix saniyesi
+    LastAckId: Int64;       // en son ACK edilen kimlik (tekrar ACK icin)
   end;
   TVdbSubscriptionArray = array of TVdbSubscription;
 
@@ -156,11 +168,20 @@ type
     function Subscribe(const AName, AChannel: string; ANowUnix: Int64;
       out AErr: string): Boolean;
     function Unsubscribe(const AName: string): Boolean;
-    { Imlecten sonraki, kanala uyan en fazla ALimit olayi dondurur ve
-      imleci ilerletip diske yazar. Yazim basarisizsa AEvents bos doner. }
+    { SKILL21 §1: Imlecten sonraki, kanala uyan en fazla ALimit olayi
+      ACIK TESLIMAT olarak dondurur. Imlec ACK gelene kadar ILERLEMEZ.
+      Acik teslimat yoksa yeni kimlik + lease verilip diske yazilir; ayni
+      teslimat lease gecerliyken TEKRAR sorulursa AYNI kimlikle doner ve
+      diske yazilmaz. Donen AEvents bos ise ADeliveryId = 0. }
     function Poll(const AName: string; ALimit: Integer; ANowUnix: Int64;
       out AEvents: TVdbEventArray; out ACursor: Int64;
+      out ADeliveryId: Int64; out ALeaseExpires: Int64;
       out AErr: string): Boolean;
+    { SKILL21 §1: Acik teslimati onaylar; imleci ilerletip Delivered'i
+      artirir. Ayni kimlikle tekrar ACK idempotenttir (AAcked=False,
+      dosya degismez). Bilinmeyen kimlik hata verir. }
+    function Ack(const AName: string; ADeliveryId: Int64; ANowUnix: Int64;
+      out AAcked: Boolean; out AErr: string): Boolean;
   end;
 
 { Unix saniye (POLL/SHOW ciktilarinda kullanilir; testler de kullanir). }
@@ -764,9 +785,12 @@ begin
         if sl[i][1] = '#' then Continue;
         f := SplitTab(sl[i]);
         try
-          if f.Count <> 6 then
+          { SKILL21 §1: eski dosya 6 alan; teslimat durumu eklenmis dosya
+            12 alan. 7..11 alan yarim/eski bicim -> fail-closed. }
+          if (f.Count <> 6) and (f.Count < 12) then
           begin
-            FLastErr := Format('abone satiri %d: 6 alan bekleniyordu, %d bulundu',
+            FLastErr := Format(
+              'abone satiri %d: 6 veya 12 alan bekleniyordu, %d bulundu',
               [i + 1, f.Count]);
             Exit(False);
           end;
@@ -776,6 +800,62 @@ begin
           sb.CreatedUnix := StrToInt64Def(f[3], 0);
           sb.Delivered := StrToIntDef(f[4], 0);
           sb.LastDeliveredUnix := StrToInt64Def(f[5], 0);
+          sb.DSeq := 0;
+          sb.PendId := 0;
+          sb.PendFrom := 0;
+          sb.PendUpTo := 0;
+          sb.PendExpires := 0;
+          sb.LastAckId := 0;
+          if f.Count >= 12 then
+          begin
+            sb.DSeq := StrToInt64Def(f[6], -1);
+            sb.PendId := StrToInt64Def(f[7], -1);
+            sb.PendFrom := StrToInt64Def(f[8], -1);
+            sb.PendUpTo := StrToInt64Def(f[9], -1);
+            sb.PendExpires := StrToInt64Def(f[10], -1);
+            sb.LastAckId := StrToInt64Def(f[11], -1);
+            if (sb.DSeq < 0) or (sb.PendId < 0) or (sb.PendFrom < 0) or
+               (sb.PendUpTo < 0) or (sb.PendExpires < 0) or
+               (sb.LastAckId < 0) then
+            begin
+              FLastErr := Format('abone satiri %d: teslimat alanlari bozuk',
+                [i + 1]);
+              Exit(False);
+            end;
+            if sb.PendId = 0 then
+            begin
+              if (sb.PendFrom <> 0) or (sb.PendUpTo <> 0) or
+                 (sb.PendExpires <> 0) then
+              begin
+                FLastErr := Format(
+                  'abone satiri %d: acik teslimat yok ama aralik dolu', [i + 1]);
+                Exit(False);
+              end;
+            end
+            else
+            begin
+              if (sb.PendFrom < 1) or (sb.PendFrom > sb.PendUpTo) then
+              begin
+                FLastErr := Format(
+                  'abone satiri %d: acik teslimat araligi gecersiz', [i + 1]);
+                Exit(False);
+              end;
+              if (sb.PendUpTo >= FNextSeq) or (sb.PendUpTo <= sb.Cursor) or
+                 (sb.PendExpires < 1) then
+              begin
+                FLastErr := Format(
+                  'abone satiri %d: acik teslimat araligi gunlugu asiyor',
+                  [i + 1]);
+                Exit(False);
+              end;
+            end;
+            if (sb.PendId > sb.DSeq) or (sb.LastAckId > sb.DSeq) then
+            begin
+              FLastErr := Format(
+                'abone satiri %d: teslimat kimligi sayactan buyuk', [i + 1]);
+              Exit(False);
+            end;
+          end;
           if (sb.Name = '') or (sb.Channel = '') or (sb.Cursor < 0) then
           begin
             FLastErr := Format('abone satiri %d: ad/kanal/imlec gecersiz', [i + 1]);
@@ -1003,7 +1083,11 @@ begin
       sl.Add(Esc(FSubs[i].Name) + #9 + Esc(FSubs[i].Channel) + #9 +
         IntToStr(FSubs[i].Cursor) + #9 + IntToStr(FSubs[i].CreatedUnix) + #9 +
         IntToStr(FSubs[i].Delivered) + #9 +
-        IntToStr(FSubs[i].LastDeliveredUnix));
+        IntToStr(FSubs[i].LastDeliveredUnix) + #9 +
+        IntToStr(FSubs[i].DSeq) + #9 + IntToStr(FSubs[i].PendId) + #9 +
+        IntToStr(FSubs[i].PendFrom) + #9 + IntToStr(FSubs[i].PendUpTo) + #9 +
+        IntToStr(FSubs[i].PendExpires) + #9 +
+        IntToStr(FSubs[i].LastAckId));
     Result := SaveOne(FSubsPath, VDB_SUBS_MAGIC, VDB_SUBS_ENC_MAGIC, sl,
       FLastErr);
   finally
@@ -1131,6 +1215,12 @@ begin
     sb.CreatedUnix := ANowUnix;
     sb.Delivered := 0;
     sb.LastDeliveredUnix := 0;
+    sb.DSeq := 0;
+    sb.PendId := 0;
+    sb.PendFrom := 0;
+    sb.PendUpTo := 0;
+    sb.PendExpires := 0;
+    sb.LastAckId := 0;
 
     SetLength(FSubs, Length(FSubs) + 1);
     FSubs[High(FSubs)] := sb;
@@ -1184,12 +1274,13 @@ end;
 
 function TVdbEventStore.Poll(const AName: string; ALimit: Integer;
   ANowUnix: Int64; out AEvents: TVdbEventArray; out ACursor: Int64;
+  out ADeliveryId: Int64; out ALeaseExpires: Int64;
   out AErr: string): Boolean;
 var
-  si, i, cnt, oldDelivered: Integer;
-  oldCursor, oldLast: Int64;
+  si, i, cnt: Integer;
   take: TVdbEventArray;
-  newCursor: Int64;
+  newCursor, pfrom, pup, pid, pexp: Int64;
+  oldDSeq, oldPend, oldFrom, oldUp, oldExp: Int64;
   guard: TVdbStoreLock;
   lerr: string;
 begin
@@ -1197,6 +1288,8 @@ begin
   AErr := '';
   SetLength(AEvents, 0);
   ACursor := 0;
+  ADeliveryId := 0;
+  ALeaseExpires := 0;
   if ALimit <= 0 then
   begin
     AErr := 'limit pozitif olmali';
@@ -1208,9 +1301,8 @@ begin
     Exit;
   end;
   try
-    { SKILL16: imlec TAZE durumdan okunur. Iki surec ayni abonelikte
-      yarissa ikincisi ilerlemis imleci gorur; eski imlecle birbirinin
-      ilerlemesini EZEMEZ. Yazim basarisizsa imlec ilerlemez. }
+    { SKILL16: imlec TAZE durumdan okunur. SKILL21 §1: imlec ACK
+      gelene kadar ILERLEMEZ; teslimat ACK bekleyen olarak diske yazilir. }
     si := IndexOfSub(AName);
     if si < 0 then
     begin
@@ -1218,47 +1310,196 @@ begin
       Exit;
     end;
 
-    oldCursor := FSubs[si].Cursor;
-    newCursor := oldCursor;
-    cnt := 0;
-    SetLength(take, 0);
-    for i := 0 to High(FEvents) do
-    begin
-      if cnt >= ALimit then Break;
-      if FEvents[i].Seq <= oldCursor then Continue;
-      if not SameText(FEvents[i].Channel, FSubs[si].Channel) then Continue;
-      SetLength(take, cnt + 1);
-      take[cnt] := FEvents[i];
-      newCursor := FEvents[i].Seq;
-      Inc(cnt);
-    end;
+    newCursor := FSubs[si].Cursor;
 
-    if cnt = 0 then
+    { 1) Gecerli lease'li acik teslimat: AYNI kimlik + AYNI aralik,
+      diske yazim YOK (retry idempotent). }
+    if (FSubs[si].PendId <> 0) and (ANowUnix <= FSubs[si].PendExpires) then
     begin
-      { Teslim edilecek yeni olay yok: imlec/dosya degismez. }
-      ACursor := oldCursor;
+      pid := FSubs[si].PendId;
+      pexp := FSubs[si].PendExpires;
+      pfrom := FSubs[si].PendFrom;
+      pup := FSubs[si].PendUpTo;
+      cnt := 0;
+      SetLength(take, 0);
+      for i := 0 to High(FEvents) do
+      begin
+        if FEvents[i].Seq < pfrom then Continue;
+        if FEvents[i].Seq > pup then Break;
+        if not SameText(FEvents[i].Channel, FSubs[si].Channel) then Continue;
+        SetLength(take, cnt + 1);
+        take[cnt] := FEvents[i];
+        Inc(cnt);
+      end;
+      if cnt = 0 then
+      begin
+        AErr := 'acik teslimat olaylari gunlukte bulunamadi';
+        Exit;
+      end;
+      AEvents := take;
+      ACursor := newCursor;
+      ADeliveryId := pid;
+      ALeaseExpires := pexp;
       Result := True;
       Exit;
     end;
 
-    oldDelivered := FSubs[si].Delivered;
-    oldLast := FSubs[si].LastDeliveredUnix;
-    FSubs[si].Cursor := newCursor;
-    FSubs[si].Delivered := oldDelivered + cnt;
-    FSubs[si].LastDeliveredUnix := ANowUnix;
+    { 2) Yeni teslimat: acik yoksa imlecten sonraki en fazla ALimit olay;
+      lease'i dolmus acik varsa AYNI aralik (olaylar hala gunlukte). }
+    if FSubs[si].PendId <> 0 then
+    begin
+      pfrom := FSubs[si].PendFrom;
+      pup := FSubs[si].PendUpTo;
+    end
+    else
+    begin
+      cnt := 0;
+      pfrom := 0;
+      pup := 0;
+      for i := 0 to High(FEvents) do
+      begin
+        if cnt >= ALimit then Break;
+        if FEvents[i].Seq <= FSubs[si].Cursor then Continue;
+        if not SameText(FEvents[i].Channel, FSubs[si].Channel) then Continue;
+        if pfrom = 0 then pfrom := FEvents[i].Seq;
+        pup := FEvents[i].Seq;
+        Inc(cnt);
+      end;
+      if cnt = 0 then
+      begin
+        { Teslim edilecek yeni olay yok: imlec/dosya degismez. }
+        ACursor := FSubs[si].Cursor;
+        Result := True;
+        Exit;
+      end;
+    end;
+
+    cnt := 0;
+    SetLength(take, 0);
+    for i := 0 to High(FEvents) do
+    begin
+      if FEvents[i].Seq < pfrom then Continue;
+      if FEvents[i].Seq > pup then Break;
+      if not SameText(FEvents[i].Channel, FSubs[si].Channel) then Continue;
+      SetLength(take, cnt + 1);
+      take[cnt] := FEvents[i];
+      Inc(cnt);
+    end;
+    if cnt = 0 then
+    begin
+      AErr := 'teslimat araliginda olay bulunamadi';
+      Exit;
+    end;
+
+    oldDSeq := FSubs[si].DSeq;
+    oldPend := FSubs[si].PendId;
+    oldFrom := FSubs[si].PendFrom;
+    oldUp := FSubs[si].PendUpTo;
+    oldExp := FSubs[si].PendExpires;
+    pid := oldDSeq + 1;
+    FSubs[si].DSeq := pid;
+    FSubs[si].PendId := pid;
+    FSubs[si].PendFrom := pfrom;
+    FSubs[si].PendUpTo := pup;
+    FSubs[si].PendExpires := ANowUnix + VDB_EV_DELIVERY_LEASE_SEC;
     if not SaveSubs then
     begin
-      { Imlec ilerletilemedi: satirlari teslim edilmis saymak YANLIS olurdu. }
-      FSubs[si].Cursor := oldCursor;
-      FSubs[si].Delivered := oldDelivered;
-      FSubs[si].LastDeliveredUnix := oldLast;
+      FSubs[si].DSeq := oldDSeq;
+      FSubs[si].PendId := oldPend;
+      FSubs[si].PendFrom := oldFrom;
+      FSubs[si].PendUpTo := oldUp;
+      FSubs[si].PendExpires := oldExp;
       AErr := 'abonelik defteri yazilamadi: ' + FLastErr;
       Exit;
     end;
 
     AEvents := take;
     ACursor := newCursor;
+    ADeliveryId := pid;
+    ALeaseExpires := FSubs[si].PendExpires;
     Result := True;
+  finally
+    guard.Release;
+    guard.Free;
+  end;
+end;
+
+function TVdbEventStore.Ack(const AName: string; ADeliveryId: Int64;
+  ANowUnix: Int64; out AAcked: Boolean; out AErr: string): Boolean;
+var
+  si: Integer;
+  guard: TVdbStoreLock;
+  lerr: string;
+  oldCursor, oldLast, oldAck: Int64;
+  oldDelivered: Integer;
+  oldPend, oldFrom, oldUp, oldExp: Int64;
+begin
+  Result := False;
+  AErr := '';
+  AAcked := False;
+  if ADeliveryId <= 0 then
+  begin
+    AErr := 'teslimat kimligi pozitif olmali';
+    Exit;
+  end;
+  if not BeginWrite(guard, lerr) then
+  begin
+    AErr := lerr;
+    Exit;
+  end;
+  try
+    si := IndexOfSub(AName);
+    if si < 0 then
+    begin
+      AErr := 'abonelik bulunamadi: ' + AName;
+      Exit;
+    end;
+
+    if FSubs[si].PendId = ADeliveryId then
+    begin
+      oldCursor := FSubs[si].Cursor;
+      oldDelivered := FSubs[si].Delivered;
+      oldLast := FSubs[si].LastDeliveredUnix;
+      oldAck := FSubs[si].LastAckId;
+      oldPend := FSubs[si].PendId;
+      oldFrom := FSubs[si].PendFrom;
+      oldUp := FSubs[si].PendUpTo;
+      oldExp := FSubs[si].PendExpires;
+      FSubs[si].Cursor := FSubs[si].PendUpTo;
+      Inc(FSubs[si].Delivered,
+        Integer(FSubs[si].PendUpTo - FSubs[si].PendFrom + 1));
+      FSubs[si].LastDeliveredUnix := ANowUnix;
+      FSubs[si].LastAckId := ADeliveryId;
+      FSubs[si].PendId := 0;
+      FSubs[si].PendFrom := 0;
+      FSubs[si].PendUpTo := 0;
+      FSubs[si].PendExpires := 0;
+      if not SaveSubs then
+      begin
+        FSubs[si].Cursor := oldCursor;
+        FSubs[si].Delivered := oldDelivered;
+        FSubs[si].LastDeliveredUnix := oldLast;
+        FSubs[si].LastAckId := oldAck;
+        FSubs[si].PendId := oldPend;
+        FSubs[si].PendFrom := oldFrom;
+        FSubs[si].PendUpTo := oldUp;
+        FSubs[si].PendExpires := oldExp;
+        AErr := 'abonelik defteri yazilamadi: ' + FLastErr;
+        Exit;
+      end;
+      AAcked := True;
+      Result := True;
+      Exit;
+    end;
+
+    if (FSubs[si].PendId = 0) and (FSubs[si].LastAckId = ADeliveryId) then
+    begin
+      { Zaten onaylanmis: idempotent, dosya degismez. }
+      Result := True;
+      Exit;
+    end;
+
+    AErr := Format('teslimat %d bu abonelikte acik degil', [ADeliveryId]);
   finally
     guard.Release;
     guard.Free;

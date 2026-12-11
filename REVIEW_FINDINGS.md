@@ -7417,3 +7417,114 @@ kalici sozlesmedir; gevsetilmedi, silinmedi, esik yukseltilmedi.
 
 
 
+
+## 18. SKILL21 §1 - POLL teslimat garantisi (ACK EVENTS)
+
+### 18.1 Sorun
+
+Onceki sozlesmede `POLL EVENTS FROM <abone>` sunucu tarafinda imleci
+**sonuca bakmadan** ilerletip diske yaziyordu:
+
+```pascal
+FSubs[si].Cursor := newCursor;         // once imlec
+FSubs[si].Delivered := oldDelivered + cnt;
+if not SaveSubs then ...               // sonra disk
+AEvents := take;                       // en son istemciye
+```
+
+Disk yazimi basarisiz olursa geri alma vardi, ama **yanit istemciye
+ulasmadan** surec olur veya baglanti koparsa olaylar kayboluyordu: sunucu
+"teslim edildi" diye kaydetmis, istemci ise hic gormemis. Bu, "en az bir
+kez teslim" (at-least-once) garantisinin olmadigi anlamina gelir.
+
+### 18.2 Yeni sozlesme
+
+Teslimat durumu abonelik defterinde tutulur; iki dosya arasinda capraz
+atomiklik gerekmez cunku her sey **tek dosyada** ve **tek atomik replace**
+ile yazilir.
+
+`TVdbSubscription` alanlari (eski 6 alanin ardina eklendi):
+
+| Alan | Anlam |
+| --- | --- |
+| `DSeq` | Bu abonelik icin teslimat kimligi sayaci (kalici) |
+| `PendId` | Acik (ACK bekleyen) teslimat kimligi; 0 = yok |
+| `PendFrom` / `PendUpTo` | Acik teslimatin seq araligi (dahil) |
+| `PendExpires` | Lease bitis unix saniyesi |
+| `LastAckId` | En son ACK edilen kimlik (tekrar ACK icin) |
+
+`vdb_subs.txt` satiri 12 alan oldu (eski 6 + yukaridaki 6). Eski 6 alanli
+dosya **aynen okunur** (yeni alanlar 0). 7..11 alan yarim/eski bicim sayilir
+ve fail-closed hata verir.
+
+Akis:
+
+1. **POLL, acik teslimat yokken**: imlecten sonraki kanala uyan en fazla
+   `LIMIT` olay secilir; `PendId := DSeq + 1`, `PendFrom/PendUpTo` araligi,
+   `PendExpires := simdi + 60 sn` yazilir. **Cursor ilerlemez.**
+   Teslim edilecek olay yoksa hicbir sey yazilmaz, `delivery_id = 0` doner.
+2. **POLL, lease gecerliyken tekrar**: ayni aralik, **ayni `delivery_id`**
+   doner; diske yazim yok. Ag kopmasinda istemci ayni kimlikle yeniden
+   sorar, cift teslimat kimligi uretilmez.
+3. **POLL, lease dolmusken**: ayni aralik icin **yeni** kimlik ve yeni lease
+   verilir (olaylar hala gunlukte, cunku imlec ilerlemedi).
+4. **`ACK EVENTS <abone> DELIVERY <id>`**: `id = PendId` ise
+   `Cursor := PendUpTo`, `Delivered += (PendUpTo - PendFrom + 1)`,
+   `LastAckId := id`, `Pend* := 0`. Yazim basarisizsa tum alanlar geri
+   alinir. `id = LastAckId` ve acik teslimat yoksa **idempotent**: dosya
+   degismez, `Affected = 0`. Baska kimlik hata verir.
+
+`Delivered` artik **onaylanmis** teslimat sayisidir (eskiden "gonderilmis"
+idi). `SHOW SUBSCRIPTIONS` 6 -> 8 kolon (`pending_delivery`, `lease_expires`
+sonda); `POLL` ciktisi 4 -> 6 kolon (`delivery_id`, `lease_expires_unix`
+sonda). Mevcut kolon sirasi korundu, yalniz sona ekleme yapildi.
+
+Lease suresi `VDB_EV_DELIVERY_LEASE_SEC = 60` sn. Bu bir **teslim
+taahhudu** degil, "bu kadar sure baska teslimat uretme" penceresidir; ACK
+gelmezse olay yeniden teslim edilir (at-least-once).
+
+### 18.3 Kirmizi -> yesil kanit
+
+`Ack` icindeki kimlik eslesmesi gecici olarak `and False` ile devre disi
+birakildi:
+
+| Kosul | Sonuc (`tests/events_delivery_migration`, 56 kontrol) |
+| --- | --- |
+| ACK yolu devre disi (`and False`) | **15 FAIL** (D3: 6, D4: 2, D6: 1, D10: 3, D11: 3), run RC 217 |
+| ACK yolu acik | **56 PASS / 0 FAIL** |
+
+Kirmizi kanit, ayni testlerin ACK olmadan gercekten kirmizi oldugunu
+gosteriyor; testler gevsetilmedi, esik yukseltilmedi, SKIP'e cevrilmedi.
+Gecici bozma geri alindi; kodda debug birakilmadi.
+
+### 18.4 Uc derleyici
+
+| Platform | edm (56) | ejc (122) | skill15_evidence (345) |
+| --- | --- | --- | --- |
+| Windows fpc 3.2.4 i386-win32 | 56 / 0 | 122 / 0 | 345 / 0 |
+| Windows fpc 3.2.2 i386-win32 | 56 / 0 | 122 / 0 | 345 / 0 |
+| WSL fpc 3.2.2 ObjFPC | 56 / 0 | 122 / 0 | 345 / 0 |
+
+`ejc` (events/jobs es zamanlilik) yalniz `Poll` cagri imzasina uyarlandi;
+senaryolar ve iddialar degismedi. `skill15_evidence` SE10 blogu **sozlesme
+degisikligi** nedeniyle guncellendi: her POLL'dan sonra ACK, kolon sayilari
+6/8, "ikinci POLL tekrar vermez" iddiasi "ACK sonrasi tekrar vermez" oldu.
+
+### 18.5 Test kapisi
+
+Yeni `tests/events_delivery_migration/edm.lpr` (D1..D13), `tests/run_gates.sh`
+icinde `build_gate` + `run_gate` olarak bagli. Kapsam: ACK oncesi imlec
+sabitligi, retry ayni kimlik, ACK'in imleci ilerletmesi, idempotent ACK,
+rastgele/sifir kimlik reddi, baska abonelikte ayni kimlik reddi, lease
+siniri ve dolumu, yeni ornegin acik teslimati kurtarmasi (surec olumu
+esdegeri), iki ornegin ayni kimligi gormesi ve cift teslimat uretmemesi,
+sirayla ACK, sifreli depo, eski 6 alanli dosya uyumu ve SQL yuzeyi.
+
+### 18.6 Kapsam disi (acikca)
+
+- Teslimat **sirasi** garantisi verilmez; yalniz at-least-once.
+- Lease suresi sabit; yapilandirilabilir degil (istege bagli genisletme).
+- MIGRATE EVENTS crash-guvenligi (§2) ve segmentli gunluk (§3) bu turda
+  ele alinmadi.
+- `ACK` yalniz abonelik basina tek acik teslimat tanir; paralel coklu
+  teslimat (pencere) tasarimi bilincli olarak yok.

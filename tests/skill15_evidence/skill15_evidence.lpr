@@ -1585,6 +1585,7 @@ var
   sq: TVSql;
   dir: string;
   r: TSqlResult;
+  did: string;
 
   { Hata BEKLENEN cagrilar: istisna firlarsa True. }
   function Fails(const S: string): Boolean;
@@ -1595,6 +1596,12 @@ var
     except
       on E: Exception do Result := True;
     end;
+  end;
+
+  { SKILL21 §1: teslimati onayla; onaylanan teslimat sayisini doner. }
+  function Ack(const Sub, DeliveryId: string): Integer;
+  begin
+    Result := sq.Exec('ACK EVENTS ' + Sub + ' DELIVERY ' + DeliveryId).Affected;
   end;
 
 begin
@@ -1623,7 +1630,7 @@ begin
       Fails('SUBSCRIBE s1 TO orders'));
 
     r := sq.Exec('SHOW SUBSCRIPTIONS');
-    Chk('SE10 SHOW SUBSCRIPTIONS 6 kolon', Length(r.Fields) = 6,
+    Chk('SE10 SHOW SUBSCRIPTIONS 8 kolon', Length(r.Fields) = 8,
       IntToStr(Length(r.Fields)));
     Chk('SE10 SHOW SUBSCRIPTIONS abone satiri',
       (Length(r.Rows) = 1) and (Trim(r.Rows[0][0]) = 's1') and
@@ -1631,6 +1638,8 @@ begin
     { abonelik ONCESI yayinlanan olay teslim EDILMEZ: imlec son seq'te }
     Chk('SE10 abonelik gecmisi teslim etmez (imlec son seq)',
       (Length(r.Rows) = 1) and (Trim(r.Rows[0][2]) = '1'), Cell0(r));
+    Chk('SE10 abonelikte acik teslimat yok',
+      (Length(r.Rows) = 1) and (Trim(r.Rows[0][6]) = '0'), Cell0(r));
 
     { --- POLL: gecmis olay gelmez --- }
     r := sq.Exec('POLL EVENTS FROM s1');
@@ -1642,17 +1651,31 @@ begin
     r := sq.Exec('POLL EVENTS FROM s1');
     Chk('SE10 POLL yeni olayi teslim eder', Length(r.Rows) = 1,
       IntToStr(Length(r.Rows)));
-    Chk('SE10 POLL 4 kolon (seq, channel, published_unix, payload)',
-      Length(r.Fields) = 4, IntToStr(Length(r.Fields)));
+    Chk('SE10 POLL 6 kolon (seq, channel, published_unix, payload, delivery_id, lease_expires_unix)',
+      Length(r.Fields) = 6, IntToStr(Length(r.Fields)));
     Chk('SE10 POLL payload dogru',
       (Length(r.Rows) = 1) and (Trim(r.Rows[0][3]) = 'after'), Cell0(r));
     Chk('SE10 POLL kanal adi dogru',
       (Length(r.Rows) = 1) and (Trim(r.Rows[0][1]) = 'orders'), Cell0(r));
+    Chk('SE10 POLL teslimat kimligi verir',
+      (Length(r.Rows) = 1) and (StrToInt64Def(Trim(r.Rows[0][4]), 0) > 0),
+      Cell0(r));
+    Chk('SE10 POLL lease zamani verir',
+      (Length(r.Rows) = 1) and (StrToInt64Def(Trim(r.Rows[0][5]), 0) > 0),
+      Cell0(r));
+    did := Trim(r.Rows[0][4]);
 
-    { --- imlec ilerler: ayni olay iki kez teslim edilmez --- }
+    { --- SKILL21 §1: ACK olmadan imlec ilerlemez, retry ayni teslimat --- }
     r := sq.Exec('POLL EVENTS FROM s1');
-    Chk('SE10 ikinci POLL ayni olayi tekrar vermez', Length(r.Rows) = 0,
+    Chk('SE10 ACK olmadan retry ayni teslimati verir',
+      (Length(r.Rows) = 1) and (Trim(r.Rows[0][4]) = did), Cell0(r));
+
+    { --- ACK: imleci ilerletir; ayni olay artik tekrar teslim edilmez --- }
+    Chk('SE10 ACK teslimati onaylar', Ack('s1', did) = 1, did);
+    r := sq.Exec('POLL EVENTS FROM s1');
+    Chk('SE10 ACK sonrasi ayni olay tekrar verilmez', Length(r.Rows) = 0,
       IntToStr(Length(r.Rows)));
+    Chk('SE10 ayni ACK idempotent (tekrar onay 0)', Ack('s1', did) = 0, did);
 
     { --- LIMIT --- }
     sq.Exec('PUBLISH orders, ''b1''');
@@ -1662,9 +1685,13 @@ begin
       IntToStr(Length(r.Rows)));
     Chk('SE10 LIMIT ilk olayi verir (b1)',
       (Length(r.Rows) = 1) and (Trim(r.Rows[0][3]) = 'b1'), Cell0(r));
+    did := Trim(r.Rows[0][4]);
+    Chk('SE10 LIMIT ilk teslimat onaylanir', Ack('s1', did) = 1, did);
     r := sq.Exec('POLL EVENTS FROM s1 LIMIT 1');
     Chk('SE10 LIMIT kalan olayi verir (b2)',
       (Length(r.Rows) = 1) and (Trim(r.Rows[0][3]) = 'b2'), Cell0(r));
+    did := Trim(r.Rows[0][4]);
+    Chk('SE10 LIMIT ikinci teslimat onaylanir', Ack('s1', did) = 1, did);
 
     { --- kanal filtresi --- }
     sq.Exec('PUBLISH audit, ''other''');
@@ -1684,12 +1711,16 @@ begin
     r := sq.Exec('POLL EVENTS FROM s1');
     Chk('SE10 yuzde iceren payload aynen doner',
       (Length(r.Rows) = 1) and (Trim(r.Rows[0][3]) = 'a%Tb%%c'), Cell0(r));
+    did := Trim(r.Rows[0][4]);
+    Chk('SE10 yuzde teslimati onaylanir', Ack('s1', did) = 1, did);
 
     { --- payload'siz PUBLISH --- }
     sq.Exec('PUBLISH orders');
     r := sq.Exec('POLL EVENTS FROM s1');
     Chk('SE10 payloadsiz PUBLISH bos payload teslim eder',
       (Length(r.Rows) = 1) and (Length(Trim(r.Rows[0][3])) = 0), Cell0(r));
+    did := Trim(r.Rows[0][4]);
+    Chk('SE10 payloadsiz teslimat onaylanir', Ack('s1', did) = 1, did);
 
     { --- sinir kontrolleri --- }
     Chk('SE10 128 karakterden uzun kanal reddedilir',
@@ -1703,10 +1734,18 @@ begin
     r := sq.Exec('POLL EVENTS FROM s2');
     Chk('SE10 kanal eslesmesi harf duyarsiz',
       (Length(r.Rows) = 1) and (Trim(r.Rows[0][3]) = 'case'), Cell0(r));
+    did := Trim(r.Rows[0][4]);
+    Chk('SE10 s2 teslimati onaylanir', Ack('s2', did) = 1, did);
 
     { --- POLL hatasi: bilinmeyen abone --- }
     Chk('SE10 bilinmeyen abone POLL hatasi',
       Fails('POLL EVENTS FROM yok'));
+
+    { --- ACK hatasi: bilinmeyen/gecersiz teslimat --- }
+    Chk('SE10 bilinmeyen teslimat ACK hatasi',
+      Fails('ACK EVENTS s2 DELIVERY 999'));
+    Chk('SE10 ACK DELIVERY 0 reddedilir',
+      Fails('ACK EVENTS s2 DELIVERY 0'));
 
     { --- UNSUBSCRIBE --- }
     r := sq.Exec('UNSUBSCRIBE s1');

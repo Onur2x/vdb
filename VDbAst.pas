@@ -869,6 +869,8 @@ type
     admCreateJob, admDropJob, admAlterJob, admShowJobs,
     // SK15-08: G5 ilk dilimi - kalici olay gunlugu (POLL tabanli; push YOK)
     admPublish, admSubscribe, admUnsubscribe, admShowSubs, admPollEvents,
+    { SKILL21 §1: teslimat onayi. POLL imleci ACK gelene kadar ilerlemez. }
+    admAckEvents,
     { SK20: olay gunlugu duz metin -> sifreli kontrollu gecis. Cozme yuzeyi
       YOKTUR (guvenlik dusuren komut sunulmaz). }
     admMigrateEvents,
@@ -919,6 +921,8 @@ type
     EvPayload: string;      // PUBLISH yuku (bos olabilir)
     EvSubName: string;      // abonelik adi (SUBSCRIBE/UNSUBSCRIBE/POLL)
     EvLimit: Integer;       // POLL LIMIT (0 = varsayilan)
+    { SKILL21 §1: ACK EDILECEK teslimat kimligi (ACK EVENTS ... DELIVERY). }
+    EvDeliveryId: Int64;
     { SK15-12: ADVISE [SELECT ...]. Bos degilse ADVISE sorguya ozel
       oneri uretir (plan + indeks + istatistik); YURUTULMEZ. Sahiplik
       devralinir (Destroy serbest birakir). }

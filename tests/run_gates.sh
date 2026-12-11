@@ -321,6 +321,11 @@ build_gate repl_v3_stress "$ROOT/tests/repl_v3/repl_v3_stress.lpr"
 # MIGRATE EVENTS uretim yuzeyi (T19).
 build_gate events_jobs_concurrency "$ROOT/tests/events_jobs_concurrency/ejc.lpr"
 
+# SKILL21 §1: olay teslimat garantisi. POLL imleci ACK gelene kadar ilerlemez;
+# ACK EVENTS idempotenttir, lease dolunca yeniden teslim edilir, surec olumu
+# acik teslimati diskten kurtarir. 56 kontrol (D1..D13).
+build_gate events_delivery_migration "$ROOT/tests/events_delivery_migration/edm.lpr"
+
 # SKILL14: kesin DECIMAL/NUMERIC. Cekirdek kutuphane kendi kendini dogrular;
 # decimal_numeric motorun tam yolunu (tip, aritmetik, karsilastirma, kumeleme,
 # kalicilik, Arrow/Parquet gidis-donus) kapsar.
@@ -442,6 +447,9 @@ run_gate repl_v3 "$WORK/repl_v3" repl_v3
 run_gate repl_v3_stress "$WORK/repl_v3_stress" repl_v3_stress gate
 
 run_gate events_jobs_concurrency "$WORK/events_jobs_concurrency" ejc
+
+# SKILL21 §1: POLL/ACK teslimat garantisi kapisi.
+run_gate events_delivery_migration "$WORK/events_delivery_migration" edm
 
 # SKILL14: kesin DECIMAL. decimal_core saf kutuphane testidir (hizli);
 # decimal_numeric motorun SQL, kalicilik ve Arrow/Parquet DECIMAL yolunu

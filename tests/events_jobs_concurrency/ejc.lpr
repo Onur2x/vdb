@@ -214,6 +214,7 @@ var
   st: TVdbEventStore;
   evs: TVdbEventArray;
   cur: Int64;
+  did, lease: Int64;
   err: string;
   i: Integer;
   sl: TStringList;
@@ -227,7 +228,7 @@ begin
       Writeln('child poll yukleme hata: ', st.LastError);
       Exit(4);
     end;
-    if not st.Poll(AName, 1000, VdbEventNowUnix, evs, cur, err) then
+    if not st.Poll(AName, 1000, VdbEventNowUnix, evs, cur, did, lease, err) then
     begin
       Writeln('child poll hata: ', err);
       Exit(5);
@@ -274,6 +275,7 @@ var
   st: TVdbEventStore;
   evs: TVdbEventArray;
   cur: Int64;
+  did, lease: Int64;
   err: string;
 begin
   st := TVdbEventStore.Create(ADir + VDB_EVENTS_FILE, ADir + VDB_SUBS_FILE);
@@ -281,7 +283,7 @@ begin
     while True do
     begin
       if not st.Load then Exit(4);
-      if not st.Poll(AName, 1000, VdbEventNowUnix, evs, cur, err) then
+      if not st.Poll(AName, 1000, VdbEventNowUnix, evs, cur, did, lease, err) then
       begin
         Writeln('loop poll hata: ', err);
         Exit(5);
@@ -809,6 +811,7 @@ var
   p: TProcess;
   err: string;
   seq: Int64;
+  did, lease: Int64;
   i: Integer;
   waited: Integer;
   evs: TVdbEventArray;
@@ -823,7 +826,7 @@ begin
     st.Subscribe('s1', 'ch', VdbEventNowUnix, err);
     { 200 eski olay teslim edilmesin: imleci one al. }
     evs := nil;
-    st.Poll('s1', 200, VdbEventNowUnix, evs, seq, err);
+    st.Poll('s1', 200, VdbEventNowUnix, evs, seq, did, lease, err);
     for i := 1 to 200 do
       st.Publish('ch', 'N' + IntToStr(i), VdbEventNowUnix, seq, err);
   finally
