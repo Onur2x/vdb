@@ -7305,57 +7305,81 @@ Windows'ta `disk_index_integration` **50 PASS / 0 FAIL**.
 
 **Sinir.** Bu kosu kapilarin kostugunu ve yesil oldugunu gosterir; her kapinin
 icindeki her iddianin satir satir semantik denetimi degildir (bkz. §17.1).
-Ayrica ayni test Linux'ta (WSL, fpc 3.2.2) `D8b` icin **kirmizidir**; kok
-nedeni testte degil motorda olan bu bulgu §17.6'da ayrica kaydedilmistir.
+Bu kosuda ayni test Linux'ta (WSL, fpc 3.2.2) `D8b` icin kirmiziydi; kok
+nedeni testte degil motorda olan bu bulgu §17.6'da kaydedildi ve **kapatildi**.
 
-### 17.6 Acik bulgu: Linux'ta disk indeksi her acilista yeniden insa ediliyor
+### 17.6 Bulgu: Linux'ta disk indeksi her acilista yeniden insa ediliyor - DUZELTILDI
 
-Bu bolum bir **kirmizi bulgudur**, kapatilmadi. Testi gevseterek yesile
-boyamak yerine acikca kaydedilir.
+**Durum:** KAPALI. Kok neden `VDbTable.pas` icinde bulundu, kaynak duzeltildi;
+iki platformda yesil + kirmizi kanit alindi.
 
-**Olcum (WSL, fpc 3.2.2 x86_64, `tests/disk_index_integration/dji.lpr`,
-`ScenarioAB`).** Gecici `WriteLn(StdErr, ...)` izleriyle (sonra temizlendi)
-su sira goruldu:
+**Onceki yorumun duzeltmesi.** Bu bolumun ilk halinde "kapsam (scope) damgasi
+`2 -> 1` geri gidiyor" diye iki ayri kusur varsayilmisti. **Bu yorum
+yanlisti.** `dji.lpr` her senaryonun basinda `Wipe(GDir)` cagirir; bu `.gen`
+dosyasini silip yeniden yaratir. Izlerdeki `DBGSCP size=24 need=32792`
+satirlari tam olarak bunu gosterir: yeni `.gen` once 24 bayttir, kapsam
+bolgesi genisletilir. Yani sayacin senaryolar arasinda `2 -> 1` gorunmesi
+**kusur degil**, her senaryonun sifirdan temiz bir veritabani kurmasinin
+sonucudur. Ayni sekilde `DBGOPENFAIL ... CRC bozuk` satirlari yalnizca
+kasitli bozma senaryosunda (Dosya bozma testi) olusur; AB akisinda yoktur.
+
+**Gercek kusur.** WSL olcumu (gecici `WriteLn(StdErr, ...)` izleriyle) su
+sirayi gosterdi:
 
 ```
-DBGPERSIST k=4294967297 stamp=1 builds=1          <- CREATE INDEX (oturum 1)
-DBGSTAMP   k=4294967297 expect=2 file=1 sigok=TRUE <- 2. acilis
-DBGPERSIST k=4294967297 stamp=2 builds=1          <- yeniden insa, damga 2
-DBGPERSIST k=4294967297 stamp=1 builds=1          <- 3. acilis: kapsam 2 -> 1
-DBGOPENFAIL k=4294967297 reason=EDixError: agac sayfasi 2 CRC bozuk
-DBGPERSIST k=4294967297 stamp=1 builds=1          <- CRC hatasi sonrasi insa
-DBGOPENFAIL k=4294967297 reason=EDixError: meta sayfalarinin ikisi de gecersiz
+DBGSCP  size=32792 need=32792                     <- soguk acilis
+DBGCHK  k=4294967297 fileStamp=6 expect=6 count=3000 ok=TRUE  <- disk GECERLI
+DBGBUILD k=4294967297 name=ix_a                   <- BOSUNA tam yeniden insa
+DBGWRITE k=4294967297 stamp=v6                    <- diske yeniden yazim
 ```
 
-Iki ayri olgu:
+Disk indeksi dogrulanip gecerli bulunuyor (`ok=TRUE`), ama hemen ardindan
+tam yeniden insa + diske yazim oluyor. Caller izlendi: `TVTableDb.IdxEntryCount`
+(`VDbTable.pas:10741`). Planlayici `NoStatsIndexSelective`
+(`VDbExecutor.pas:6176`, "kac girdi var" karari icin `IdxEntryCount` cagirir,
+`VDbExecutor.pas:6190`) nedeniyle soguk oturumun ilk SELECT'inde bu yol
+calisir. `IdxEntryCount` "indeks bellekte degil" gorunce **kosulsuz**
+`BuildOneIndex` cagiriyordu (`VDbTable.pas:10802` civari). Bu, disk indeksi
+gecerli oldugu halde her acilista tam yeniden insa + diske yazim demekti.
 
-1. **Kapsam (scope) damgasi geri gidiyor.** `VDbPageStore` kapsam sayaci
-   tablo basina durabil bir sayactir; `.dix` yan dosyasi varken `.gen`
-   kapanista silinmez (`HasDiskIdxSidecar`). Buna ragmen 3. acilista
-   `ReadGenScope` 1 donuyor (onceki oturumda 2 idi), yani dosyadaki damga
-   2 iken beklenen damga 1 oluyor ve agac "bayat" sayilip yeniden insa
-   ediliyor. Bu `2 -> 1` gerilemesi, indeksin damgasinin **commit
-   oncesi** kapsam degerine yazilmasindan ayri bir ikinci kusur
-   gibi gorunuyor; kok neden bu turda kesinlestirilemedi (`.gen`
-   yazim/flush yolu, `Flush(True)`/`TrimToLogical`, iki handle ihtimali
-   incelendi; kesin kanit yok — bu yuzden "bulundu" denmiyor, "acik").
-2. **Yeniden insa edilen `.dix` sonraki acilista CRC hatasi veriyor.**
-   `TDixPageBuf` yaprak sayfasi CRC'si tutmuyor (`agac sayfasi 2 CRC
-   bozuk`), ardindan her iki meta sayfasi da gecersiz okunuyor. Yani Linux
-   tarafinda disk indeksi yazimi sonrasi guvenilir geri okunamiyor.
+**Neden Windows'ta gorunmuyordu.** Ayni fazladan insa Windows'ta da olusuyordu,
+ama acik `.dix` dosya kilidi yuzunden yeniden yazim sessizce basarisiz oluyor
+(`RenameFile`/`DeleteFile` yolunda), yani olcumde `DiskIdxBuilds` artmiyordu.
+Test yalniz sayaca baktigi icin Windows "yesil", Linux "kirmizi" gorunuyordu.
+Kusur her iki platformda vardi; Linux'ta yazim basarili oldugu icin gorunur.
 
-**Gozlem (Windows).** Ayni damga uyusmazligi (`expect=2 file=1`) Windows'ta
-da en az bir kez olusuyor; ancak orada sonraki commit dosyayi tazeledigi
-icin testin olctugu aralikta yeniden insa gorunmuyor. Yani kusur Windows'ta
-"gorunmez", yoksa yok degil.
+**Duzeltme (`VDbTable.pas`, `TVTableDb.IdxEntryCount`).** "Kac girdi var"
+sorusu icin indeksi **bellege kurmak gerekmez**. Gecerli disk indeksi varsa
+sayi dogrudan ondan okunur:
 
-**Test tarafi.** `dji.lpr` D8 iddiasi "`DiskIdxBuilds = 0`" yanlisti
-(sayac `TVTableDb` omru boyunca kumulatiftir ve DDL'i izleyen ilk soguk
-acilista mesru tek bir yeniden insa olabilir). Iddia, kalici sozlesmeye
-cevrildi: **tazelendikten sonra her acilis yeniden insa TETIKLEMEMELI**
-(D8 ayni sonucu, D8b `builds` degismedi). Windows'ta 50/0 yesil; Linux'ta
-D8b kirmizi. Kaynak duzeltmesi (kapsam kaliciligi + `.dix` flush/CRC) ayri
-bir is kalemidir.
+```pascal
+if (not hasMem) and TryGetDiskIdx(k, t, IdxPos,
+  IdxCtypeOfPos(t, IdxPos), IdxCtypesOf(t, IdxPos), src) then
+begin
+  Result := src.Disk.Count;
+  Exit;
+end;
+```
+
+`TryGetDiskIdx` basarili oldugunda `FDiskIdxHits` artar (gercek disk servisi
+sayilir) ve `AttachDiskIdx` sayaci artmaz; yani `DiskIdxBuilds` bu yolda
+degismez. Disk yoksa/gecersizse eski davranis aynen kalir (tembel insa).
+
+**Kirmizi -> yesil kanit.**
+
+| Kosul | Platform | Sonuc |
+| --- | --- | --- |
+| Duzeltme ONCESI (HEAD `c9aeb74`) | WSL fpc 3.2.2 | 49 PASS / 1 FAIL (`D8b once=0 sonra=1`) |
+| Fast-path gecici devre disi (`and False`) | WSL fpc 3.2.2 | 49 PASS / 1 FAIL (`D8b once=0 sonra=1`) |
+| Duzeltme ACIK | WSL fpc 3.2.2 (`build/s9/dji_linux.sh`) | **50 PASS / 0 FAIL** |
+| Duzeltme ACIK | Windows fpc 3.2.4 (`build/s9/dji_fix.sh`) | **50 PASS / 0 FAIL** |
+
+Kirmizi kanit, duzeltmenin etkisizlestirilmesiyle (`and False`) ayni D8b
+hatasinin geri gelmesiyle alindi; duzeltme geri konunca iki platformda 50/0.
+
+**Test tarafi.** `dji.lpr` D8/D8b iddialari degismedi: D8 "yeniden acilista
+yeniden insa yok", D8b "tekrar acilista `DiskIdxBuilds` degismedi". Bunlar
+kalici sozlesmedir; gevsetilmedi, silinmedi, esik yukseltilmedi.
 
 
 

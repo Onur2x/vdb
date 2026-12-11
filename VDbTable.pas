@@ -10732,6 +10732,7 @@ var
   nm: string;
   t: TTableDef;
   sk: TIdxSkip;
+  src: TIdxSource;
   hasMem: Boolean;
   needFlush: Boolean;   // B-02
 begin
@@ -10763,6 +10764,18 @@ begin
     hasMem := FMemIdx.ContainsKey(k);
   finally
     FIdxCs.Leave;
+  end;
+  { SKILL12: gecerli DISK indeksi varsa "kac girdi var" sorusu icin indeksi
+    BELLEGE KURMAK gerekmez. Once burada kosulsuz BuildOneIndex cagriliyordu;
+    soguk oturumun ilk sorgusunda planlayici (NoStatsIndexSelective) bu
+    sayiyi istedigi icin disk indeksi dogrulanmis olmasina ragmen her
+    oturumda TAM yeniden insa + diske yazim oluyordu (olculdu: Linux'ta
+    D8b kirmizi). }
+  if (not hasMem) and TryGetDiskIdx(k, t, IdxPos,
+    IdxCtypeOfPos(t, IdxPos), IdxCtypesOf(t, IdxPos), src) then
+  begin
+    Result := src.Disk.Count;
+    Exit;
   end;
   // Indeksler TENBEL kurulur; "kac kayit var" sorusu bunu yine de
   // yanitlayabilmelidir, yoksa SHOW INDEXES ilk acikta -1 gosterirdi.
