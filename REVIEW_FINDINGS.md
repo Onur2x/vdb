@@ -7195,7 +7195,7 @@ olmasi, (c) tam kapi kosusunun sonucu.
 | §7.2 | Slow client / zaman asimi | KAPALI | `VDbPgWire.pas:2611` (sessiz Break kaldirildi), `3073` zaman asimlari kabul aninda; `VDbNet.pas:129` baglanti basina okuma/yazma zaman asimi; kapi `network_limits` |
 | §7.3 | COPY FROM STDIN | KAPALI | `VDbPgWire.pas:1786` gecici dosya izinleri (Windows ACL / POSIX 0600); kapi `network_limits` |
 | §7.4 | Baglanti yasam dongusu | KAPALI | `VDbPgWire.pas:235,3073` + `VDbSqlServer` oturum durumu; kapi `server_failure`, `pg_client_matrix` |
-| §8.1 | Gercek streaming | KAPALI | `tests/region_stream`, `tests/stream_spill`, `tests/pg_portal_stream` kapilari; `VDbExecutor.pas:4155` sayisal cozumleme |
+| §8.1 | Gercek streaming | KAPALI | `tests/region_stream`, `tests/stream_spill`, `tests/pg_portal_stream` kapilari; `VDbExecutor.pas:4155` sayisal cozumleme; **surec duzeyinde bellek olcumu**: `tests/stream_mem_probe` (asagida §17.4) |
 | §8.2-8.3 | LIMIT/OFFSET, JOIN/MERGE olcegi | KAPALI | kapi `sql_scale`, `sql_index_scale`, `merge_hash` |
 | §8.4 | Recursive CTE | KAPALI | `VDbExecutor.pas:5087` iptal denetimi, `5140` satir tavani, `5150` "SESSIZ KESME YOK"; kapi `sql_scale` |
 | §8.5 | SQL sayisal dogruluk | KAPALI | `VDbExecutor.pas:2847` `-Low(Int64)`, `4155` once tam sayi, `VDbParser.pas:1514,2087` isaretli sayi birlikte, `VDbTable.pas:1858` tasma denetimi; kapi `decimal_core`, `decimal_numeric`, `sql_features` |
@@ -7228,8 +7228,34 @@ run_gate** olarak baglidir:
 - §9, §10, §12 icin kanit **kapi duzeyindedir**: ilgili testler kosar ve
   yesildir, ancak bu turda o bolumlerin tum kod yollari satir satir
   denetlenmedi. Bu bir iddia degil, bir sinirdir.
-- §8.1 "gercek streaming" icin davranis testlerle dogrulanir; bellek
-  kullaniminin ust siniri bu turda olculmedi.
+- §8.1 "gercek streaming" bellek ust siniri **olculdu** (onceki turda
+  acikti, simdi kapandi). Mevcut kapilar (`region_stream`, `stream_spill`,
+  `pg_portal_stream`) yalniz **motorun ic muhasebesini** olcuyordu
+  (`Cur.PeakBytes` gibi); **surec duzeyinde RSS** hic olculmemisti. Bu
+  bosluk `tests/stream_mem_probe` ile kapatildi: duz `SELECT` akisi
+  tuketilirken surec calisma kumesi orneklenir (Windows
+  `psapi!GetProcessMemoryInfo` -> `WorkingSetSize`; Linux
+  `/proc/self/status` -> `VmRSS`). Sonuc kumesi ~500 baytlik satirlarla
+  buyutulur, tablo insaatindan SONRA taban okunur (insa maliyeti iddiaya
+  karismaz):
+
+  | Ortam | 50k satir (~23 MB sonuc) | 300k satir (~143 MB sonuc) |
+  |---|---|---|
+  | Windows fpc 3.2.4 i386-win32 | +1.23 MB | +1.80 MB |
+  | WSL fpc 3.2.2 ObjFPC | +1.19 MB | +3.34 MB |
+
+  Yani sonuc kumesi 6.2x buyurken surec bellegi ~1-3 MB bandinda kaliyor
+  (24 MiB siniri ve 8 MiB plato siniri asilmiyor); 152 MB metin gercekten
+  okundu (P4 saglamasi) ve imlec `FStreamed = True`. Iki platformda da
+  **9 PASS / 0 FAIL**.
+
+  Neden kapi degil: `tests/run_gates.sh` listesi sabit tutuluyor (kapilar
+  kaynak degismeden kosar; bu bir **olcum kaniti**, kalici kapi degil).
+  Tekrarlanabilir komutlar: `build/s9/stream_mem_win.sh` (Windows) ve
+  `build/s9/stream_mem_linux.sh` (WSL). Sinir (durust): olcum duz
+  `SELECT` akisi icindir; maddelesen bicimler (ORDER BY/GROUP BY/JOIN/
+  pencere, `FStreamed = False`) bu olcumun kapsami disindadir ve
+  `stream_spill`/`pg_portal_stream` kapilariyla butce tarafinda korunur.
 - Belge §15'teki SPRINT G ("tam kaynak denetimi") bir **surectir**, tek bir
   kodu yoktur; bu turdaki incelemeler (SKILL16 inceleme turlari 2-3, SK20 ve
   bu bolum) o surecin parcasidir, "tamamlandi" diye isaretlenmez.
