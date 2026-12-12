@@ -39,7 +39,7 @@ interface
 
 uses
   SysUtils, Classes, DateUtils, VDbSync, VDbCryptoCore, VDbCryptoRandom,
-  VDbBase64;
+  VDbBase64, VDbCrc32;
 
 const
   VDB_EVENTS_FILE = 'vdb_events.log';
@@ -76,6 +76,15 @@ const
   VDB_EV_GEN_SUBS = 'subs';
   VDB_EV_ACTIVE_MAGIC = 'VDBEVACT 1';
   VDB_EV_MANIFEST_MAGIC = 'VDBEVGEN 1';
+  { SKILL21 §3: segmentli append-only gunluk. Sabit tek dosya bicimine geri
+    DONULMEZ; PUBLISH yalniz son segmente ekler, tum gunlugu yeniden yazmaz.
+    Her kayit: <uzunluk>#9<crc32>#9<govde>. Govde duz metinde
+    seq#9kanal#9yayin#9yuk, sifreli depoda keyid/nonce/tag/ct zarfidir. }
+  VDB_EV_SEG_EXT = '.vlog';
+  VDB_EV_SEG_GLOB = 'seg-*.vlog';
+  VDB_EV_SEG_MAX_BYTES = 1048576;
+  VDB_EV_SEG_PLAIN_MAGIC = 'VDBEVLOG 1';
+  VDB_EV_SEG_ENC_MAGIC = 'VDBEVLENC 1';
 
 type
   { Amac-bagli anahtar turetimi (VDbChangeLog ile ayni desen). }
@@ -110,6 +119,13 @@ type
     LastAckId: Int64;       // en son ACK edilen kimlik (tekrar ACK icin)
   end;
   TVdbSubscriptionArray = array of TVdbSubscription;
+  { SKILL21 §3: segment listesi ve kanal->seq okuma indeksi. }
+  TVdbIntArray = array of Integer;
+  TVdbChanSeq = record
+    Name: string;
+    Seqs: array of Int64;
+  end;
+  TVdbChanSeqArray = array of TVdbChanSeq;
 
   TVdbEventStore = class
   private
@@ -129,6 +145,43 @@ type
     FGenDir: string;
     FActiveGen: Int64;
     FResolveErr: string;
+    { SKILL21 §3: segmentli append-only gunluk. Segmentler defter
+      dizinindedir; FSegMode=True ise gunluk segmentlerden okunur ve
+      PUBLISH yalniz son segmente EKLER (tum dosyayi yeniden yazmaz). }
+    FSegDir: string;
+    FSegMode: Boolean;
+    FSegActiveNo: Integer;
+    FSegActiveSize: Int64;
+    { Rotasyon esigi. Varsayilan VDB_EV_SEG_MAX_BYTES; isletim ve testler
+      icin ayarlanabilir (govde/sozlesme degismez, yalniz segment boyu). }
+    FSegMaxBytes: Integer;
+    FLogPath: string;
+    { SKILL21 §3.2: kanal -> seq indeksi. Yalniz hizlandirma icindir;
+      bozulursa/logla uyusmazsa gunlukten yeniden uretilir. }
+    FChanIdx: TVdbChanSeqArray;
+    procedure SegInitPaths;
+    function SegIsBaseLog: Boolean;
+    function SegPath(ANo: Integer): string;
+    function SegHeaderMagic: string;
+    function SegPresent: Boolean;
+    procedure ChanIdxReset;
+    procedure ChanIdxAdd(const ACh: string; ASeq: Int64);
+    function ChanIdxFind(const ACh: string): Integer;
+    procedure MemAdd(const AEv: TVdbEvent);
+    function EvIndexBySeq(ASeq: Int64): Integer;
+    function PollRange(const ACh: string; AFrom, AUpTo: Int64; ALimit: Integer;
+      out AEvs: TVdbEventArray): Boolean;
+    function SegFrame(const AEv: TVdbEvent; out AErr: string): RawByteString;
+    function SegParseFrame(const ALine: RawByteString; AEnc: Boolean;
+      out AEv: TVdbEvent; out AErr: string): Integer;
+    function SegReadRecords(const APath: string; ALast, AAllowPlain: Boolean;
+      AStartOfs: Int64; out ATruncateTo: Int64; out AErr: string): Boolean;
+    function SegList(out ANos: TVdbIntArray; out AErr: string): Boolean;
+    function SegEnsure(out AErr: string): Boolean;
+    function SegRefreshTail(out AErr: string): Boolean;
+    function SegAppend(const AEv: TVdbEvent; out AErr: string): Boolean;
+    function SegRotate(out AErr: string): Boolean;
+    function BeginAppend(out AGuard: TVdbStoreLock; out AErr: string): Boolean;
     procedure ResolvePaths;
     function GenSubDir(AGen: Int64): string;
     function ActivePath: string;
@@ -208,12 +261,19 @@ type
       dosya degismez). Bilinmeyen kimlik hata verir. }
     function Ack(const AName: string; ADeliveryId: Int64; ANowUnix: Int64;
       out AAcked: Boolean; out AErr: string): Boolean;
+    { SKILL21 §3: segment rotasyon esigi (bayt). Yayinlanan kayitlar bu
+      boyu asinca yeni segment acilir. 0 veya negatif = varsayilan. }
+    property SegMaxBytes: Integer read FSegMaxBytes write FSegMaxBytes;
   end;
 
 { Unix saniye (POLL/SHOW ciktilarinda kullanilir; testler de kullanir). }
 function VdbEventNowUnix: Int64;
 
 implementation
+
+{ SKILL21 §3: ileri bildirim (LoadCore'da kullanilir, govde asagida). }
+function EvTruncateTo(const APath: string; ANewSize: Int64;
+  out AErr: string): Boolean; forward;
 
 function VdbEventNowUnix: Int64;
 begin
@@ -513,12 +573,16 @@ begin
   inherited Create;
   FEventsPath := AEventsPath;
   FSubsPath := ASubsPath;
+  { SKILL21 §3: segmentli bicim YALNIZ taban (duz metin) gunluge aittir;
+    generation dosyalari tek dosya bicimini korur. }
+  FLogPath := AEventsPath;
   { SKILL21 §2: generation dizini, defter dosyalarinin bulundugu dizinin
     altindadir. ACTIVE varsa yollar generation'a cevrilir. }
   FBaseDir := ExtractFileDir(AEventsPath);
   FGenDir := IncludeTrailingPathDelimiter(FBaseDir) + VDB_EV_GEN_DIR;
   EvDerive(AKey, FCrypto);
   FMigratedPlain := False;
+  FSegMaxBytes := VDB_EV_SEG_MAX_BYTES;
   Seed;
   ResolvePaths;
 end;
@@ -768,7 +832,9 @@ end;
 function TVdbEventStore.LoadCore(AMigratePlain: Boolean): Boolean;
 var
   sl, f: TStringList;
-  i: Integer;
+  i, k: Integer;
+  nos: TVdbIntArray;
+  truncTo: Int64;
   ev: TVdbEvent;
   sb: TVdbSubscription;
   lerr: string;
@@ -787,53 +853,102 @@ begin
   Seed;
 
   { --- 1) olay gunlugu --- }
-  if not LoadOne(FEventsPath, VDB_EVENTS_MAGIC, VDB_EVENTS_ENC_MAGIC,
-    AMigratePlain, sl, lerr) then
+  { SKILL21 §3: segmentler varsa gunluk ONLARDAN okunur (eski tek dosya
+    yalnizca yok sayilir, SILINMEZ). Yoksa eski bicim okunur. }
+  if SegIsBaseLog and SegPresent then
   begin
-    FLastErr := 'olay gunlugu: ' + lerr;
-    Exit(False);
-  end;
-  if sl <> nil then
-  begin
-    try
-      for i := 1 to sl.Count - 1 do
+    FSegMode := True;
+    if not SegList(nos, lerr) then
+    begin
+      FLastErr := 'olay gunlugu: ' + lerr;
+      Exit(False);
+    end;
+    FSegActiveNo := nos[High(nos)];
+    for k := 0 to High(nos) do
+    begin
+      truncTo := -1;
+      if not SegReadRecords(SegPath(nos[k]), k = High(nos),
+        AMigratePlain or (not FCrypto.Encrypted), 0, truncTo, lerr) then
       begin
-        if Trim(sl[i]) = '' then Continue;
-        if sl[i][1] = '#' then Continue;
-        f := SplitTab(sl[i]);
-        try
-          if f.Count <> 4 then
-          begin
-            FLastErr := Format('olay satiri %d: 4 alan bekleniyordu, %d bulundu',
-              [i + 1, f.Count]);
-            Exit(False);
-          end;
-          ev.Seq := StrToInt64Def(f[0], -1);
-          ev.Channel := Unesc(f[1]);
-          ev.PublishedUnix := StrToInt64Def(f[2], 0);
-          ev.Payload := Unesc(f[3]);
-          if (ev.Seq <= 0) or (ev.Channel = '') then
-          begin
-            FLastErr := Format('olay satiri %d: seq/kanal gecersiz', [i + 1]);
-            Exit(False);
-          end;
-          if (Length(FEvents) > 0) and (ev.Seq <= FEvents[High(FEvents)].Seq) then
-          begin
-            FLastErr := Format('olay satiri %d: seq artmiyor (%d)', [i + 1, ev.Seq]);
-            Exit(False);
-          end;
-          SetLength(FEvents, Length(FEvents) + 1);
-          FEvents[High(FEvents)] := ev;
-        finally
-          f.Free;
+        FLastErr := 'olay gunlugu: ' + lerr;
+        Exit(False);
+      end;
+      if truncTo >= 0 then
+      begin
+        if not EvTruncateTo(SegPath(nos[k]), truncTo, lerr) then
+        begin
+          FLastErr := 'olay gunlugu: ' + lerr;
+          Exit(False);
         end;
       end;
-      if Length(FEvents) > 0 then FNextSeq := FEvents[High(FEvents)].Seq + 1
-      else FNextSeq := 1;
+    end;
+    with TFileStream.Create(SegPath(FSegActiveNo), fmOpenRead or fmShareDenyNone) do
+    try
+      FSegActiveSize := Size;
     finally
-      sl.Free;
+      Free;
+    end;
+    if Length(FEvents) > 0 then FNextSeq := FEvents[High(FEvents)].Seq + 1
+    else FNextSeq := 1;
+  end
+  else
+  begin
+    FSegMode := False;
+    FSegActiveNo := 0;
+    FSegActiveSize := 0;
+    if not LoadOne(FEventsPath, VDB_EVENTS_MAGIC, VDB_EVENTS_ENC_MAGIC,
+      AMigratePlain, sl, lerr) then
+    begin
+      FLastErr := 'olay gunlugu: ' + lerr;
+      Exit(False);
+    end;
+    if sl <> nil then
+    begin
+      try
+        for i := 1 to sl.Count - 1 do
+        begin
+          if Trim(sl[i]) = '' then Continue;
+          if sl[i][1] = '#' then Continue;
+          f := SplitTab(sl[i]);
+          try
+            if f.Count <> 4 then
+            begin
+              FLastErr := Format('olay satiri %d: 4 alan bekleniyordu, %d bulundu',
+                [i + 1, f.Count]);
+              Exit(False);
+            end;
+            ev.Seq := StrToInt64Def(f[0], -1);
+            ev.Channel := Unesc(f[1]);
+            ev.PublishedUnix := StrToInt64Def(f[2], 0);
+            ev.Payload := Unesc(f[3]);
+            if (ev.Seq <= 0) or (ev.Channel = '') then
+            begin
+              FLastErr := Format('olay satiri %d: seq/kanal gecersiz', [i + 1]);
+              Exit(False);
+            end;
+            if (Length(FEvents) > 0) and (ev.Seq <= FEvents[High(FEvents)].Seq) then
+            begin
+              FLastErr := Format('olay satiri %d: seq artmiyor (%d)', [i + 1, ev.Seq]);
+              Exit(False);
+            end;
+            SetLength(FEvents, Length(FEvents) + 1);
+            FEvents[High(FEvents)] := ev;
+          finally
+            f.Free;
+          end;
+        end;
+        if Length(FEvents) > 0 then FNextSeq := FEvents[High(FEvents)].Seq + 1
+        else FNextSeq := 1;
+      finally
+        sl.Free;
+      end;
     end;
   end;
+
+  { SKILL21 §3.2: okuma indeksi her acilista logtan YENIDEN uretilir. }
+  ChanIdxReset;
+  for i := 0 to High(FEvents) do
+    ChanIdxAdd(FEvents[i].Channel, FEvents[i].Seq);
 
   { --- 2) abonelik defteri --- }
   if not LoadOne(FSubsPath, VDB_SUBS_MAGIC, VDB_SUBS_ENC_MAGIC,
@@ -1149,6 +1264,26 @@ begin
     cand.Add(base + VDB_SUBS_FILE);
     cand.Add(base + VDB_EVENTS_FILE + '.bak');
     cand.Add(base + VDB_SUBS_FILE + '.bak');
+    { SKILL21 §3: taban gunluk artik segment dosyalaridir; migration sonrasi
+      duz metin segmentleri de silinir (kendi urettigimiz dosyalar). }
+    rc := FindFirst(base + VDB_EV_SEG_GLOB, faAnyFile, sr);
+    if rc = 0 then
+    begin
+      repeat
+        if (sr.Name <> '.') and (sr.Name <> '..') then
+          cand.Add(base + sr.Name);
+      until FindNext(sr) <> 0;
+      FindClose(sr);
+    end;
+    rc := FindFirst(base + 'seg-*.tmp', faAnyFile, sr);
+    if rc = 0 then
+    begin
+      repeat
+        if (sr.Name <> '.') and (sr.Name <> '..') then
+          cand.Add(base + sr.Name);
+      until FindNext(sr) <> 0;
+      FindClose(sr);
+    end;
     for i := 0 to 1 do
     begin
       if i = 0 then prefix := base + VDB_EVENTS_FILE + '.'
@@ -1176,13 +1311,789 @@ begin
   end;
 end;
 
+function EvCrcHex(const S: RawByteString): string;
+var
+  c: LongWord;
+begin
+  c := VDbCrc32Init;
+  if Length(S) > 0 then c := VDbCrc32Update(c, S[1], Length(S));
+  Result := IntToHex(VDbCrc32Final(c), 8);
+end;
+
+{ S'i AOfs'ten baslayarak bir TAB'a kadar alir ve AOfs'i sonraki alana tasir. }
+function EvTabField(const S: RawByteString; var AOfs: Integer): RawByteString;
+var
+  i: Integer;
+begin
+  i := AOfs;
+  while (i <= Length(S)) and (S[i] <> #9) do Inc(i);
+  Result := Copy(S, AOfs, i - AOfs);
+  AOfs := i + 1;
+end;
+
+function EvReadRaw(const APath: string): RawByteString;
+var
+  fs: TFileStream;
+begin
+  Result := '';
+  if not FileExists(APath) then Exit;
+  fs := TFileStream.Create(APath, fmOpenRead or fmShareDenyNone);
+  try
+    SetLength(Result, fs.Size);
+    if fs.Size > 0 then fs.ReadBuffer(Result[1], fs.Size);
+  finally
+    fs.Free;
+  end;
+end;
+
+{ Yarim kalan kuyrugu keser: iyi onek yeni gecici dosyaya yazilip atomik
+  replace edilir (dosya silme yok; eski surum .bak olarak kalir). }
+function EvTruncateTo(const APath: string; ANewSize: Int64;
+  out AErr: string): Boolean;
+var
+  src, dst: TFileStream;
+  buf: TBytes;
+  tmp: string;
+  n: Integer;
+begin
+  Result := False;
+  AErr := '';
+  tmp := VDbTempPath(APath);
+  src := TFileStream.Create(APath, fmOpenRead or fmShareDenyNone);
+  try
+    dst := TFileStream.Create(tmp, fmCreate);
+    try
+      SetLength(buf, 65536);
+      src.Seek(0, soBeginning);
+      while src.Position < ANewSize do
+      begin
+        n := ANewSize - src.Position;
+        if n > Length(buf) then n := Length(buf);
+        src.ReadBuffer(buf[0], n);
+        dst.WriteBuffer(buf[0], n);
+      end;
+      VDbFlushStream(dst);
+    finally
+      dst.Free;
+    end;
+  finally
+    src.Free;
+  end;
+  if not VDbReplaceFile(tmp, APath) then
+  begin
+    AErr := 'segment kirpma dosyasi degistirilemedi: ' + APath;
+    Exit;
+  end;
+  Result := True;
+end;
+
+procedure TVdbEventStore.SegInitPaths;
+begin
+  FSegDir := FBaseDir;
+  if FSegDir = '' then FSegDir := '.';
+end;
+
+{ Segmentler yalnizca taban gunlugu temsil eder. Generation dosyasi veya
+  abonelik dosyasi icin segment motoru DEVREYE GIRMEZ. }
+function TVdbEventStore.SegIsBaseLog: Boolean;
+begin
+  Result := SameText(FEventsPath, FLogPath);
+end;
+
+function TVdbEventStore.SegPath(ANo: Integer): string;
+begin
+  Result := IncludeTrailingPathDelimiter(FSegDir) +
+    Format('seg-%.6d', [ANo]) + VDB_EV_SEG_EXT;
+end;
+
+function TVdbEventStore.SegHeaderMagic: string;
+begin
+  if FCrypto.Encrypted then Result := VDB_EV_SEG_ENC_MAGIC
+  else Result := VDB_EV_SEG_PLAIN_MAGIC;
+end;
+
+function TVdbEventStore.SegPresent: Boolean;
+var
+  sr: TSearchRec;
+  rc: Integer;
+begin
+  SegInitPaths;
+  Result := False;
+  rc := FindFirst(IncludeTrailingPathDelimiter(FSegDir) + VDB_EV_SEG_GLOB,
+    faAnyFile, sr);
+  if rc = 0 then
+  begin
+    Result := True;
+    FindClose(sr);
+  end;
+end;
+
+procedure TVdbEventStore.ChanIdxReset;
+begin
+  SetLength(FChanIdx, 0);
+end;
+
+procedure TVdbEventStore.ChanIdxAdd(const ACh: string; ASeq: Int64);
+var
+  k, n: Integer;
+begin
+  k := ChanIdxFind(ACh);
+  if k < 0 then
+  begin
+    k := Length(FChanIdx);
+    SetLength(FChanIdx, k + 1);
+    FChanIdx[k].Name := ACh;
+    SetLength(FChanIdx[k].Seqs, 0);
+  end;
+  n := Length(FChanIdx[k].Seqs);
+  SetLength(FChanIdx[k].Seqs, n + 1);
+  FChanIdx[k].Seqs[n] := ASeq;
+end;
+
+function TVdbEventStore.ChanIdxFind(const ACh: string): Integer;
+var
+  i: Integer;
+begin
+  Result := -1;
+  for i := 0 to High(FChanIdx) do
+    if SameText(FChanIdx[i].Name, ACh) then Exit(i);
+end;
+
+procedure TVdbEventStore.MemAdd(const AEv: TVdbEvent);
+var
+  n: Integer;
+begin
+  n := Length(FEvents);
+  SetLength(FEvents, n + 1);
+  FEvents[n] := AEv;
+  FNextSeq := AEv.Seq + 1;
+  ChanIdxAdd(AEv.Channel, AEv.Seq);
+end;
+
+{ FEvents seq'e gore ARTAN sirali tutulur: ikili arama. }
+function TVdbEventStore.EvIndexBySeq(ASeq: Int64): Integer;
+var
+  lo, hi, mid: Integer;
+begin
+  Result := -1;
+  lo := 0;
+  hi := High(FEvents);
+  while lo <= hi do
+  begin
+    mid := (lo + hi) div 2;
+    if FEvents[mid].Seq = ASeq then Exit(mid);
+    if FEvents[mid].Seq < ASeq then lo := mid + 1
+    else hi := mid - 1;
+  end;
+end;
+
+{ Kanal indeksi uzerinden [AFrom, AUpTo] araligindaki olaylari sirayla
+  toplar. ALimit <= 0 sinirsiz demektir. Indeks yalniz hizlandirir; sonuc
+  FEvents taramasiyla AYNI olmak zorundadir (testler bunu dogrular). }
+function TVdbEventStore.PollRange(const ACh: string; AFrom, AUpTo: Int64;
+  ALimit: Integer; out AEvs: TVdbEventArray): Boolean;
+var
+  k, i, lo, hi, mid, cnt: Integer;
+  seqs: array of Int64;
+  ev: TVdbEvent;
+begin
+  Result := True;
+  SetLength(AEvs, 0);
+  k := ChanIdxFind(ACh);
+  if k < 0 then Exit;
+  seqs := FChanIdx[k].Seqs;
+  { ilk seq >= AFrom }
+  lo := 0;
+  hi := High(seqs);
+  while lo <= hi do
+  begin
+    mid := (lo + hi) div 2;
+    if seqs[mid] < AFrom then lo := mid + 1
+    else hi := mid - 1;
+  end;
+  cnt := 0;
+  i := lo;
+  while (i < Length(seqs)) and (seqs[i] <= AUpTo) do
+  begin
+    if (ALimit > 0) and (cnt >= ALimit) then Break;
+    if EvIndexBySeq(seqs[i]) >= 0 then
+    begin
+      ev := FEvents[EvIndexBySeq(seqs[i])];
+      SetLength(AEvs, cnt + 1);
+      AEvs[cnt] := ev;
+      Inc(cnt);
+    end;
+    Inc(i);
+  end;
+  Result := True;
+end;
+
+function TVdbEventStore.SegFrame(const AEv: TVdbEvent;
+  out AErr: string): RawByteString;
+var
+  body, line: string;
+  nonce, ct, mac, macIn: TBytes;
+  ctx: TVdbAes256Ctr;
+begin
+  AErr := '';
+  body := IntToStr(AEv.Seq) + #9 + Esc(AEv.Channel) + #9 +
+    IntToStr(AEv.PublishedUnix) + #9 + Esc(AEv.Payload);
+  if not FCrypto.Encrypted then
+  begin
+    Result := IntToStr(Length(body)) + #9 + EvCrcHex(body) + #9 + body + #10;
+    Exit;
+  end;
+  nonce := nil;
+  if not VDbCryptoOsRandomBytes(nonce, VDB_EV_ENC_NONCE) then
+  begin
+    AErr := 'segment: nonce uretilemedi (CSPRNG)';
+    Exit;
+  end;
+  SetLength(ct, Length(body));
+  if Length(body) > 0 then
+  begin
+    VDbAes256CtrInit(FCrypto.EncKey, @nonce[0], ctx);
+    VDbAes256CtrCrypt(ctx, @body[1], @ct[0], Length(body));
+  end;
+  macIn := EvStrBytes(SegHeaderMagic + #10 + 'keyid=' +
+    IntToHex(FCrypto.KeyId, 16) + ' nonce=' +
+    string(VDbBase64Encode(nonce)) + #10);
+  SetLength(macIn, Length(macIn) + Length(ct));
+  if Length(ct) > 0 then
+    Move(ct[0], macIn[Length(macIn) - Length(ct)], Length(ct));
+  mac := VDbHmacSha256(FCrypto.MacKey, macIn);
+  line := 'keyid=' + IntToHex(FCrypto.KeyId, 16) + ' nonce=' +
+    string(VDbBase64Encode(nonce)) + ' tag=' + string(VDbBase64Encode(mac)) +
+    ' ct=' + string(VDbBase64Encode(ct));
+  Result := IntToStr(Length(line)) + #9 + EvCrcHex(line) + #9 + line + #10;
+end;
+
+{ 1 = saglam kayit; 0 = bozuk/kesik (AErr neden). Cagiran, son segmentte
+  0 gorurse kuyrugu kirpar; arada gorurse FAIL-CLOSED. }
+function TVdbEventStore.SegParseFrame(const ALine: RawByteString; AEnc: Boolean;
+  out AEv: TVdbEvent; out AErr: string): Integer;
+var
+  ofs, ln, i, p: Integer;
+  lenS, crcS, body, plain, tok, ctS, nonceS, tagS, keyS: RawByteString;
+  f: array[0..3] of RawByteString;
+  nonce, ct, mac, macIn: TBytes;
+  keyId: QWord;
+  ctx: TVdbAes256Ctr;
+  fields: TStringList;
+begin
+  Result := 0;
+  AErr := '';
+  ofs := 1;
+  lenS := EvTabField(ALine, ofs);
+  crcS := EvTabField(ALine, ofs);
+  body := Copy(ALine, ofs, MaxInt);
+  ln := StrToIntDef(string(lenS), -1);
+  if ln < 0 then
+  begin
+    AErr := 'kayit uzunlugu gecersiz';
+    Exit;
+  end;
+  if Length(body) <> ln then
+  begin
+    AErr := 'kayit uzunlugu uyusmuyor';
+    Exit;
+  end;
+  if not SameText(EvCrcHex(body), string(Trim(crcS))) then
+  begin
+    AErr := 'CRC uyusmuyor';
+    Exit;
+  end;
+  if AEnc then
+  begin
+    { keyid=... nonce=... tag=... ct=... }
+    if not FCrypto.Encrypted then
+    begin
+      AErr := 'sifreli segment anahtarsiz okunamaz';
+      Exit;
+    end;
+    fields := TStringList.Create;
+    try
+      fields.Delimiter := ' ';
+      fields.StrictDelimiter := True;
+      fields.DelimitedText := string(body);
+      if fields.Count <> 4 then
+      begin
+        AErr := 'sifreli kayit alan sayisi gecersiz';
+        Exit;
+      end;
+      keyS := fields[0];
+      nonceS := fields[1];
+      tagS := fields[2];
+      ctS := fields[3];
+      if (Copy(keyS, 1, 6) <> 'keyid=') or (Copy(nonceS, 1, 6) <> 'nonce=') or
+         (Copy(tagS, 1, 4) <> 'tag=') or (Copy(ctS, 1, 3) <> 'ct=') then
+      begin
+        AErr := 'sifreli kayit alan adlari gecersiz';
+        Exit;
+      end;
+      nonce := EvB64Dec(Copy(string(nonceS), 7, MaxInt));
+      mac := EvB64Dec(Copy(string(tagS), 5, MaxInt));
+      ct := EvB64Dec(Copy(string(ctS), 4, MaxInt));
+      if (Length(nonce) <> VDB_EV_ENC_NONCE) or
+         (Length(mac) <> VDB_EV_ENC_TAG) then
+      begin
+        AErr := 'sifreli kayit zarf uzunlugu gecersiz';
+        Exit;
+      end;
+      keyId := EvHexQWord(Copy(string(keyS), 7, MaxInt));
+      if keyId <> FCrypto.KeyId then
+      begin
+        AErr := 'yanlis anahtar (segment keyid uyusmuyor)';
+        Exit;
+      end;
+      macIn := EvStrBytes(SegHeaderMagic + #10 + string(keyS) + ' ' +
+        string(nonceS) + #10);
+      SetLength(macIn, Length(macIn) + Length(ct));
+      if Length(ct) > 0 then Move(ct[0], macIn[Length(macIn) - Length(ct)], Length(ct));
+      if not EvMacEqual(VDbHmacSha256(FCrypto.MacKey, macIn), mac) then
+      begin
+        AErr := 'segment degistirilmis veya anahtar yanlis (MAC uyusmuyor)';
+        Exit;
+      end;
+      if Length(ct) > 0 then
+      begin
+        VDbAes256CtrInit(FCrypto.EncKey, @nonce[0], ctx);
+        VDbAes256CtrCrypt(ctx, @ct[0], @ct[0], Length(ct));
+      end;
+      plain := EvBytesStr(ct);
+      { Envelope tek satir olsa da gövdede #10 olabilir; guvenli taraf:
+        aes ciktisi ham bayttir, EvBytesStr ile geri kurulur. }
+    finally
+      fields.Free;
+    end;
+  end
+  else
+  begin
+    if Copy(body, 1, 6) = 'keyid=' then
+    begin
+      AErr := 'sifreli kayit anahtarsiz okunamaz';
+      Exit;
+    end;
+    plain := body;
+  end;
+
+  ofs := 1;
+  for i := 0 to 3 do
+    f[i] := EvTabField(plain, ofs);
+  if (Length(f[0]) = 0) or (Length(f[2]) = 0) then
+  begin
+    AErr := 'kayit alanlari eksik';
+    Exit;
+  end;
+  AEv.Seq := StrToInt64Def(string(f[0]), -1);
+  if AEv.Seq <= 0 then
+  begin
+    AErr := 'kayit seq gecersiz';
+    Exit;
+  end;
+  AEv.Channel := Unesc(string(f[1]));
+  AEv.PublishedUnix := StrToInt64Def(string(f[2]), 0);
+  AEv.Payload := Unesc(string(f[3]));
+  Result := 1;
+end;
+
+function TVdbEventStore.SegList(out ANos: TVdbIntArray;
+  out AErr: string): Boolean;
+var
+  sr: TSearchRec;
+  rc, i, j, n, t: Integer;
+  nm: string;
+begin
+  Result := True;
+  AErr := '';
+  SetLength(ANos, 0);
+  SegInitPaths;
+  rc := FindFirst(IncludeTrailingPathDelimiter(FSegDir) + VDB_EV_SEG_GLOB,
+    faAnyFile, sr);
+  if rc <> 0 then Exit;
+  repeat
+    if (sr.Attr and faDirectory) = 0 then
+    begin
+      nm := sr.Name;
+      if (Copy(nm, 1, 4) = 'seg-') and
+         (Copy(nm, Length(nm) - Length(VDB_EV_SEG_EXT) + 1, MaxInt) = VDB_EV_SEG_EXT) then
+      begin
+        n := StrToIntDef(Copy(nm, 5, Length(nm) - 4 - Length(VDB_EV_SEG_EXT)), -1);
+        if n <= 0 then
+        begin
+          AErr := 'segment adi gecersiz: ' + nm;
+          FindClose(sr);
+          Exit(False);
+        end;
+        SetLength(ANos, Length(ANos) + 1);
+        ANos[High(ANos)] := n;
+      end;
+    end;
+    rc := FindNext(sr);
+  until rc <> 0;
+  FindClose(sr);
+  { kucuk liste: basit ekleme siralamasi }
+  for i := 1 to High(ANos) do
+  begin
+    t := ANos[i];
+    j := i - 1;
+    while (j >= 0) and (ANos[j] > t) do
+    begin
+      ANos[j + 1] := ANos[j];
+      Dec(j);
+    end;
+    ANos[j + 1] := t;
+  end;
+end;
+
+function TVdbEventStore.SegReadRecords(const APath: string; ALast,
+  AAllowPlain: Boolean; AStartOfs: Int64; out ATruncateTo: Int64;
+  out AErr: string): Boolean;
+var
+  raw: RawByteString;
+  pcur, nl, goodEnd, r: Integer;
+  line: RawByteString;
+  hdr: string;
+  enc: Boolean;
+  ev: TVdbEvent;
+  perr: string;
+begin
+  Result := False;
+  AErr := '';
+  ATruncateTo := -1;
+  raw := EvReadRaw(APath);
+  if Length(raw) = 0 then
+  begin
+    AErr := 'segment bos: ' + APath;
+    Exit;
+  end;
+  nl := Pos(#10, string(raw));
+  if nl = 0 then
+  begin
+    if ALast then
+    begin
+      ATruncateTo := 0;
+      Exit(True);
+    end;
+    AErr := 'segment basligi eksik: ' + APath;
+    Exit;
+  end;
+  hdr := Trim(Copy(string(raw), 1, nl - 1));
+  if hdr = VDB_EV_SEG_ENC_MAGIC then
+  begin
+    if not FCrypto.Encrypted then
+    begin
+      AErr := 'sifreli segment anahtarsiz okunamaz: ' + APath;
+      Exit;
+    end;
+    enc := True;
+  end
+  else if hdr = VDB_EV_SEG_PLAIN_MAGIC then
+  begin
+    if not AAllowPlain then
+    begin
+      AErr := 'duz metin segment sifreli depoda kabul edilmedi: ' + APath;
+      Exit;
+    end;
+    enc := False;
+  end
+  else
+  begin
+    AErr := Format('segment basligi gecersiz (%s): %s', [hdr, APath]);
+    Exit;
+  end;
+  goodEnd := nl;
+  pcur := nl + 1;
+  { AStartOfs > 0: onek zaten bellekte (baska surec eklemis olabilir);
+    yalniz yeni baytlar okunur. }
+  if AStartOfs > 0 then
+  begin
+    if AStartOfs > Length(raw) then
+    begin
+      AErr := Format('segment beklenenden kucuk (%d < %d): %s',
+        [Int64(Length(raw)), AStartOfs, APath]);
+      Exit;
+    end;
+    pcur := AStartOfs + 1;
+    goodEnd := AStartOfs;
+  end;
+  while pcur <= Length(raw) do
+  begin
+    nl := Pos(#10, Copy(string(raw), pcur, MaxInt));
+    if nl = 0 then
+    begin
+      { Kesik son kayit: yalniz son segmentte acik kurtarma. }
+      if ALast then
+      begin
+        ATruncateTo := goodEnd;
+        Exit(True);
+      end;
+      AErr := Format('segment kesik kayit (offset %d): %s', [pcur - 1, APath]);
+      Exit;
+    end;
+    nl := pcur + nl - 1;   { mutlak #10 konumu }
+    line := Copy(raw, pcur, nl - pcur);
+    r := SegParseFrame(line, enc, ev, perr);
+    if r <> 1 then
+    begin
+      { Kayit #10 ile TAMAMLANMIS ama cozulemiyor/CRC tutmuyor: bu kesik
+        yazim degil, bozulma/kurcalamadir. Sessizce kirpmak veri kaybi
+        olur; FAIL-CLOSED. (Yalniz #10'suz kesik kuyruk kirpilir.) }
+      AErr := Format('segment kaydi bozuk (offset %d): %s: %s',
+        [pcur - 1, perr, APath]);
+      Exit;
+    end;
+    if ev.Seq > FNextSeq then
+    begin
+      AErr := Format('segment sicil boslugu (beklenen %d, gelen %d): %s',
+        [FNextSeq, ev.Seq, APath]);
+      Exit;
+    end;
+    if ev.Seq = FNextSeq then MemAdd(ev);
+    goodEnd := nl;
+    pcur := nl + 1;
+  end;
+  Result := True;
+end;
+
+function TVdbEventStore.SegEnsure(out AErr: string): Boolean;
+var
+  nos: TVdbIntArray;
+  sl: TStringList;
+  tmp: string;
+  fs: TFileStream;
+  hdr, line: RawByteString;
+  i: Integer;
+begin
+  Result := False;
+  AErr := '';
+  SegInitPaths;
+  if SegPresent then
+  begin
+    FSegMode := True;
+    if not SegList(nos, AErr) then Exit;
+    if Length(nos) = 0 then
+    begin
+      AErr := 'segment listesi bos';
+      Exit;
+    end;
+    if FSegActiveNo <> nos[High(nos)] then
+      FSegActiveNo := nos[High(nos)];
+    Result := True;
+    Exit;
+  end;
+  if FSegMode then Exit(True);
+  { Ilk kez: bellekteki tum olaylar segment 1'e ATOMIK olarak yazilir.
+    Eski tek dosya SILINMEZ; yalniz artik okunmaz (segmentler onceliklidir). }
+  FSegActiveNo := 1;
+  hdr := SegHeaderMagic + #10;
+  sl := nil;
+  fs := nil;
+  tmp := VDbTempPath(SegPath(FSegActiveNo));
+  try
+    fs := TFileStream.Create(tmp, fmCreate);
+    fs.WriteBuffer(hdr[1], Length(hdr));
+    for i := 0 to High(FEvents) do
+    begin
+      line := SegFrame(FEvents[i], AErr);
+      if AErr <> '' then Exit;
+      fs.WriteBuffer(line[1], Length(line));
+    end;
+    VDbFlushStream(fs);
+    FSegActiveSize := fs.Size;
+  finally
+    fs.Free;
+  end;
+  if not VDbReplaceFile(tmp, SegPath(FSegActiveNo)) then
+  begin
+    AErr := 'ilk segment dosyasi yazilamadi';
+    Exit;
+  end;
+  FSegMode := True;
+  Result := True;
+end;
+
+function TVdbEventStore.SegRotate(out AErr: string): Boolean;
+var
+  fs: TFileStream;
+  hdr: RawByteString;
+begin
+  Result := False;
+  AErr := '';
+  Inc(FSegActiveNo);
+  hdr := SegHeaderMagic + #10;
+  try
+    fs := TFileStream.Create(SegPath(FSegActiveNo), fmCreate);
+    try
+      fs.WriteBuffer(hdr[1], Length(hdr));
+      VDbFlushStream(fs);
+      FSegActiveSize := fs.Size;
+    finally
+      fs.Free;
+    end;
+  except
+    on E: Exception do
+    begin
+      AErr := 'yeni segment acilamadi: ' + E.Message;
+      Exit;
+    end;
+  end;
+  Result := True;
+end;
+
+function TVdbEventStore.SegAppend(const AEv: TVdbEvent;
+  out AErr: string): Boolean;
+var
+  line: RawByteString;
+  fs: TFileStream;
+begin
+  Result := False;
+  AErr := '';
+  if not SegEnsure(AErr) then Exit;
+  if (FSegMaxBytes > 0) and (FSegActiveSize >= FSegMaxBytes) then
+    if not SegRotate(AErr) then Exit;
+  line := SegFrame(AEv, AErr);
+  if AErr <> '' then Exit;
+  try
+    fs := TFileStream.Create(SegPath(FSegActiveNo),
+      fmOpenReadWrite or fmShareDenyNone);
+    try
+      if fs.Size <> FSegActiveSize then
+      begin
+        AErr := 'segment boyu beklenenden farkli';
+        Exit;
+      end;
+      fs.Seek(0, soEnd);
+      fs.WriteBuffer(line[1], Length(line));
+      VDbFlushStream(fs);
+      Inc(FSegActiveSize, Length(line));
+    finally
+      fs.Free;
+    end;
+  except
+    on E: Exception do
+    begin
+      AErr := 'segment yazilamadi: ' + E.Message;
+      Exit;
+    end;
+  end;
+  Result := True;
+end;
+
+{ Kilit ALINMISKEN: baska sureclerin ekledigi kayitlari artimli olarak
+  bellege alir. Yalniz boyutu/numarasi degisen segmentler okunur. }
+function TVdbEventStore.SegRefreshTail(out AErr: string): Boolean;
+var
+  nos: TVdbIntArray;
+  i: Integer;
+  truncTo, start, sz: Int64;
+begin
+  Result := False;
+  AErr := '';
+  if not SegPresent then
+  begin
+    Result := True;
+    Exit;
+  end;
+  FSegMode := True;
+  if not SegList(nos, AErr) then Exit;
+  if Length(nos) = 0 then
+  begin
+    Result := True;
+    Exit;
+  end;
+  if FSegActiveNo = 0 then FSegActiveNo := nos[0];
+  if nos[High(nos)] < FSegActiveNo then
+  begin
+    AErr := 'segment numaralari geriye gitti';
+    Exit;
+  end;
+  for i := 0 to High(nos) do
+  begin
+    if nos[i] < FSegActiveNo then Continue;
+    start := 0;
+    if nos[i] = FSegActiveNo then start := FSegActiveSize;
+    sz := 0;
+    with TFileStream.Create(SegPath(nos[i]), fmOpenRead or fmShareDenyNone) do
+    try
+      sz := Size;
+    finally
+      Free;
+    end;
+    { Kendi yazdigimiz son segment hic degismediyse okunacak yeni bayt yok. }
+    if (nos[i] = FSegActiveNo) and (i = High(nos)) and (sz = start) then
+      Continue;
+    truncTo := -1;
+    if not SegReadRecords(SegPath(nos[i]), i = High(nos),
+      not FCrypto.Encrypted, start, truncTo, AErr) then Exit;
+    if truncTo >= 0 then
+      if not EvTruncateTo(SegPath(nos[i]), truncTo, AErr) then Exit;
+  end;
+  FSegActiveNo := nos[High(nos)];
+  with TFileStream.Create(SegPath(FSegActiveNo), fmOpenRead or fmShareDenyNone) do
+  try
+    FSegActiveSize := Size;
+  finally
+    Free;
+  end;
+  Result := True;
+end;
+
+function TVdbEventStore.BeginAppend(out AGuard: TVdbStoreLock;
+  out AErr: string): Boolean;
+begin
+  Result := False;
+  AErr := '';
+  AGuard := nil;
+  if FResolveErr <> '' then
+  begin
+    AErr := FResolveErr;
+    Exit;
+  end;
+  if not AcquireLock(AGuard, AErr) then Exit;
+  if not SegEnsure(AErr) then
+  begin
+    EndWrite(AGuard);
+    Exit;
+  end;
+  if not SegRefreshTail(AErr) then
+  begin
+    EndWrite(AGuard);
+    Exit;
+  end;
+  Result := True;
+end;
+
 function TVdbEventStore.StoreEncrypted: Boolean;
 var
   fs: TFileStream;
   buf: AnsiString;
   n: Integer;
+  nos: TVdbIntArray;
+  lerr: string;
 begin
   Result := False;
+  { SKILL21 §3: segmentler varsa bicim ILK segmentin basligindan okunur. }
+  if SegIsBaseLog and SegPresent then
+  begin
+    if not SegList(nos, lerr) then Exit;
+    if Length(nos) = 0 then Exit;
+    try
+      fs := TFileStream.Create(SegPath(nos[0]), fmOpenRead or fmShareDenyNone);
+      try
+        n := Length(VDB_EV_SEG_ENC_MAGIC);
+        SetLength(buf, n);
+        if fs.Size < n then Exit;
+        fs.ReadBuffer(buf[1], n);
+      finally
+        fs.Free;
+      end;
+    except
+      Exit;
+    end;
+    Result := string(buf) = VDB_EV_SEG_ENC_MAGIC;
+    Exit;
+  end;
   if not FileExists(FEventsPath) then Exit;
   { Yalniz baslik kadar okunur: buyuk gunlugu bellege almak gereksiz.
     Basarisizlik "bilinmiyor" demektir; komut o zaman migration'i dener ve
@@ -1373,6 +2284,9 @@ var
 begin
   Result := False;
   FLastErr := '';
+  { SKILL21 §3: segment modunda gunluk segmentlere yazilir; bu eski
+    tek-dosya yazimi yalnizca migration'in generation kopyasi icin kalir. }
+  if SegIsBaseLog and FSegMode then Exit(True);
   sl := TStringList.Create;
   try
     sl.Add(VDB_EVENTS_MAGIC);
@@ -1444,6 +2358,7 @@ var
   ch: string;
   ev: TVdbEvent;
   n: Integer;
+  segLog: Boolean;
   guard: TVdbStoreLock;
   lerr: string;
 begin
@@ -1466,10 +2381,22 @@ begin
     AErr := Format('olay yuku en fazla %d karakter olabilir', [VDB_EV_MAX_PAYLOAD]);
     Exit;
   end;
-  if not BeginWrite(guard, lerr) then
+  segLog := SegIsBaseLog;
+  if segLog then
   begin
-    AErr := lerr;
-    Exit;
+    if not BeginAppend(guard, lerr) then
+    begin
+      AErr := lerr;
+      Exit;
+    end;
+  end
+  else
+  begin
+    if not BeginWrite(guard, lerr) then
+    begin
+      AErr := lerr;
+      Exit;
+    end;
   end;
   try
     { SKILL16: kapasite karari TAZE durum uzerinden verilir. }
@@ -1486,17 +2413,33 @@ begin
     ev.Payload := APayload;
     ev.PublishedUnix := ANowUnix;
 
-    n := Length(FEvents);
-    SetLength(FEvents, n + 1);
-    FEvents[n] := ev;
-    Inc(FNextSeq);
-    if not SaveEvents then
+    if segLog then
     begin
-      { Bellek/disk uyusmazligi birakma: eklenen olayi geri al. }
-      SetLength(FEvents, n);
-      Dec(FNextSeq);
-      AErr := 'olay gunlugu yazilamadi: ' + FLastErr;
-      Exit;
+      { SKILL21 §3: O(1) ekleme. Tum gunluk yeniden YAZILMAZ; yalniz son
+        segmente bir kayit eklenir ve fsync edilir. }
+      if not SegAppend(ev, lerr) then
+      begin
+        AErr := 'olay gunlugu yazilamadi: ' + lerr;
+        Exit;
+      end;
+      MemAdd(ev);
+    end
+    else
+    begin
+      { Generation dosyasi tek dosya bicimini korur. }
+      n := Length(FEvents);
+      SetLength(FEvents, n + 1);
+      FEvents[n] := ev;
+      Inc(FNextSeq);
+      if not SaveEvents then
+      begin
+        { Bellek/disk uyusmazligi birakma: eklenen olayi geri al. }
+        SetLength(FEvents, n);
+        Dec(FNextSeq);
+        AErr := 'olay gunlugu yazilamadi: ' + FLastErr;
+        Exit;
+      end;
+      ChanIdxAdd(ev.Channel, ev.Seq);
     end;
     ASeq := ev.Seq;
     Result := True;
@@ -1664,16 +2607,8 @@ begin
       pfrom := FSubs[si].PendFrom;
       pup := FSubs[si].PendUpTo;
       cnt := 0;
-      SetLength(take, 0);
-      for i := 0 to High(FEvents) do
-      begin
-        if FEvents[i].Seq < pfrom then Continue;
-        if FEvents[i].Seq > pup then Break;
-        if not SameText(FEvents[i].Channel, FSubs[si].Channel) then Continue;
-        SetLength(take, cnt + 1);
-        take[cnt] := FEvents[i];
-        Inc(cnt);
-      end;
+      PollRange(FSubs[si].Channel, pfrom, pup, 0, take);
+      cnt := Length(take);
       if cnt = 0 then
       begin
         AErr := 'acik teslimat olaylari gunlukte bulunamadi';
@@ -1699,14 +2634,13 @@ begin
       cnt := 0;
       pfrom := 0;
       pup := 0;
-      for i := 0 to High(FEvents) do
+      PollRange(FSubs[si].Channel, FSubs[si].Cursor + 1, High(Int64), ALimit,
+        take);
+      cnt := Length(take);
+      if cnt > 0 then
       begin
-        if cnt >= ALimit then Break;
-        if FEvents[i].Seq <= FSubs[si].Cursor then Continue;
-        if not SameText(FEvents[i].Channel, FSubs[si].Channel) then Continue;
-        if pfrom = 0 then pfrom := FEvents[i].Seq;
-        pup := FEvents[i].Seq;
-        Inc(cnt);
+        pfrom := take[0].Seq;
+        pup := take[cnt - 1].Seq;
       end;
       if cnt = 0 then
       begin
@@ -1718,16 +2652,8 @@ begin
     end;
 
     cnt := 0;
-    SetLength(take, 0);
-    for i := 0 to High(FEvents) do
-    begin
-      if FEvents[i].Seq < pfrom then Continue;
-      if FEvents[i].Seq > pup then Break;
-      if not SameText(FEvents[i].Channel, FSubs[si].Channel) then Continue;
-      SetLength(take, cnt + 1);
-      take[cnt] := FEvents[i];
-      Inc(cnt);
-    end;
+    PollRange(FSubs[si].Channel, pfrom, pup, 0, take);
+    cnt := Length(take);
     if cnt = 0 then
     begin
       AErr := 'teslimat araliginda olay bulunamadi';

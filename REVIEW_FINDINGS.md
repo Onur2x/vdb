@@ -7641,5 +7641,142 @@ gevsetilmedi; daha guclu hale geldi (dosyanin yoklugu + generation icerigi).
   Icerik dogrulamasi yine dosya MAC'lariyla yapilir.
 - §3 (segmentli append-only log, okuma indeksi, benchmark) bu turda
   yapilmadi.
+- §3 (segmentli append-only log, okuma indeksi, benchmark) bu turda
+  yapilmadi (bkz. §20).
 - Fiziksel guvenli silme (SSD/flash) garantisi verilmez; sozlesme aktif ve
   normal yedek dosyalarinda acik metin kalmamasi uzerinedir.
+
+## 20. SKILL21 §3 - Segmentli olay gunlugu, kirpma ve okuma indeksi
+
+### 20.1 Olculen sorun
+
+Benchmark (`tests/event_scale/evbench.lpr`) eski modeli olctu: her PUBLISH
+tum gunlugu yeniden yaziyordu.
+
+| N olay | publish p50 | diskte boyut | yazma amplifikasyonu |
+| --- | --- | --- | --- |
+| 1.000 | 5,0 ms | 61,3 KB | x872 |
+| 10.000 | 6,0 ms | 632,6 KB | x8.874 |
+| 50.000 | 5,0 ms | 3.249,8 KB | x45.586 |
+| 100.000 | REDDEDILDI | 6.521,3 KB | - |
+
+`VDB_EVENTS_MAX = 100000` dolu gunlukte PUBLISH reddedilir (otomatik temizlik
+yok). 1.000 olay/sn hedefi eski modelde ulasilamaz durumdaydi.
+
+### 20.2 Yeni bicim: segmentli append-only gunluk
+
+```text
+<db dizini>/
+  seg-000001.vlog     VDBEVLOG 1   (duz)  /  VDBEVLENC 1 (sifreli)
+  seg-000002.vlog
+  ...
+  vdb_events.log      (varsa ESKI tek dosya - SILINMEZ, yalniz okunur)
+```
+
+Her kayit tek satir:
+
+```text
+<govde uzunlugu> \t <crc32 hex> \t <govde> \n
+govde (duz)     = seq \t esc(channel) \t published_unix \t esc(payload)
+govde (sifreli) = keyid \t nonce \t tag \t ct          (segment basligindan)
+```
+
+- Segment esigi `VDB_EV_SEG_MAX_BYTES = 1048576`; `SegMaxBytes` property ile
+  ayarlanabilir (testlerde kucultulur).
+- PUBLISH **yalniz son segmente** append eder: O(1). Rotasyon esige gelince
+  yeni `seg-NNNNNN.vlog` acilir.
+- Segmentler **yalniz taban (duz) gunluge** aittir. §2 generation dosyalari
+  tek dosya bicimini korur (sozlesme degismedi).
+- Sifreli taban gunlukte kayit govdesi zarf olarak yazilir; baslik
+  `VDBEVLENC 1` ve kayit basina authenticated tag vardir.
+
+### 20.3 Bozulma politikasi (fail-closed / sinirli kurtarma)
+
+| Durum | Davranis |
+| --- | --- |
+| Son segmentte `#10` ile **bitmemis** kesik kuyruk | Son saglam offset'e kirpilir; yazim devam eder |
+| `#10` ile tamamlanmis ama CRC/MAC tutmayan kayit | **FAIL-CLOSED** (kirpma yok) |
+| Son **olmayan** segmentte herhangi bir bozulma | **FAIL-CLOSED** |
+| Baslik bozuk / taninmayan surum | **FAIL-CLOSED** |
+
+Sessiz veri kaybi yok: yalniz gercekten yarim yazilmis kuyruk atilir; bunun
+disinda bozulma acilisi durdurur ve segment adi hata mesajinda gecer.
+
+### 20.4 Okuma indeksi ve geriye uyumluluk
+
+- Acilista segmentler sirayla okunur; kanal basina `(seq, offset)` indeksi
+  **bellekte yeniden uretilir**. POLL kanal filtresini tam tarama yerine bu
+  indeksle yapar; sonuc tam tarama ile ayni olmak zorunda (D29).
+- Segment yoksa eski tek dosya (`VDBEVENTS 1` / `VDBEVTENC 1`) okunur ve
+  **silinmez**. Ilk yazimda `SegEnsure` mevcut kayitlari `seg-000001.vlog`
+  dosyasina tasir; eski dosya yerinde kalir (D28).
+
+### 20.5 Testler
+
+`edm` 108 -> **160 kontrol** (D23..D29):
+
+| Test | Icerik |
+| --- | --- |
+| D23 | PUBLISH tek segmente ekler; eski tek dosya yazilmaz; satir sayisi; yeniden acilis seq butunlugu |
+| D24 | rotasyon: esik asilinca cok segment; her baslik gecerli; seq 1..20 bosluksuz |
+| D25 | kesik kuyruk kirpilir, diske uygulanir, yeni seq kirpilan kaydin yerine yazilir |
+| D26 | `#10` ile biten CRC bozuk kayit FAIL-CLOSED; dosya degismez |
+| D27 | son olmayan segmentte bozulma FAIL-CLOSED; hata segmenti isaret eder |
+| D28 | segment yoksa eski tek dosya okunur, SILINMEZ; ilk yazim tasir; icerik degismez |
+| D29 | kanal indeksi tam tarama ile birebir ayni; yeniden acilista tutarli |
+
+`ejc` 127 -> **154 kontrol**: T6 (kesik kuyruk + disk dogrulamasi),
+T6b (#10'la biten bozuk kayit), T6c (rotasyon + arada bozulma), T6d (sifreli
+segment + kesik kuyruk + bozuk baslik), T7 (sifreli segment basligi), T8
+(uzunluk+CRC yeniden hesaplanip yalniz MAC bozulur; seq boslugu), T9/T16/T19
+segment tabanina tasindi.
+
+### 20.6 Kirmizi -> yesil kanit
+
+| Gecici bozma | Sonuc |
+| --- | --- |
+| Segment CRC kontrolu `if False and ...` | **4 FAIL** (D26 x2, D27 x2) |
+| Kanal indeksi `if True then Exit` | **24 FAIL** (D1..D13 POLL/ACK zinciri), run RC 217 |
+| Her ikisi geri alindi | **160 PASS / 0 FAIL** |
+
+Gecici bozmalar geri alindi; kodda debug birakilmadi.
+
+### 20.7 Benchmark (yeni)
+
+| N olay | yukleme | tasima (ilk publish) | steady p50 | steady p95 | segment | amp |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1.000 | 19 ms | 15 ms | 5 ms | 8 ms | 73,6 KB | x1,06 |
+| 10.000 | 41 ms | 46 ms | 5 ms | 14 ms | 741,6 KB | x1,07 |
+| 50.000 | 179 ms | 200 ms | 6 ms | 9 ms | 3.788,5 KB | x1,07 |
+| 100.000 | 379 ms | REDDEDILDI | - | - | 7.595,5 KB | - |
+
+Yazma amplifikasyonu **x45.586 -> x1,07**. 100.000'de gunluk hala doludur
+(`VDB_EVENTS_MAX`), bu yuzden publish reddedilir.
+
+Hiz hedefleri (durust):
+
+| Hedef | Gerceklesen |
+| --- | --- |
+| 1 olay/sn | 1,2 /sn |
+| 100 olay/sn | 100,0 /sn |
+| 1.000 olay/sn | **171,4 /sn** (hedef tutmuyor) |
+| 4 paralel publisher x 20 | 981 ms duvar |
+| 16 paralel publisher x 20 | 3.878 ms duvar |
+
+Kalan dar bogaz **kayit basina fsync** (~5 ms/publish, dayaniklilik
+politikasi). Append'in kendisi O(1); 1.000/sn icin grup dayanikliligi
+(batch fsync) gerekir, bu turda yapilmadi.
+
+### 20.8 Kapilar ve derleyiciler
+
+- `gates_full7`: 91 kapi PASS, RC 0, FAIL/SKIP yok.
+- Uc derleyici: Windows 3.2.4, Windows 3.2.2, WSL 3.2.2 -> edm 160, ejc 154,
+  s15 345, hepsi 0 FAIL.
+
+### 20.9 Kapsam disi (acikca)
+
+- Grup dayanikliligi / batch fsync yok; hedef 1.000 olay/sn tutmuyor.
+- Eski segment compaction ve periyodik checkpoint yok; `VDB_EVENTS_MAX`
+  siniri ve dolu gunlukte fail-closed davranisi korunuyor.
+- Bellek ici kanal indeksi acilista tam tarama ile kurulur; kalici (diskte)
+  indeks yok. Acilis maliyeti N ile dogrusal (100.000 olay ~379 ms).

@@ -36,7 +36,7 @@ uses
   cthreads,
 {$ENDIF}
   SysUtils, Classes, DateUtils, Process,
-  VDbSync, VDbEvents, VDbJobs, VDbCryptoCore,
+  VDbSync, VDbEvents, VDbJobs, VDbCryptoCore, VDbCrc32,
   VDbBackendV3, VDbBackendApi, VDbTable, VDbSql;
 
 var
@@ -177,6 +177,247 @@ begin
   Result := '';
   for i := 0 to High(AEvents) do
     Result := Result + IntToStr(AEvents[i].Seq) + ',';
+end;
+
+{ SKILL21 §3: taban olay gunlugu segment dosyalarindan olusur. Testler
+  bicimi dogrudan diskten denetler; bu yardimcilar yalniz SEGMENT
+  dosyalarina bakar (eski tek dosya sayilmaz). }
+
+function SegFiles(const ADir: string): TStringList;
+var
+  sr: TSearchRec;
+  rc: Integer;
+begin
+  Result := TStringList.Create;
+  Result.Sorted := True;
+  rc := FindFirst(IncludeTrailingPathDelimiter(ADir) + 'seg-*.vlog',
+    faAnyFile, sr);
+  if rc = 0 then
+  begin
+    repeat
+      if (sr.Attr and faDirectory) = 0 then Result.Add(sr.Name);
+    until FindNext(sr) <> 0;
+    FindClose(sr);
+  end;
+end;
+
+function SegCountIn(const ADir: string): Integer;
+var
+  sl: TStringList;
+begin
+  sl := SegFiles(ADir);
+  try
+    Result := sl.Count;
+  finally
+    sl.Free;
+  end;
+end;
+
+{ Tum segment dosyalarinin ham baytlari (ikili okuma: #10 ve rastgele
+  baytlar bozulmadan gelir). }
+function ReadSegs(const ADir: string): RawByteString;
+var
+  sl: TStringList;
+  fs: TFileStream;
+  i: Integer;
+  part: RawByteString;
+  nm: string;
+begin
+  Result := '';
+  sl := SegFiles(ADir);
+  try
+    for i := 0 to sl.Count - 1 do
+    begin
+      nm := IncludeTrailingPathDelimiter(ADir) + sl[i];
+      fs := TFileStream.Create(nm, fmOpenRead or fmShareDenyNone);
+      try
+        SetLength(part, fs.Size);
+        if fs.Size > 0 then fs.ReadBuffer(part[1], fs.Size);
+      finally
+        fs.Free;
+      end;
+      Result := Result + part;
+    end;
+  finally
+    sl.Free;
+  end;
+end;
+
+{ Son (aktif) segmentin yolu; segment yoksa ''. }
+function LastSegPath(const ADir: string): string;
+var
+  sl: TStringList;
+begin
+  Result := '';
+  sl := SegFiles(ADir);
+  try
+    if sl.Count > 0 then
+      Result := IncludeTrailingPathDelimiter(ADir) + sl[sl.Count - 1];
+  finally
+    sl.Free;
+  end;
+end;
+
+function SegPathOf(const ADir: string; ANo: Integer): string;
+begin
+  Result := IncludeTrailingPathDelimiter(ADir) + Format('seg-%.6d', [ANo]) +
+    '.vlog';
+end;
+
+function Crc32Hex(const S: RawByteString): string;
+var
+  c: LongWord;
+begin
+  c := VDbCrc32Init;
+  if Length(S) > 0 then c := VDbCrc32Update(c, S[1], Length(S));
+  Result := IntToHex(VDbCrc32Final(c), 8);
+end;
+
+{ Segmentteki SON kaydin govdesi (uzunluk ve CRC alanlari atilmis). }
+function LastBody(const ARaw: RawByteString): RawByteString;
+var
+  p, nl, start, fin, i: Integer;
+begin
+  Result := '';
+  start := 0;
+  fin := 0;
+  p := 1;
+  while p <= Length(ARaw) do
+  begin
+    nl := Pos(#10, Copy(string(ARaw), p, MaxInt));
+    if nl = 0 then Exit;
+    if nl > 1 then
+    begin
+      start := p;
+      fin := p + nl - 2;
+    end;
+    p := p + nl;
+  end;
+  if start = 0 then Exit;
+  Result := Copy(ARaw, start, fin - start + 1);
+  i := Pos(#9, string(Result));
+  if i = 0 then Exit;
+  Result := Copy(Result, i + 1, MaxInt);
+  i := Pos(#9, string(Result));
+  if i = 0 then Exit;
+  Result := Copy(Result, i + 1, MaxInt);
+end;
+
+{ Son kaydin govdesini degistirir; UZUNLUK ve CRC YENIDEN hesaplanir.
+  Yani uretilen kayit BICIM olarak gecerlidir; bozulma yalniz anlamda
+  (tag/seq) olur. Bicimsel dogrulama degil, ICERIK dogrulamasi test edilir. }
+function ReplaceLastBody(const ARaw, ANewBody: RawByteString;
+  out AOk: Boolean): RawByteString;
+var
+  p, nl, start: Integer;
+  s: string;
+begin
+  Result := ARaw;
+  AOk := False;
+  start := 0;
+  p := 1;
+  while p <= Length(ARaw) do
+  begin
+    nl := Pos(#10, Copy(string(ARaw), p, MaxInt));
+    if nl = 0 then Exit;
+    if nl > 1 then start := p;
+    p := p + nl;
+  end;
+  if start = 0 then Exit;
+  s := IntToStr(Length(ANewBody)) + #9 + Crc32Hex(ANewBody) + #9 +
+    string(ANewBody) + #10;
+  Result := Copy(ARaw, 1, start - 1) + RawByteString(s);
+  AOk := True;
+end;
+
+{ Segment dosyasini ikili okur / yazar (bozulma testleri icin). }
+function ReadRawFile(const APath: string): RawByteString;
+var
+  fs: TFileStream;
+begin
+  Result := '';
+  if not FileExists(APath) then Exit;
+  fs := TFileStream.Create(APath, fmOpenRead or fmShareDenyNone);
+  try
+    SetLength(Result, fs.Size);
+    if fs.Size > 0 then fs.ReadBuffer(Result[1], fs.Size);
+  finally
+    fs.Free;
+  end;
+end;
+
+procedure WriteRawFile(const APath: string; const AData: RawByteString);
+var
+  fs: TFileStream;
+begin
+  fs := TFileStream.Create(APath, fmCreate);
+  try
+    if Length(AData) > 0 then fs.WriteBuffer(AData[1], Length(AData));
+  finally
+    fs.Free;
+  end;
+end;
+
+{ Segmentteki ARec numarali kaydin (1 = basliktan sonraki ilk kayit) son
+  govde baytini degistirir. Uzunluk ayni kalir, CRC tutmaz: "bozuk kayit"
+  taklidi. }
+function FlipRecordTail(const ARaw: RawByteString; ARec: Integer;
+  out AOk: Boolean): RawByteString;
+var
+  p, nl, k, endPos: Integer;
+begin
+  Result := ARaw;
+  AOk := False;
+  p := 1;
+  for k := 1 to ARec + 1 do
+  begin
+    nl := Pos(#10, Copy(string(Result), p, MaxInt));
+    if nl = 0 then Exit;
+    if k = ARec + 1 then
+    begin
+      endPos := p + nl - 2;
+      if endPos < p then Exit;
+      if Result[endPos] = 'A' then Result[endPos] := 'B'
+      else Result[endPos] := 'A';
+      AOk := True;
+      Exit;
+    end;
+    p := p + nl;
+  end;
+end;
+
+{ SKILL21 §3 oncesi bicim: TEK dosya duz metin defter (API artik segment
+  yazar). Eski kurulumu bu yardimciyla taklit ediyoruz: migration ve
+  geriye uyumluluk sozlesmeleri BU dosyalar uzerinden test edilir. }
+procedure WriteLegacyStore(const ADir: string; const APayloads: array of string;
+  const ASubName, ASubChannel: string);
+var
+  sl: TStringList;
+  i: Integer;
+  now: Int64;
+begin
+  now := VdbEventNowUnix;
+  sl := TStringList.Create;
+  try
+    sl.Add(VDB_EVENTS_MAGIC);
+    for i := 0 to High(APayloads) do
+      sl.Add(IntToStr(i + 1) + #9 + 'ch' + #9 + IntToStr(now) + #9 +
+        APayloads[i]);
+    sl.SaveToFile(ADir + VDB_EVENTS_FILE);
+  finally
+    sl.Free;
+  end;
+  if ASubName = '' then Exit;
+  sl := TStringList.Create;
+  try
+    sl.Add(VDB_SUBS_MAGIC);
+    sl.Add(ASubName + #9 + ASubChannel + #9 + '0' + #9 + IntToStr(now) +
+      #9 + '0' + #9 + '0' + #9 + '0' + #9 + '0' + #9 + '0' + #9 + '0' +
+      #9 + '0' + #9 + '0');
+    sl.SaveToFile(ADir + VDB_SUBS_FILE);
+  finally
+    sl.Free;
+  end;
 end;
 
 { ------------------------------------------------------------- cocuk modlar }
@@ -854,79 +1095,164 @@ procedure TestCorruptFile(const ARoot: string);
 var
   dir: string;
   dir2: string;
-  line: string;
+  p: string;
   st: TVdbEventStore;
   err: string;
   seq: Int64;
-  sl: TStringList;
+  raw, raw2, fixed: RawByteString;
+  ok: Boolean;
   i: Integer;
-  plainCount: Integer;
+  goodCount: Integer;
+  segCount: Integer;
 begin
+  { SKILL21 §3: taban gunluk SEGMENTLIDIR. Eski tek dosya + .bak kurtarma
+    sozlesmesi taban gunluk icin artik gecerli degil. Yerine gecen
+    sozlesme (testler bunu dogrular):
+      1) #10 ile BITMEYEN kesik kuyruk -> son saglam offset'e kirpilir
+         (crash kurtarma; ACK edilmemis yazim kaybi yok),
+      2) #10 ile tamamlanmis ama CRC/MAC tutmayan kayit -> FAIL-CLOSED
+         (bozulma/kurcalama sessizce kirpilmaz),
+      3) Son OLMAYAN segmentte bozulma -> FAIL-CLOSED. }
   dir := ARoot + 't6' + PathDelim;
   PrepDir(dir);
   st := TVdbEventStore.Create(dir + VDB_EVENTS_FILE, dir + VDB_SUBS_FILE);
   try
-    st.Load;
-    st.Publish('ch', 'A', VdbEventNowUnix, seq, err);
-    Chk('T6 ilk yazim', st.SaveEvents, st.LastError);
-    st.Publish('ch', 'B', VdbEventNowUnix, seq, err);
-    Chk('T6 ikinci yazim (.bak olusur)', st.SaveEvents, st.LastError);
-    plainCount := st.EventCount;
+    Chk('T6 hazirlik yukleme', st.Load, st.LastError);
+    for i := 1 to 3 do
+      Chk('T6 yazim ' + IntToStr(i),
+        st.Publish('ch', 'PAY' + IntToStr(i), VdbEventNowUnix, seq, err), err);
+    goodCount := st.EventCount;
   finally
     st.Free;
   end;
-  Chk('T6 .bak dosyasi var', FileExists(dir + VDB_EVENTS_FILE + '.bak'));
-  { Ana dosyayi boz: baslik gecersiz -> .bak kurtarma. }
-  sl := TStringList.Create;
-  try
-    sl.Add('BOZUK BASLIK');
-    sl.Add('cop');
-    sl.SaveToFile(dir + VDB_EVENTS_FILE);
-  finally
-    sl.Free;
-  end;
+  Chk('T6 taban gunluk segmentlidir', SegCountIn(dir) = 1,
+    IntToStr(SegCountIn(dir)));
+  Chk('T6 eski tek dosya YOK', not FileExists(dir + VDB_EVENTS_FILE));
+
+  { 1) Kesik kuyruk: son kaydin son baytlari silinir (crash taklidi). }
+  p := LastSegPath(dir);
+  raw := ReadRawFile(p);
+  Chk('T6 segment basligi', Copy(string(raw), 1, 10) = 'VDBEVLOG 1',
+    Copy(string(raw), 1, 10));
+  WriteRawFile(p, Copy(raw, 1, Length(raw) - 7));
   st := TVdbEventStore.Create(dir + VDB_EVENTS_FILE, dir + VDB_SUBS_FILE);
   try
-    Chk('T6 bozuk ana defter .bak''tan kurtarilir', st.Load, st.LastError);
-    Chk('T6 kurtarma sonrasi olaylar korunur', st.EventCount >= 1,
-      IntToStr(st.EventCount));
+    Chk('T6 kesik kuyruk kirpilarak yuklenir', st.Load, st.LastError);
+    Chk('T6 kirpma sonrasi saglam olaylar korunur',
+      st.EventCount = goodCount - 1,
+      IntToStr(st.EventCount) + ' / ' + IntToStr(goodCount - 1));
   finally
     st.Free;
   end;
-  { Govde bozuksa (baslik gecerli) sessiz kurtarma YOK: fail-closed.
-    Ayri dizin: once GECERLI sifreli dosya yazilir, sonra govde bozulur. }
+  raw2 := ReadRawFile(p);
+  Chk('T6 kirpma DISKE uygulandi', Length(raw2) < Length(raw),
+    IntToStr(Length(raw2)) + ' / ' + IntToStr(Length(raw)));
+  Chk('T6 kirpilan segment #10 ile biter',
+    (Length(raw2) > 0) and (raw2[Length(raw2)] = #10));
+
+  { 2) Arada bozuk kayit + sonrasinda saglam kayit -> FAIL-CLOSED. }
   dir2 := ARoot + 't6b' + PathDelim;
+  PrepDir(dir2);
+  st := TVdbEventStore.Create(dir2 + VDB_EVENTS_FILE, dir2 + VDB_SUBS_FILE);
+  try
+    Chk('T6b hazirlik yukleme', st.Load, st.LastError);
+    for i := 1 to 3 do
+      Chk('T6b yazim ' + IntToStr(i),
+        st.Publish('ch', 'PAY' + IntToStr(i), VdbEventNowUnix, seq, err), err);
+  finally
+    st.Free;
+  end;
+  p := LastSegPath(dir2);
+  raw := ReadRawFile(p);
+  fixed := FlipRecordTail(raw, 2, ok);
+  Chk('T6b bozulacak kayit bulundu', ok);
+  WriteRawFile(p, fixed);
+  st := TVdbEventStore.Create(dir2 + VDB_EVENTS_FILE, dir2 + VDB_SUBS_FILE);
+  try
+    Chk('T6b sonrasinda saglam kayit varsa FAIL-CLOSED', not st.Load,
+      st.LastError);
+  finally
+    st.Free;
+  end;
+
+  { 3) Son olmayan segmentte bozulma -> FAIL-CLOSED. }
+  dir2 := ARoot + 't6c' + PathDelim;
+  PrepDir(dir2);
+  st := TVdbEventStore.Create(dir2 + VDB_EVENTS_FILE, dir2 + VDB_SUBS_FILE);
+  try
+    st.SegMaxBytes := 150;
+    Chk('T6c hazirlik yukleme', st.Load, st.LastError);
+    for i := 1 to 8 do
+      st.Publish('ch', 'PAY' + IntToStr(i), VdbEventNowUnix, seq, err);
+  finally
+    st.Free;
+  end;
+  segCount := SegCountIn(dir2);
+  Chk('T6c rotasyon ile cok segment olustu', segCount >= 2, IntToStr(segCount));
+  raw := ReadRawFile(SegPathOf(dir2, 1));
+  fixed := FlipRecordTail(raw, 1, ok);
+  Chk('T6c bozulacak kayit bulundu', ok);
+  WriteRawFile(SegPathOf(dir2, 1), fixed);
+  st := TVdbEventStore.Create(dir2 + VDB_EVENTS_FILE, dir2 + VDB_SUBS_FILE);
+  try
+    Chk('T6c son olmayan segmentte bozulma FAIL-CLOSED', not st.Load,
+      st.LastError);
+  finally
+    st.Free;
+  end;
+
+  { 4) Sifreli depo: segmentler sifreli, sifre cozulunce ayni, kesik kuyruk
+    yine kirpilir (anahtar/MAC dogrulamasi her kayitta). }
+  dir2 := ARoot + 't6d' + PathDelim;
   PrepDir(dir2);
   st := TVdbEventStore.Create(dir2 + VDB_EVENTS_FILE, dir2 + VDB_SUBS_FILE,
     TestKey('x'));
   try
-    st.Load;
-    st.Publish('ch', 'C', VdbEventNowUnix, seq, err);
-    Chk('T6 sifreli hazirlik yazimi', st.SaveEvents, st.LastError);
+    Chk('T6d sifreli hazirlik yukleme', st.Load, st.LastError);
+    for i := 1 to 2 do
+      Chk('T6d sifreli yazim ' + IntToStr(i),
+        st.Publish('ch', 'SECRET-' + IntToStr(i), VdbEventNowUnix, seq, err),
+        err);
   finally
     st.Free;
   end;
-  sl := TStringList.Create;
-  try
-    sl.LoadFromFile(dir2 + VDB_EVENTS_FILE);
-    line := sl[sl.Count - 1];
-    if Length(line) > 0 then
-    begin
-      if line[1] = 'A' then line[1] := 'B' else line[1] := 'A';
-      sl[sl.Count - 1] := line;
-    end;
-    sl.SaveToFile(dir2 + VDB_EVENTS_FILE);
-  finally
-    sl.Free;
-  end;
+  raw := ReadSegs(dir2);
+  Chk('T6d segment sifreli baslik',
+    Copy(string(raw), 1, Length(VDB_EV_SEG_ENC_MAGIC)) = VDB_EV_SEG_ENC_MAGIC,
+    Copy(string(raw), 1, 20));
+  Chk('T6d segmentte acik yuk YOK', Pos('SECRET', string(raw)) = 0);
   st := TVdbEventStore.Create(dir2 + VDB_EVENTS_FILE, dir2 + VDB_SUBS_FILE,
     TestKey('x'));
   try
-    Chk('T6 sifreli govde bozulunca fail-closed', not st.Load, st.LastError);
+    Chk('T6d dogru anahtarla okunur', st.Load and (st.EventCount = 2),
+      st.LastError);
   finally
     st.Free;
   end;
-  if plainCount < 1 then Chk('T6 hazirlik', False);
+  p := LastSegPath(dir2);
+  raw := ReadRawFile(p);
+  WriteRawFile(p, Copy(raw, 1, Length(raw) - 9));
+  st := TVdbEventStore.Create(dir2 + VDB_EVENTS_FILE, dir2 + VDB_SUBS_FILE,
+    TestKey('x'));
+  try
+    Chk('T6d sifreli kesik kuyruk kirpilarak yuklenir', st.Load,
+      st.LastError);
+    Chk('T6d sifreli kirpma sonrasi olay korunur', st.EventCount = 1,
+      IntToStr(st.EventCount));
+  finally
+    st.Free;
+  end;
+  { Baslik bozulursa hangi anahtar/bicim oldugu bilinemez: FAIL-CLOSED. }
+  raw := ReadRawFile(p);
+  raw[1] := 'X';
+  WriteRawFile(p, raw);
+  st := TVdbEventStore.Create(dir2 + VDB_EVENTS_FILE, dir2 + VDB_SUBS_FILE,
+    TestKey('x'));
+  try
+    Chk('T6d sifreli baslik bozulunca FAIL-CLOSED', not st.Load, st.LastError);
+  finally
+    st.Free;
+  end;
 end;
 
 procedure TestCanary(const ARoot: string);
@@ -955,10 +1281,13 @@ begin
   finally
     st.Free;
   end;
-  raw := ReadAll(dir + VDB_EVENTS_FILE) + ReadAll(dir + VDB_SUBS_FILE);
+  { SKILL21 §3: sifreli depoda taban gunluk sifreli SEGMENTLERDIR; ham
+    baytlar segment dosyalarindan okunur (eski tek dosya yok). }
+  raw := ReadSegs(dir) + ReadAll(dir + VDB_SUBS_FILE);
   Chk('T7 ham dosyada CANARY yok', Pos('CANARY', raw) = 0);
   Chk('T7 ham dosyada kanal adi yok', Pos('canary-ch', raw) = 0);
-  Chk('T7 sifreli baslik yazildi', Pos(VDB_EVENTS_ENC_MAGIC, raw) > 0);
+  Chk('T7 sifreli baslik yazildi', Pos(VDB_EV_SEG_ENC_MAGIC, raw) > 0,
+    Copy(raw, 1, 20));
   Chk('T7 subs sifreli baslik', Pos(VDB_SUBS_ENC_MAGIC, ReadAll(
     dir + VDB_SUBS_FILE)) > 0);
   st := TVdbEventStore.Create(dir + VDB_EVENTS_FILE, dir + VDB_SUBS_FILE, key);
@@ -975,15 +1304,15 @@ end;
 
 procedure TestWrongKeyAndTamper(const ARoot: string);
 var
-  dir: string;
+  dir, dir2, p: string;
   key: TBytes;
   st: TVdbEventStore;
   err: string;
   seq: Int64;
-  sl: TStringList;
-  i: Integer;
-  line: string;
-  c: Char;
+  raw, body, fixed: RawByteString;
+  f: TStringList;
+  ok: Boolean;
+  s: string;
 begin
   dir := ARoot + 't8' + PathDelim;
   PrepDir(dir);
@@ -992,7 +1321,6 @@ begin
   try
     st.Load;
     st.Publish('ch', 'SIR-1', VdbEventNowUnix, seq, err);
-    st.SaveEvents;
   finally
     st.Free;
   end;
@@ -1005,40 +1333,57 @@ begin
   finally
     st.Free;
   end;
-  { Tamper: govde satirinda bir karakteri degistir. }
-  sl := TStringList.Create;
+  { SKILL21 §3: kurcalama testi SEGMENT uzerinde. Uzunluk+CRC YENIDEN
+    hesaplanir (bicim gecerli), yalniz MAC tag'i bozulur: bicimsel degil
+    ICERIK dogrulamasi (HMAC) reddetmelidir. }
+  p := LastSegPath(dir);
+  raw := ReadRawFile(p);
+  body := LastBody(raw);
+  f := TStringList.Create;
   try
-    sl.LoadFromFile(dir + VDB_EVENTS_FILE);
-    line := sl[sl.Count - 1];
-    if Length(line) > 8 then
+    f.Delimiter := ' ';
+    f.StrictDelimiter := True;
+    f.DelimitedText := string(body);
+    Chk('T8 sifreli kayit 4 alan', f.Count = 4, IntToStr(f.Count));
+    if f.Count = 4 then
     begin
-      if line[5] = 'A' then c := 'B' else c := 'A';
-      sl[sl.Count - 1] := Copy(line, 1, 4) + c + Copy(line, 6, Length(line));
+      s := f[2];
+      if (Length(s) > 5) and (Copy(s, 1, 4) = 'tag=') then
+      begin
+        if s[5] = 'A' then s[5] := 'B' else s[5] := 'A';
+        f[2] := s;
+      end;
+      body := RawByteString(f[0] + ' ' + f[1] + ' ' + f[2] + ' ' + f[3]);
     end;
-    sl.SaveToFile(dir + VDB_EVENTS_FILE);
   finally
-    sl.Free;
+    f.Free;
   end;
+  fixed := ReplaceLastBody(raw, body, ok);
+  Chk('T8 kurcalanmis kayit yazildi', ok);
+  WriteRawFile(p, fixed);
   st := TVdbEventStore.Create(dir + VDB_EVENTS_FILE, dir + VDB_SUBS_FILE, key);
   try
-    Chk('T8 degistirilmis dosya reddedilir', not st.Load, st.LastError);
+    Chk('T8 bicimi gecerli kurcalanmis kayit reddedilir', not st.Load,
+      st.LastError);
     Chk('T8 tamper mesaji MAC', Pos('MAC', st.LastError) > 0, st.LastError);
   finally
     st.Free;
   end;
-  { Kesilmis dosya: son satiri at. }
-  sl := TStringList.Create;
+  { SKILL21 §3: bicimsel olarak KUSURSUZ, CRC'si tutan ama seq'i gunlukten
+    kopuk kayit da reddedilir (sessiz bosluk kabul edilmez). Duz metin
+    segment elle kurulur: seq=5, bos defterde beklenen 1. }
+  dir2 := ARoot + 't8b' + PathDelim;
+  PrepDir(dir2);
+  body := RawByteString('5' + #9 + 'ch' + #9 + IntToStr(VdbEventNowUnix) +
+    #9 + 'X');
+  s := 'VDBEVLOG 1' + #10 + IntToStr(Length(body)) + #9 + Crc32Hex(body) +
+    #9 + string(body) + #10;
+  WriteRawFile(SegPathOf(dir2, 1), RawByteString(s));
+  st := TVdbEventStore.Create(dir2 + VDB_EVENTS_FILE, dir2 + VDB_SUBS_FILE);
   try
-    sl.LoadFromFile(dir + VDB_EVENTS_FILE);
-    if sl.Count > 4 then
-      for i := sl.Count - 1 downto 4 do sl.Delete(i);
-    sl.SaveToFile(dir + VDB_EVENTS_FILE);
-  finally
-    sl.Free;
-  end;
-  st := TVdbEventStore.Create(dir + VDB_EVENTS_FILE, dir + VDB_SUBS_FILE, key);
-  try
-    Chk('T8 kesilmis dosya reddedilir', not st.Load, st.LastError);
+    Chk('T8 seq bosluklu kayit reddedilir', not st.Load, st.LastError);
+    Chk('T8 seq bosluk mesaji net', Pos('sicil', st.LastError) > 0,
+      st.LastError);
   finally
     st.Free;
   end;
@@ -1057,19 +1402,13 @@ var
 begin
   dir := ARoot + 't9' + PathDelim;
   PrepDir(dir);
-  { Duz metin defter (anahtar yok). }
-  st := TVdbEventStore.Create(dir + VDB_EVENTS_FILE, dir + VDB_SUBS_FILE);
-  try
-    st.Load;
-    st.Publish('ch', 'ESKI-1', VdbEventNowUnix, seq, err);
-    st.Publish('ch', 'ESKI-2', VdbEventNowUnix, seq, err);
-    st.Subscribe('s1', 'ch', VdbEventNowUnix, err);
-    st.SaveEvents;
-    st.SaveSubs;
-  finally
-    st.Free;
-  end;
-  Chk('T9 duz metin dosya', Pos(VDB_EVENTS_MAGIC, ReadAll(dir + VDB_EVENTS_FILE)) > 0);
+  { Eski kurulum: TEK dosya duz metin defter + abonelik (SKILL21 §3 oncesi
+    bicim). API artik segment yazdigi icin dosyalar dogrudan kurulur. }
+  WriteLegacyStore(dir, ['ESKI-1', 'ESKI-2'], 's1', 'ch');
+  Chk('T9 duz metin dosya', Pos(VDB_EVENTS_MAGIC, ReadAll(
+    dir + VDB_EVENTS_FILE)) > 0);
+  Chk('T9 duz metin abonelik dosyasi', Pos(VDB_SUBS_MAGIC, ReadAll(
+    dir + VDB_SUBS_FILE)) > 0);
   key := TestKey('mig');
   { Sifreli depo, ACIK migration olmadan duz metni KABUL ETMEZ. }
   st := TVdbEventStore.Create(dir + VDB_EVENTS_FILE, dir + VDB_SUBS_FILE, key);
@@ -1493,8 +1832,11 @@ begin
     tb.Free;
     be := nil;
   end;
-  raw := ReadAll(dir + VDB_EVENTS_FILE);
-  Chk('T16 sifresiz DB duz metin (beklenen)', Pos(VDB_EVENTS_MAGIC, raw) > 0);
+  { SKILL21 §3: duz metin deponun taban gunlugu SEGMENTLERDIR; bicim
+    segment basligindan dogrulanir (eski tek dosya yok). }
+  raw := ReadSegs(dir);
+  Chk('T16 sifresiz DB duz metin (beklenen)',
+    Pos(VDB_EV_SEG_PLAIN_MAGIC, raw) > 0, Copy(raw, 1, 20));
   { Sifreli DB: ayni SQL yuzeyi ama ham dosyada CANARY yok. }
   dir := ARoot + 't16b' + PathDelim;
   PrepDir(dir);
@@ -1516,9 +1858,10 @@ begin
     tb.Free;
     be := nil;
   end;
-  raw := ReadAll(dir + VDB_EVENTS_FILE) + ReadAll(dir + VDB_SUBS_FILE);
+  raw := ReadSegs(dir) + ReadAll(dir + VDB_SUBS_FILE);
   Chk('T16 sifreli DB ham dosyada CANARY yok', Pos('SQLCANARY', raw) = 0);
-  Chk('T16 sifreli DB sifreli baslik', Pos(VDB_EVENTS_ENC_MAGIC, raw) > 0);
+  Chk('T16 sifreli DB sifreli baslik', Pos(VDB_EV_SEG_ENC_MAGIC, raw) > 0,
+    Copy(raw, 1, 20));
 end;
 
 { T19 (SK20): MIGRATE EVENTS - duz metin olay gunlugu sifreliye tasinir.
@@ -1554,8 +1897,11 @@ begin
   finally
     st.Free;
   end;
-  raw := ReadAll(dir + VDB_EVENTS_FILE) + ReadAll(dir + VDB_SUBS_FILE);
-  Chk('T19 hazirlik duz metin baslik', Pos(VDB_EVENTS_MAGIC, raw) > 0);
+  { SKILL21 §3: duz metin deponun taban gunlugu segmentlidir; sir orada
+    ACIK METIN olarak bulunur (migration oncesi kontrat). }
+  raw := ReadSegs(dir) + ReadAll(dir + VDB_SUBS_FILE);
+  Chk('T19 hazirlik duz metin baslik', Pos(VDB_EV_SEG_PLAIN_MAGIC, raw) > 0,
+    Copy(raw, 1, 20));
   Chk('T19 hazirlik sir ham dosyada', Pos('MIG19SECRET', raw) > 0);
 
   { (b) Sifreli backend ile SQL komutu. }
@@ -1642,9 +1988,9 @@ begin
     be := nil;
   end;
   { Reddin ardindan dosya hala duz metin: yarim migration yok. }
-  raw := ReadAll(dir2 + VDB_EVENTS_FILE);
+  raw := ReadSegs(dir2);
   Chk('T19 reddedilen komut dosyayi degistirmez',
-    Pos(VDB_EVENTS_MAGIC, raw) > 0);
+    Pos(VDB_EV_SEG_PLAIN_MAGIC, raw) > 0, Copy(raw, 1, 20));
 end;
 
 { -------------------------------------------------------------------- main }

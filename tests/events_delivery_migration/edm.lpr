@@ -14,7 +14,7 @@ program edm;
 uses
   {$IFDEF UNIX}cthreads,{$ENDIF}
   SysUtils, Classes,
-  VDbEvents, VDbCore, VDbTable, VDbSql, VDbBackendV3;
+  VDbEvents, VDbCore, VDbTable, VDbSql, VDbBackendV3, VDbCrc32;
 
 var
   GPass, GFail: Integer;
@@ -195,6 +195,152 @@ begin
     end;
   end;
   FindClose(sr);
+end;
+
+{ SKILL21 §3: taban gunluk segment yardimcilari. }
+
+function SegNames(const ADir: string): TStringList;
+var
+  sr: TSearchRec;
+  r: Integer;
+begin
+  Result := TStringList.Create;
+  Result.Sorted := True;
+  r := FindFirst(IncludeTrailingPathDelimiter(ADir) + 'seg-*.vlog',
+    faAnyFile, sr);
+  while r = 0 do
+  begin
+    try
+      if (sr.Attr and faDirectory) = 0 then Result.Add(sr.Name);
+    finally
+      r := FindNext(sr);
+    end;
+  end;
+  if r <> 0 then FindClose(sr);
+end;
+
+function SegCount(const ADir: string): Integer;
+var
+  sl: TStringList;
+begin
+  sl := SegNames(ADir);
+  try
+    Result := sl.Count;
+  finally
+    sl.Free;
+  end;
+end;
+
+function SegPathOf(const ADir: string; ANo: Integer): string;
+begin
+  Result := IncludeTrailingPathDelimiter(ADir) + Format('seg-%.6d', [ANo]) +
+    VDB_EV_SEG_EXT;
+end;
+
+function LastSegPath(const ADir: string): string;
+var
+  sl: TStringList;
+begin
+  Result := '';
+  sl := SegNames(ADir);
+  try
+    if sl.Count > 0 then
+      Result := IncludeTrailingPathDelimiter(ADir) + sl[sl.Count - 1];
+  finally
+    sl.Free;
+  end;
+end;
+
+function Crc32Hex(const S: RawByteString): string;
+var
+  c: LongWord;
+begin
+  c := VDbCrc32Init;
+  if Length(S) > 0 then c := VDbCrc32Update(c, S[1], Length(S));
+  Result := IntToHex(VDbCrc32Final(c), 8);
+end;
+
+{ Son kaydin govdesi (uzunluk + CRC atilmis). }
+function LastBody(const ARaw: RawByteString): RawByteString;
+var
+  p, nl, start, fin, i: Integer;
+begin
+  Result := '';
+  start := 0;
+  fin := 0;
+  p := 1;
+  while p <= Length(ARaw) do
+  begin
+    nl := Pos(#10, Copy(string(ARaw), p, MaxInt));
+    if nl = 0 then Exit;
+    if nl > 1 then
+    begin
+      start := p;
+      fin := p + nl - 2;
+    end;
+    p := p + nl;
+  end;
+  if start = 0 then Exit;
+  Result := Copy(ARaw, start, fin - start + 1);
+  i := Pos(#9, string(Result));
+  if i = 0 then Exit;
+  Result := Copy(Result, i + 1, MaxInt);
+  i := Pos(#9, string(Result));
+  if i = 0 then Exit;
+  Result := Copy(Result, i + 1, MaxInt);
+end;
+
+{ Son kaydin govdesini degistirir; uzunluk+CRC YENIDEN hesaplanir. Bicim
+  gecerli kalir: yalniz ICERIK dogrulamasi (CRC) test edilir. }
+function ReplaceLastBody(const ARaw, ANewBody: RawByteString;
+  out AOk: Boolean): RawByteString;
+var
+  p, nl, start: Integer;
+  s: string;
+begin
+  Result := ARaw;
+  AOk := False;
+  start := 0;
+  p := 1;
+  while p <= Length(ARaw) do
+  begin
+    nl := Pos(#10, Copy(string(ARaw), p, MaxInt));
+    if nl = 0 then Exit;
+    if nl > 1 then start := p;
+    p := p + nl;
+  end;
+  if start = 0 then Exit;
+  s := IntToStr(Length(ANewBody)) + #9 + Crc32Hex(ANewBody) + #9 +
+    string(ANewBody) + #10;
+  Result := Copy(ARaw, 1, start - 1) + RawByteString(s);
+  AOk := True;
+end;
+
+{ Segmentteki ARec numarali kaydin (1 = basliktan sonraki ilk) son govde
+  baytini degistirir: uzunluk ayni, CRC tutmaz. }
+function FlipRecordTail(const ARaw: RawByteString; ARec: Integer;
+  out AOk: Boolean): RawByteString;
+var
+  p, nl, k, endPos: Integer;
+begin
+  Result := ARaw;
+  AOk := False;
+  p := 1;
+  for k := 1 to ARec + 1 do
+  begin
+    nl := Pos(#10, Copy(string(Result), p, MaxInt));
+    if nl = 0 then Exit;
+    if k = ARec + 1 then
+    begin
+      endPos := p + nl - 2;
+      if endPos < p then Exit;
+      if Result[endPos] = 'A' then Result[endPos] := 'B'
+      else Result[endPos] := 'A';
+      AOk := True;
+      Exit;
+    end;
+    p := p + nl;
+  end;
 end;
 
 function NewStore(const ADir: string; const AKey: TBytes = nil): TVdbEventStore;
@@ -725,8 +871,11 @@ begin
   st := NewStore(ADir);
   try
     Chk('D19 hazirlik CANARY olayi', Pub(st, 'orders', needle, 1000, seq));
-    Chk('D19 hazirlik duz metinde CANARY var', Pos(needle,
-      ReadFileRaw(IncludeTrailingPathDelimiter(ADir) + VDB_EVENTS_FILE)) > 0);
+    { SKILL21 §3: taban gunluk artik segmentlidir; duz metin artik SEGMENT
+      dosyasindadir (eski tek dosya yolu yok). Kontrat ayni: migration
+      oncesi CANARY diskte acik metin olarak BULUNMALI. }
+    Chk('D19 hazirlik duz metinde CANARY var',
+      ScanTree(ADir, needle) <> '', ScanTree(ADir, needle));
   finally
     st.Free;
   end;
@@ -872,6 +1021,355 @@ begin
   end;
 end;
 
+{ ------------------------------------------------------- D23..D29 §3 log }
+{ D23: segmentli gunlugun temel sozlesmesi - PUBLISH tek segmente ekler,
+  eski tek dosya YAZILMAZ, yeniden acilista olaylar korunur. }
+procedure CaseSegBasic(const ADir: string);
+var
+  st: TVdbEventStore;
+  seq: Int64;
+  raw: RawByteString;
+  n, i, lines: Integer;
+begin
+  PrepDir(ADir);
+  st := NewStore(ADir);
+  try
+    Chk('D23 bos depo yuklenir', st.Load, st.LastError);
+    for n := 1 to 3 do
+      Chk('D23 yayin ' + IntToStr(n),
+        Pub(st, 'ch', 'P' + IntToStr(n), 1000, seq));
+  finally
+    st.Free;
+  end;
+  Chk('D23 tek segment dosyasi', SegCount(ADir) = 1, IntToStr(SegCount(ADir)));
+  raw := ReadFileRaw(SegPathOf(ADir, 1));
+  Chk('D23 segment duz metin basligi',
+    Copy(string(raw), 1, Length(VDB_EV_SEG_PLAIN_MAGIC)) =
+    VDB_EV_SEG_PLAIN_MAGIC, Copy(string(raw), 1, 20));
+  Chk('D23 eski tek dosya YOK', not FileExists(ADir + VDB_EVENTS_FILE));
+  lines := 0;
+  for i := 1 to Length(raw) do
+    if raw[i] = #10 then Inc(lines);
+  Chk('D23 segmentte 4 satir (baslik + 3 kayit)', lines = 4,
+    IntToStr(lines));
+  st := NewStore(ADir);
+  try
+    Chk('D23 yeniden acilis', st.Load, st.LastError);
+    Chk('D23 3 olay korunur', st.EventCount = 3, IntToStr(st.EventCount));
+    Chk('D23 seq 1..3 bozulmadi', (st.EventCount = 3) and
+      (st.GetEvent(0).Seq = 1) and (st.GetEvent(2).Seq = 3));
+  finally
+    st.Free;
+  end;
+end;
+
+{ D24: rotasyon - esik asilinca yeni segment acilir; olaylar ve seq
+  butunlugu korunur. }
+procedure CaseSegRotate(const ADir: string);
+var
+  st: TVdbEventStore;
+  seq: Int64;
+  n, i, segs: Integer;
+  ok: Boolean;
+begin
+  PrepDir(ADir);
+  st := NewStore(ADir);
+  try
+    st.SegMaxBytes := 200;
+    Chk('D24 yukleme', st.Load, st.LastError);
+    for n := 1 to 20 do
+      Pub(st, 'ch', 'PAYLOAD-' + IntToStr(n), 1000, seq);
+  finally
+    st.Free;
+  end;
+  segs := SegCount(ADir);
+  Chk('D24 birden fazla segment', segs > 1, IntToStr(segs));
+  ok := True;
+  for i := 1 to segs do
+    if Copy(string(ReadFileRaw(SegPathOf(ADir, i))), 1,
+      Length(VDB_EV_SEG_PLAIN_MAGIC)) <> VDB_EV_SEG_PLAIN_MAGIC then ok := False;
+  Chk('D24 her segmentin basligi gecerli', ok);
+  st := NewStore(ADir);
+  try
+    Chk('D24 yeniden acilis', st.Load, st.LastError);
+    Chk('D24 20 olay korunur', st.EventCount = 20, IntToStr(st.EventCount));
+    ok := st.EventCount = 20;
+    for i := 0 to st.EventCount - 1 do
+      if st.GetEvent(i).Seq <> i + 1 then ok := False;
+    Chk('D24 seq 1..20 bosluksuz', ok);
+  finally
+    st.Free;
+  end;
+end;
+
+{ D25: kesik KUYRUK (#10'suz) son saglam offset'e kirpilir; sonra yazim
+  devam eder ve seq yeniden kullanilmaz. }
+procedure CaseSegTruncate(const ADir: string);
+var
+  st: TVdbEventStore;
+  seq: Int64;
+  raw: RawByteString;
+  p: string;
+begin
+  PrepDir(ADir);
+  st := NewStore(ADir);
+  try
+    st.Load;
+    Pub(st, 'ch', 'A', 1000, seq);
+    Pub(st, 'ch', 'B', 1000, seq);
+    Pub(st, 'ch', 'C', 1000, seq);
+  finally
+    st.Free;
+  end;
+  p := LastSegPath(ADir);
+  raw := ReadFileRaw(p);
+  { Son kaydin son 7 bayti yok: #10 de gitti -> kesik kuyruk. }
+  WriteFileRaw(p, Copy(raw, 1, Length(raw) - 7));
+  st := NewStore(ADir);
+  try
+    Chk('D25 kesik kuyruk kirpilarak yuklenir', st.Load, st.LastError);
+    Chk('D25 2 saglam olay kalir', st.EventCount = 2,
+      IntToStr(st.EventCount));
+    Chk('D25 kesik kaydin seq bosluk birakmaz', st.GetEvent(1).Seq = 2);
+  finally
+    st.Free;
+  end;
+  Chk('D25 kirpma diske uygulandi', Length(ReadFileRaw(p)) < Length(raw),
+    IntToStr(Length(ReadFileRaw(p))) + ' / ' + IntToStr(Length(raw)));
+  st := NewStore(ADir);
+  try
+    st.Load;
+    Chk('D25 kirpma sonrasi yazim', Pub(st, 'ch', 'D', 1000, seq));
+    Chk('D25 yeni seq kirpilan kaydin yerine', seq = 3, IntToStr(seq));
+  finally
+    st.Free;
+  end;
+  st := NewStore(ADir);
+  try
+    Chk('D25 son durum okunur', st.Load, st.LastError);
+    Chk('D25 son durum 3 olay', st.EventCount = 3, IntToStr(st.EventCount));
+  finally
+    st.Free;
+  end;
+end;
+
+{ D26: #10 ile TAMAMLANMIS ama CRC tutmayan kayit FAIL-CLOSED (sessiz
+  kirpma yok). }
+procedure CaseSegCrcBad(const ADir: string);
+var
+  st: TVdbEventStore;
+  seq: Int64;
+  raw, fixed: RawByteString;
+  ok: Boolean;
+  p: string;
+begin
+  PrepDir(ADir);
+  st := NewStore(ADir);
+  try
+    st.Load;
+    Pub(st, 'ch', 'A', 1000, seq);
+    Pub(st, 'ch', 'B', 1000, seq);
+  finally
+    st.Free;
+  end;
+  p := LastSegPath(ADir);
+  raw := ReadFileRaw(p);
+  fixed := FlipRecordTail(raw, 2, ok);
+  Chk('D26 bozulacak kayit bulundu', ok);
+  WriteFileRaw(p, fixed);
+  st := NewStore(ADir);
+  try
+    Chk('D26 CRC bozuk kayit FAIL-CLOSED', not st.Load, st.LastError);
+    Chk('D26 hata mesaji kaydi isaret eder', Pos('bozuk', st.LastError) > 0,
+      st.LastError);
+  finally
+    st.Free;
+  end;
+  { Dosya DEGISMEDI: fail-closed kirpma yapmaz. }
+  Chk('D26 fail-closed dosyayi degistirmez',
+    Length(ReadFileRaw(p)) = Length(fixed),
+    IntToStr(Length(ReadFileRaw(p))));
+end;
+
+{ D27: son OLMAYAN segmentte bozulma FAIL-CLOSED. }
+procedure CaseSegMidBad(const ADir: string);
+var
+  st: TVdbEventStore;
+  seq: Int64;
+  raw, fixed: RawByteString;
+  ok: Boolean;
+  n, segs: Integer;
+begin
+  PrepDir(ADir);
+  st := NewStore(ADir);
+  try
+    st.SegMaxBytes := 200;
+    st.Load;
+    for n := 1 to 20 do
+      Pub(st, 'ch', 'PAYLOAD-' + IntToStr(n), 1000, seq);
+  finally
+    st.Free;
+  end;
+  segs := SegCount(ADir);
+  Chk('D27 cok segment hazir', segs > 1, IntToStr(segs));
+  raw := ReadFileRaw(SegPathOf(ADir, 1));
+  fixed := FlipRecordTail(raw, 1, ok);
+  Chk('D27 bozulacak kayit bulundu', ok);
+  WriteFileRaw(SegPathOf(ADir, 1), fixed);
+  st := NewStore(ADir);
+  try
+    Chk('D27 arada bozulma FAIL-CLOSED', not st.Load, st.LastError);
+    Chk('D27 hata segmenti isaret eder',
+      Pos('seg-000001', st.LastError) > 0, st.LastError);
+  finally
+    st.Free;
+  end;
+end;
+
+{ D28: geriye uyumluluk - segment YOKSA eski tek dosya okunur ve
+  SILINMEZ; ilk yazimda olaylar segmente tasinir, eski dosya kalir. }
+procedure CaseSegLegacy(const ADir: string);
+var
+  st: TVdbEventStore;
+  seq: Int64;
+  legacy: string;
+  sl: TStringList;
+  raw: RawByteString;
+begin
+  PrepDir(ADir);
+  { Eski bicim: tek dosya duz metin (SKILL21 §3 oncesi). }
+  sl := TStringList.Create;
+  try
+    sl.Add(VDB_EVENTS_MAGIC);
+    sl.Add('1' + #9 + 'ch' + #9 + '1000' + #9 + 'OLD-1');
+    sl.Add('2' + #9 + 'ch' + #9 + '1000' + #9 + 'OLD-2');
+    sl.SaveToFile(IncludeTrailingPathDelimiter(ADir) + VDB_EVENTS_FILE);
+  finally
+    sl.Free;
+  end;
+  legacy := IncludeTrailingPathDelimiter(ADir) + VDB_EVENTS_FILE;
+  raw := ReadFileRaw(legacy);
+  st := NewStore(ADir);
+  try
+    Chk('D28 eski tek dosya okunur', st.Load, st.LastError);
+    Chk('D28 2 eski olay', st.EventCount = 2, IntToStr(st.EventCount));
+    Chk('D28 segment HENUZ yok', SegCount(ADir) = 0,
+      IntToStr(SegCount(ADir)));
+    { Ilk yazim: olaylar segmente tasinir; eski dosya SILINMEZ. }
+    Chk('D28 ilk yazim', Pub(st, 'ch', 'NEW-1', 1001, seq));
+    Chk('D28 yeni seq 3', seq = 3, IntToStr(seq));
+  finally
+    st.Free;
+  end;
+  Chk('D28 eski dosya SILINMEDI', FileExists(legacy));
+  Chk('D28 eski dosya icerigi degismedi', ReadFileRaw(legacy) = raw);
+  Chk('D28 segment olustu', SegCount(ADir) = 1, IntToStr(SegCount(ADir)));
+  st := NewStore(ADir);
+  try
+    Chk('D28 tasima sonrasi okunur', st.Load, st.LastError);
+    Chk('D28 3 olay (2 eski + 1 yeni)', st.EventCount = 3,
+      IntToStr(st.EventCount));
+    Chk('D28 eski olay sonrasi silinmedi',
+      (st.EventCount = 3) and (st.GetEvent(0).Payload = 'OLD-1') and
+      (st.GetEvent(2).Payload = 'NEW-1'));
+  finally
+    st.Free;
+  end;
+end;
+
+{ D29: kanal indeksi hizlandirir ama sonuc TAM TARAMA ile ayni olmali;
+  yeniden acilista indeks logtan yeniden uretilir. }
+procedure CaseSegIndex(const ADir: string);
+var
+  st: TVdbEventStore;
+  seq: Int64;
+  evs: TVdbEventArray;
+  cur, did, lease: Int64;
+  n, i, limit, want: Integer;
+  chs: array[0..2] of string;
+  same, okAck: Boolean;
+  si: Integer;
+  c0: Int64;
+begin
+  PrepDir(ADir);
+  chs[0] := 'alpha';
+  chs[1] := 'beta';
+  chs[2] := 'gamma';
+  st := NewStore(ADir);
+  try
+    st.Load;
+    for n := 1 to 30 do
+      Pub(st, chs[n mod 3], 'EV-' + IntToStr(n), 1000, seq);
+    for i := 0 to 2 do
+      Chk('D29 abonelik ' + chs[i], DoSub(st, 'sub' + IntToStr(i), chs[i],
+        1000));
+    { Her kanal icin limit 1..5: POLL sonucu, gunlukteki TAM TARAMA ile
+      (imlecten sonraki ilk `limit` olay) birebir ayni olmali. }
+    for i := 0 to 2 do
+    begin
+      same := True;
+      for limit := 1 to 5 do
+      begin
+        if not PollEv(st, 'sub' + IntToStr(i), limit, 1000, evs, cur, did,
+          lease) then
+        begin
+          same := False;
+          Continue;
+        end;
+        want := 0;
+        for n := 0 to st.EventCount - 1 do
+          if SameText(st.GetEvent(n).Channel, chs[i]) and
+             (st.GetEvent(n).Seq > cur) then
+          begin
+            if want < Length(evs) then
+              if evs[want].Seq <> st.GetEvent(n).Seq then same := False;
+            Inc(want);
+            if want >= limit then Break;
+          end;
+        if Length(evs) <> want then same := False;
+        if did <> 0 then
+        begin
+          if not DoAck(st, 'sub' + IntToStr(i), did, 1000, okAck) then
+            same := False;
+        end
+        else if Length(evs) <> 0 then
+          same := False;
+      end;
+      Chk('D29 indeks sonucu tam tarama ile ayni: ' + chs[i], same);
+    end;
+  finally
+    st.Free;
+  end;
+  { Yeniden acilis: indeks logtan yeniden uretilir; kanal filtreleri ve
+    toplam sayi yine tutarli. }
+  st := NewStore(ADir);
+  try
+    Chk('D29 yeniden acilis', st.Load, st.LastError);
+    same := True;
+    if st.EventCount <> 30 then same := False;
+    for i := 0 to 2 do
+    begin
+      si := st.FindSubscription('sub' + IntToStr(i));
+      want := 0;
+      if si < 0 then
+        same := False
+      else
+      begin
+        c0 := st.GetSubscription(si).Cursor;
+        for n := 0 to st.EventCount - 1 do
+          if SameText(st.GetEvent(n).Channel, chs[i]) and
+             (st.GetEvent(n).Seq > c0) then Inc(want);
+        if not PollEv(st, 'sub' + IntToStr(i), 100, 2000, evs, cur, did,
+          lease) then same := False
+        else if Length(evs) <> want then same := False;
+      end;
+    end;
+    Chk('D29 yeniden acilis sonrasi indeks tutarli', same);
+  finally
+    st.Free;
+  end;
+end;
+
 var
   base: string;
 begin
@@ -899,6 +1397,15 @@ begin
   CaseMigrateWrongKey(base + '_d20');
   CaseMigrateMac(base + '_d21');
   CaseMigratePublish(base + '_d22');
+
+  Writeln('=== SKILL21 §3: segmentli olay gunlugu ===');
+  CaseSegBasic(base + '_d23');
+  CaseSegRotate(base + '_d24');
+  CaseSegTruncate(base + '_d25');
+  CaseSegCrcBad(base + '_d26');
+  CaseSegMidBad(base + '_d27');
+  CaseSegLegacy(base + '_d28');
+  CaseSegIndex(base + '_d29');
 
   Writeln;
   Writeln('SONUC: ', GPass, ' PASS, ', GFail, ' FAIL');
