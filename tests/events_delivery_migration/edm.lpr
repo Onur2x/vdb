@@ -1562,6 +1562,132 @@ begin
   end;
 end;
 
+{ D33: generation manifesti aktivasyonun PARCASIDIR. Protokol manifesti
+  ACTIVE'den once yazar; ACTIVE varsa manifest de olmali. Eksik/yarim
+  manifest, yanlis generation numarasi veya bozuk baslik FAIL-CLOSED olur:
+  hangi surumun etkin oldugu dogrulanamaz. Sonradan yapilan yazimlar
+  manifestin byte sayaclarini degistirir, bu yuzden boyut DEGIL kimlik
+  (magic + generation + state) dogrulanir. }
+procedure CaseMigrateManifest(const ADir: string);
+var
+  st: TVdbEventStore;
+  seq, n: Int64;
+  err: string;
+  genRoot, genDir, act, mp: string;
+  orig: RawByteString;
+  raw: RawByteString;
+  p: Integer;
+begin
+  PrepDir(ADir);
+  genRoot := IncludeTrailingPathDelimiter(IncludeTrailingPathDelimiter(ADir) +
+    VDB_EV_GEN_DIR);
+  act := genRoot + VDB_EV_GEN_ACTIVE;
+  st := NewStore(ADir);
+  try
+    Chk('D33 hazirlik olay 1', Pub(st, 'orders', 'p1', 1000, seq));
+    Chk('D33 hazirlik olay 2', Pub(st, 'orders', 'p2', 1001, seq));
+  finally
+    st.Free;
+  end;
+  st := NewStore(ADir, Key32);
+  try
+    Chk('D33 MIGRATE basarili', st.MigratePlaintext(err), err);
+    Chk('D33 MIGRATE sonrasi 2 olay', st.EventCount = 2,
+      IntToStr(st.EventCount));
+  finally
+    st.Free;
+  end;
+
+  raw := ReadFileRaw(act);
+  p := Pos('generation=', string(raw));
+  Chk('D33 ACTIVE yazildi', p > 0, IntToStr(Length(raw)));
+  n := StrToInt64Def(Trim(Copy(string(raw), p + Length('generation='),
+    MaxInt)), -1);
+  genDir := genRoot + Format('g-%.6d', [n]) + PathDelim;
+  mp := genDir + VDB_EV_GEN_MANIFEST;
+  Chk('D33 manifest yazildi', FileExists(mp), mp);
+  orig := ReadFileRaw(mp);
+  Chk('D33 manifest tamamlanmis', Pos('state=complete', string(orig)) > 0,
+    string(orig));
+
+  { (a) Eksik manifest: ACTIVE var ama manifest yok -> fail-closed. }
+  Chk('D33 manifest silindi (test hazirligi)', DeleteFile(mp), mp);
+  st := NewStore(ADir, Key32);
+  try
+    Chk('D33 eksik manifest FAIL-CLOSED', not st.Load,
+      'yukleme basarili olmamaliydi');
+    Chk('D33 hata mesaji manifest', Pos('manifest', LowerCase(st.LastError)) > 0,
+      st.LastError);
+  finally
+    st.Free;
+  end;
+  WriteFileRaw(mp, orig);
+  st := NewStore(ADir, Key32);
+  try
+    Chk('D33 manifest geri gelince acilir', st.Load, st.LastError);
+    Chk('D33 manifest geri gelince 2 olay', st.EventCount = 2,
+      IntToStr(st.EventCount));
+  finally
+    st.Free;
+  end;
+
+  { (b) Yarim manifest (state=partial): migration tamamlanmamis sayilir. }
+  WriteFileRaw(mp, 'VDBEVGEN 1'#10 + 'generation=' + IntToStr(n) + #10 +
+    'state=partial'#10);
+  st := NewStore(ADir, Key32);
+  try
+    Chk('D33 yarim manifest FAIL-CLOSED', not st.Load,
+      'yukleme basarili olmamaliydi');
+    Chk('D33 yarim manifest hata mesaji',
+      Pos('manifest', LowerCase(st.LastError)) > 0, st.LastError);
+  finally
+    st.Free;
+  end;
+
+  { (c) Yanlis generation numarasi: manifest baska surumu anlatiyor. }
+  WriteFileRaw(mp, 'VDBEVGEN 1'#10 + 'generation=' + IntToStr(n + 99) + #10 +
+    'state=complete'#10);
+  st := NewStore(ADir, Key32);
+  try
+    Chk('D33 yanlis generation FAIL-CLOSED', not st.Load,
+      'yukleme basarili olmamaliydi');
+    Chk('D33 yanlis generation hata mesaji',
+      Pos('manifest', LowerCase(st.LastError)) > 0, st.LastError);
+  finally
+    st.Free;
+  end;
+
+  { (d) Bozuk manifest basligi. }
+  WriteFileRaw(mp, 'VDBEVXXX 1'#10 + 'generation=' + IntToStr(n) + #10 +
+    'state=complete'#10);
+  st := NewStore(ADir, Key32);
+  try
+    Chk('D33 bozuk manifest basligi FAIL-CLOSED', not st.Load,
+      'yukleme basarili olmamaliydi');
+  finally
+    st.Free;
+  end;
+
+  { (e) Manifest geri yuklenince veri aynen acilir; sonraki yazimlar
+    manifesti gecersiz kilmaz (kimlik dogrulanir, byte sayaci degil). }
+  WriteFileRaw(mp, orig);
+  st := NewStore(ADir, Key32);
+  try
+    Chk('D33 onarilmis manifest acilir', st.Load, st.LastError);
+    Chk('D33 veri korunur', st.EventCount = 2, IntToStr(st.EventCount));
+    Chk('D33 migration sonrasi publish', Pub(st, 'orders', 'p3', 1002, seq));
+  finally
+    st.Free;
+  end;
+  st := NewStore(ADir, Key32);
+  try
+    Chk('D33 publish sonrasi yeniden acilis', st.Load, st.LastError);
+    Chk('D33 3 olay', st.EventCount = 3, IntToStr(st.EventCount));
+  finally
+    st.Free;
+  end;
+end;
+
 var
   base: string;
 begin
@@ -1601,6 +1727,7 @@ begin
   CaseSyncPolicy(base + '_d30');
   CaseRotateFlush(base + '_d31');
   CaseCloseDurability(base + '_d32');
+  CaseMigrateManifest(base + '_d33');
 
   Writeln;
   Writeln('SONUC: ', GPass, ' PASS, ', GFail, ' FAIL');

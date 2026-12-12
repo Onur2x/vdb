@@ -7713,7 +7713,7 @@ disinda bozulma acilisi durdurur ve segment adi hata mesajinda gecer.
 
 ### 20.5 Testler
 
-`edm` 108 -> **216 kontrol** (D23..D32):
+`edm` 108 -> **238 kontrol** (D23..D33):
 
 | Test | Icerik |
 | --- | --- |
@@ -7727,6 +7727,7 @@ disinda bozulma acilisi durdurur ve segment adi hata mesajinda gecer.
 | D30 | dayaniklilik politikasi: varsayilan modda kuyruk bos; grup modunda kuyruk `SegSyncEvery` altinda kalir; `SegFlushNow` bosaltir; crash simulasyonunda fsync noktasindan sonrasi atilir, oncekiler kalir; kesik kuyruk kirpilir; ACK kuyrugu bosaltir |
 | D31 | rotasyon + flush + seq butunlugu; grup modunda kuyruk esigi asilmaz |
 | D32 | normal kapanis (destructor) bekleyen kuyrugu fsync eder; kapanista kirik kuyruk yok; yeniden acilista 3 olay korunur; grup modunda arada fsync yapilmaz |
+| D33 | generation manifesti kimlik dogrulamasi: eksik/yarim/yanlis generation/bozuk baslik FAIL-CLOSED; onarilinca veri aynen acilir; sonraki PUBLISH manifesti gecersiz kilmaz |
 
 `ejc` 127 -> **154 kontrol**: T6 (kesik kuyruk + disk dogrulamasi),
 T6b (#10'la biten bozuk kayit), T6c (rotasyon + arada bozulma), T6d (sifreli
@@ -7838,7 +7839,7 @@ kararlidir; paralel duvar sureleri yalniz yon gosterir.
 ### 20.8 Kapilar ve derleyiciler
 
 - `gates_full7`: 91 kapi PASS, RC 0, FAIL/SKIP yok.
-- Uc derleyici: Windows 3.2.4, Windows 3.2.2, WSL 3.2.2 -> edm 216, ejc 154,
+- Uc derleyici: Windows 3.2.4, Windows 3.2.2, WSL 3.2.2 -> edm 238, ejc 154,
   s15 345, hepsi 0 FAIL.
 
 ### 20.9 Kapsam disi (acikca)
@@ -7847,3 +7848,118 @@ kararlidir; paralel duvar sureleri yalniz yon gosterir.
   siniri ve dolu gunlukte fail-closed davranisi korunuyor.
 - Bellek ici kanal indeksi acilista tam tarama ile kurulur; kalici (diskte)
   indeks yok. Acilis maliyeti N ile dogrusal (100.000 olay ~379 ms).
+
+### 20.10 Generation manifesti aktivasyonun parcasidir (D33)
+
+**Bulunan gercek bosluk:** §2.1 protokolu manifesti ACTIVE'den once yazar ve
+§2.3 \"eksik manifest\" testini ister, ama `ResolvePaths` yalniz ACTIVE
+basligini ve iki dosyanin VARLIGINI kontrol ediyordu. Manifest HIC okunmuyordu:
+silinmis, yarim (`state=partial`) veya baska bir generation'i anlatan manifest
+sessizce kabul ediliyor, yani \"hangi surumun etkin oldugu dogrulandi\" iddiasi
+kagit uzerinde kaliyordu.
+
+**Duzeltme (`VDbEvents.pas`, `ResolvePaths`):** ACTIVE okunduktan ve iki
+dosyanin varligi dogrulandiktan sonra manifest de dogrulanir:
+
+- dosya var mi,
+- baslik `VDBEVGEN 1` mi,
+- `generation=` satiri ACTIVE'deki numarayla AYNI mi,
+- `state=complete` mi.
+
+Herhangi biri tutmazsa `FResolveErr` yazilir ve yukleme **fail-closed** olur.
+Byte sayaclari (`events_bytes`, `subs_bytes`) BILEREK dogrulanmaz: migration
+anini anlatirlar ve migration sonrasi her PUBLISH onlari mesru olarak
+degistirir. Dogrulanan sey kimliktir, anlik boyut degil.
+
+**Kirmizi kanit (oncesi):** D33 yazildi, kod henuz dogrulamiyordu ->
+
+| Test | Sonuc |
+| --- | --- |
+| D33 eksik manifest FAIL-CLOSED | **FAIL** (yukleme basarili oldu) |
+| D33 hata mesaji manifest | **FAIL** |
+| D33 yarim manifest FAIL-CLOSED | **FAIL** |
+| D33 yarim manifest hata mesaji | **FAIL** |
+| D33 yanlis generation FAIL-CLOSED | **FAIL** |
+| D33 yanlis generation hata mesaji | **FAIL** |
+| D33 bozuk manifest basligi FAIL-CLOSED | **FAIL** |
+
+Yedi kirmizi -> duzeltme -> `238 PASS, 0 FAIL`. D33 sonunda manifest geri
+yuklenip veri kaybi olmadigi ve migration sonrasi yapilan PUBLISH'lerin
+manifesti gecersiz kilmadigi da dogrulanir (kimlik kontrolu, boyut degil).
+
+Bu ayni zamanda §4'un istedigi \"migration manifest kontrolu kapatildiginda
+crash testi kirmiziya donmeli\" kanitidir.
+
+### 20.11 §4 kirmizi kanit: ACK mekanizmasi
+
+§4 acikca \"ACK mekanizmasi kapatildiginda kayip penceresi testi kirmiziya
+donmeli\" der. ACK'in imlec ilerletmesi gecici olarak etkisizlestirildi
+(`FSubs[si].Cursor := FSubs[si].PendUpTo` -> kendisi):
+
+| Test | Sonuc |
+| --- | --- |
+| D3 ACK sonrasi imlec | **FAIL** |
+| D3 ACK sonrasi POLL bos | **FAIL** |
+| D4 tekrar ACK hatasiz | **FAIL** |
+| D4 tekrar ACK imleci bozmadi | **FAIL** |
+| D10 imlec tek ilerledi | **FAIL** |
+| D11 sifreli ACK sonrasi imlec | **FAIL** |
+| D13 SQL ACK sonrasi POLL bos | **FAIL** |
+
+Yedi kirmizi -> geri alindi -> yesil. Yani ACK'in imleci ilerletmesi tek bir
+yerde bozulunca kayip penceresi ve cift tuketim sozlesmesi testleri aninda
+kirmiziya donuyor; testler bu davranisi gercekten olcuyor.
+
+### 20.12 §5 kabul kriterleri matrisi
+
+Her kriter, onu gercekten olcen teste baglandi (SKIP/NOT-RUN yok):
+
+| Kriter | Kapsayan testler | Durum |
+| --- | --- | --- |
+| ACK oncesi olay kaybolmuyor | edm D1, D8; ejc TestPollKill | PASS |
+| ACK sonrasi ayni teslimat yeniden tuketilmiyor | edm D3, D10 | PASS |
+| ACK tekrarlari idempotent | edm D4, D10 | PASS |
+| Ag kopmasi olay kaybina yol acmiyor | edm D2, D7; ejc TestProcessPoll (T3) | PASS |
+| Iki surec ayni teslimat cursor'unu ezemiyor | ejc TestProcessPoll (T3); edm D9, D10 | PASS |
+| Migration yarida kesilse tutarli generation acilir | edm D16, D17, D18, D33; ejc TestMigration | PASS |
+| Sifreli DB'de acik metin kalmiyor | edm D19; ejc TestCanary | PASS |
+| Yanlis anahtar ve MAC bozulmasi reddediliyor | edm D20, D21; ejc TestWrongKeyAndTamper | PASS |
+| Segmentli yapida yarim kayit guvenli tespit | edm D25, D26, D27; ejc T6/T6b/T6c/T6d | PASS |
+| Mevcut V3 regression kapilari bozulmuyor | gates_full7: 91 kapi, RC 0 | PASS |
+| Windows ve Linux sonuclari raporlaniyor | Win 3.2.4, Win 3.2.2, WSL 3.2.2 | PASS |
+
+### 20.13 §6 rapor ozeti
+
+1. **Degisen Pascal dosyalari:** `VDbEvents.pas` (teslimat makinesi, migration
+   generation + manifest dogrulama, segmentli gunluk, fsync politikasi, kalici
+   yazma akisi), `VDbSync.pas` (fsync/replace/lock yardimcilari), `VDbExecutor.pas`
+   (SQL yuzeyi: POLL/ACK/SHOW SUBSCRIPTIONS/MIGRATE EVENTS), `VDbBackendV3.pas`
+   (yuzey gecisi).
+2. **Yeni SQL sozdizimi:** `POLL EVENTS <abonelik> MAX <n> [LEASE <sn>]` (6
+   kolon), `ACK EVENTS <abonelik> DELIVERY <id>` (Affected), `SHOW SUBSCRIPTIONS`
+   (8 kolon), `MIGRATE EVENTS` (2 kolon: olay/abonelik sayisi).
+3. **Teslimat durum makinesi:** YOK -> POLL (acik teslimat: PendId, PendFrom,
+   PendUpTo, PendExpires; Cursor SABIT) -> ACK (Cursor=PendUpTo, Delivered+=n,
+   pend alanlari sifir) ; lease dolunca ayni aralik YENI DeliveryId ile; ayni
+   kimlikle tekrar POLL ayni kimligi verir; yanlis kimlik reddedilir ve acik
+   teslimat korunur; ACK tekrari idempotent (uygulanmadi, hata degil).
+4. **Migration recovery durumlari:**
+
+   | Durum | Davranis |
+   | --- | --- |
+   | Generation dosyalari var, ACTIVE yok | yarim migration yok sayilir, duz metin okunur (D16) |
+   | ACTIVE var, generation dosyalari yok | FAIL-CLOSED (D17) |
+   | ACTIVE basligi/satiri bozuk | FAIL-CLOSED (D18) |
+   | Manifest eksik / basligi bozuk | FAIL-CLOSED (D33) |
+   | Manifest `state=partial` | FAIL-CLOSED (D33) |
+   | Manifest baska generation'i anlatiyor | FAIL-CLOSED (D33) |
+   | Sifreli DB'de duz metin geri donus | yok; CANARY hicbir yan dosyada kalmaz (D19) |
+
+5. **Benchmark oncesi/sonrasi:** §20.7 ve §20.7.1 tablolari (publish basina
+   5,3 ms -> 0,52 ms; 1.000 olay/sn hedefi 171,4 -> 999,2).
+6. **Crash testleri:** edm D16-D18/D33, D25-D27, D30-D32; ejc TestPublishKill,
+   TestPollKill, TestCorruptFile, TestMigration - hepsi PASS.
+7. **NOT-RUN:** yok. Bu turda listelenen tum testler kosuldu; `pg=not-run`
+   yalniz SQL differential kapisinin PostgreSQL bacagi icin gecerlidir ve bu
+   skill'in kapsami degildir.
+

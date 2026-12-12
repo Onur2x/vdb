@@ -1224,7 +1224,7 @@ end;
 
 procedure TVdbEventStore.ResolvePaths;
 var
-  sl: TStringList;
+  sl, msl: TStringList;
   n: Int64;
   ln: string;
 begin
@@ -1269,6 +1269,48 @@ begin
     begin
       FResolveErr := 'aktif generation dosyalari eksik: ' + GenSubDir(n);
       Exit;
+    end;
+    { SKILL21 §2: generation manifesti AKTIVASYONUN parcasidir. Protokol
+      manifesti ACTIVE'den ONCE yazar; ACTIVE varken manifest eksik, yarim
+      veya baska surumu anlatiyorsa hangi surumun etkin oldugu DOGRULANAMAZ
+      -> fail-closed. Byte sayaclari migration anini anlatir ve sonraki
+      yazimlarla mesru olarak degisir; bu yuzden yalniz kimlik (magic +
+      generation + state) dogrulanir. }
+    if not FileExists(ManifestPath(n)) then
+    begin
+      FResolveErr := 'generation manifesti eksik: ' + ManifestPath(n);
+      Exit;
+    end;
+    msl := TStringList.Create;
+    try
+      try
+        msl.LoadFromFile(ManifestPath(n));
+      except
+        on E: Exception do
+        begin
+          FResolveErr := 'generation manifesti okunamadi: ' + E.Message;
+          Exit;
+        end;
+      end;
+      if (msl.Count < 3) or (Trim(msl[0]) <> VDB_EV_MANIFEST_MAGIC) then
+      begin
+        FResolveErr := 'generation manifesti basligi gecersiz: ' +
+          ManifestPath(n);
+        Exit;
+      end;
+      if Trim(msl[1]) <> 'generation=' + IntToStr(n) then
+      begin
+        FResolveErr := 'generation manifesti baska surumu anlatiyor: ' +
+          ManifestPath(n);
+        Exit;
+      end;
+      if Trim(msl[2]) <> 'state=complete' then
+      begin
+        FResolveErr := 'generation manifesti tamamlanmamis: ' + ManifestPath(n);
+        Exit;
+      end;
+    finally
+      msl.Free;
     end;
   finally
     sl.Free;
