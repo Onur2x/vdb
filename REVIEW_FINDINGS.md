@@ -7963,3 +7963,106 @@ Her kriter, onu gercekten olcen teste baglandi (SKIP/NOT-RUN yok):
    yalniz SQL differential kapisinin PostgreSQL bacagi icin gecerlidir ve bu
    skill'in kapsami degildir.
 
+## 21. SKILL18 dogrulamasi - replikasyon sertlestirmesi zaten kapali
+
+`VDB_SKILL18_REPLICATION_HARDENING.md` incelemesini `dfe2fb2` / `4303490`
+uzerinde yapmis (4 Aralik 2026) ve kendi deyisiyle STATIK bir calismadir;
+derleme/kosu yapmamistir. Bu bolum, dokumandaki RPL-01..RPL-12 bulgularini
+BUGUNKU koda karsi tek tek dogrular. Sonuc: **hepsi kapali**, hicbiri icin yeni
+kod gerekmedi. Bu turda yapilan is kanit toplamak ve sozlesmeyi yaziya
+gecirmektir; yeni bir yetenek iddia edilmiyor.
+
+Bulgularin bir kismi `SKILL13`, `SKILL16` ve `SK19-01`..`SK19-11` kod
+yorumlariyla isaretli; yani SKILL18'in PART B gorevleri daha once uygulanmis,
+dokuman ise eski HEAD'e dayandigi icin bunlari "acik" sanmis.
+
+### 21.1 Bulgu -> kanit matrisi
+
+| Bulgu | Durum | Kanit (dosya:satir) | Kapsayan test |
+| --- | --- | --- | --- |
+| RPL-01 ChangeLog sifrelenmemis | KAPALI | `VDbChangeLog.pas`: `TVdbLogCrypto`, AES-256-CTR + HMAC-SHA256, `LogDerive`, `LogCryptoForSeg`, `LogNonce` (salt CSPRNG: `VDbCryptoOsRandomBytes`), `VdbLogMigrateToEncrypted`; sifreli DB'de duz segment reddi | `repl_v3` grup G (`g1`, `g9` canary, `g11`, `g12`) |
+| RPL-02 `.vrgp` yalniz CRC32 | KAPALI | `VDbReplV3.pas` `WriteGroupFile`/`ReadGroupFile`: MAC 384 baytlik basligin tamamini + sifreli govdeyi kapsar (`macIn[VDBREPL_HDR_ID + 16 + dl]`, taban adi da kapsamda) | `repl_v3` grup C (`c10` baslik CRC, `c11`/`c12` MAC), grup G |
+| RPL-03 standby yazma engeli yok | KAPALI | `VDbBackendV3.pas` `RequireWritable` (1861-1891): `FReadOnly`, `FReplPolicyBroken`, `vrrStandby` + `FReplApplyGate.HeldByCurrentThread`; `LoadReplPolicy` (1826-1859) `vrpCorrupt` -> fail-closed; `VDbReplV3.pas` STOP rolü korur (2851-2884), START ile terfi reddi (2765-2771), PROMOTE ayri (2923-2948) | `repl_v3` grup F, grup T (`t8`, `t9`) |
+| RPL-04 surec kilidi yok | KAPALI | `VDbReplV3.pas` `SlotLockDir`, `ReplLockAcquire`, `owner.txt`, stale devralma (`RenameFile(ALockDir, stale)`); CREATE/START/STOP/PROMOTE/PUMP hepsi kilit altinda; `VdbReplPump` 3017-3061 kilidi ship/apply + `SaveSlot` + ACK boyunca tutar, kilit altinda slotu yeniden okur | `repl_v3` grup D (es zamanlilik) |
+| RPL-05 `SaveSlot` delete-then-rename | KAPALI | `VDbReplV3.pas` 334-338: `VDbReplaceFile` (tek uygulama); gecici ad `ReplTempName`, `VDbFlushStream`, `VDbFlushDir` | `repl_v3` grup E (cokme/kurtarma) |
+| RPL-06 PUMP `SaveSlot` sonucunu yoksayar | KAPALI | 5 cagri yerinin hepsi kontrol eder: 2542, 2798, 2870, 2959, 3036; PUMP hatasi `'slot konumu kaydedilemedi; PUMP BASARISIZ'` | `repl_v3` grup D/E |
+| RPL-07 `WriteGroupFile` delete-then-rename | KAPALI | ayni `VDbReplaceFile` deseni | `repl_v3` grup C/E |
+| RPL-08 parser sinir/tasma/trailing | KAPALI (SK19-04) | `ReadGroupFile`: `ReplRejectReparse`; `< VDBREPL_HDR_ID` reddi; magic/ver; `sl` aralik; DbId/slot kimligi; `H.DataLen > VDBREPL_MAX_DATA`, `H.NameLen > VDBREPL_MAX_NAME` Integer cast ONCESI; sifreli modda `S.Size <> HDR + 48 + dl + nb` tam esitlik; kesik nonce/govde/etiket | `repl_v3` grup C (`c6` kesik, `c7` dev govde, `c8` bilinmeyen tur, `c9` fazla bayt) |
+| RPL-09 path traversal | KAPALI | `SafeBaseName` (~1012); okuma sirasinda dogrulama (~2075); `ApplyOnce` containment `'taban imaji tasima dizini disinda'` (~2449) | `repl_v3` grup C (`c5`) ve H (reparse) |
+| RPL-10 replikasyonda dayaniksiz gunluk | KAPALI | `VDbBackendV3.pas` 7223-7231 `ReplEnsureDurableLog`: `FDurableChangeLog := True; FDurableOnFlush := True; FLog.SyncGroups := True`; cagri noktalari START (birincil) ve PROMOTE | `repl_v3` grup A/E |
+| RPL-11 `run_gates.sh` kripto env kaybi | KAPALI | `run_gates.sh` 32-36 `VDB_USER_CRYPTO_DLL=${VDB_CRYPTO_DLL:-}`; 349 builtin testlerde unset; 490-496 OpenSSL kapilari gercek DLL ile, DLL yoksa `skip_gate` | kapi raporu (SKIP gerekceli) |
+| RPL-12 V3 replikasyon kapisi yok | KAPALI | `tests/repl_v3/repl_v3.lpr` + `repl_v3_stress.lpr`; `run_gates.sh` 309/314 build, 444/447 run | kapi raporu `repl_v3` |
+
+### 21.2 PART B gorevleri
+
+| Gorev | Durum | Nerede |
+| --- | --- | --- |
+| 1 ChangeLog AEAD | tamam | `VDbChangeLog.pas` (amac-ozel KDF, nonce, KeyId, fail-closed) |
+| 2 `.vrgp` kimlik dogrulama | tamam | `VDbReplV3.pas` v3 baslik (384 bayt), DbId + slot adi + IdCrc MAC kapsaminda |
+| 3 standby salt-okunur | tamam | `RequireWritable` + thread-kapsamli `FReplApplyGate`; STOP rolü korur; PROMOTE ayri |
+| 4 slot kilidi | tamam | dizin kilidi + stale devralma; PUMP kilit altinda |
+| 5 atomik + kalici degistirme | tamam | `VDbReplaceFile` + benzersiz temp + fsync + dizin fsync |
+| 6 parser/path sertlestirme | tamam | sinir kontrolleri, tam boyut esitligi, `SafeBaseName`, containment, reparse reddi |
+| 7 dayanikli ChangeLog zorunlulugu | tamam | `ReplEnsureDurableLog` |
+| 8 `run_gates.sh` kripto env | tamam | `VDB_USER_CRYPTO_DLL` |
+| 9 `tests/repl_v3/` | tamam | 12 grup (A-F, G, H, I, J, P, R) + stress testi |
+| 10 operasyonel dokumantasyon | tamam | `docs/engineering/REPLICATION_OPERATIONS.md` (517 satir: roller, fencing sinirlari, anahtar yasam dongusu, format surumleri, **kilit sirasi §6**, platform atomikligi §7, commit sirasi §8, kurtarma §9, yedek §10, "consensus degildir" §1) |
+
+### 21.3 Bu turun bulgusu: kod bosluğu yok, belge bosluğu vardi
+
+Dokumanin 12 bulgusunun tamami kodda kapali cikti. Tek gercek eksik, bu
+eslesmenin YAZILI OLMAMASIYDI: RPL numaralari ile kod/test arasinda iz
+surulemiyordu. Bu bolum o izi kuruyor.
+
+**Durust sinirlar (degismedi):**
+
+- Dokumanin PART C kriterleri "production hazir" demiyor; bu bolum de demiyor.
+- Fencing bir operator beyanidir (`fence.log`), kriptografik kanit degildir;
+  otomatik failover/quorum yoktur.
+- Kilit `mkdir` atomikligine dayanir; paylasilan ag dosya sistemlerinde
+  semantik dogrulanmalidir.
+- En-az-bir-kez teslimat; exactly-once yok (veri idempotent oldugu icin
+  tutarli).
+- `repl_v3` icindeki `/proc` kimlik kontrolu Linux'a ozgudur (268 -> 270);
+  Windows'ta 268 kosar.
+
+### 21.4 Kapı koşusu (bu dogrulamanin kaniti)
+
+`sh tests/run_gates.sh` (Windows fpc 3.2.4, guncel HEAD):
+
+```
+KOSAN KAPI: 91
+SONUC: PASS
+GATES_RC: 0
+```
+
+Replikasyonla dogrudan ilgili satirlar:
+
+| Kapi | Sonuc |
+| --- | --- |
+| `repl_v3` | 268 PASS, 0 FAIL, 0 NOTRUN |
+| `repl_v3_stress` | PASS |
+| `crypto_interop_ext` | 30 PASS, 0 FAIL, 0 SKIP |
+| `selftest_builtin` | PASS |
+
+Komsu kapilar (regresyon yok):
+
+| Kapi | Sonuc |
+| --- | --- |
+| `events_delivery_migration` | 238 PASS, 0 FAIL |
+| `events_jobs_concurrency` | 154 PASS, 0 FAIL |
+| `sql_differential` | 33 PASS, 0 FAIL (pg=not-run) |
+
+**SKIP'ler (dordu de ortam kaynakli, kod kaynakli degil):**
+
+| Kapi | Gerekce |
+| --- | --- |
+| `pg_client_matrix` | Sistemde gercek PostgreSQL istemcisi yok; gerekce `build/gates_full7/pg_client_matrix/SKIP_REASON.txt` |
+| `fixtures_openssl` | `VDB_CRYPTO_DLL` tanimli degil |
+| `selftest_openssl` | `VDB_CRYPTO_DLL` tanimli degil |
+| `tls_client` | Bu kosuda TLS istemci ikilisi uretilmedi |
+
+Bu SKIP'ler PASS sayilmaz; yukaridaki tabloda PASS olarak raporlanmadi.
+OpenSSL yolu icin gereken sey tek bir ortam degiskenidir
+(`VDB_CRYPTO_DLL=<dll yolu>`); kod tarafinda eksik yoktur.
+
