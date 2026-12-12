@@ -300,6 +300,12 @@ type
 { Unix saniye (POLL/SHOW ciktilarinda kullanilir; testler de kullanir). }
 function VdbEventNowUnix: Int64;
 
+{ Tanilama sayaci: olay gunlugu icin yapilan basarili fsync'lerin toplami.
+  Surec omru boyunca artar; dayaniklilik testleri kapanis/ACK/rotasyon
+  yollarinda fsync'in gercekten yapildigini bununla dogrular. }
+var
+  VdbEventFsyncs: Int64;
+
 implementation
 
 { SKILL21 §3: ileri bildirim (LoadCore'da kullanilir, govde asagida). }
@@ -640,7 +646,14 @@ begin
 end;
 
 destructor TVdbEventStore.Destroy;
+var
+  lerr: string;
 begin
+  { Grup modunda bekleyen (fsync edilmemis) kayit varsa nesne olurken kalici
+    hale getirilir: NORMAL kapanista kayip olmaz, crash kaybi yalniz fsync
+    penceresi kadardir. Okuma yollari (Poll vb.) kuyrugu BOSALTMAZ; pencere
+    yalniz sayac/zaman esigi, ACK, rotasyon ve kapanis ile kapanir. }
+  if FSegUnsynced > 0 then SegFlush(lerr);
   SegCloseStream;
   inherited Destroy;
 end;
@@ -2008,6 +2021,13 @@ begin
   Result := True;
 end;
 
+{ Segment akisini kalici hale getirir ve tanilama sayacini artirir. }
+procedure EvFsyncLog(fs: TFileStream);
+begin
+  VDbFlushStream(fs);
+  Inc(VdbEventFsyncs);
+end;
+
 function TVdbEventStore.SegRotate(out AErr: string): Boolean;
 var
   fs: TFileStream;
@@ -2025,7 +2045,7 @@ begin
     fs := TFileStream.Create(SegPath(FSegActiveNo), fmCreate);
     try
       fs.WriteBuffer(hdr[1], Length(hdr));
-      VDbFlushStream(fs);
+      EvFsyncLog(fs);
       FSegActiveSize := fs.Size;
     finally
       fs.Free;
@@ -2085,7 +2105,7 @@ begin
       own := True;
     end;
     try
-      VDbFlushStream(fs);
+      EvFsyncLog(fs);
     finally
       if own then fs.Free;
     end;
@@ -2135,7 +2155,7 @@ begin
     Inc(FSegUnsynced);
     if SegSyncDue then
     begin
-      VDbFlushStream(FSegStream);
+      EvFsyncLog(FSegStream);
       FSegUnsynced := 0;
       FSegLastSyncMs := GetTickCount64;
     end;

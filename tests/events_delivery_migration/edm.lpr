@@ -1516,6 +1516,52 @@ begin
   end;
 end;
 
+{ D32: normal kapanis (destructor) bekleyen kuyrugu bosaltir; kapanistan
+  sonra kayit kaybi/kirik kuyruk olmaz. Kapanis yolu destructor, segment
+  degisimi ve LoadCore tarafindan PAYLASILIR. }
+procedure CaseCloseDurability(const ADir: string);
+var
+  st: TVdbEventStore;
+  seq: Int64;
+  n: Integer;
+  p: string;
+  raw: RawByteString;
+  c0: Int64;
+begin
+  PrepDir(ADir);
+  st := NewStore(ADir);
+  try
+    Chk('D32 yukleme', st.Load, st.LastError);
+    st.SegSyncEvery := 1000;
+    st.SegSyncIntervalMs := 0;
+    c0 := VdbEventFsyncs;
+    for n := 1 to 3 do
+      Chk('D32 yayin ' + IntToStr(n), Pub(st, 'ch', 'C' + IntToStr(n), 1000,
+        seq));
+    Chk('D32 kuyruk acik', st.SegUnsyncedRecords = 3,
+      IntToStr(st.SegUnsyncedRecords));
+    Chk('D32 grup modunda ara fsync yok', VdbEventFsyncs = c0,
+      IntToStr(VdbEventFsyncs - c0));
+  finally
+    st.Free;   { Acik flush YOK: kapanis kendisi bosaltmali. }
+  end;
+  Chk('D32 kapanis fsync yapti', VdbEventFsyncs = c0 + 1,
+    IntToStr(VdbEventFsyncs - c0));
+  p := LastSegPath(ADir);
+  raw := ReadFileRaw(p);
+  Chk('D32 kapanista kirik kuyruk yok', (Length(raw) > 0) and
+    (raw[Length(raw)] = #10), IntToStr(Length(raw)));
+  st := NewStore(ADir);
+  try
+    Chk('D32 yeniden acilis', st.Load, st.LastError);
+    Chk('D32 3 olay korunur', st.EventCount = 3, IntToStr(st.EventCount));
+    Chk('D32 kuyruk kapandi', st.SegUnsyncedRecords = 0,
+      IntToStr(st.SegUnsyncedRecords));
+  finally
+    st.Free;
+  end;
+end;
+
 var
   base: string;
 begin
@@ -1554,6 +1600,7 @@ begin
   CaseSegIndex(base + '_d29');
   CaseSyncPolicy(base + '_d30');
   CaseRotateFlush(base + '_d31');
+  CaseCloseDurability(base + '_d32');
 
   Writeln;
   Writeln('SONUC: ', GPass, ' PASS, ', GFail, ' FAIL');

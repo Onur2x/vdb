@@ -7713,7 +7713,7 @@ disinda bozulma acilisi durdurur ve segment adi hata mesajinda gecer.
 
 ### 20.5 Testler
 
-`edm` 108 -> **205 kontrol** (D23..D31):
+`edm` 108 -> **216 kontrol** (D23..D32):
 
 | Test | Icerik |
 | --- | --- |
@@ -7726,6 +7726,7 @@ disinda bozulma acilisi durdurur ve segment adi hata mesajinda gecer.
 | D29 | kanal indeksi tam tarama ile birebir ayni; yeniden acilista tutarli |
 | D30 | dayaniklilik politikasi: varsayilan modda kuyruk bos; grup modunda kuyruk `SegSyncEvery` altinda kalir; `SegFlushNow` bosaltir; crash simulasyonunda fsync noktasindan sonrasi atilir, oncekiler kalir; kesik kuyruk kirpilir; ACK kuyrugu bosaltir |
 | D31 | rotasyon + flush + seq butunlugu; grup modunda kuyruk esigi asilmaz |
+| D32 | normal kapanis (destructor) bekleyen kuyrugu fsync eder; kapanista kirik kuyruk yok; yeniden acilista 3 olay korunur; grup modunda arada fsync yapilmaz |
 
 `ejc` 127 -> **154 kontrol**: T6 (kesik kuyruk + disk dogrulamasi),
 T6b (#10'la biten bozuk kayit), T6c (rotasyon + arada bozulma), T6d (sifreli
@@ -7742,7 +7743,8 @@ segment tabanina tasindi.
 | `SegSyncDue` varsayilan modda `False` | **2 FAIL** (D30 varsayilan modda bekleyen yok, D30 grup modunda kuyruk acik) |
 | ACK oncesi `SegFlush` etkisiz (`if False and ...`) | **1 FAIL** (D30 ack kuyrugu bosaltti) |
 | Kuyruk yenileme atlandi (`i = High(nos)` -> hemen `Continue`) | **2 FAIL** (ejc T1 50 olay kalici 25/50, T2 50 olay kayipsiz 0/50) |
-| Hepsi geri alindi | **edm 205 / ejc 154 / s15 345, 0 FAIL** |
+| Destructor flush kapatildi (`if False and ...`) | **1 FAIL** (D32 kapanis fsync yapti 0) |
+| Hepsi geri alindi | **edm 216 / ejc 154 / s15 345, 0 FAIL** |
 
 Gecici bozmalar geri alindi; kodda debug birakilmadi. Son satir, performans
 icin degistirilen kuyruk-yenileme yolunun **davranis** sozlesmesinin hala
@@ -7806,9 +7808,14 @@ yeniden acilis sonrasi kalicilik dogrulanir):
 
 Grup modunda en fazla `SegSyncEvery-1` kayit pencere icinde kalir; ACK oncesi
 ve rotasyon oncesi zorunlu flush vardir, bu yuzden onaylanmis olay crash'te
-kaybolmaz. Sonuc: 1.000 olay/sn hedefi **varsayilan kayipsiz politikayla da
-tutuyor**; grup modu daha yuksek hiz isteyenler icin istege bagli bir
-penceredir, zorunluluk degil.
+kaybolmaz. Ayrica **normal kapanista** (destructor) bekleyen kuyruk fsync
+edilir: kapanis kaybi yalniz surec/OS cokmesiyle, yani fsync penceresiyle
+sinirlidir; okuma yollari (POLL vb.) kuyrugu BOSALTMAZ, pencere yalniz sayac/
+zaman esigi, ACK, rotasyon ve kapanis ile kapanir (D30/D32). Testler fsync'in
+gercekten yapildigini birimdeki `VdbEventFsyncs` tanilama sayaciyla dogrular
+(D32: kapanis fsync yapti); sayac uretimde yalniz artan bir sayacidir. Sonuc: 1.000
+olay/sn hedefi **varsayilan kayipsiz politikayla da tutuyor**; grup modu daha
+yuksek hiz isteyenler icin istege bagli bir penceredir, zorunluluk degil.
 
 Hiz hedefleri (guncel):
 
@@ -7824,7 +7831,7 @@ Hiz hedefleri (guncel):
 ### 20.8 Kapilar ve derleyiciler
 
 - `gates_full7`: 91 kapi PASS, RC 0, FAIL/SKIP yok.
-- Uc derleyici: Windows 3.2.4, Windows 3.2.2, WSL 3.2.2 -> edm 205, ejc 154,
+- Uc derleyici: Windows 3.2.4, Windows 3.2.2, WSL 3.2.2 -> edm 216, ejc 154,
   s15 345, hepsi 0 FAIL.
 
 ### 20.9 Kapsam disi (acikca)
