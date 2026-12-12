@@ -155,10 +155,26 @@ type
     { Rotasyon esigi. Varsayilan VDB_EV_SEG_MAX_BYTES; isletim ve testler
       icin ayarlanabilir (govde/sozlesme degismez, yalniz segment boyu). }
     FSegMaxBytes: Integer;
+    { SKILL21 §3 dayaniklilik politikasi. 1 = her kayitta fsync (varsayilan,
+      kayipsiz). >1 = grup: fsync her N kayitta bir yapilir; en fazla N-1
+      kayit "pencere" icinde kalir. Pencere yalniz fsync EDILMEMIS kuyrugu
+      kapsar; ACK edilmis (yani okunmus) kayitlarin kaybi soz konusu degildir
+      cunku ACK oncesi fsync zorunludur. }
+    FSegSyncEvery: Integer;
+    FSegSyncMs: Integer;
+    FSegUnsynced: Integer;
+    FSegLastSyncMs: QWord;
+    { Aktif segmentin YAZMA akisi acik tutulur. Olculen: ayni dosyayi her
+      publish'te yeniden acip kapatmak Windows'ta ~5 ms; acik akista yaz+fsync
+      ~0,3 ms. Akis yalniz segment degisince kapatilir. }
+    FSegStream: TFileStream;
+    FSegStreamNo: Integer;
     FLogPath: string;
     { SKILL21 §3.2: kanal -> seq indeksi. Yalniz hizlandirma icindir;
       bozulursa/logla uyusmazsa gunlukten yeniden uretilir. }
     FChanIdx: TVdbChanSeqArray;
+    function SegSyncDue: Boolean;
+    function SegFlush(out AErr: string): Boolean;
     procedure SegInitPaths;
     function SegIsBaseLog: Boolean;
     function SegPath(ANo: Integer): string;
@@ -181,6 +197,8 @@ type
     function SegRefreshTail(out AErr: string): Boolean;
     function SegAppend(const AEv: TVdbEvent; out AErr: string): Boolean;
     function SegRotate(out AErr: string): Boolean;
+    procedure SegCloseStream;
+    function SegOpenStream(out AErr: string): Boolean;
     function BeginAppend(out AGuard: TVdbStoreLock; out AErr: string): Boolean;
     procedure ResolvePaths;
     function GenSubDir(AGen: Int64): string;
@@ -214,6 +232,7 @@ type
   public
     constructor Create(const AEventsPath, ASubsPath: string;
       const AKey: TBytes = nil);
+    destructor Destroy; override;
     { Iki dosyayi da okur. Dosya yoksa bos (hata degil). Bozuk satir,
       azalan seq veya gunlugun ilerisinde imlec -> False + LastError.
       Sifreli depoda duz metin dosya ancak AMigratePlain=True ise kabul
@@ -264,6 +283,18 @@ type
     { SKILL21 §3: segment rotasyon esigi (bayt). Yayinlanan kayitlar bu
       boyu asinca yeni segment acilir. 0 veya negatif = varsayilan. }
     property SegMaxBytes: Integer read FSegMaxBytes write FSegMaxBytes;
+    { SKILL21 §3: kac kayitta bir fsync. 1 (varsayilan) = her kayit kalici.
+      >1 = grup dayanikliligi; PUBLISH fsync'i bekletir, en fazla
+      SegSyncEvery-1 kayit pencere icinde kalir. }
+    property SegSyncEvery: Integer read FSegSyncEvery write FSegSyncEvery;
+    { Grup modunda ek zaman tabani: son fsync'ten bu kadar ms gecince
+      fsync yapilir (0 = kapali). }
+    property SegSyncIntervalMs: Integer read FSegSyncMs write FSegSyncMs;
+    { Henuz fsync edilmemis kayit sayisi (gozlem/teshis). }
+    property SegUnsyncedRecords: Integer read FSegUnsynced;
+    { Bekleyen kuyrugu hemen kalici hale getirir (grup modunda cagrilabilir).
+      Herhangi bir hata fail-closed raporlanir. }
+    function SegFlushNow(out AErr: string): Boolean;
   end;
 
 { Unix saniye (POLL/SHOW ciktilarinda kullanilir; testler de kullanir). }
@@ -583,16 +614,24 @@ begin
   EvDerive(AKey, FCrypto);
   FMigratedPlain := False;
   FSegMaxBytes := VDB_EV_SEG_MAX_BYTES;
+  FSegSyncEvery := 1;
+  FSegSyncMs := 0;
+  FSegUnsynced := 0;
+  FSegLastSyncMs := 0;
+  FSegStream := nil;
+  FSegStreamNo := 0;
   Seed;
   ResolvePaths;
 end;
 
 procedure TVdbEventStore.Seed;
-begin
-  SetLength(FEvents, 0);
+begin  SetLength(FEvents, 0);
   SetLength(FSubs, 0);
   FLastErr := '';
   FNextSeq := 1;
+  { FSegUnsynced BURADA sifirlanmaz: Seed her yazimda (LoadCore) calisir,
+    oysa fsync bekleyen kuyruk hala diske inmemistir. Sayac yalniz yeni
+    surec/nesne acilisinda (constructor) sifirdir. }
 end;
 
 function TVdbEventStore.LastError: string;
@@ -600,9 +639,58 @@ begin
   Result := FLastErr;
 end;
 
-function TVdbEventStore.LockPath: string;
+destructor TVdbEventStore.Destroy;
 begin
-  { Olay gunlugu ve abonelik defteri TEK kilidi paylasir: iki dosya
+  SegCloseStream;
+  inherited Destroy;
+end;
+
+procedure TVdbEventStore.SegCloseStream;
+begin
+  if FSegStream <> nil then
+  begin
+    try
+      FSegStream.Free;
+    except
+      { Kapanis hatasi yazma basarisini geri almaz. }
+    end;
+    FSegStream := nil;
+  end;
+  FSegStreamNo := 0;
+end;
+
+function TVdbEventStore.SegOpenStream(out AErr: string): Boolean;
+begin
+  Result := False;
+  AErr := '';
+  if FSegActiveNo <= 0 then
+  begin
+    AErr := 'aktif segment yok';
+    Exit;
+  end;
+  if (FSegStream <> nil) and (FSegStreamNo = FSegActiveNo) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  SegCloseStream;
+  try
+    FSegStream := TFileStream.Create(SegPath(FSegActiveNo),
+      fmOpenReadWrite or fmShareDenyNone);
+    FSegStreamNo := FSegActiveNo;
+  except
+    on E: Exception do
+    begin
+      SegCloseStream;
+      AErr := 'segment acilamadi: ' + E.Message;
+      Exit;
+    end;
+  end;
+  Result := True;
+end;
+
+function TVdbEventStore.LockPath: string;
+begin  { Olay gunlugu ve abonelik defteri TEK kilidi paylasir: iki dosya
     birlikte tutarli olmali, ayri kilitler kilit sirasi dogururdu. }
   Result := FEventsPath + '.lock';
 end;
@@ -858,6 +946,8 @@ begin
   if SegIsBaseLog and SegPresent then
   begin
     FSegMode := True;
+    { Disktan yeniden okuma: onbellekteki yazma akisi artik bayat. }
+    SegCloseStream;
     if not SegList(nos, lerr) then
     begin
       FLastErr := 'olay gunlugu: ' + lerr;
@@ -894,6 +984,7 @@ begin
   else
   begin
     FSegMode := False;
+    SegCloseStream;
     FSegActiveNo := 0;
     FSegActiveSize := 0;
     if not LoadOne(FEventsPath, VDB_EVENTS_MAGIC, VDB_EVENTS_ENC_MAGIC,
@@ -1878,13 +1969,17 @@ begin
       Exit;
     end;
     if FSegActiveNo <> nos[High(nos)] then
+    begin
+      SegCloseStream;
       FSegActiveNo := nos[High(nos)];
+    end;
     Result := True;
     Exit;
   end;
   if FSegMode then Exit(True);
   { Ilk kez: bellekteki tum olaylar segment 1'e ATOMIK olarak yazilir.
     Eski tek dosya SILINMEZ; yalniz artik okunmaz (segmentler onceliklidir). }
+  SegCloseStream;
   FSegActiveNo := 1;
   hdr := SegHeaderMagic + #10;
   sl := nil;
@@ -1920,6 +2015,10 @@ var
 begin
   Result := False;
   AErr := '';
+  { Onceki segmentte bekleyen kuyruk kalici olmadan numara ilerletilmez. }
+  if not SegFlush(AErr) then Exit;
+  { Eski segmentin yazma akisini kapatmadan yeni numaraya gecmeyiz. }
+  SegCloseStream;
   Inc(FSegActiveNo);
   hdr := SegHeaderMagic + #10;
   try
@@ -1938,14 +2037,80 @@ begin
       Exit;
     end;
   end;
+  FSegUnsynced := 0;
+  FSegLastSyncMs := GetTickCount64;
   Result := True;
+end;
+
+{ SKILL21 §3: fsync zamanlamasi. Varsayilan (SegSyncEvery=1) her kayitta
+  kalicidir; grup modunda sayac veya zaman esigi tetikler. }
+function TVdbEventStore.SegSyncDue: Boolean;
+begin
+  Result := False;
+  if FSegUnsynced <= 0 then Exit;
+  if FSegSyncEvery <= 1 then
+  begin
+    Result := True;
+    Exit;
+  end;
+  if FSegUnsynced >= FSegSyncEvery then
+  begin
+    Result := True;
+    Exit;
+  end;
+  if (FSegSyncMs > 0) and
+     (Int64(GetTickCount64) - Int64(FSegLastSyncMs) >= FSegSyncMs) then
+    Result := True;
+end;
+
+{ Bekleyen kuyrugu diske indirir. Kilit gerekmez: yalniz kendi actigimiz
+  segment dosyasinin OS tamponunu bosaltir. }
+function TVdbEventStore.SegFlush(out AErr: string): Boolean;
+var
+  fs: TFileStream;
+  own: Boolean;
+begin
+  Result := True;
+  AErr := '';
+  if (FSegUnsynced <= 0) or (FSegActiveNo = 0) then Exit;
+  own := False;
+  fs := nil;
+  try
+    if (FSegStream <> nil) and (FSegStreamNo = FSegActiveNo) then
+      fs := FSegStream
+    else
+    begin
+      fs := TFileStream.Create(SegPath(FSegActiveNo),
+        fmOpenReadWrite or fmShareDenyNone);
+      own := True;
+    end;
+    try
+      VDbFlushStream(fs);
+    finally
+      if own then fs.Free;
+    end;
+  except
+    on E: Exception do
+    begin
+      AErr := 'segment flush edilemedi: ' + E.Message;
+      Result := False;
+      Exit;
+    end;
+  end;
+  FSegUnsynced := 0;
+  FSegLastSyncMs := GetTickCount64;
+end;
+
+function TVdbEventStore.SegFlushNow(out AErr: string): Boolean;
+begin
+  Result := SegFlush(AErr);
 end;
 
 function TVdbEventStore.SegAppend(const AEv: TVdbEvent;
   out AErr: string): Boolean;
 var
   line: RawByteString;
-  fs: TFileStream;
+  sz: Int64;
 begin
   Result := False;
   AErr := '';
@@ -1955,24 +2120,30 @@ begin
   line := SegFrame(AEv, AErr);
   if AErr <> '' then Exit;
   try
-    fs := TFileStream.Create(SegPath(FSegActiveNo),
-      fmOpenReadWrite or fmShareDenyNone);
-    try
-      if fs.Size <> FSegActiveSize then
-      begin
-        AErr := 'segment boyu beklenenden farkli';
-        Exit;
-      end;
-      fs.Seek(0, soEnd);
-      fs.WriteBuffer(line[1], Length(line));
-      VDbFlushStream(fs);
-      Inc(FSegActiveSize, Length(line));
-    finally
-      fs.Free;
+    if not SegOpenStream(AErr) then Exit;
+    { Baska surec araya kayit eklemis olabilir; boyu tazele. Kilit bizde
+      oldugu icin bu kontrol ile yazma arasina kimse giremez. }
+    sz := FSegStream.Size;
+    if sz <> FSegActiveSize then
+    begin
+      AErr := 'segment boyu beklenenden farkli';
+      Exit;
+    end;
+    FSegStream.Seek(0, soEnd);
+    FSegStream.WriteBuffer(line[1], Length(line));
+    Inc(FSegActiveSize, Length(line));
+    Inc(FSegUnsynced);
+    if SegSyncDue then
+    begin
+      VDbFlushStream(FSegStream);
+      FSegUnsynced := 0;
+      FSegLastSyncMs := GetTickCount64;
     end;
   except
     on E: Exception do
     begin
+      { Bozuk akisi birakma: sonraki yazim yeni bir handle acsin. }
+      SegCloseStream;
       AErr := 'segment yazilamadi: ' + E.Message;
       Exit;
     end;
@@ -1987,6 +2158,7 @@ var
   nos: TVdbIntArray;
   i: Integer;
   truncTo, start, sz: Int64;
+  r0, r1: QWord;
 begin
   Result := False;
   AErr := '';
@@ -2014,12 +2186,19 @@ begin
     start := 0;
     if nos[i] = FSegActiveNo then start := FSegActiveSize;
     sz := 0;
-    with TFileStream.Create(SegPath(nos[i]), fmOpenRead or fmShareDenyNone) do
-    try
-      sz := Size;
-    finally
-      Free;
-    end;
+    { Aktif segment zaten yazma icin ACIK: boyu ondan al. Ayni dosyayi
+      read-only yeniden acmak, yazma tutamagi acikken Windows'ta ~4 ms
+      (yazma onbellegini bosaltmaya zorluyor). }
+    if (nos[i] = FSegActiveNo) and (i = High(nos)) and
+       (FSegStream <> nil) and (FSegStreamNo = FSegActiveNo) then
+      sz := FSegStream.Size
+    else
+      with TFileStream.Create(SegPath(nos[i]), fmOpenRead or fmShareDenyNone) do
+      try
+        sz := Size;
+      finally
+        Free;
+      end;
     { Kendi yazdigimiz son segment hic degismediyse okunacak yeni bayt yok. }
     if (nos[i] = FSegActiveNo) and (i = High(nos)) and (sz = start) then
       Continue;
@@ -2029,13 +2208,17 @@ begin
     if truncTo >= 0 then
       if not EvTruncateTo(SegPath(nos[i]), truncTo, AErr) then Exit;
   end;
+  if FSegActiveNo <> nos[High(nos)] then SegCloseStream;
   FSegActiveNo := nos[High(nos)];
-  with TFileStream.Create(SegPath(FSegActiveNo), fmOpenRead or fmShareDenyNone) do
-  try
-    FSegActiveSize := Size;
-  finally
-    Free;
-  end;
+  if (FSegStream <> nil) and (FSegStreamNo = FSegActiveNo) then
+    FSegActiveSize := FSegStream.Size
+  else
+    with TFileStream.Create(SegPath(FSegActiveNo), fmOpenRead or fmShareDenyNone) do
+    try
+      FSegActiveSize := Size;
+    finally
+      Free;
+    end;
   Result := True;
 end;
 
@@ -2717,6 +2900,13 @@ begin
     Exit;
   end;
   try
+    { SKILL21 §3: ACK oncesi bekleyen segment kuyrugu KALICI hale getirilir.
+      Grup fsync modunda bile ACK edilen olaylar crash sonrasi kaybolmaz. }
+    if FSegMode and not SegFlush(lerr) then
+    begin
+      AErr := lerr;
+      Exit;
+    end;
     si := IndexOfSub(AName);
     if si < 0 then
     begin

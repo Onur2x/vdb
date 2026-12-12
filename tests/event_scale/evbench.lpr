@@ -508,6 +508,69 @@ begin
   end;
 end;
 
+{ ------------------------------------------- dayaniklilik politikasi fazi }
+{ Ayni is yuku, iki fsync politikasi: her kayit (1) ve grup (64).
+  Amac: grup fsync'in hiz kazancini ve pencere sinirini olcmek. }
+procedure PhaseDurability(const ABase: string);
+const
+  DUR_N = 2000;
+  MODES: array[0..1] of Integer = (1, 64);
+var
+  mi, i, sent: Integer;
+  dir, evPath, subsPath, err: string;
+  st: TVdbEventStore;
+  seq: Int64;
+  t0, total: Double;
+begin
+  for mi := 0 to 1 do
+  begin
+    dir := IncludeTrailingPathDelimiter(ABase) + 'dur_' + IntToStr(MODES[mi]);
+    PrepDir(dir);
+    evPath := IncludeTrailingPathDelimiter(dir) + VDB_EVENTS_FILE;
+    subsPath := IncludeTrailingPathDelimiter(dir) + VDB_SUBS_FILE;
+    sent := 0;
+    st := TVdbEventStore.Create(evPath, subsPath, nil);
+    try
+      st.SegSyncEvery := MODES[mi];
+      st.SegSyncIntervalMs := 0;
+      if not st.Load then
+      begin
+        Chk('DUR' + IntToStr(MODES[mi]) + ' yukleme', False, st.LastError);
+        Continue;
+      end;
+      t0 := NowMs;
+      for i := 1 to DUR_N do
+        if st.Publish('dur', MakePayload(i), 5000 + i, seq, err) then Inc(sent);
+      total := NowMs - t0;
+      if total < 1 then total := 1;
+      Csv('durability', MODES[mi], 'total_ms', total);
+      Csv('durability', MODES[mi], 'events_per_sec', sent * 1000.0 / total);
+      Csv('durability', MODES[mi], 'unsynced_at_end', st.SegUnsyncedRecords);
+      Chk('DUR' + IntToStr(MODES[mi]) + ' tum yayinlar kabul', sent = DUR_N,
+        IntToStr(sent));
+      Chk('DUR' + IntToStr(MODES[mi]) + ' pencere siniri',
+        st.SegUnsyncedRecords < MODES[mi],
+        IntToStr(st.SegUnsyncedRecords));
+      Writeln(Format('  fsync her %-3d kayit | %d yayin %8.1f ms | ' +
+        '%7.1f olay/sn | kuyruk %d', [MODES[mi], sent, total,
+        sent * 1000.0 / total, st.SegUnsyncedRecords]));
+      if st.SegUnsyncedRecords > 0 then
+        Chk('DUR' + IntToStr(MODES[mi]) + ' flush', st.SegFlushNow(err), err);
+    finally
+      st.Free;
+    end;
+    st := TVdbEventStore.Create(evPath, subsPath, nil);
+    try
+      Chk('DUR' + IntToStr(MODES[mi]) + ' yeniden acilis', st.Load,
+        st.LastError);
+      Chk('DUR' + IntToStr(MODES[mi]) + ' tum olaylar kalici',
+        st.EventCount = DUR_N, IntToStr(st.EventCount));
+    finally
+      st.Free;
+    end;
+  end;
+end;
+
 { ------------------------------------------------- paralel publisher fazi }
 procedure PhaseParallel(const ABase: string; AThreads: Integer);
 var
@@ -664,6 +727,9 @@ begin
   PhaseRate(base, 1);
   PhaseRate(base, 100);
   PhaseRate(base, 1000);
+
+  Writeln('--- fsync politikasi fazi (her kayit vs grup) ---');
+  PhaseDurability(base);
 
   Writeln('--- paralel publisher fazi ---');
   PhaseParallel(base, 4);

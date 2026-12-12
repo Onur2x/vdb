@@ -1370,6 +1370,152 @@ begin
   end;
 end;
 
+{ ------------------------------------------------------ D30..D31 §3 fsync }
+{ D30: dayaniklilik politikasi. Varsayilan her kayit kalicidir; grup
+  modunda pencere SINIRLI ve yalniz fsync edilmemis kuyruktur. ACK
+  bekleyen kuyrugu bosaltir. }
+procedure CaseSyncPolicy(const ADir: string);
+var
+  st: TVdbEventStore;
+  seq: Int64;
+  p: string;
+  f1, f2: Int64;
+  raw: RawByteString;
+  err: string;
+  ok: Boolean;
+  evs: TVdbEventArray;
+  cur, did, lease: Int64;
+  n: Integer;
+begin
+  PrepDir(ADir);
+  st := NewStore(ADir);
+  try
+    Chk('D30 yukleme', st.Load, st.LastError);
+    Chk('D30 varsayilan her kayit kalici', st.SegSyncEvery = 1,
+      IntToStr(st.SegSyncEvery));
+    Chk('D30 A', Pub(st, 'ch', 'A', 1000, seq));
+    Chk('D30 varsayilan modda bekleyen yok', st.SegUnsyncedRecords = 0,
+      IntToStr(st.SegUnsyncedRecords));
+    { Grup modu: sayac esige gelene kadar fsync yok. }
+    st.SegSyncEvery := 1000;
+    st.SegSyncIntervalMs := 0;
+    Chk('D30 B', Pub(st, 'ch', 'B', 1000, seq));
+    Chk('D30 C', Pub(st, 'ch', 'C', 1000, seq));
+    Chk('D30 grup modunda kuyruk acik', st.SegUnsyncedRecords = 2,
+      IntToStr(st.SegUnsyncedRecords));
+    Chk('D30 elle flush', st.SegFlushNow(err), err);
+    Chk('D30 flush sonrasi kuyruk bos', st.SegUnsyncedRecords = 0,
+      IntToStr(st.SegUnsyncedRecords));
+  finally
+    st.Free;
+  end;
+  p := LastSegPath(ADir);
+  f1 := Length(ReadFileRaw(p));
+  { Guc kesintisi: fsync noktasindan SONRA yazilan kuyruk kaybolur. }
+  st := NewStore(ADir);
+  try
+    Chk('D30 yeniden acilis', st.Load, st.LastError);
+    st.SegSyncEvery := 1000;
+    st.SegSyncIntervalMs := 0;
+    Chk('D30 D', Pub(st, 'ch', 'D', 1000, seq));
+    Chk('D30 E', Pub(st, 'ch', 'E', 1000, seq));
+    Chk('D30 kuyrukta 2 kayit', st.SegUnsyncedRecords = 2,
+      IntToStr(st.SegUnsyncedRecords));
+  finally
+    st.Free;
+  end;
+  raw := ReadFileRaw(p);
+  Chk('D30 kuyruk diske de yazildi (OS tamponu)', Length(raw) > f1,
+    IntToStr(Length(raw)));
+  WriteFileRaw(p, Copy(raw, 1, f1));
+  st := NewStore(ADir);
+  try
+    Chk('D30 crash sonrasi yukleme', st.Load, st.LastError);
+    Chk('D30 flush edilmis 3 olay kalir', st.EventCount = 3,
+      IntToStr(st.EventCount));
+  finally
+    st.Free;
+  end;
+  { Yarim kuyruk: fsync noktasindan sonra KISMI kayit (#10 yok). }
+  raw := ReadFileRaw(p);
+  f2 := Length(raw);
+  st := NewStore(ADir);
+  try
+    st.Load;
+    st.SegSyncEvery := 1000;
+    st.SegSyncIntervalMs := 0;
+    Chk('D30 F', Pub(st, 'ch', 'F', 1000, seq));
+    Chk('D30 G', Pub(st, 'ch', 'G', 1000, seq));
+  finally
+    st.Free;
+  end;
+  raw := ReadFileRaw(p);
+  WriteFileRaw(p, Copy(raw, 1, f2 + 9));
+  st := NewStore(ADir);
+  try
+    Chk('D30 kesik kuyruk temizlenir', st.Load, st.LastError);
+    Chk('D30 3 olay korunur', st.EventCount = 3, IntToStr(st.EventCount));
+  finally
+    st.Free;
+  end;
+  { ACK bekleyen kuyrugu kalici hale getirir: onaylanan olay kaybolmaz. }
+  st := NewStore(ADir);
+  try
+    st.Load;
+    st.SegSyncEvery := 1000;
+    st.SegSyncIntervalMs := 0;
+    Chk('D30 abonelik', DoSub(st, 's', 'ch', 1000));
+    for n := 1 to 2 do
+      Chk('D30 yayin ' + IntToStr(n), Pub(st, 'ch', 'H' + IntToStr(n), 1000,
+        seq));
+    Chk('D30 poll', PollEv(st, 's', 5, 1000, evs, cur, did, lease));
+    Chk('D30 ack oncesi kuyruk var', st.SegUnsyncedRecords > 0,
+      IntToStr(st.SegUnsyncedRecords));
+    Chk('D30 ack', DoAck(st, 's', did, 1000, ok));
+    Chk('D30 ack kuyrugu bosaltti', st.SegUnsyncedRecords = 0,
+      IntToStr(st.SegUnsyncedRecords));
+  finally
+    st.Free;
+  end;
+end;
+
+{ D31: rotasyon bekleyen kuyrugu once kalici yapar; yeni segment basligi
+  da kalicidir. Olaylar ve seq butunlugu korunur. }
+procedure CaseRotateFlush(const ADir: string);
+var
+  st: TVdbEventStore;
+  seq: Int64;
+  n: Integer;
+begin
+  PrepDir(ADir);
+  st := NewStore(ADir);
+  try
+    st.SegSyncEvery := 1000;
+    st.SegSyncIntervalMs := 0;
+    st.SegMaxBytes := 200;
+    Chk('D31 yukleme', st.Load, st.LastError);
+    for n := 1 to 12 do
+      Chk('D31 yayin ' + IntToStr(n), Pub(st, 'ch', 'R' + IntToStr(n), 1000,
+        seq));
+    Chk('D31 cok segment', SegCount(ADir) > 1, IntToStr(SegCount(ADir)));
+    { Grup modunda kuyruk esigi asmaz: en fazla SegSyncEvery-1 kayit. }
+    Chk('D31 kuyruk esigi asilmadi',
+      st.SegUnsyncedRecords < st.SegSyncEvery,
+      IntToStr(st.SegUnsyncedRecords) + '/' + IntToStr(st.SegSyncEvery));
+  finally
+    st.Free;
+  end;
+  st := NewStore(ADir);
+  try
+    Chk('D31 yeniden acilis', st.Load, st.LastError);
+    Chk('D31 12 olay korunur', st.EventCount = 12, IntToStr(st.EventCount));
+    Chk('D31 seq 1..12 bosluksuz', (st.EventCount = 12) and
+      (st.GetEvent(0).Seq = 1) and (st.GetEvent(11).Seq = 12));
+  finally
+    st.Free;
+  end;
+end;
+
 var
   base: string;
 begin
@@ -1406,6 +1552,8 @@ begin
   CaseSegMidBad(base + '_d27');
   CaseSegLegacy(base + '_d28');
   CaseSegIndex(base + '_d29');
+  CaseSyncPolicy(base + '_d30');
+  CaseRotateFlush(base + '_d31');
 
   Writeln;
   Writeln('SONUC: ', GPass, ' PASS, ', GFail, ' FAIL');

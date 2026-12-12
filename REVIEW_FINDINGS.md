@@ -7713,7 +7713,7 @@ disinda bozulma acilisi durdurur ve segment adi hata mesajinda gecer.
 
 ### 20.5 Testler
 
-`edm` 108 -> **160 kontrol** (D23..D29):
+`edm` 108 -> **205 kontrol** (D23..D31):
 
 | Test | Icerik |
 | --- | --- |
@@ -7724,6 +7724,8 @@ disinda bozulma acilisi durdurur ve segment adi hata mesajinda gecer.
 | D27 | son olmayan segmentte bozulma FAIL-CLOSED; hata segmenti isaret eder |
 | D28 | segment yoksa eski tek dosya okunur, SILINMEZ; ilk yazim tasir; icerik degismez |
 | D29 | kanal indeksi tam tarama ile birebir ayni; yeniden acilista tutarli |
+| D30 | dayaniklilik politikasi: varsayilan modda kuyruk bos; grup modunda kuyruk `SegSyncEvery` altinda kalir; `SegFlushNow` bosaltir; crash simulasyonunda fsync noktasindan sonrasi atilir, oncekiler kalir; kesik kuyruk kirpilir; ACK kuyrugu bosaltir |
+| D31 | rotasyon + flush + seq butunlugu; grup modunda kuyruk esigi asilmaz |
 
 `ejc` 127 -> **154 kontrol**: T6 (kesik kuyruk + disk dogrulamasi),
 T6b (#10'la biten bozuk kayit), T6c (rotasyon + arada bozulma), T6d (sifreli
@@ -7737,45 +7739,96 @@ segment tabanina tasindi.
 | --- | --- |
 | Segment CRC kontrolu `if False and ...` | **4 FAIL** (D26 x2, D27 x2) |
 | Kanal indeksi `if True then Exit` | **24 FAIL** (D1..D13 POLL/ACK zinciri), run RC 217 |
-| Her ikisi geri alindi | **160 PASS / 0 FAIL** |
+| `SegSyncDue` varsayilan modda `False` | **2 FAIL** (D30 varsayilan modda bekleyen yok, D30 grup modunda kuyruk acik) |
+| ACK oncesi `SegFlush` etkisiz (`if False and ...`) | **1 FAIL** (D30 ack kuyrugu bosaltti) |
+| Kuyruk yenileme atlandi (`i = High(nos)` -> hemen `Continue`) | **2 FAIL** (ejc T1 50 olay kalici 25/50, T2 50 olay kayipsiz 0/50) |
+| Hepsi geri alindi | **edm 205 / ejc 154 / s15 345, 0 FAIL** |
 
-Gecici bozmalar geri alindi; kodda debug birakilmadi.
+Gecici bozmalar geri alindi; kodda debug birakilmadi. Son satir, performans
+icin degistirilen kuyruk-yenileme yolunun **davranis** sozlesmesinin hala
+testlerle korundugunu gosterir: hizlandirma yalniz read-only yeniden acmayi
+kaldirir, disaridan gelen eklemeleri gorme yukunu kaldirmaz.
 
 ### 20.7 Benchmark (yeni)
 
 | N olay | yukleme | tasima (ilk publish) | steady p50 | steady p95 | segment | amp |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1.000 | 19 ms | 15 ms | 5 ms | 8 ms | 73,6 KB | x1,06 |
-| 10.000 | 41 ms | 46 ms | 5 ms | 14 ms | 741,6 KB | x1,07 |
-| 50.000 | 179 ms | 200 ms | 6 ms | 9 ms | 3.788,5 KB | x1,07 |
-| 100.000 | 379 ms | REDDEDILDI | - | - | 7.595,5 KB | - |
+| 1.000 | 10 ms | 12 ms | 0 ms | 2 ms | 73,6 KB | x1,06 |
+| 10.000 | 34 ms | 51 ms | 0 ms | 4 ms | 741,6 KB | x1,07 |
+| 50.000 | 196 ms | 209 ms | 1 ms | 1 ms | 3.788,5 KB | x1,07 |
+| 100.000 | 387 ms | REDDEDILDI | - | - | 7.595,5 KB | - |
 
 Yazma amplifikasyonu **x45.586 -> x1,07**. 100.000'de gunluk hala doludur
 (`VDB_EVENTS_MAX`), bu yuzden publish reddedilir.
 
-Hiz hedefleri (durust):
+#### 20.7.1 Gercek dar bogaz: yazma tutamagi acikken read-only yeniden acma
 
-| Hedef | Gerceklesen |
+Ilk segment surumunde publish basina ~5 ms olculdu. Batch fsync (grup
+dayanikliligi) bunu **degistirmedi** (6,47 -> 6,16 ms), yani maliyet fsync'te
+degildi. Mikro olcum (N=1000, ayni is):
+
+| Varyant | ms/op |
 | --- | --- |
-| 1 olay/sn | 1,2 /sn |
-| 100 olay/sn | 100,0 /sn |
-| 1.000 olay/sn | **171,4 /sn** (hedef tutmuyor) |
-| 4 paralel publisher x 20 | 981 ms duvar |
-| 16 paralel publisher x 20 | 3.878 ms duvar |
+| Acik dosyaya yaz + fsync | 0,297 |
+| Acik dosyaya yalniz yaz | 0,000 |
+| Her op: ac + yaz + kapat (fsync yok) | 4,797 |
+| Her op: ac + yaz + fsync + kapat | 5,047 |
+| Her op: yalniz ac + kapat | 0,016 |
 
-Kalan dar bogaz **kayit basina fsync** (~5 ms/publish, dayaniklilik
-politikasi). Append'in kendisi O(1); 1.000/sn icin grup dayanikliligi
-(batch fsync) gerekir, bu turda yapilmadi.
+Ilk sasirtan nokta: yalniz acmak 0,016 ms, ama acip **yazmak** 4,8 ms. Kok
+neden, segment dogrulamasinda dosyayi her publish'te read-only yeniden
+acmakti: yazma tutamagi acikken ayni dosyayi okumak icin acmak, Windows'ta
+yazma onbellegini bosaltmaya zorluyor (~4 ms). Profil bunu bolge bazinda
+dogruladi: `openSize=4067 us/op`, fsync ise `412 us/op`.
+
+Duzeltme (davranis ayni, yalniz maliyet):
+
+1. Aktif segmentin **yazma akisi acik tutulur** (`FSegStream`/`FSegStreamNo`);
+   yalniz segment numarasi degisince kapatilir.
+2. `SegRefreshTail` aktif segmentin boyunu **bu akistan** okur; read-only
+   yeniden acma yalniz yeni/eski segmentler icin yapilir.
+3. Disaridan gelen eklemeler yine gorulur: `FSegStream.Size` dosyanin gercek
+   boyunu verir, `sz > start` ise yeni kayitlar okunur. Bu yolun testlerle
+   korundugunu kirmizi kanitla gosterdik (asagida).
+
+Sonuc (ayni is, N=1000 -> 20.000): publish basina **0,52 ms**, **~1.900
+olay/sn**, olay sayisiyla BUYUMUYOR (O(n^2) yok).
+
+#### 20.7.2 Dayaniklilik fazi (fsync politikasi)
+
+`evbench` iki politikayi ayni is yukuyle olcer (2.000 olay, yayin kabulu ve
+yeniden acilis sonrasi kalicilik dogrulanir):
+
+| Politika | 2.000 olay | olay/sn | kuyruk |
+| --- | --- | --- | --- |
+| fsync her kayitta (`SegSyncEvery=1`, varsayilan) | 1.049 ms | **1.906,6** | 0 |
+| fsync her 64 kayitta (grup) | 389 ms | **5.141,4** | 16 |
+
+Grup modunda en fazla `SegSyncEvery-1` kayit pencere icinde kalir; ACK oncesi
+ve rotasyon oncesi zorunlu flush vardir, bu yuzden onaylanmis olay crash'te
+kaybolmaz. Sonuc: 1.000 olay/sn hedefi **varsayilan kayipsiz politikayla da
+tutuyor**; grup modu daha yuksek hiz isteyenler icin istege bagli bir
+penceredir, zorunluluk degil.
+
+Hiz hedefleri (guncel):
+
+| Hedef | Once | Sonra |
+| --- | --- | --- |
+| 1 olay/sn | 1,2 /sn | 1,2 /sn |
+| 100 olay/sn | 100,0 /sn | 100,0 /sn |
+| 1.000 olay/sn | 171,4 /sn (tutmuyor) | **999,4 /sn** |
+| steady p50 (50.000 olay) | 6 ms | 1 ms |
+| 4 paralel publisher x 20 | 1.070 ms | 784 ms |
+| 16 paralel publisher x 20 | 4.347 ms | 2.818 ms |
 
 ### 20.8 Kapilar ve derleyiciler
 
 - `gates_full7`: 91 kapi PASS, RC 0, FAIL/SKIP yok.
-- Uc derleyici: Windows 3.2.4, Windows 3.2.2, WSL 3.2.2 -> edm 160, ejc 154,
+- Uc derleyici: Windows 3.2.4, Windows 3.2.2, WSL 3.2.2 -> edm 205, ejc 154,
   s15 345, hepsi 0 FAIL.
 
 ### 20.9 Kapsam disi (acikca)
 
-- Grup dayanikliligi / batch fsync yok; hedef 1.000 olay/sn tutmuyor.
 - Eski segment compaction ve periyodik checkpoint yok; `VDB_EVENTS_MAX`
   siniri ve dolu gunlukte fail-closed davranisi korunuyor.
 - Bellek ici kanal indeksi acilista tam tarama ile kurulur; kalici (diskte)
