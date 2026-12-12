@@ -7803,8 +7803,11 @@ yeniden acilis sonrasi kalicilik dogrulanir):
 
 | Politika | 2.000 olay | olay/sn | kuyruk |
 | --- | --- | --- | --- |
-| fsync her kayitta (`SegSyncEvery=1`, varsayilan) | 1.049 ms | **1.906,6** | 0 |
-| fsync her 64 kayitta (grup) | 389 ms | **5.141,4** | 16 |
+| fsync her kayitta (`SegSyncEvery=1`, varsayilan) | 1.049-1.164 ms | **1.719-1.907** | 0 |
+| fsync her 64 kayitta (grup) | 389-468 ms | **4.274-5.141** | 16 |
+
+Aralik, ayni makinede tekrarlanan kosularin gercek sacilmasidir; kazancin
+yonu (grup ~2,5x) her kosuda ayni.
 
 Grup modunda en fazla `SegSyncEvery-1` kayit pencere icinde kalir; ACK oncesi
 ve rotasyon oncesi zorunlu flush vardir, bu yuzden onaylanmis olay crash'te
@@ -7823,10 +7826,14 @@ Hiz hedefleri (guncel):
 | --- | --- | --- |
 | 1 olay/sn | 1,2 /sn | 1,2 /sn |
 | 100 olay/sn | 100,0 /sn | 100,0 /sn |
-| 1.000 olay/sn | 171,4 /sn (tutmuyor) | **999,4 /sn** |
+| 1.000 olay/sn | 171,4 /sn (tutmuyor) | **999,2-999,4 /sn** |
 | steady p50 (50.000 olay) | 6 ms | 1 ms |
-| 4 paralel publisher x 20 | 1.070 ms | 784 ms |
-| 16 paralel publisher x 20 | 4.347 ms | 2.818 ms |
+| 4 paralel publisher x 20 | 981-1.070 ms | 784-1.146 ms |
+| 16 paralel publisher x 20 | 3.878-4.347 ms | 2.818-4.179 ms |
+
+Paralel olcumler kosudan kosuya belirgin sacilir (tek-thread referans taban
+cizgisi ayni kosuda 48-58 ms). Tek-thread steady hiz ve hedef yakalama
+kararlidir; paralel duvar sureleri yalniz yon gosterir.
 
 ### 20.8 Kapilar ve derleyiciler
 
