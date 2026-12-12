@@ -64,6 +64,18 @@ const
     paketinin (lease) gecerlilik suresi; sure dolunca olaylar YENI kimlikle
     yeniden teslim edilir (at-least-once). }
   VDB_EV_DELIVERY_LEASE_SEC = 60;
+  { SKILL21 §2: iki dosyali (events + subs) migration'in ATOMIK olmasi icin
+    tek aktif-generation pointer. Aktif generation yoksa ESKI tek-dosya
+    bicimi (VDBEVENTS 1 / VDBEVTENC 1) kullanilir; yeni generation
+    dizinindeki dosyalar AYNI bicimdir, yalniz yol degisir. Dosya sistemi
+    iki replace'i atomik yapamadigi icin surum secimi tek pointer'dan olur. }
+  VDB_EV_GEN_DIR = 'vdb_events.gen';
+  VDB_EV_GEN_ACTIVE = 'ACTIVE';
+  VDB_EV_GEN_MANIFEST = 'manifest.txt';
+  VDB_EV_GEN_EVENTS = 'events';
+  VDB_EV_GEN_SUBS = 'subs';
+  VDB_EV_ACTIVE_MAGIC = 'VDBEVACT 1';
+  VDB_EV_MANIFEST_MAGIC = 'VDBEVGEN 1';
 
 type
   { Amac-bagli anahtar turetimi (VDbChangeLog ile ayni desen). }
@@ -111,6 +123,20 @@ type
     { SKILL16: amac-bagli anahtar (bos = duz metin defter, eski davranis). }
     FCrypto: TVdbEvCrypto;
     FMigratedPlain: Boolean;
+    { SKILL21 §2: aktif generation modeli. FActiveGen = 0 ise eski tek
+      dosya bicimi; > 0 ise dosyalar FGenDir/g-<N>/ altindadir. }
+    FBaseDir: string;
+    FGenDir: string;
+    FActiveGen: Int64;
+    FResolveErr: string;
+    procedure ResolvePaths;
+    function GenSubDir(AGen: Int64): string;
+    function ActivePath: string;
+    function ManifestPath(AGen: Int64): string;
+    function ReadActiveGen(out AGen: Int64): Boolean;
+    function WriteActiveGen(AGen: Int64; out AErr: string): Boolean;
+    function WriteManifest(AGen: Int64; AState: string; out AErr: string): Boolean;
+    function PurgePlaintextArtifacts(out AErr: string): Boolean;
     function IndexOfSub(const AName: string): Integer;
     procedure Seed;
     { SKILL16: mutasyonun TAMAMI ortak kilit altinda ve diskten TAZE
@@ -263,6 +289,25 @@ begin
   SetLength(Result, Length(S));
   for i := 1 to Length(S) do
     Result[i - 1] := Ord(S[i]);
+end;
+
+{ SKILL21 §2: generation manifesti icin dosya boyutu (dosya yoksa 0). }
+function EvFileSize64(const APath: string): Int64;
+var
+  fs: TFileStream;
+begin
+  Result := 0;
+  if not FileExists(APath) then Exit;
+  try
+    fs := TFileStream.Create(APath, fmOpenRead or fmShareDenyNone);
+    try
+      Result := fs.Size;
+    finally
+      fs.Free;
+    end;
+  except
+    Result := 0;
+  end;
 end;
 
 function EvBytesStr(const B: TBytes): string;
@@ -468,9 +513,14 @@ begin
   inherited Create;
   FEventsPath := AEventsPath;
   FSubsPath := ASubsPath;
+  { SKILL21 §2: generation dizini, defter dosyalarinin bulundugu dizinin
+    altindadir. ACTIVE varsa yollar generation'a cevrilir. }
+  FBaseDir := ExtractFileDir(AEventsPath);
+  FGenDir := IncludeTrailingPathDelimiter(FBaseDir) + VDB_EV_GEN_DIR;
   EvDerive(AKey, FCrypto);
   FMigratedPlain := False;
   Seed;
+  ResolvePaths;
 end;
 
 procedure TVdbEventStore.Seed;
@@ -693,6 +743,14 @@ var
 begin
   { SKILL16 §1.1: Load de ortak kilitten gecer. Kilit zaten bu surecte
     tutuluyorsa (BeginWrite/Migrate icinden) ikinci kez istenmez. }
+  { SKILL21 §2: ACTIVE bozuksa kilitten ONCE fail-closed: kilit yolu da
+    gecersiz generation dizinini gosterir, kilit hatasi asil nedeni
+    gizlerdi. }
+  if FResolveErr <> '' then
+  begin
+    FLastErr := FResolveErr;
+    Exit(False);
+  end;
   if VDbStoreLockHeld(LockPath) then
     Exit(LoadCore(AMigratePlain));
   if not AcquireLock(guard, lerr) then
@@ -718,6 +776,14 @@ begin
   Result := False;
   FLastErr := '';
   FMigratedPlain := False;
+  { SKILL21 §2: ACTIVE dosyasi bozuksa hangi surumun etkin oldugu
+    BILINEMEZ; sessizce eski tek-dosya bicimine dusmek yanlis veri
+    okumak demektir -> fail-closed. }
+  if FResolveErr <> '' then
+  begin
+    FLastErr := FResolveErr;
+    Exit;
+  end;
   Seed;
 
   { --- 1) olay gunlugu --- }
@@ -900,6 +966,13 @@ var
 begin
   { SKILL16 §2: migration'in tamami tek kilit altinda. Aksi halde arada
     yayinlanan olay, okuma ile yazim arasinda KAYBOLURDU. }
+  { SKILL21 §2: ACTIVE bozuksa kilitten once fail-closed (asil nedeni
+    kilit hatasi gizlemesin). }
+  if FResolveErr <> '' then
+  begin
+    AErr := FResolveErr;
+    Exit(False);
+  end;
   if VDbStoreLockHeld(LockPath) then
     Exit(MigratePlaintextCore(AErr));
   if not AcquireLock(guard, lerr) then
@@ -911,6 +984,195 @@ begin
     Result := MigratePlaintextCore(AErr);
   finally
     EndWrite(guard);
+  end;
+end;
+
+function TVdbEventStore.GenSubDir(AGen: Int64): string;
+begin
+  Result := IncludeTrailingPathDelimiter(FGenDir) + Format('g-%.6d', [AGen]) +
+    PathDelim;
+end;
+
+function TVdbEventStore.ActivePath: string;
+begin
+  Result := IncludeTrailingPathDelimiter(FGenDir) + VDB_EV_GEN_ACTIVE;
+end;
+
+function TVdbEventStore.ManifestPath(AGen: Int64): string;
+begin
+  Result := GenSubDir(AGen) + VDB_EV_GEN_MANIFEST;
+end;
+
+procedure TVdbEventStore.ResolvePaths;
+var
+  sl: TStringList;
+  n: Int64;
+  ln: string;
+begin
+  FActiveGen := 0;
+  FResolveErr := '';
+  if not FileExists(ActivePath) then Exit;   // eski tek-dosya bicimi
+  sl := TStringList.Create;
+  try
+    try
+      sl.LoadFromFile(ActivePath);
+    except
+      on E: Exception do
+      begin
+        FResolveErr := 'aktif generation dosyasi okunamadi: ' + E.Message;
+        Exit;
+      end;
+    end;
+    if (sl.Count < 2) or (Trim(sl[0]) <> VDB_EV_ACTIVE_MAGIC) then
+    begin
+      FResolveErr := 'aktif generation basligi gecersiz';
+      Exit;
+    end;
+    ln := Trim(sl[1]);
+    if Copy(ln, 1, Length('generation=')) <> 'generation=' then
+    begin
+      FResolveErr := 'aktif generation satiri gecersiz';
+      Exit;
+    end;
+    n := StrToInt64Def(Copy(ln, Length('generation=') + 1, MaxInt), -1);
+    if n <= 0 then
+    begin
+      FResolveErr := 'aktif generation numarasi gecersiz';
+      Exit;
+    end;
+    FActiveGen := n;
+    FEventsPath := GenSubDir(n) + VDB_EV_GEN_EVENTS;
+    FSubsPath := GenSubDir(n) + VDB_EV_GEN_SUBS;
+    { SKILL21 §2: ACTIVE yalniz iki dosya da yazildiktan sonra yazilir.
+      Dosyalardan biri yoksa surum secilemez; sessizce bos defter acmak
+      yerine FAIL-CLOSED. }
+    if (not FileExists(FEventsPath)) or (not FileExists(FSubsPath)) then
+    begin
+      FResolveErr := 'aktif generation dosyalari eksik: ' + GenSubDir(n);
+      Exit;
+    end;
+  finally
+    sl.Free;
+  end;
+end;
+
+function TVdbEventStore.ReadActiveGen(out AGen: Int64): Boolean;
+var
+  sl: TStringList;
+  n: Int64;
+  ln: string;
+begin
+  Result := False;
+  AGen := 0;
+  if not FileExists(ActivePath) then Exit;
+  sl := TStringList.Create;
+  try
+    try
+      sl.LoadFromFile(ActivePath);
+    except
+      Exit;
+    end;
+    if (sl.Count < 2) or (Trim(sl[0]) <> VDB_EV_ACTIVE_MAGIC) then Exit;
+    ln := Trim(sl[1]);
+    if Copy(ln, 1, Length('generation=')) <> 'generation=' then Exit;
+    n := StrToInt64Def(Copy(ln, Length('generation=') + 1, MaxInt), -1);
+    if n <= 0 then Exit;
+    AGen := n;
+    Result := True;
+  finally
+    sl.Free;
+  end;
+end;
+
+function TVdbEventStore.WriteActiveGen(AGen: Int64; out AErr: string): Boolean;
+var
+  sl: TStringList;
+begin
+  AErr := '';
+  if not ForceDirectories(FGenDir) then
+  begin
+    AErr := 'generation dizini olusturulamadi: ' + FGenDir;
+    Exit(False);
+  end;
+  sl := TStringList.Create;
+  try
+    sl.Add(VDB_EV_ACTIVE_MAGIC);
+    sl.Add('generation=' + IntToStr(AGen));
+    { TEK atomik pointer degisikligi: tum surum secimi bu dosyadan. }
+    Result := VDbStoreWriteLines(ActivePath, sl, AErr);
+  finally
+    sl.Free;
+  end;
+end;
+
+function TVdbEventStore.WriteManifest(AGen: Int64; AState: string;
+  out AErr: string): Boolean;
+var
+  sl: TStringList;
+  lastSeq: Int64;
+begin
+  AErr := '';
+  if Length(FEvents) > 0 then lastSeq := FEvents[High(FEvents)].Seq
+  else lastSeq := 0;
+  sl := TStringList.Create;
+  try
+    sl.Add(VDB_EV_MANIFEST_MAGIC);
+    sl.Add('generation=' + IntToStr(AGen));
+    sl.Add('state=' + AState);
+    sl.Add('events_bytes=' + IntToStr(
+      EvFileSize64(GenSubDir(AGen) + VDB_EV_GEN_EVENTS)));
+    sl.Add('subs_bytes=' + IntToStr(
+      EvFileSize64(GenSubDir(AGen) + VDB_EV_GEN_SUBS)));
+    sl.Add('last_seq=' + IntToStr(lastSeq));
+    Result := VDbStoreWriteLines(ManifestPath(AGen), sl, AErr);
+  finally
+    sl.Free;
+  end;
+end;
+
+function TVdbEventStore.PurgePlaintextArtifacts(out AErr: string): Boolean;
+var
+  cand: TStringList;
+  i, rc: Integer;
+  sr: TSearchRec;
+  base, prefix: string;
+begin
+  Result := False;
+  AErr := '';
+  if FBaseDir <> '' then base := IncludeTrailingPathDelimiter(FBaseDir)
+  else base := '';
+  cand := TStringList.Create;
+  try
+    { Yalniz migration'in KENDI urettigi acik metin defterleri ve bunlarin
+      yan dosyalari silinir; baska hicbir dosyaya dokunulmaz. }
+    cand.Add(base + VDB_EVENTS_FILE);
+    cand.Add(base + VDB_SUBS_FILE);
+    cand.Add(base + VDB_EVENTS_FILE + '.bak');
+    cand.Add(base + VDB_SUBS_FILE + '.bak');
+    for i := 0 to 1 do
+    begin
+      if i = 0 then prefix := base + VDB_EVENTS_FILE + '.'
+      else prefix := base + VDB_SUBS_FILE + '.';
+      rc := FindFirst(prefix + '*.tmp', faAnyFile, sr);
+      if rc = 0 then
+      begin
+        repeat
+          if (sr.Name <> '.') and (sr.Name <> '..') then
+            cand.Add(base + sr.Name);
+        until FindNext(sr) <> 0;
+        FindClose(sr);
+      end;
+    end;
+    for i := 0 to cand.Count - 1 do
+      if FileExists(cand[i]) then
+        if not DeleteFile(cand[i]) then
+        begin
+          AErr := 'acik metin artik silinemedi: ' + cand[i];
+          Exit;
+        end;
+    Result := True;
+  finally
+    cand.Free;
   end;
 end;
 
@@ -942,6 +1204,9 @@ begin
 end;
 
 function TVdbEventStore.MigratePlaintextCore(out AErr: string): Boolean;
+var
+  g, nEv, nSub, lastSeq: Int64;
+  origEv, origSb: string;
 begin
   Result := False;
   AErr := '';
@@ -950,42 +1215,120 @@ begin
     AErr := 'migration icin anahtar gerekli (depo duz metin)';
     Exit;
   end;
+  if FResolveErr <> '' then
+  begin
+    AErr := FResolveErr;
+    Exit;
+  end;
+  if FActiveGen > 0 then
+  begin
+    { Generation modeline zaten gecilmis: veriye DOKUNULMAZ. Bellekteki
+      kopya bayat olabilir; cagiran taraf icerigi gorebilsin diye yukle. }
+    if not StoreEncrypted then
+    begin
+      AErr := 'aktif generation var ama defter sifreli degil';
+      Exit;
+    end;
+    if not LoadCore(False) then
+    begin
+      AErr := 'generation okunamadi: ' + FLastErr;
+      Exit;
+    end;
+    Result := True;
+    Exit;
+  end;
+
+  { 1) Iki acik metin defteri tek kilit altinda guvenli okunur. }
   if not LoadCore(True) then
   begin
     AErr := 'migration okunamadi: ' + FLastErr;
     Exit;
   end;
+  nEv := Length(FEvents);
+  if nEv > 0 then lastSeq := FEvents[High(FEvents)].Seq else lastSeq := 0;
+  nSub := Length(FSubs);
+
+  { 2) Yeni sifreli surum AYRI generation dizinine yazilir; eski dosyalar
+    yerinde kalir, yani yarim kalan migration veri kaybetmez. }
+  g := FActiveGen + 1;
+  if not ForceDirectories(GenSubDir(g)) then
+  begin
+    AErr := 'generation dizini olusturulamadi: ' + GenSubDir(g);
+    Exit;
+  end;
+  origEv := FEventsPath;
+  origSb := FSubsPath;
+  FEventsPath := GenSubDir(g) + VDB_EV_GEN_EVENTS;
+  FSubsPath := GenSubDir(g) + VDB_EV_GEN_SUBS;
   if not SaveEventsCore then
   begin
-    AErr := 'migration yazilamadi: ' + FLastErr;
+    FEventsPath := origEv;
+    FSubsPath := origSb;
+    AErr := 'generation olay dosyasi yazilamadi: ' + FLastErr;
     Exit;
   end;
   if not SaveSubsCore then
   begin
-    AErr := 'migration yazilamadi: ' + FLastErr;
+    FEventsPath := origEv;
+    FSubsPath := origSb;
+    AErr := 'generation abonelik dosyasi yazilamadi: ' + FLastErr;
     Exit;
   end;
-  { SKILL16 (duzeltme): VDbStoreWriteLines yeni dosyayi yazarken ONCEKI ana
-    dosyayi ".bak"a kopyalar. Ilk yazimda onceki dosya HALA DUZ METIN
-    oldugu icin ".bak" sifreli depoda duz metin sizintisi olurdu (dosya
-    silme yok kurali geregi .bak da silinmez). Ikinci yazim ".bak"i sifreli
-    ana dosyanin kopyasi yapar; boylece depo butunuyle sifreli kalir. }
-  if not SaveEventsCore then
-  begin
-    AErr := 'migration yedegi yazilamadi: ' + FLastErr;
-    Exit;
-  end;
-  if not SaveSubsCore then
-  begin
-    AErr := 'migration yedegi yazilamadi: ' + FLastErr;
-    Exit;
-  end;
-  { Yazimdan sonra sifreli bicimle yeniden okuyup dogrula. }
+
+  { 3) Yazilan generation yeniden okunur: MAC dogrulamasi ve icerik
+    karsilastirmasi (sayi + son seq) burada yapilir. }
   if not LoadCore(False) then
   begin
-    AErr := 'migration dogrulanamadi: ' + FLastErr;
+    FEventsPath := origEv;
+    FSubsPath := origSb;
+    AErr := 'generation dogrulanamadi: ' + FLastErr;
     Exit;
   end;
+  if (Int64(Length(FEvents)) <> nEv) or (Int64(Length(FSubs)) <> nSub) then
+  begin
+    FEventsPath := origEv;
+    FSubsPath := origSb;
+    AErr := Format('generation sayilari uyusmuyor (olay %d -> %d, abonelik %d -> %d)',
+      [nEv, Int64(Length(FEvents)), nSub, Int64(Length(FSubs))]);
+    Exit;
+  end;
+  if (nEv > 0) and (FEvents[High(FEvents)].Seq <> lastSeq) then
+  begin
+    FEventsPath := origEv;
+    FSubsPath := origSb;
+    AErr := 'generation son seq uyusmuyor';
+    Exit;
+  end;
+
+  { 4) Manifest yazilir, ardindan TEK atomik pointer degisikligiyle yeni
+    surum etkin olur. Bu noktaya kadar hicbir sey etkin degildi. }
+  if not WriteManifest(g, 'complete', AErr) then
+  begin
+    FEventsPath := origEv;
+    FSubsPath := origSb;
+    AErr := 'generation manifesti yazilamadi: ' + AErr;
+    Exit;
+  end;
+  if not WriteActiveGen(g, AErr) then
+  begin
+    FEventsPath := origEv;
+    FSubsPath := origSb;
+    AErr := 'aktif generation yazilamadi: ' + AErr;
+    Exit;
+  end;
+  FActiveGen := g;
+
+  { 5) Parent dizin fsync: pointer kaydi dayanikli olmadan eski acik metin
+    SILINMEZ (silinirse ve pointer kaybolursa veri kaybi olurdu). }
+  if not VDbFlushDir(FBaseDir) then
+  begin
+    AErr := 'dizin fsync basarisiz; acik metin dosyalari SILINMEDI';
+    Exit;
+  end;
+
+  { 6) Artik aktif olmayan acik metin defterleri silinir. }
+  if not PurgePlaintextArtifacts(AErr) then Exit;
+
   AErr := '';
   Result := True;
 end;

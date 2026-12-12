@@ -1053,6 +1053,7 @@ var
   key: TBytes;
   raw: string;
   bakBefore: string;
+  gen: string;
 begin
   dir := ARoot + 't9' + PathDelim;
   PrepDir(dir);
@@ -1104,21 +1105,23 @@ begin
   finally
     st.Free;
   end;
-  raw := ReadAll(dir + VDB_EVENTS_FILE);
+  { SKILL21 §2: migration sonrasi veri generation dizinindedir; eski duz
+    metin dosyalari ve .bak kalintilari SILINIR (acik metin sizintisi yok). }
+  Chk('T9 migration sonrasi eski olay dosyasi SILINDI',
+    not FileExists(dir + VDB_EVENTS_FILE));
+  Chk('T9 migration sonrasi eski abonelik dosyasi SILINDI',
+    not FileExists(dir + VDB_SUBS_FILE));
+  Chk('T9 migration sonrasi duz metin .bak yok',
+    not FileExists(dir + VDB_EVENTS_FILE + '.bak'));
+  Chk('T9 migration sonrasi abonelik .bak yok',
+    not FileExists(dir + VDB_SUBS_FILE + '.bak'));
+  gen := dir + VDB_EV_GEN_DIR + PathDelim + 'g-000001' + PathDelim;
+  Chk('T9 generation dizini var', DirectoryExists(gen));
+  raw := ReadAll(gen + VDB_EV_GEN_EVENTS) + ReadAll(gen + VDB_EV_GEN_SUBS);
   Chk('T9 migration sonrasi duz metin yok', Pos('ESKI-1', raw) = 0);
   Chk('T9 migration sonrasi sifreli baslik', Pos(VDB_EVENTS_ENC_MAGIC, raw) > 0);
-  { SKILL16: .bak da sifreli olmali. VDbStoreWriteLines yeni dosyayi
-    yazarken onceki ana dosyayi .bak'a kopyalar; tek yazimda .bak DUZ METIN
-    kalirdi (sifreli depoda sizinti). Ikinci yazim bunu kapatir. }
-  raw := ReadAll(dir + VDB_EVENTS_FILE + '.bak');
-  Chk('T9 migration sonrasi olay .bak var', FileExists(dir + VDB_EVENTS_FILE + '.bak'));
-  Chk('T9 migration sonrasi olay .bak duz metin degil',
-    Pos('ESKI-1', raw) = 0, '');
-  Chk('T9 migration sonrasi olay .bak sifreli baslik',
-    Pos(VDB_EVENTS_ENC_MAGIC, raw) > 0, '');
-  raw := ReadAll(dir + VDB_SUBS_FILE + '.bak');
-  Chk('T9 migration sonrasi abonelik .bak duz metin degil',
-    Pos(VDB_SUBS_MAGIC, raw) = 0, '');
+  Chk('T9 migration sonrasi abonelik sifreli baslik',
+    Pos(VDB_SUBS_ENC_MAGIC, raw) > 0);
   { Cocuk surecle migration + kill: eski ya da yeni gecerli, kayip yok. }
   dir2 := ARoot + 't9b' + PathDelim;
   PrepDir(dir2);
@@ -1536,6 +1539,7 @@ var
   err: string;
   seq: Int64;
   raised: Boolean;
+  gen: string;
 begin
   { (a) Duz metin depo hazirla: 1 olay + 1 abonelik. }
   dir := ARoot + 't19' + PathDelim;
@@ -1577,8 +1581,15 @@ begin
     be := nil;
   end;
 
-  { (c) Ham dosyada sir yok, sifreli baslik var. }
-  raw := ReadAll(dir + VDB_EVENTS_FILE) + ReadAll(dir + VDB_SUBS_FILE);
+  { (c) Ham dosyada sir yok, sifreli baslik var (SKILL21 §2: veri generation
+    dizininde; eski duz metin dosyalari silinir). }
+  Chk('T19 migration sonrasi eski olay dosyasi SILINDI',
+    not FileExists(dir + VDB_EVENTS_FILE));
+  Chk('T19 migration sonrasi eski abonelik dosyasi SILINDI',
+    not FileExists(dir + VDB_SUBS_FILE));
+  gen := dir + VDB_EV_GEN_DIR + PathDelim + 'g-000001' + PathDelim;
+  Chk('T19 generation dizini var', DirectoryExists(gen));
+  raw := ReadAll(gen + VDB_EV_GEN_EVENTS) + ReadAll(gen + VDB_EV_GEN_SUBS);
   Chk('T19 migration sonrasi sir ham dosyada YOK', Pos('MIG19SECRET', raw) = 0);
   Chk('T19 migration sonrasi sifreli baslik',
     Pos(VDB_EVENTS_ENC_MAGIC, raw) > 0);

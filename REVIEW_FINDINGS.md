@@ -7528,3 +7528,118 @@ sirayla ACK, sifreli depo, eski 6 alanli dosya uyumu ve SQL yuzeyi.
   ele alinmadi.
 - `ACK` yalniz abonelik basina tek acik teslimat tanir; paralel coklu
   teslimat (pencere) tasarimi bilincli olarak yok.
+
+## 19. SKILL21 §2 - MIGRATE EVENTS crash-safe generation ve manifest
+
+### 19.1 Sorun
+
+MIGRATE EVENTS iki dosyayi (`vdb_events.log`, `vdb_subs.txt`) tek islem
+gibi tasimiyordu. Eski uygulama once sifreli yaziyor, sonra `.bak` dosyasinin
+da sifreli olmasi icin **ayni dosyalari ikinci kez** yaziyordu. Iki dosya
+arasinda atomiklik yoktu:
+
+- Bir dosya tasinip digeri tasinmadan surec olurse yarim migration kaliyordu.
+- Ilk yazimda olusan `.bak` **duz metin** kopyaydi (ikinci yazim bunu
+  duzeltiyordu ama arada pencere vardi).
+- Hangi surumun gecerli oldugunu soyleyen tek bir kayit yoktu; acilis
+  "ana dosya"ya bakiyordu.
+
+### 19.2 Yeni sozlesme: tek aktif-generation pointer
+
+Kalici yerlesim:
+
+```text
+<db dizini>/
+  vdb_events.gen/
+    ACTIVE                 (VDBEVACT 1 + generation=<N>)
+    g-000001/
+      manifest.txt         (VDBEVGEN 1, generation, state, events_bytes,
+                            subs_bytes, last_seq)
+      events               (VDBEVTENC 1 - sifreli zarf)
+      subs                 (VDBEVTENC 1 - sifreli zarf)
+```
+
+- `ACTIVE` **yoksa** eski tek-dosya bicimi kullanilir (geriye uyumluluk).
+- `ACTIVE` varsa defter yollari `g-<N>` altina cevrilir; dosya **icerigi**
+  degismez (`VDBEVENTS 1` / `VDBEVTENC 1`), yalniz yol degisir.
+- `ACTIVE` bozuk veya gosterdigi generation dosyalari eksikse **fail-closed**;
+  sessizce duz metne veya bos deftere dusulmez.
+
+Migration akisi (dokuman §2.1'in 12 adimi):
+
+1. Migration kilidi (`TVdbStoreLock`) tum islem boyunca tutulur.
+2. Iki acik metin defter tek kilit altinda okunur (`LoadCore(True)`).
+3. Yeni sifreli surum **ayri** generation dizinine yazilir (`SaveEventsCore`,
+   `SaveSubsCore`); eski dosyalar yerinde kalir.
+4. Yazilan generation yeniden okunur: `EvDecryptLines` MAC'i dogrular.
+5. Olay sayisi, abonelik sayisi ve son seq karsilastirilir; uyusmazsa geri
+   alinir.
+6. `manifest.txt` yazilir (`state=complete`).
+7. **Tek atomik pointer degisikligi**: `ACTIVE` yazilir (`VDbStoreWriteLines`,
+   tmp + fsync + replace).
+8. Ana dizin fsync edilir (`VDbFlushDir`).
+9. Ancak bundan sonra eski duz metin dosyalari ve `.bak`/`.tmp` kalintilari
+   silinir (`PurgePlaintextArtifacts`).
+10. Ikinci MIGRATE idempotenttir: veriye dokunulmaz, bellege yuklenir.
+
+Silme politikasi yalniz migration'in **kendi** urettigi duz metin
+defterlerini kapsar; baska hicbir dosya silinmez. Dizin fsync basarisiz
+olursa duz metin dosyalari **silinmez** ve hata raporlanir.
+
+### 19.3 Testler (D14..D22)
+
+`tests/events_delivery_migration/edm.lpr` 56 -> **108 kontrol**:
+
+| Test | Icerik |
+| --- | --- |
+| D14 | migration sonrasi generation dizini + ACTIVE + manifest; eski duz metin dosyalari SILINMIS; sayilar ayni; yeniden acilis |
+| D15 | ikinci MIGRATE idempotent; yeni generation dizini acilmaz |
+| D16 | yarim migration (generation var, ACTIVE yok) yok sayilir; duz metin okunur; migration tekrar calisir |
+| D17 | ACTIVE var ama generation dosyalari yok -> fail-closed |
+| D18 | ACTIVE basligi bozuk -> fail-closed |
+| D19 | CANARY: migration sonrasi tum agacta (`*.log`, `.bak`, `.tmp`, generation) acik metin yok |
+| D20 | yanlis anahtar fail-closed |
+| D21 | generation dosyasinda tag satiri bozulunca MAC fail-closed |
+| D22 | migration sonrasi ayni surecte PUBLISH generation'a yazar; yeniden acilista korunur |
+
+7 kill noktasi icin ara durumlar testte dosya sistemi uzerinde **elle**
+kurulur (D16/D17/D18); uretim koduna test kancasi eklenmedi.
+
+### 19.4 Kirmizi -> yesil kanit
+
+`WriteActiveGen` cagrisi gecici olarak `or True` ile etkisizlestirildi:
+
+| Kosul | Sonuc (edm, 108 kontrol) |
+| --- | --- |
+| Aktif pointer yazimi devre disi | **13 FAIL** (D14 3, D15 1, D16 1, D19 2, D20 1, D21 1, D22 3), run RC 1 |
+| Aktif pointer acik | **108 PASS / 0 FAIL** |
+
+Kirmizi kanit, migration sonrasi temizlik ve CANARY iddialarinin gercekten
+pointer'a bagli oldugunu gosteriyor. Gecici bozma geri alindi; kodda debug
+birakilmadi.
+
+### 19.5 Uc derleyici
+
+| Platform | edm (108) | ejc (127) | skill15_evidence (345) |
+| --- | --- | --- | --- |
+| Windows fpc 3.2.4 i386-win32 | 108 / 0 | 127 / 0 | 345 / 0 |
+| Windows fpc 3.2.2 i386-win32 | 108 / 0 | 127 / 0 | 345 / 0 |
+| WSL fpc 3.2.2 ObjFPC | 108 / 0 | 127 / 0 | 345 / 0 |
+
+`ejc` T9/T19 **sozlesme degisikligi** nedeniyle guncellendi: eski iddialar
+"ana dosya ve `.bak` sifreli" idi; yeni sozlesmede ana duz metin dosyalari ve
+`.bak` **silinir**, sifreli veri generation dizinindedir. Iddialar
+gevsetilmedi; daha guclu hale geldi (dosyanin yoklugu + generation icerigi).
+`ejc` 122 -> 127 kontrol.
+
+### 19.6 Kapsam disi (acikca)
+
+- Tek dosyali **sifreli** depo (ACTIVE yok, baslik `VDBEVTENC 1`) generation
+  modeline tasinmaz; `StoreEncrypted` idempotent doner. Acik metin sizintisi
+  yoktur, yalniz iki-dosya atomikligi bu eski bicim icin uygulanmaz.
+- `manifest.txt` bilgi/teshis amaclidir; acilis karari `ACTIVE`den verilir.
+  Icerik dogrulamasi yine dosya MAC'lariyla yapilir.
+- §3 (segmentli append-only log, okuma indeksi, benchmark) bu turda
+  yapilmadi.
+- Fiziksel guvenli silme (SSD/flash) garantisi verilmez; sozlesme aktif ve
+  normal yedek dosyalarinda acik metin kalmamasi uzerinedir.

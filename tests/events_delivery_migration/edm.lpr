@@ -38,6 +38,48 @@ begin
   Result := IntToStr(A) + ' / ' + IntToStr(B);
 end;
 
+{ SKILL21 §2: 32 baytlik test anahtari (sifreli depo). }
+function Key32: TBytes;
+var
+  i: Integer;
+begin
+  SetLength(Result, 32);
+  for i := 0 to 31 do
+    Result[i] := Byte(17 + i * 7);
+end;
+
+{ SKILL21 §2: alt dizinleri de silen temizlik. PrepDir'in tek seviyeli
+  hali `vdb_events.gen` dizinini BIRAKIR; generation testleri icin gerekli. }
+procedure RmTree(const ADir: string);
+var
+  sr: TSearchRec;
+  r: Integer;
+  p: string;
+begin
+  if not DirectoryExists(ADir) then Exit;
+  p := IncludeTrailingPathDelimiter(ADir);
+  r := FindFirst(p + '*', faAnyFile, sr);
+  while r = 0 do
+  begin
+    try
+      if (sr.Name <> '.') and (sr.Name <> '..') then
+      begin
+        if (sr.Attr and faDirectory) <> 0 then
+          RmTree(p + sr.Name)
+        else
+        begin
+          FileSetAttr(p + sr.Name, 0);
+          SysUtils.DeleteFile(p + sr.Name);
+        end;
+      end;
+    finally
+      r := FindNext(sr);
+    end;
+  end;
+  FindClose(sr);
+  RemoveDir(ADir);
+end;
+
 procedure PrepDir(const ADir: string);
 var
   sr: TSearchRec;
@@ -62,7 +104,97 @@ begin
     end;
     FindClose(sr);
   end;
+  { Generation dizini alt dizindir: dosya dongusu onu silmez. }
+  RmTree(IncludeTrailingPathDelimiter(ADir) + VDB_EV_GEN_DIR);
   ForceDirectories(ADir);
+end;
+
+function ReadFileRaw(const APath: string): RawByteString;
+var
+  fs: TFileStream;
+begin
+  Result := '';
+  if not FileExists(APath) then Exit;
+  fs := TFileStream.Create(APath, fmOpenRead or fmShareDenyNone);
+  try
+    SetLength(Result, fs.Size);
+    if fs.Size > 0 then fs.ReadBuffer(Result[1], fs.Size);
+  finally
+    fs.Free;
+  end;
+end;
+
+procedure WriteFileRaw(const APath, AData: RawByteString);
+var
+  fs: TFileStream;
+begin
+  fs := TFileStream.Create(APath, fmCreate);
+  try
+    if Length(AData) > 0 then fs.WriteBuffer(AData[1], Length(AData));
+  finally
+    fs.Free;
+  end;
+end;
+
+{ SKILL21 §2: dizin agacinda metni iceren DOSYA yolunu arar (CANARY). }
+function ScanTree(const ADir, ANeedle: string): string;
+var
+  sr: TSearchRec;
+  r: Integer;
+  p, f: string;
+begin
+  Result := '';
+  if not DirectoryExists(ADir) then Exit;
+  p := IncludeTrailingPathDelimiter(ADir);
+  r := FindFirst(p + '*', faAnyFile, sr);
+  while r = 0 do
+  begin
+    try
+      if (sr.Name <> '.') and (sr.Name <> '..') then
+      begin
+        if (sr.Attr and faDirectory) <> 0 then
+        begin
+          Result := ScanTree(p + sr.Name, ANeedle);
+          if Result <> '' then Exit;
+        end
+        else if FileExists(p + sr.Name) then
+        begin
+          f := ReadFileRaw(p + sr.Name);
+          if Pos(ANeedle, f) > 0 then
+          begin
+            Result := p + sr.Name;
+            Exit;
+          end;
+        end;
+      end;
+    finally
+      r := FindNext(sr);
+    end;
+  end;
+  FindClose(sr);
+end;
+
+{ SKILL21 §2: generation kokunde kac adet g-* dizini var? }
+function CountGenDirs(const AGenRoot: string): Integer;
+var
+  sr: TSearchRec;
+  r: Integer;
+begin
+  Result := 0;
+  if not DirectoryExists(AGenRoot) then Exit;
+  r := FindFirst(IncludeTrailingPathDelimiter(AGenRoot) + 'g-*',
+    faDirectory, sr);
+  while r = 0 do
+  begin
+    try
+      if (sr.Name <> '.') and (sr.Name <> '..') and
+         ((sr.Attr and faDirectory) <> 0) then
+        Inc(Result);
+    finally
+      r := FindNext(sr);
+    end;
+  end;
+  FindClose(sr);
 end;
 
 function NewStore(const ADir: string; const AKey: TBytes = nil): TVdbEventStore;
@@ -398,6 +530,348 @@ begin
   end;
 end;
 
+{ ------------------------------------------------- D14..D22 §2 migration }
+procedure CaseMigrateBasic(const ADir: string);
+var
+  st: TVdbEventStore;
+  seq: Int64;
+  err: string;
+  genRoot, g1: string;
+begin
+  PrepDir(ADir);
+  st := NewStore(ADir);
+  try
+    Chk('D14 hazirlik olay 1', Pub(st, 'orders', 'p1', 1000, seq));
+    Chk('D14 hazirlik olay 2', Pub(st, 'orders', 'p2', 1001, seq));
+    Chk('D14 hazirlik abonelik', DoSub(st, 's1', 'orders', 1002));
+    Chk('D14 migration oncesi 2 olay', st.EventCount = 2,
+      IntToStr(st.EventCount));
+  finally
+    st.Free;
+  end;
+
+  st := NewStore(ADir, Key32);
+  try
+    Chk('D14 MIGRATE basarili', st.MigratePlaintext(err), err);
+    Chk('D14 migration sonrasi 2 olay', st.EventCount = 2,
+      IntToStr(st.EventCount));
+    Chk('D14 migration sonrasi 1 abonelik', st.SubscriptionCount = 1,
+      IntToStr(st.SubscriptionCount));
+  finally
+    st.Free;
+  end;
+
+  genRoot := IncludeTrailingPathDelimiter(ADir) + VDB_EV_GEN_DIR;
+  g1 := IncludeTrailingPathDelimiter(genRoot) + 'g-000001' + PathDelim;
+  Chk('D14 ACTIVE dosyasi var',
+    FileExists(IncludeTrailingPathDelimiter(genRoot) + VDB_EV_GEN_ACTIVE));
+  Chk('D14 generation dizini var: g-000001', DirectoryExists(g1), g1);
+  Chk('D14 manifest var', FileExists(g1 + VDB_EV_GEN_MANIFEST));
+  Chk('D14 generation olay dosyasi var',
+    FileExists(g1 + VDB_EV_GEN_EVENTS));
+  Chk('D14 generation abonelik dosyasi var',
+    FileExists(g1 + VDB_EV_GEN_SUBS));
+  Chk('D14 eski duz metin olay dosyasi SILINDI',
+    not FileExists(IncludeTrailingPathDelimiter(ADir) + VDB_EVENTS_FILE));
+  Chk('D14 eski duz metin abonelik dosyasi SILINDI',
+    not FileExists(IncludeTrailingPathDelimiter(ADir) + VDB_SUBS_FILE));
+  Chk('D14 generation sayisi 1', CountGenDirs(genRoot) = 1,
+    IntToStr(CountGenDirs(genRoot)));
+
+  st := NewStore(ADir, Key32);
+  try
+    Chk('D14 yeniden acilis okunur', st.Load, st.LastError);
+    Chk('D14 yeniden acilis 2 olay', st.EventCount = 2,
+      IntToStr(st.EventCount));
+    Chk('D14 yeniden acilis 1 abonelik', st.SubscriptionCount = 1,
+      IntToStr(st.SubscriptionCount));
+  finally
+    st.Free;
+  end;
+end;
+
+procedure CaseMigrateIdem(const ADir: string);
+var
+  st: TVdbEventStore;
+  seq: Int64;
+  err: string;
+  genRoot: string;
+begin
+  PrepDir(ADir);
+  st := NewStore(ADir);
+  try
+    Chk('D15 hazirlik olay', Pub(st, 'orders', 'p1', 1000, seq));
+  finally
+    st.Free;
+  end;
+
+  st := NewStore(ADir, Key32);
+  try
+    Chk('D15 ilk MIGRATE', st.MigratePlaintext(err), err);
+  finally
+    st.Free;
+  end;
+
+  st := NewStore(ADir, Key32);
+  try
+    Chk('D15 ikinci MIGRATE idempotent basarili', st.MigratePlaintext(err), err);
+    Chk('D15 ikinci MIGRATE 1 olay', st.EventCount = 1,
+      IntToStr(st.EventCount));
+  finally
+    st.Free;
+  end;
+
+  genRoot := IncludeTrailingPathDelimiter(ADir) + VDB_EV_GEN_DIR;
+  Chk('D15 ikinci MIGRATE yeni dizin acmadi', CountGenDirs(genRoot) = 1,
+    IntToStr(CountGenDirs(genRoot)));
+end;
+
+procedure CaseMigrateHalf(const ADir: string);
+var
+  st: TVdbEventStore;
+  seq: Int64;
+  err: string;
+  g1: string;
+begin
+  PrepDir(ADir);
+  st := NewStore(ADir);
+  try
+    Chk('D16 hazirlik olay 1', Pub(st, 'orders', 'p1', 1000, seq));
+    Chk('D16 hazirlik olay 2', Pub(st, 'orders', 'p2', 1001, seq));
+  finally
+    st.Free;
+  end;
+
+  { Yarim migration esdegeri: generation dosyasi yazilmis, ACTIVE YOK. }
+  g1 := IncludeTrailingPathDelimiter(IncludeTrailingPathDelimiter(ADir) +
+    VDB_EV_GEN_DIR) + 'g-000001' + PathDelim;
+  ForceDirectories(g1);
+  WriteFileRaw(g1 + VDB_EV_GEN_EVENTS, 'VDBEVTENC 1'#10 + 'junk'#10);
+
+  st := NewStore(ADir);
+  try
+    Chk('D16 yarim generation yok sayilir, duz metin okunur', st.Load,
+      st.LastError);
+    Chk('D16 duz metin 2 olay', st.EventCount = 2, IntToStr(st.EventCount));
+  finally
+    st.Free;
+  end;
+
+  st := NewStore(ADir, Key32);
+  try
+    Chk('D16 yarim generation sonrasi MIGRATE basarili',
+      st.MigratePlaintext(err), err);
+    Chk('D16 MIGRATE sonrasi 2 olay', st.EventCount = 2,
+      IntToStr(st.EventCount));
+  finally
+    st.Free;
+  end;
+  Chk('D16 MIGRATE ACTIVE olusturdu', FileExists(
+    IncludeTrailingPathDelimiter(IncludeTrailingPathDelimiter(ADir) +
+      VDB_EV_GEN_DIR) + VDB_EV_GEN_ACTIVE));
+end;
+
+procedure CaseMigrateMissing(const ADir: string);
+var
+  st: TVdbEventStore;
+begin
+  PrepDir(ADir);
+  ForceDirectories(IncludeTrailingPathDelimiter(ADir) + VDB_EV_GEN_DIR);
+  WriteFileRaw(IncludeTrailingPathDelimiter(IncludeTrailingPathDelimiter(ADir)
+    + VDB_EV_GEN_DIR) + VDB_EV_GEN_ACTIVE,
+    'VDBEVACT 1'#10 + 'generation=7'#10);
+
+  st := NewStore(ADir);
+  try
+    Chk('D17 ACTIVE var generation dosyalari yok -> fail-closed',
+      not st.Load, 'yukleme basarili olmamaliydi');
+    Chk('D17 hata mesaji aktif generation',
+      Pos('aktif generation', st.LastError) > 0, st.LastError);
+  finally
+    st.Free;
+  end;
+end;
+
+procedure CaseMigrateBadActive(const ADir: string);
+var
+  st: TVdbEventStore;
+begin
+  PrepDir(ADir);
+  ForceDirectories(IncludeTrailingPathDelimiter(ADir) + VDB_EV_GEN_DIR);
+  WriteFileRaw(IncludeTrailingPathDelimiter(IncludeTrailingPathDelimiter(ADir)
+    + VDB_EV_GEN_DIR) + VDB_EV_GEN_ACTIVE,
+    'VDBEVX 1'#10 + 'generation=1'#10);
+
+  st := NewStore(ADir);
+  try
+    Chk('D18 ACTIVE basligi bozuk -> fail-closed', not st.Load,
+      'yukleme basarili olmamaliydi');
+    Chk('D18 hata mesaji aktif generation',
+      Pos('aktif generation', st.LastError) > 0, st.LastError);
+  finally
+    st.Free;
+  end;
+end;
+
+procedure CaseMigrateCanary(const ADir: string);
+var
+  st: TVdbEventStore;
+  seq: Int64;
+  err: string;
+  needle: string;
+begin
+  PrepDir(ADir);
+  needle := 'CANARY-SKILL21-OZEL';
+  st := NewStore(ADir);
+  try
+    Chk('D19 hazirlik CANARY olayi', Pub(st, 'orders', needle, 1000, seq));
+    Chk('D19 hazirlik duz metinde CANARY var', Pos(needle,
+      ReadFileRaw(IncludeTrailingPathDelimiter(ADir) + VDB_EVENTS_FILE)) > 0);
+  finally
+    st.Free;
+  end;
+  st := NewStore(ADir, Key32);
+  try
+    Chk('D19 MIGRATE basarili', st.MigratePlaintext(err), err);
+  finally
+    st.Free;
+  end;
+  Chk('D19 CANARY ana dosya/.bak/.tmp/generation hicbirinde acik DEGIL',
+    ScanTree(ADir, needle) = '', ScanTree(ADir, needle));
+end;
+
+procedure CaseMigrateWrongKey(const ADir: string);
+var
+  st: TVdbEventStore;
+  seq: Int64;
+  err: string;
+  badKey: TBytes;
+  i: Integer;
+begin
+  PrepDir(ADir);
+  st := NewStore(ADir);
+  try
+    Chk('D20 hazirlik olay', Pub(st, 'orders', 'p1', 1000, seq));
+  finally
+    st.Free;
+  end;
+
+  st := NewStore(ADir, Key32);
+  try
+    Chk('D20 MIGRATE basarili', st.MigratePlaintext(err), err);
+  finally
+    st.Free;
+  end;
+
+  SetLength(badKey, 32);
+  for i := 0 to 31 do
+    badKey[i] := Byte(200 - i * 3);
+  st := NewStore(ADir, badKey);
+  try
+    Chk('D20 yanlis anahtar fail-closed', not st.Load,
+      'yukleme basarili olmamaliydi');
+  finally
+    st.Free;
+  end;
+end;
+
+procedure CaseMigrateMac(const ADir: string);
+var
+  st: TVdbEventStore;
+  seq: Int64;
+  err: string;
+  p: string;
+  raw: RawByteString;
+  b: Byte;
+  i, cnt, pos: Integer;
+begin
+  PrepDir(ADir);
+  st := NewStore(ADir);
+  try
+    Chk('D21 hazirlik olay', Pub(st, 'orders', 'p1', 1000, seq));
+  finally
+    st.Free;
+  end;
+
+  st := NewStore(ADir, Key32);
+  try
+    Chk('D21 MIGRATE basarili', st.MigratePlaintext(err), err);
+  finally
+    st.Free;
+  end;
+
+  { Etiket (tag) satirindaki base64 karakterini boz: baslik saglam kalir,
+    MAC dogrulamasi yakalar; `.bak` kurtarmasi devreye GIRMEZ (kurtarma
+    yalniz taninmayan baslik icin). }
+  p := IncludeTrailingPathDelimiter(IncludeTrailingPathDelimiter(ADir) +
+    VDB_EV_GEN_DIR) + 'g-000001' + PathDelim + VDB_EV_GEN_EVENTS;
+  raw := ReadFileRaw(p);
+  Chk('D21 generation dosyasi okunabildi', Length(raw) > 0,
+    IntToStr(Length(raw)));
+  if Length(raw) > 0 then
+  begin
+    i := 1;
+    cnt := 0;
+    while (i <= Length(raw)) and (cnt < 3) do
+    begin
+      if raw[i] = #10 then Inc(cnt);
+      Inc(i);
+    end;
+    pos := i + 4;   { 'tag ' sonrasindaki ilk base64 karakteri }
+    if (pos >= 1) and (pos <= Length(raw)) and (raw[pos] <> #10) and
+       (raw[pos] <> #13) then
+    begin
+      b := Ord(raw[pos]);
+      raw[pos] := Chr(b xor 1);
+      WriteFileRaw(p, raw);
+    end;
+  end;
+
+  st := NewStore(ADir, Key32);
+  try
+    Chk('D21 MAC bozulmasi fail-closed', not st.Load,
+      'yukleme basarili olmamaliydi');
+  finally
+    st.Free;
+  end;
+end;
+
+procedure CaseMigratePublish(const ADir: string);
+var
+  st: TVdbEventStore;
+  seq: Int64;
+  err: string;
+begin
+  PrepDir(ADir);
+  st := NewStore(ADir);
+  try
+    Chk('D22 hazirlik olay 1', Pub(st, 'orders', 'p1', 1000, seq));
+    Chk('D22 hazirlik olay 2', Pub(st, 'orders', 'p2', 1001, seq));
+  finally
+    st.Free;
+  end;
+
+  st := NewStore(ADir, Key32);
+  try
+    Chk('D22 MIGRATE basarili', st.MigratePlaintext(err), err);
+    Chk('D22 migration sonrasi PUBLISH basarili',
+      Pub(st, 'orders', 'p3', 1002, seq));
+    Chk('D22 ayni surecte 3 olay', st.EventCount = 3,
+      IntToStr(st.EventCount));
+  finally
+    st.Free;
+  end;
+
+  st := NewStore(ADir, Key32);
+  try
+    Chk('D22 yeniden acilis okunur', st.Load, st.LastError);
+    Chk('D22 yeniden acilis 3 olay', st.EventCount = 3,
+      IntToStr(st.EventCount));
+  finally
+    st.Free;
+  end;
+end;
+
 var
   base: string;
 begin
@@ -414,6 +888,17 @@ begin
   CaseEncrypted(base + '_d11');
   CaseLegacySubs(base + '_d12');
   CaseSql(base + '_d13');
+
+  Writeln('=== SKILL21 §2: MIGRATE crash-safe generation ===');
+  CaseMigrateBasic(base + '_d14');
+  CaseMigrateIdem(base + '_d15');
+  CaseMigrateHalf(base + '_d16');
+  CaseMigrateMissing(base + '_d17');
+  CaseMigrateBadActive(base + '_d18');
+  CaseMigrateCanary(base + '_d19');
+  CaseMigrateWrongKey(base + '_d20');
+  CaseMigrateMac(base + '_d21');
+  CaseMigratePublish(base + '_d22');
 
   Writeln;
   Writeln('SONUC: ', GPass, ' PASS, ', GFail, ' FAIL');
