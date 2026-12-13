@@ -37,6 +37,10 @@ const
   // CheckRestrict -> Delete -> ...). CYCLE varsa (a -> b -> a) sonsuza
   // kadar doner (yigin tasmasi + sinirsiz silme). Azami derinlik.
   VDB_MAX_CASCADE_DEPTH = 32;
+  { SKILL22 §2 (P1-A): rollback indeks undo gunlugu boyut siniri. Gunluk
+    bundan fazla kayit tutarsa GUVENLI yola (tam yeniden insa) donulur;
+    yarim rollback birakilmaz. ~500k kayit ~60 MB. }
+  VDB_IDX_UNDO_MAX = 500000;
 
   // Sema tek dosyada: katalog ayrilmis key altinde KV icinde durur.
   // 0 kullanilir cunku VDbHashKey asla 0 uretmez (bak: asagida).
@@ -126,6 +130,30 @@ type
     Cov: string;      // F-19: INCLUDE kolon degerleri
   end;
   TIdxOps = array of TIdxOp;
+
+  { SKILL22 §2 (P1-A): rollback icin indeks undo gunlugu.
+    ONCEDEN AbortBatch, geri alinan islemin dokundugu indeksleri VERIDEN
+    yeniden kuruyordu (BuildOneIndex, O(N) her indeks). 1M satirda tek
+    satir UPDATE + ROLLBACK ~40 s suruyordu. Artik her indeks mutasyonu
+    once PRE-IMAGE'i ile kaydedilir; rollback bu kayitlari TERSTEN uygular.
+
+    Kind:
+      0 = SKIP_ADDED   : skiplist'e (Key,Pk,Cov) eklendi  -> undo = Remove
+      1 = SKIP_REMOVED : skiplist'ten (Key,Pk,Cov) silindi -> undo = Insert
+      2 = UNIQ_SET     : FIdxUniq[Key] Pk yapildi          -> undo = eski haline
+                         (PrevPk bos ise anahtar silinir)
+    Kayit sirasi tersine cevrilerek uygulanir; ayni (KeyPos, Key, Pk) icin
+    yalniz ILK pre-image tutulur (idempotent). }
+  TIdxUndoEntry = record
+    Kind: Byte;
+    KeyPos: Int64;
+    Key: string;
+    Pk: string;
+    Cov: string;
+    PrevPk: string;
+    HadPrev: Boolean;
+  end;
+  TIdxUndoEntries = array of TIdxUndoEntry;
 
   { H3: indeksin kanonik hizi. Siralanmis dizi yerine skiplist tutulur;
     dizi yalnizca eski (cold) okuma yollari icin tembel malzeme cache'idir. }
@@ -476,6 +504,13 @@ type
       (FKvB.InBatch = False iken) diske yazilir. AbortBatch listeyi bosaltir:
       geri alinan CREATE INDEX dosya birakmaz. }
     FIdxPersistPending: array of Int64;
+    { SKILL22 §2 (P1-A): indeks undo gunlugu. FIdxCs altinda erisilir.
+      FIdxUndoValid=False iken AbortBatch GUVENLI yola (tam yeniden insa)
+      doner; boylece DDL/savepoint/beklenmeyen istisna sonrasi yarim
+      geri alma ile sessiz bozulma olusmaz. }
+    FIdxUndo: TIdxUndoEntries;
+    FIdxUndoCount: Integer;
+    FIdxUndoValid: Boolean;
     { B-02: indeks onbellegi kilitleri. KILIT SIRASI:
       FLock -> FIdxBuildCs -> FEngCs -> FIdxCs (yaprak).
       FIdxCs tutulurken FKvB / GetTable / ScanRows / FIdxBuildCs / FLock
@@ -641,6 +676,19 @@ type
     // (kisi + t tablolari "siparisler" ile ezildi). Yazma ONCESI diskteki
     // sema ile bellekteki tablo listesi karsilastirilir.
     FIntentDrop: TStrArray;    // DROP TABLE / RENAME ile kaldirilanlar
+    { SKILL22 §2 (P1-A): indeks undo gunlugu islemleri. }
+    procedure IdxUndoClear;
+    { CommitBatch/AbortBatch DISINDA kalan commit/abort sinirlari icin:
+      FIdxCs'i kendi alir, gunlugu bosaltir. }
+    procedure IdxUndoBoundary;
+    procedure IdxUndoAdd(AKind: Byte; AKeyPos: Int64; const AKey, APk,
+      ACov, APrevPk: string; AHadPrev: Boolean);
+    procedure IdxUndoInvalidate;
+    { Gunlugu TERSTEN uygular. FIdxCs TUTULU olmalidir. ATouched'a dokunulan
+      indeks anahtarlari (k) eklenir; cagiran FMemIdx/FIdxDirty temizligini
+      yapar. Geri alma tam yapilamadiysa (skiplist artik yok) False doner ve
+      cagiran GUVENLI yola (tam yeniden insa) gecer. }
+    function IdxUndoApply(ATouched: TList<Int64>): Boolean;
     procedure ResetBatchTableCache;
     procedure ResetBatchSchemaCaches;
     // R2-F-1: yalnizca semadan turetilen batch onbelleklerini gecersiz kil
@@ -7796,6 +7844,13 @@ begin
   { 3) Indeksler VERIDEN yeniden kurulur: geri alinan yazmalarin bekleyen
     indeks islemleri ve bellek dizileri artik veriyle uyusmaz. }
   RebuildIndexes;
+  { SKILL22 §2 (P1-A): savepoint'e donus, DIS islemde savepoint ONCESI
+    yapilmis degisiklikleri veride BIRAKIR. Indeksler o (henuz commit
+    edilmemis) veriden kuruldu; undo gunlugu ise o degisiklikleri hala
+    "geri alinabilir" sayardi. Ikisi birlikte kullanilirsa dis ROLLBACK
+    savepoint oncesi indeks anahtarlarini SILMEZ (olculdu: R12). Bu yuzden
+    gunluk GECERSIZ kilinir: dis rollback indeksleri veriden yeniden kurar. }
+  IdxUndoInvalidate;
   FIdxCs.Enter;
   try
     for kvT in FTables do
@@ -8013,6 +8068,8 @@ begin
     SnapshotSchema;
     ClearSavepoints;   // v3.2: yeni islem -> eski savepoint'ler gecersiz
     ResetBatchTableCache;
+    { SKILL22 §2 (P1-A): yeni islem -> indeks undo gunlugu temiz ve gecerli. }
+    IdxUndoBoundary;
   except
     FKvB.AbortBatch;
     raise;
@@ -8040,6 +8097,15 @@ begin
   PrepareDiskIdxCommit;
   FLastPostCommitErr := '';
   FKvB.CommitBatch;
+  { SKILL22 §2 (P1-A): commit edilen degisiklikler artik geri alinamaz;
+    undo gunlugu BOSALTILIR. Bu yapilmazsa sonraki bir ROLLBACK daha once
+    commit edilmis indeks degisikliklerini geri alirdi (veri kaybi). }
+  FIdxCs.Enter;
+  try
+    IdxUndoClear;
+  finally
+    FIdxCs.Leave;
+  end;
   // SKILL12: disk indeksleri HEAP COMMIT'INDEN SONRA yazilir. Sirayla:
   //   (1) heap WAL commit + fsync  -> yeni LSN = L
   //   (2) disk agaci Commit, damga = L
@@ -8077,12 +8143,16 @@ begin
 end;
 
 procedure TVTableDb.AbortBatch;
-// KV tamponu atilir; o sirada bellege islenmis index degisiklikleri
-// veriden yeniden kurulur (abort nadir, maliyet onemsiz).
-// DDL varsa sema yedegi de geri yuklenir.
+// KV tamponu atilir; indeksler undo gunlugunden TERSTEN geri alinir.
+// Gunluk gecersizse (DDL/savepoint/bellek siniri) ESKI davranis: indeksler
+// veriden yeniden kurulur. Her iki yol da tam ve tutarli sonuc uretir.
 var
   kv: TPair<string, TTableDef>;
-  j: Integer;
+  opkv: TPair<Int64, TList<TIdxOp>>;
+  j, i: Integer;
+  done: Boolean;
+  hadSchema: Boolean;
+  touched: TList<Int64>;
 begin
   ResetBatchTableCache;
   // R-22 Full: geri alma tum indeksleri VERIDEN yeniden kurar; surmekte
@@ -8097,13 +8167,6 @@ begin
   // COMMIT EDILMEDI (dosyaya hic yazilmadi). Bellekteki kopyalar atilir;
   // dosya son commit'lenmis haliyle kalir, yani hala tutarlidir.
   InvalidateDiskIdx;
-  // SKILL12: geri alinan DDL'in ertelenmis indeks yazimi da iptal edilir.
-  FIdxCs.Enter;
-  try
-    SetLength(FIdxPersistPending, 0);
-  finally
-    FIdxCs.Leave;
-  end;
   ClearSavepoints;   // v3.2
   // R-11: geri alinan islemde ertelenen satirlar da gecerlidir artik;
   // COMMIT'e kadar bekleyen liste TEMIZLENMEZSE sonraki gercek
@@ -8111,15 +8174,54 @@ begin
   // satiri denetlemeye calisir).
   // R2-B-3: yalniz kendi (ve sahibi 0) girdilerimiz silinir.
   ClearDeferredOwn;
+  { SKILL22 §2 (P1-A): islem icinde DDL yapildiysa indeks kumesi/semasi
+    degismistir; undo gunlugu yalniz satir mutasyonlarini kapsar. Bu
+    durumda HIZLI YOL kullanilmaz, indeksler veriden yeniden kurulur. }
+  hadSchema := FSchemaDirty;
   RestoreSchemaSnapshot;
   { SKILL9 (Fix 2b): yedek, islem basinda alinan katalogdur. Islem icinde
     bir tam tazeleme olduysa yedek DAHA ESKI olabilir; bir sonraki yazma
     kilidi katalogu diskten yeniden yukler. }
   FSchemaLoadedGen := -1;
-  for kv in FTables do
-    for j := 0 to High(kv.Value.Idx) do
-      if not kv.Value.Idx[j].Invalid then   // R-22: INVALID indeks kurulmaz
-        BuildOneIndex(kv.Value, j);
+  { SKILL22 §2 (P1-A): HIZLI YOL. Gunluk gecerliyse her indeks O(n) yeniden
+    kurulmaz; yalniz batch'te degisen girdiler geri alinir (O(degisen)).
+    1M satirda tek satirlik ROLLBACK ~40 s yerine mikrosaniyeler surer. }
+  done := False;
+  touched := TList<Int64>.Create;
+  FIdxCs.Enter;
+  try
+    // SKILL12: geri alinan DDL'in ertelenmis indeks yazimi da iptal edilir.
+    SetLength(FIdxPersistPending, 0);
+    if FIdxUndoValid and (not hadSchema) then
+    begin
+      { Bekleyen islemler HIC uygulanmadi; indekslere dokunmadan atilir
+        (uygulansalardi gunluk zaten onlari kapsardi). }
+      for opkv in FIdxOps do
+        opkv.Value.Free;
+      FIdxOps.Clear;
+      done := IdxUndoApply(touched);
+      for i := 0 to touched.Count - 1 do
+      begin
+        FMemIdx.Remove(touched[i]);   // dizi cache'i bayat
+        RemoveDirty(touched[i]);
+      end;
+      if done then
+        for kv in FTables do
+          if FPkIdx.ContainsKey(kv.Value.TableId) then
+            FPkIdxDirty.AddOrSetValue(kv.Value.TableId, True);
+    end;
+    if not done then
+      IdxUndoInvalidate;   // guvenli yol: veriden tam yeniden insa
+    IdxUndoClear;
+  finally
+    FIdxCs.Leave;
+    touched.Free;
+  end;
+  if not done then
+    for kv in FTables do
+      for j := 0 to High(kv.Value.Idx) do
+        if not kv.Value.Idx[j].Invalid then   // R-22: INVALID indeks kurulmaz
+          BuildOneIndex(kv.Value, j);
 end;
 
 procedure TVTableDb.Close;
@@ -9889,7 +9991,7 @@ var
   l: TList<TIdxOp>;
   op: TIdxOp;
   m: TDictionary<string, string>;
-  key: string;
+  key, s: string;
 begin
   FIdxCs.Enter;   // B-02: yaprak kilit; FKvB/GetTable/ScanRows YOK
   try
@@ -9926,7 +10028,18 @@ begin
     // buyutur ve sonraki gercek bir degerle ayni anahtara (AddOrSetValue)
     // yazilirsa eski NULL sahibi ezilir. BuildOneIndex zaten bos
     // anahtari atiyordu; bu yolun da ayni davranisi olmali.
-    if (key <> '') and FIdxUniq.TryGetValue(k, m) then m.AddOrSetValue(key, Pk);
+    if (key <> '') and FIdxUniq.TryGetValue(k, m) then
+    begin
+      { SKILL22 §2 (P1-A): onceki sahip undo gunlugune yazilir. }
+      if m.TryGetValue(key, s) then
+      begin
+        if s <> Pk then
+          IdxUndoAdd(2, k, key, '', '', s, True);
+      end
+      else
+        IdxUndoAdd(2, k, key, '', '', '', False);
+      m.AddOrSetValue(key, Pk);
+    end;
     // B-3: son eklenen anahtar onbellegi - ardisik satirlarda ayni indeks
     // anahtari icin O(kirli liste) IndexOf taramasi atlanir. Onbellek
     // FIdxDirty'den eleman silinen/clear edilen TUM noktalarda -1 yapilir
@@ -9978,7 +10091,12 @@ begin
       FIdxCtype.AddOrSetValue(k, T.Cols[T.Idx[j].Col].Ctype);
     // UNIQUE kolon haritasi: deger -> sahip pk
     if FIdxUniq.TryGetValue(k, m) then
-      if m.TryGetValue(key, s) and (s = Pk) then m.Remove(key);
+      if m.TryGetValue(key, s) and (s = Pk) then
+      begin
+        { SKILL22 §2 (P1-A): silinen sahiplik geri alinabilsin. }
+        IdxUndoAdd(2, k, key, '', '', s, True);
+        m.Remove(key);
+      end;
     AddDirty(k);
   end;
   finally
@@ -9993,6 +10111,7 @@ var
   l: TList<TIdxOp>;
   op: TIdxOp;
   m: TDictionary<string, string>;
+  s: string;
 begin
   FIdxCs.Enter;   // B-02
   try
@@ -10004,11 +10123,22 @@ begin
   end;
   op.Key := Key;
   op.Pk := Pk;
+  op.Cov := '';   { SKILL22 §2: record yeniden kullanimi -> eski Cov sizmasin }
   op.IsDel := False;
   l.Add(op);
   FIdxCtype.AddOrSetValue(k, Ctype);
   // F3-5: bos anahtar haritaya yazilmaz (IdxAddRow ile ayni gerekce)
-  if (Key <> '') and FIdxUniq.TryGetValue(k, m) then m.AddOrSetValue(Key, Pk);
+  if (Key <> '') and FIdxUniq.TryGetValue(k, m) then
+  begin
+    if m.TryGetValue(Key, s) then
+    begin
+      if s <> Pk then
+        IdxUndoAdd(2, k, Key, '', '', s, True);
+    end
+    else
+      IdxUndoAdd(2, k, Key, '', '', '', False);
+    m.AddOrSetValue(Key, Pk);
+  end;
   AddDirty(k);
   finally
     FIdxCs.Leave;
@@ -10038,7 +10168,11 @@ begin
   l.Add(op);
   FIdxCtype.AddOrSetValue(k, Ctype);
   if FIdxUniq.TryGetValue(k, m) then
-    if m.TryGetValue(Key, s) and (s = Pk) then m.Remove(Key);
+    if m.TryGetValue(Key, s) and (s = Pk) then
+    begin
+      IdxUndoAdd(2, k, Key, '', '', s, True);
+      m.Remove(Key);
+    end;
   AddDirty(k);
   finally
     FIdxCs.Leave;
@@ -10902,6 +11036,10 @@ begin
     for j := 0 to High(kv.Value.Idx) do
       if not kv.Value.Idx[j].Invalid then   // R-22: INVALID kurulmaz
         BuildOneIndex(kv.Value, j);
+  { SKILL22 §2 (P1-A): indeksler VERIDEN yeniden kuruldu; onceki undo
+    kayitlari artik bayat (uygulanirlarsa dogru durumu bozarlar). Gunluk
+    bosaltilir ve yeniden gecerli sayilir: sonraki mutasyonlar kaydedilir. }
+  IdxUndoBoundary;
 end;
 
 procedure TVTableDb.RewriteTable(const T: TTableDef; const asmap: TIntArray;
@@ -11019,7 +11157,12 @@ begin
       nb := EncodeRowEx(T.TableId, pks[i], T, newRows[i], newNulls[i]);
       FKvB.Put(VDbHashKey(T.Name, pks[i]), nb);
     end;
-    if ownBatch then FKvB.CommitBatch;
+    if ownBatch then
+    begin
+      FKvB.CommitBatch;
+      { SKILL22 §2 (P1-A): commit siniri -> undo gunlugu bosaltilir. }
+      IdxUndoBoundary;
+    end;
   except
     if ownBatch then AbortBatch;
     raise;
@@ -11110,7 +11253,12 @@ begin
       nb := EncodeRowEx(T.TableId, Pks[i], T, newRows[i], newNulls[i]);
       FKvB.Put(VDbHashKey(T.Name, Pks[i]), nb);
     end;
-    if ownBatch then FKvB.CommitBatch;
+    if ownBatch then
+    begin
+      FKvB.CommitBatch;
+      { SKILL22 §2 (P1-A): commit siniri -> undo gunlugu bosaltilir. }
+      IdxUndoBoundary;
+    end;
   except
     if ownBatch then AbortBatch;
     raise;
@@ -11709,7 +11857,12 @@ begin
             'VDb: hash carpismasi (tablo=%s, pk=%s)', [nn, pk]);
       FKvB.Put(VDbHashKey(nn, pk), nb);
     end;
-    if ownBatch then FKvB.CommitBatch;
+    if ownBatch then
+    begin
+      FKvB.CommitBatch;
+      { SKILL22 §2 (P1-A): commit siniri -> undo gunlugu bosaltilir. }
+      IdxUndoBoundary;
+    end;
   except
     if ownBatch then AbortBatch;
     raise;
@@ -11872,6 +12025,125 @@ begin
     Result[i] := t.Cols[cols[i]].Ctype;
 end;
 
+// ================== SKILL22 §2 (P1-A): INDEKS UNDO GUNLUGU ===============
+//
+// SORUN: AbortBatch her indeksi BuildOneIndex ile VERIDEN yeniden kuruyordu.
+// 1M satirda tek satirlik UPDATE + ROLLBACK ~40 s suruyordu (SQLite: ~11 us).
+//
+// COZUM: batch boyunca skiplist ve unique haritasina yapilan HER mutasyon
+// tersinir bir kayit olarak gunluge yazilir; ROLLBACK bu kayitlari TERSTEN
+// uygular. Tam yeniden insa YALNIZ gunluk gecersizse yapilir (DDL, savepoint,
+// bellek siniri, beklenmeyen istisna). Boylece "yarim rollback" olusmaz:
+// guvenli yol her zaman tam ve dogru indeks uretir.
+
+procedure TVTableDb.IdxUndoClear;
+begin
+  FIdxUndoCount := 0;
+  SetLength(FIdxUndo, 0);
+  FIdxUndoValid := True;
+end;
+
+procedure TVTableDb.IdxUndoBoundary;
+begin
+  FIdxCs.Enter;
+  try
+    IdxUndoClear;
+  finally
+    FIdxCs.Leave;
+  end;
+end;
+
+{ Gunluk guvenilir DEGIL: bundan sonra AbortBatch tam yeniden insa yapar.
+  Kayitlar da bosaltilir (bellek geri verilir). }
+procedure TVTableDb.IdxUndoInvalidate;
+begin
+  FIdxUndoCount := 0;
+  SetLength(FIdxUndo, 0);
+  FIdxUndoValid := False;
+end;
+
+procedure TVTableDb.IdxUndoAdd(AKind: Byte; AKeyPos: Int64;
+  const AKey, APk, ACov, APrevPk: string; AHadPrev: Boolean);
+var
+  cap: Integer;
+begin
+  if not FIdxUndoValid then Exit;
+  { KURAL: yalniz ACIK batch icinde yapilan degisiklikler geri alinabilir.
+    Commit'ten SONRA tembel uygulanan bekleyen islemler (FlushIdxPending)
+    commit edilmis veriye aittir; bunlar gunluge YAZILMAZ, aksi halde
+    sonraki bir ROLLBACK commit'li veriyi geri alirdi. }
+  if not FKvB.InBatch then Exit;
+  if FIdxUndoCount >= VDB_IDX_UNDO_MAX then
+  begin
+    { Bellek siniri: sessizce yanlis geri alma yerine guvenli yola gec. }
+    IdxUndoInvalidate;
+    Exit;
+  end;
+  if FIdxUndoCount >= Length(FIdxUndo) then
+  begin
+    cap := Length(FIdxUndo);
+    if cap = 0 then
+      cap := 256
+    else
+      cap := cap * 2;
+    if cap > VDB_IDX_UNDO_MAX then
+      cap := VDB_IDX_UNDO_MAX;
+    SetLength(FIdxUndo, cap);
+  end;
+  FIdxUndo[FIdxUndoCount].Kind := AKind;
+  FIdxUndo[FIdxUndoCount].KeyPos := AKeyPos;
+  FIdxUndo[FIdxUndoCount].Key := AKey;
+  FIdxUndo[FIdxUndoCount].Pk := APk;
+  FIdxUndo[FIdxUndoCount].Cov := ACov;
+  FIdxUndo[FIdxUndoCount].PrevPk := APrevPk;
+  FIdxUndo[FIdxUndoCount].HadPrev := AHadPrev;
+  Inc(FIdxUndoCount);
+end;
+
+function TVTableDb.IdxUndoApply(ATouched: TList<Int64>): Boolean;
+var
+  i: Integer;
+  sk: TIdxSkip;
+  m: TDictionary<string, string>;
+begin
+  Result := True;
+  for i := FIdxUndoCount - 1 downto 0 do
+  begin
+    if (ATouched <> nil) and (ATouched.IndexOf(FIdxUndo[i].KeyPos) < 0) then
+      ATouched.Add(FIdxUndo[i].KeyPos);
+    case FIdxUndo[i].Kind of
+      0: begin   // SKIP_ADDED -> geri al: cikar
+        if FSkipIdx.TryGetValue(FIdxUndo[i].KeyPos, sk) then
+          sk.Remove(FIdxUndo[i].Key, FIdxUndo[i].Pk)
+        else
+          Result := False;
+      end;
+      1: begin   // SKIP_REMOVED -> geri al: eski girdiyi AYNEN koy
+        if FSkipIdx.TryGetValue(FIdxUndo[i].KeyPos, sk) then
+          sk.Add(FIdxUndo[i].Key, FIdxUndo[i].Pk, FIdxUndo[i].Cov)
+        else
+          Result := False;
+      end;
+      2: begin   // UNIQ_SET -> geri al: onceki sahibi geri yaz / girisi sil
+        if FIdxUniq.TryGetValue(FIdxUndo[i].KeyPos, m) then
+        begin
+          if FIdxUndo[i].HadPrev then
+            m.AddOrSetValue(FIdxUndo[i].Key, FIdxUndo[i].PrevPk)
+          else
+            m.Remove(FIdxUndo[i].Key);
+        end;
+      end;
+    end;
+    { Bellek: string alanlarini hemen birak (gunluk buyuk olabilir). }
+    FIdxUndo[i].Key := '';
+    FIdxUndo[i].Pk := '';
+    FIdxUndo[i].Cov := '';
+    FIdxUndo[i].PrevPk := '';
+  end;
+  FIdxUndoCount := 0;
+  SetLength(FIdxUndo, 0);
+end;
+
 procedure TVTableDb.FlushIdxPending(const k: Int64);
 // Bekleyen islemleri TEK seferde uygular: filtrele, ekle, sirala.
 //
@@ -11896,6 +12168,8 @@ var
   needSkip: Boolean;
   cur: TList<TIdxOp>;   // B-02: paralel okur yarisini saptar
   dh: TDixHolder;       // SKILL12
+  ue: TVDbSkipEntry;    // SKILL22 §2: silinecek girdinin on-goruntusu
+  haveUe: Boolean;
 
 begin
   FIdxCs.Enter;   // B-02
@@ -11945,9 +12219,17 @@ begin
     begin
       op := p.Value;
       if oldKeys.TryGetValue(op.Pk, oldKey) then
-        sk.Remove(oldKey, op.Pk);
+      begin
+        { SKILL22 §2 (P1-A): silinecek girdinin TAM kopyasi (Cov dahil)
+          once alinir; gercekten silindiyse undo gunlugune yazilir. Boylece
+          ROLLBACK ayni girdiyi aynen geri koyar. }
+        haveUe := sk.List.FindEntry(oldKey, op.Pk, ue);
+        if sk.Remove(oldKey, op.Pk) and haveUe then
+          IdxUndoAdd(1, k, ue.Key, ue.Value, ue.Cov, '', False);
+      end;
       if not op.IsDel then
-        sk.Add(op.Key, op.Pk, op.Cov);
+        if sk.Add(op.Key, op.Pk, op.Cov) then
+          IdxUndoAdd(0, k, op.Key, op.Pk, op.Cov, '', False);
     end;
     // SKILL12: acik disk agaci varsa AYNI islem kumesi ona da uygulanir.
     // Agac commit'te yazilir (bkz. FlushDiskIdxOnCommit); commit'ten once
@@ -13514,7 +13796,12 @@ begin
       if not DecodeRow(raw[i], tid, pk, vals) then Continue;
       if tid = t.TableId then FKvB.Delete(k);
     end;
-    if ownBatch then FKvB.CommitBatch;
+    if ownBatch then
+    begin
+      FKvB.CommitBatch;
+      { SKILL22 §2 (P1-A): commit siniri -> undo gunlugu bosaltilir. }
+      IdxUndoBoundary;
+    end;
   except
     if ownBatch then FKvB.AbortBatch;
     raise;
@@ -14156,6 +14443,8 @@ begin
     begin
       { Eslesen satir yoksa write-set'i gen artirmadan kapat. }
       if Result > 0 then FKvB.CommitBatch else FKvB.AbortBatch;
+      { SKILL22 §2 (P1-A): her iki dalda da islem siniri -> gunluk bosalir. }
+      IdxUndoBoundary;
     end;
   except
     { AbortBatch ikinci bir istisna firlatirsa asil hatayi maskelemesin. }
@@ -14875,6 +15164,8 @@ begin
     begin
       { Eslesen satir yoksa write-set'i gen artirmadan kapat. }
       if Result > 0 then FKvB.CommitBatch else FKvB.AbortBatch;
+      { SKILL22 §2 (P1-A): her iki dalda da islem siniri -> gunluk bosalir. }
+      IdxUndoBoundary;
     end;
   except
     { AbortBatch ikinci bir istisna firlatirsa asil hatayi maskelemesin. }

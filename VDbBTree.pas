@@ -87,6 +87,10 @@ type
     procedure LoadSorted(const Arr: TVDbSkipEntryArray);
     function LowerBound(const Key: string; out E: TVDbSkipEntry): Boolean;
     function Find(const Key: string; out Value: string): Boolean;
+    { SKILL22 §2: (Key, Value) ciftinin TAM kaydini (Cov dahil) dondurur.
+      Rollback'in silinen indeks girdisini Cov'uyla birlikte geri
+      koyabilmesi icin gerekir; Find yalniz Value verir. }
+    function FindEntry(const Key, Value: string; out E: TVDbSkipEntry): Boolean;
     { LoKey <= Key <= HiKey }
     function Range(const LoKey, HiKey: string;
       out Arr: TVDbSkipEntryArray): Integer;
@@ -808,6 +812,30 @@ var
 begin
   Result := LowerBound(Key, E) and (E.Key = Key);
   if Result then Value := E.Value;
+end;
+
+function TVDbBTree.FindEntry(const Key, Value: string;
+  out E: TVDbSkipEntry): Boolean;
+var
+  probe: TVDbSkipEntry;
+  n: TVDbBTreeNode;
+  p: Integer;
+  found: Boolean;
+begin
+  Result := False;
+  probe.Key := Key;
+  probe.Value := Value;
+  probe.Cov := '';
+  n := FRoot;
+  { ChildPos/LeafPos agacin KENDI karsilastiricisini (FCompare) kullanir;
+    indeks anahtarlari tur-duyarli karsilastirilir (TIdxSkipCmp). }
+  while (n <> nil) and (not n.IsLeaf) do
+    n := n.Children[ChildPos(n, probe)];
+  if n = nil then Exit;
+  p := LeafPos(n, probe, found);
+  if not found then Exit;
+  E := n.Entries[p];
+  Result := True;
 end;
 
 function TVDbBTree.Range(const LoKey, HiKey: string;

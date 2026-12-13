@@ -1,9 +1,15 @@
 # SQLite ile Adil Benchmark — VDB V3
 
-**Tarih:** 2026-12-13
+**Tarih:** 2026-12-13 (ilk ölçüm) / 2026-12-13 (P1-A sonrası tazeleme)
 **Kod tabani (commit):** `daa990a34168410d379599a9b272ac349e332644` (origin/main)
 **Uygulanan program:** `VDB_V3_FINAL_SKILL.md` §4 (AŞAMA 2)
 **Durum:** ölçümler tamam; sınıflandırma ve darboğaz analizi bu belgede.
+
+> **Revizyon notu (P1-A/P1-C sonrası).** §1-§10 metni `daa990a` tabanlı **ilk** ölçümü
+> anlatır ve tarihsel kayıt olarak **değiştirilmedi**. §8.1'de "kanıtlı" denen rollback
+> kök nedeni artık **düzeltildi**; düzeltme sonrası taze 5k/100k ölçümü **§11**'de,
+> düzeltme öncesi/sonrası karşılaştırması yine §11'de verilir. §11'in kod tabanı
+> `7f5df19` + P1-A çalışma ağacıdır.
 
 ---
 
@@ -15,8 +21,11 @@ Kural: eşdeğer olmayan ayarlar aynı başlık altında karşılaştırılmaz (
 Üç sonuç öne çıkıyor:
 
 1. **Yazma tarafı ciddi açık.** Tek satırlık bir `UPDATE` + `ROLLBACK` 1M satırda VDB'de
-   40 saniye, SQLite'ta 11 mikrosaniye. Sebep kanıtlı: rollback'te ikincil indeksler
-   veriden **yeniden kuruluyor** (`VDbTable.pas` `TVTableDb.AbortBatch`).
+   40 saniye, SQLite'ta 11 mikrosaniye. Sebep kanıtlıydı: rollback'te ikincil indeksler
+   veriden **yeniden kuruluyordu** (`VDbTable.pas` `TVTableDb.AbortBatch`). **Bu kök neden
+   P1-A'da düzeltildi** (§11): 100k'da 178 s → **31 ms**, p50 3,4 s → **0,6 ms**, ve maliyet
+   artık satır sayısıyla büyümüyor. Açık kapanmadı ama 100k'da 50x'e (SQLite'a karşı)
+   indi; yazma yolunun geri kalanı (UPDATE/DELETE/commit) hâlâ 150-380x.
 2. **Alt sorgu (`IN (SELECT ...)`) 100.000 satırda bellek tüketip çöküyor** (`Out of memory`,
    32-bit). 20.000 satırda sorgu başına 14,9 saniye. SQLite 100.000 satırda 6,5 ms.
 3. **Okuma tarafı karışık.** `GROUP BY` neredeyse eşit (1,2x), **ikincil indeks araması
@@ -486,6 +495,12 @@ VDB doğrusal büyüyor, SQLite sabit. Kanıt kodda:
 Yani maliyet = `n_satır × indeks_sayısı`. Düzeltme yönü: indeks değişikliklerini de
 undo etmek (shadow/undo kaydı), veriden tam yeniden kurma yerine.
 
+> **DURUM: DÜZELTİLDİ (P1-A).** Bu teşhisin önerdiği undo günlüğü uygulandı:
+> `TIdxUndoEntry` + `IdxUndoApply` (`VDbTable.pas`), `TVDbBTree.FindEntry`, ve
+> `AbortBatch` hızlı yolu. `BuildOneIndex` döngüsü artık yalnız günlük geçersizse
+> (DDL / savepoint / limit aşımı) çalışıyor. Ölçüm ve kırmızı→yeşil kanıt: **§11**.
+> Kapı: `tests/index_rollback` (53 kontrol).
+
 ### 8.2 `subquery` — **kanıtlı** davranış, 100k'da çöküyor (P1-B)
 
 Sorgu: `SELECT COUNT(*) FROM bench WHERE val IN (SELECT id FROM dim)` (dim 100 satır).
@@ -708,3 +723,107 @@ Bu betikler `build/` altındadır ve **commit edilmez**; rapordaki sayılar comm
   ancak **kapı olarak PASS sayılmaz**.
 - Hiçbir ölçüm değeri elle düzeltilmedi; hiçbir satır silinmedi.
 - `SKIP`/`NOT-RUN` satırları **PASS sayılmadı**.
+
+---
+
+## 11. P1-A / P1-C sonrası taze ölçüm (2026-12-13)
+
+Bu bölüm, §1-§10'daki ilk ölçümden **sonra** yapılan iki kaynak düzeltmesinin
+etkisini ölçer. Kod tabanı: `7f5df19` + P1-A çalışma ağacı (henüz commit edilmedi).
+
+- **P1-A** — rollback'te indekslerin veriden yeniden kurulması kaldırıldı; yerine
+  transaction bazlı undo günlüğü geldi (`VDbTable.pas`, `VDbBTree.FindEntry`).
+- **P1-C** — eşzamanlı açılışta WAL DB kimliği okuması artık çağıranın `BusyMs`
+  bütçesini kullanıyor (`VDbPageWal.DeriveDbId` deadline döngüsü). §8'deki
+  "B 1M S8 FAIL" satırının nedeni buydu; `build/s9/bench_fix2/b1m2` koşusunda
+  **PASS** (bkz `OPEN_ISSUES.md` P1-C).
+
+### 11.1 Düzen
+
+| | Değer |
+|---|---|
+| Profil | **B** (VDB `DurableOnFlush=0` / SQLite `synchronous=NORMAL`) |
+| Araç | `tests/bench_scale/bench_scale.lpr` (değişmedi) |
+| Önce | `build/s9/bench3/B/5000_100000{,_r2,_r3}` — **3 koşu medyanı** |
+| Sonra | `build/s9/bench3/B/5000_100000_p1a` — **1 koşu** |
+| Komut | `build/s9/bench_s22_cmp.sh B 5000,100000 p1a` → 19 PASS / 0 FAIL |
+| Tablo | `build/s9/cmp_before_p1a.md`, `build/s9/cmp_after_p1a.md` |
+
+### 11.2 Asıl sonuç: `tx_rollback`
+
+| Ölçek | Önce (p50) | Sonra (p50) | Kazanç |
+|---|---:|---:|---:|
+| 5.000 | 115,1 ms | **0,62 ms** | 186x |
+| 100.000 | 3.400,8 ms | **0,61 ms** | 5.576x |
+| 1.000.000 | 42.319 ms (42,3 s) | **< 1 ms** (kapı: 0 ms) | > 40.000x |
+
+Toplam (50 işlem):
+
+| Ölçek | Önce | Sonra |
+|---|---:|---:|
+| 5.000 | 5,89 s | **31,7 ms** |
+| 100.000 | 178,08 s | **30,7 ms** |
+
+Kritik ayrıntı: **p50 artık satır sayısına bağlı değil** (5000'de 0,62 ms, 100k'da
+0,61 ms, 1M'de < 1 ms). Eski davranış `n_satır` ile doğrusal büyüyordu. Bu, kazancın
+gürültü değil **yapısal** olduğunun kanıtıdır.
+
+1M kabul testi (`build/s9/p1a_1m.sh`, `VDB_IR_N=1000000`):
+`BILGI R9 n=1000000 p50=0 ms`, `SONUC: 53 PASS, 0 FAIL` — SKILL22 §2'nin
+"p50 < 5 ms" kabul ölçütü karşılandı.
+
+SQLite'a karşı oran 100k'da **264.996x → 50,4x** oldu. Açık kapandı ama sıfırlanmadı:
+kalan ~600 µs, sabit bir maliyet (transaction açma/kapama + KV undo replay).
+
+### 11.3 100.000 satır — tüm fazlar, önce (3 koşu medyanı) vs sonra (1 koşu)
+
+| İşlem | Önce VDB | Sonra VDB | SQLite | Önce oran | Sonra oran |
+|---|---:|---:|---:|---:|---:|
+| sema | 19,7 ms | 10,5 ms | 1,5 ms | 10,8x | 7,0x |
+| toplu INSERT (1000 autocommit) | 17,80 s | 11,32 s | 61,4 ms | 255,7x | 184,5x |
+| tek INSERT (200) | 310,3 ms | 188,7 ms | 3,5 ms | 63,6x | 54,6x |
+| ikincil indeks kur | 452,0 ms | 209,2 ms | 35,4 ms | 11,2x | 5,9x |
+| bileşik indeks kur | 3,53 s | 2,97 s | 25,2 ms | 127,5x | 118,1x |
+| nokta okuma (500) | 220,4 ms | 140,0 ms | 1,6 ms | 138,1x | 89,3x |
+| PK aralık taraması (20) | 1,99 s | 1,14 s | 1,1 ms | 1.752x | 1.090x |
+| GROUP BY | 68,6 ms | 41,5 ms | 32,5 ms | 1,93x | 1,27x |
+| JOIN | 951,3 ms | 541,0 ms | 5,8 ms | 145,1x | 93,1x |
+| ORDER BY | 198,6 ms | 106,9 ms | 26,2 ms | 6,89x | 4,08x |
+| DISTINCT | 89,3 ms | 52,9 ms | 6,4 ms | 11,8x | 8,26x |
+| büyük sonuç akışı | 3,99 s | 2,13 s | 32,3 ms | 114,8x | 66,0x |
+| COMMIT (50) | 644,6 ms | 343,4 ms | 1,1 ms | 520,2x | 305,8x |
+| **ROLLBACK (50)** | **178,08 s** | **30,7 ms** | 610 µs | **264.996x** | **50,4x** |
+| UPDATE | 4,93 s | 3,63 s | 24,7 ms | 168,1x | 147,2x |
+| tam tarama | 27,1 ms | 22,7 ms | 3,9 ms | 6,40x | 5,85x |
+| DELETE | 524,2 ms | 344,9 ms | 907 µs | 555,9x | 380,3x |
+| eşzamanlı okuma (4x100) | 131,3 ms | 132,5 ms | — | (tek motor) | (tek motor) |
+| eşzamanlı yazma (2x25) | 319,4 ms | 274,2 ms | — | (tek motor) | (tek motor) |
+| yeniden açılış | 78,4 ms | 58,2 ms | 3,0 ms | 26,8x | 19,7x |
+| yedekleme | 30,7 ms | 21,2 ms | 3,6 ms | 8,10x | 5,83x |
+| geri yükleme | 74,0 ms | 58,2 ms | 3,4 ms | 20,3x | 17,1x |
+
+### 11.4 Dürüst sınırlar (bu bölümün)
+
+- **Yalnız `tx_rollback` yapısal olarak açıklanabilir.** Diğer satırlardaki iyileşme
+  (ör. toplu INSERT 17,80 s → 11,32 s) **P1-A'ya atfedilemez**: bu fazlar rollback
+  yapmıyor. Muhtemel neden makine yükü / disk önbelleği farkıdır. "Önce" üç koşunun
+  medyanı, "sonra" **tek** koşudur; bu yüzden tek koşum farkı ölçüm gürültüsü sayılmalı.
+- Tek koşum olması nedeniyle "sonra" sütunu için saçılma aralığı **yok**.
+- `nokta okuma` ve `aralık tarama` hâlâ 89x / 1.090x — P1-A bunlara dokunmaz (P1-D).
+- `subquery` bu koşumda ölçülmedi (P1-B açık).
+- 1M için "sonra" değeri `tx_rollback` dışında ölçülmedi; §11.2'deki 1M satırı
+  yalnız rollback kabul testidir (`tests/index_rollback`),
+  tam `bench_scale` 1M koşusu değil.
+- Depolama ve doğruluk değişmedi: `tests/index_rollback` R8 indeksli arama == tam
+  tarama, R1-R7 satır verisi birebir.
+
+### 11.5 Regresyon (P1-A sonrası, hepsi yeşil)
+
+`wal_recovery` 27/0 · `multi_writer` 12/0 · `wal_crash` PASS · `kv_wal` PASS ·
+`sql_matrix` 61/0 · `sql_differential` 33/0 (pg=not-run) · `btree_integrity` 152/0 ·
+`page_integrity` 14/0 · `index_rollback` 53/0 · `wal_db_id` 12/0 ·
+`events_delivered` 81/0.
+
+Kapı sayısı **95 → 98** (`wal_db_id`, `events_delivered`, `index_rollback` eklendi).
+`docs/finalization/gate_summary.csv` bu üç yeni kapıyı **henüz içermiyor**; tam
+`tests/run_gates.sh` koşusu yapıldığında tazelenecek.

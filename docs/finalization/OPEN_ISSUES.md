@@ -13,7 +13,9 @@ teşhis üretir; düzeltmeler AŞAMA 12'de (P0→P3) yapılacak. Her sorun için
 
 ## P1-A — Rollback ikincil indeksleri veriden yeniden kuruyor (O(n·indeks))
 
-**Etki:** Tek satırlık `UPDATE` + `ROLLBACK` 1M satırda **40 saniye** (p50); SQLite 11 µs.
+**DURUM: TAMAM (kaynak düzeltmesi + yeşil kapı + 1M ölçümü).**
+
+**Etki (düzeltme öncesi):** Tek satırlık `UPDATE` + `ROLLBACK` 1M satırda **40 saniye** (p50); SQLite 11 µs.
 5k'da 63 ms → 100k'da 3,19 s → 1M'de 39,97 s: satır sayısıyla **doğrusal**, yani rollback
 maliyeti tablo boyutuna bağlı. Bir OLTP uygulamasında rollback nadir olsa da, hata
 yollarında bu gecikme kabul edilemez (kilit tutulurken 40 sn).
@@ -33,6 +35,62 @@ veriden yeniden kurma. Yeni özellik değil, performans düzeltmesi.
 
 **Regresyon testi (yazılacak):** 1M satırlık tabloda `BEGIN; UPDATE ... WHERE id=k; ROLLBACK;`
 p50 < 5 ms olmalı ve rollback sonrası indeks araması doğru satırları dönmeli.
+
+### UYGULANAN DÜZELTME (kaynak)
+
+**Tasarım:** batch boyunca `FSkipIdx` (atlanabilir indeks ağacı) ve `FIdxUniq`
+(değer→PK) üzerindeki HER mutasyon tersinir bir **undo günlüğü** kaydı olarak yazılır;
+`ROLLBACK` bu kayıtları TERSTEN uygular. Tam yeniden inşa yalnız günlük geçersizse
+(DDL, savepoint rollback, bellek sınırı).
+
+- `VDbBTree.pas`: yeni `FindEntry(Key, Value; out E)` — undo için Cov (INCLUDE) alanı da
+  gerektiğinden `Find` yetmiyordu.
+- `VDbTable.pas`: `TIdxUndoEntry {Kind, KeyPos, Key, Pk, Cov, PrevPk, HadPrev}` +
+  `TIdxUndoAdd/IdxUndoApply/IdxUndoClear/IdxUndoBoundary/IdxUndoInvalidate`;
+  `VDB_IDX_UNDO_MAX = 500000` (aşılırsa günlük geçersiz → güvenli tam inşa, yarım
+  rollback yok).
+- Kayıt noktaları: `FlushIdxPending` (skiplist Add/Remove, pre-image `FindEntry` ile),
+  `IdxAddRow`/`IdxDelRow`/`IdxAdd`/`IdxDel` (unique haritası).
+- Commit sınırlarında günlük temizlenir — aksi halde commit'li veri sonraki bir
+  `ROLLBACK` ile geri alınırdı (veri kaybı). `TVTableDb.CommitBatch` + 6 doğrudan
+  `FKvB.CommitBatch` yolu kapsanır.
+- `AbortBatch`: hızlı yol (yalnız değişen girdiler) + güvenli yol. DDL içeren batch'te
+  (`FSchemaDirty`) hızlı yol KULLANILMAZ. Savepoint dönüşünde günlük geçersiz kılınır
+  (bkz. aşağıdaki R12 bulgusu).
+- `IdxAdd`'ta `op.Cov := ''` — record yeniden kullanımından eski Cov sızması düzeltildi.
+
+**Kırmızı → yeşil (yeni kapı `tests/index_rollback/index_rollback.lpr`, 53 kontrol):**
+- Kırmızı (hızlı yol geçici olarak kapatıldı, eski davranış): `R9 p50 = 94 ms`
+  (30.000 satır), `1 FAIL`.
+- Yeşil: `SONUC: 53 PASS, 0 FAIL`, `p50 = 0 ms`; R1-R8, R11 indeks içeriği birebir doğru;
+  R10 eşzamanlı okuyucu yanlış değer görmedi; R12 savepoint tutarlı.
+- Kapı yazılırken **gerçek bir hata** bulundu: `ROLLBACK TO SAVEPOINT` sonrası dış
+  `ROLLBACK`, savepoint öncesi indeks anahtarlarını SİLMİYORDU (R12 kırmızı). Nedeni:
+  savepoint dönüşü indeksleri o anki (henüz commit edilmemiş) veriden kurup günlüğü
+  temizliyordu. Düzeltme: `RollbackToSavepoint` sonunda günlük geçersiz kılınır, dış
+  rollback indeksleri veriden yeniden kurar.
+
+**Gerçek iş yükü ölçümü (`bench_scale`, B profili, aynı kapı ve aynı makine):**
+
+| Ölçek | `tx_rollback` toplam (50 işlem) | p50 |
+|---|---|---|
+| 5k önce → sonra | 5.891.929 µs → **31.733 µs** (186x) | 115.074 µs → **622 µs** |
+| 100k önce → sonra | 178.077.641 µs (178 s) → **30.739 µs** (5.796x) | 3.400.830 µs → **609 µs** |
+| 1M önce (b1m2) | 2.122.173.459 µs (2.122 s) | 42.319.145 µs (42,3 s) |
+| **1M sonra (kabul testi)** | — | **0 ms** (ölçüm çözünürlüğü altında) |
+
+Ölçüm dizinleri: `build/s9/bench3/B/5000_100000` (önce), `build/s9/bench3/B/5000_100000_p1a`
+(sonra). Tüm bench_scale koşusu 4 dk → **28 s** kısaldı; 19 PASS / 0 FAIL korunuyor.
+
+**1M kabul testi (istenen ölçüt p50 < 5 ms):** `VDB_IR_N=1000000` ile aynı kapı koşuldu,
+`build/s9/one/index_rollback_1m` çıktısı:
+`BILGI R9 n=1000000 p50=0 ms, 3000 satir p50=0 ms` → `SONUC: 53 PASS, 0 FAIL`
+(91,4 s; sürenin tamamı 1M satırı yazma + indeks kurma hazırlığıdır, rollback değil).
+Kabul kriteri sağlandı; ayrıca "maliyet satır sayısıyla büyümüyor" kontrolü de geçti.
+
+**Regresyon (hepsi yeşil):** `wal_recovery` 27/0, `multi_writer` 12/0, `wal_crash` PASS,
+`kv_wal` PASS, `sql_matrix` 61/0, `sql_differential` 33/0, `btree_integrity` 152/0,
+`page_integrity` 14/0, `index_rollback` 53/0.
 
 ---
 
