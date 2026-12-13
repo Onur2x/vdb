@@ -1,0 +1,11 @@
+item,reason
+platform_91_gates_win322,91 kapi suiti Windows FPC 3.2.2 ile kosulmadi (yalniz 3 temsili program)
+platform_91_gates_wsl322,91 kapi suiti WSL FPC 3.2.2 linux-x86_64 ile kosulmadi (yalniz 3 temsili program)
+platform_x86_64_win64,64-bit derleme (x86_64-win64) bu turda denenmedi
+platform_arm_macos_bsd,ARM / macOS / BSD ortami yok
+platform_linux32_bigendian,32-bit Linux ve buyuk-endian ortami yok
+bench_10m,10M satir benchmark: 1M kanitiyla gerekceli atlandi (32-bit adres alani)
+bench_subquery_upsert_1m,1M subquery/upsert: 100k'da OOM kanitli oldugu icin atlandi (BENCH_EXTRA_SKIP)
+tls_replication,TLS'li replikasyon: TLS dogrulanmadigi icin kanitlanmadi
+soak_long_1h_6h_24h,Uzun sureli soak (sizinti/doygunluk) yapilmadi
+asan_valgrind,Bellek guvenligi (ASan/Valgrind) Windows+FPC ortaminda yapilmadi

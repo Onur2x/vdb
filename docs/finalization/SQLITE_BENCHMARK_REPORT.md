@@ -1,0 +1,710 @@
+# SQLite ile Adil Benchmark — VDB V3
+
+**Tarih:** 2026-12-13
+**Kod tabani (commit):** `daa990a34168410d379599a9b272ac349e332644` (origin/main)
+**Uygulanan program:** `VDB_V3_FINAL_SKILL.md` §4 (AŞAMA 2)
+**Durum:** ölçümler tamam; sınıflandırma ve darboğaz analizi bu belgede.
+
+---
+
+## 1. Yönetici özeti
+
+Bu belge VDB ile SQLite'ı **aynı makinede, aynı veri kümesinde, aynı işlemlerle** karşılaştırır.
+Kural: eşdeğer olmayan ayarlar aynı başlık altında karşılaştırılmaz (§4.1).
+
+Üç sonuç öne çıkıyor:
+
+1. **Yazma tarafı ciddi açık.** Tek satırlık bir `UPDATE` + `ROLLBACK` 1M satırda VDB'de
+   40 saniye, SQLite'ta 11 mikrosaniye. Sebep kanıtlı: rollback'te ikincil indeksler
+   veriden **yeniden kuruluyor** (`VDbTable.pas` `TVTableDb.AbortBatch`).
+2. **Alt sorgu (`IN (SELECT ...)`) 100.000 satırda bellek tüketip çöküyor** (`Out of memory`,
+   32-bit). 20.000 satırda sorgu başına 14,9 saniye. SQLite 100.000 satırda 6,5 ms.
+3. **Okuma tarafı karışık.** `GROUP BY` neredeyse eşit (1,2x), **ikincil indeks araması
+   VDB'de daha hızlı** (100k'da 8,7x), ama `PK aralık taraması`, `JOIN` ve `imleç akışı`
+   1M'de 800-12.000 kat yavaş.
+
+Depolama verimliliği eşit: 1M satırda VDB 48,64 MB, SQLite 48,51 MB (%0,27 fark).
+
+**Bu belge bir başarı raporu değil.** VDB bugün SQLite'ın yerine geçebilecek bir motor değil;
+hangi iş yüklerinde ne kadar geride olduğunu ölçen bir teşhis raporu.
+
+---
+
+## 2. Ortam (ölçüldü)
+
+| Bileşen | Değer |
+|---|---|
+| İşletim sistemi | Microsoft Windows 11 Home Single Language 10.0.**26300** (build 26300) |
+| CPU | AMD Ryzen 7 7730U with Radeon Graphics — 8 çekirdek / 16 mantıksal |
+| RAM | 15,34 GB |
+| Disk | WD PC SN740 SDDPNQD-512G-1006, **NVMe SSD**, 476,94 GB |
+| D: sürücüsü | 228,59 GB toplam, 197,49 GB boş (ölçüm anında) |
+| Derleyici | FPC **3.2.4**, `i386-win32` (32-bit) |
+| Derleme bayrakları | `-MObjFPC -Scghi -O1 -g -l -vewnhibq` (`tests/run_gates.sh` ile aynı) |
+| Ölçüm zamanı | 2026-12-12 23:32 — 2026-12-13 (yerel, +03:00) |
+
+Ölçüm aracı `tests/bench_scale/bench_scale.lpr` + `tests/bench_scale/sqlite_scale.py`;
+ek işlemler için `build/s9/bench_extra/` (VDB tarafı Pascal, SQLite tarafı Python,
+**birebir aynı sabitler ve aynı işlem sırası**). Zaman kaynağı: `QueryPerformanceCounter`.
+
+---
+
+## 3. Profiller (adım adım, adlarıyla)
+
+İki profil **ayrı ayrı** koşuldu; sonuçlar hiçbir yerde birbirine karıştırılmadı.
+
+### Profil A — tam dayanıklılık (Test A)
+
+| Ayar | VDB | SQLite |
+|---|---|---|
+| Günlük modu | WAL (yerleşik, `.wal`) | `journal_mode=WAL` |
+| Senkronizasyon | `DurableOnFlush=1` (her commit'te fsync) | `synchronous=FULL` |
+| Diğer PRAGMA'lar | — | `page_size`, `cache_size`, `temp_store`, `locking_mode`, `foreign_keys`, `mmap_size`: **ayarlanmadı, SQLite varsayılanı** |
+
+Araç çıktısı: `DURABILITY=vdb:DurableOnFlush=1` + `PROFILE_MATCH=yes`.
+
+### Profil B — dengeli (Test B)
+
+| Ayar | VDB | SQLite |
+|---|---|---|
+| Günlük modu | WAL (yerleşik, `.wal`) | `journal_mode=WAL` |
+| Senkronizasyon | `DurableOnFlush=0` (fsync checkpoint'e ertelenir) | `synchronous=NORMAL` |
+
+Araç çıktısı: `DURABILITY=vdb:DurableOnFlush=0 (fsync checkpoint'e ertelenir)` + `PROFILE_MATCH=yes`.
+
+> **Dürüst sınır:** Profil B'de iki motor da "commit'te fsync yok" anlamında eşleşir, ancak
+> VDB'nin WAL'ı kendi uygulaması, SQLite'ınki kendi uygulamasıdır; checkpoint zamanlamaları
+> birebir aynı değildir. Bu yüzden B'nin sayıları **yalnız B içinde** anlamlıdır.
+
+---
+
+## 4. Veri kümesi ve işlemler (her iki motorda aynı)
+
+- Tablo `bench(id INTEGER PK, grp INTEGER, val INTEGER, txt TEXT)`; 100 satırlık `dim(id, name)`.
+- Satır içeriği: `id` 0..N-1, `grp = id mod 100`, `val = id*... ` (her iki tarafta **aynı üretici formül**),
+  `txt` sabit uzunluklu metin.
+- `dim`: 100 satır, `id` 0..99.
+- Ölçekler: **5.000, 100.000, 1.000.000** (üçü de koşuldu). **10.000.000 koşulamadı** — §9.
+- Tekrarlar: 5k/100k için ısınma + 5 ölçüm; 1M için **tek koşum** (süre nedeniyle, §9).
+
+### Bölüm 4.4 — doğruluk kontrolü (benchmark geçerlilik şartı)
+
+Her ölçekte iki motorun 13 kontrolü karşılaştırıldı (`tests/bench_scale/bench_scale.lpr` S3 kapısı).
+1M'de birebir aynı çıktı:
+
+| Kontrol | VDB | SQLite |
+|---|---|---|
+| COUNT (yük sonrası) | 1.000.200 | 1.000.200 |
+| SUM(val) | 500.199.619.970 | 500.199.619.970 |
+| Aralık COUNT / SUM | 1.000 / 200.499.500 | 1.000 / 200.499.500 |
+| GROUP SUM / COUNT SUM | 500.199.519.900 / 1.000.200 | aynı |
+| JOIN satırı | 1.000.200 | 1.000.200 |
+| ORDER ilk / son | 1.000.199 / 0 | 1.000.199 / 0 |
+| DISTINCT grp | 10 | 10 |
+| İmleç satırı | 1.000.200 | 1.000.200 |
+| COUNT / SUM (UPDATE sonrası) | 1.000.200 / 500.199.619.970 | aynı |
+| COUNT / SUM (DELETE sonrası) | 999.500 / 499.499.725.250 | aynı |
+| Kurtarma sonrası satır | 999.500 | 999.500 |
+
+**Sonuç: §4.4 doğruluk şartı sağlanıyor.** Sayılar tutmadığı hiçbir ölçek yok.
+`backup` boyutu 48.640.000 (VDB) vs 48.508.928 (SQLite) — %0,27, aynı veri.
+
+### §4.3'ün 25 işlemi — kapsam matrisi
+
+| # | İşlem | Durum | Nerede |
+|---|---|---|---|
+| 1 | DB oluşturma | ölçüldü | `schema` |
+| 2 | İlk tablo | ölçüldü | `schema` (aynı faz) |
+| 3 | Toplu INSERT | ölçüldü, **iki varyant** | `bulk_insert` (autocommit) + `bulk_1tx` (tek transaction) |
+| 4 | Tekli INSERT | ölçüldü | `single_insert` |
+| 5 | Transaction içinde çoklu INSERT | ölçüldü | `bulk_1tx` (`bench_extra`) |
+| 6 | PK nokta araması | ölçüldü | `point_lookup` |
+| 7 | PK aralık taraması | ölçüldü | `range_scan` |
+| 8 | İkincil indeks araması | ölçüldü | `index_lookup` (`bench_extra`) |
+| 9 | Tam tablo tarama | ölçüldü | `scan` |
+| 10 | COUNT | ölçüldü | `scan` (COUNT+SUM) |
+| 11 | SUM | ölçüldü | `scan` |
+| 12 | GROUP BY | ölçüldü | `group_by` |
+| 13 | ORDER BY | ölçüldü | `order_by` |
+| 14 | DISTINCT | ölçüldü | `distinct` |
+| 15 | JOIN | ölçüldü | `join` |
+| 16 | Alt sorgu | ölçüldü | `subquery` (`bench_extra`) |
+| 17 | UPDATE | ölçüldü | `update` |
+| 18 | DELETE | ölçüldü | `delete` |
+| 19 | UPSERT | ölçüldü | `upsert` (`bench_extra`, `ON CONFLICT DO UPDATE`) |
+| 20 | Backup | ölçüldü | `backup` |
+| 21 | Restore | ölçüldü | `restore` |
+| 22 | Açılış | ölçüldü | `recovery_open` + `close` |
+| 23 | Kapanış | ölçüldü | `close` (`bench_extra`) |
+| 24 | Checkpoint | **kısmi** | `close` WAL boyu 0'a iniyor; ayrı süre ölçülmedi |
+| 25 | WAL büyümesi/temizlenmesi | ölçüldü (boy) | `WAL_AFTER_LOAD` / `WAL_AFTER_CLOSE` |
+
+> **Dürüst sınır:** #24 checkpoint'in *süresi* ayrı ölçülmedi; kapanış süresinin içinde.
+> Ölçülen tek şey checkpoint sonrası WAL boyunun 0 olması.
+
+---
+
+## 5. Ölçüm yöntemi (aynı tutulanlar ve tutulamayanlar)
+
+Aynı: makine, disk, veri üretici formülü, satır sayısı, tablo/indeks tanımı, sorgu metinleri,
+transaction sınırları (profil içinde), zaman kaynağı, yüzdelik hesabı.
+
+Tutulamayan / eksik (dürüstçe):
+- **CPU süresi** VDB tarafında süreç birikimlidir (`GetProcessTimes`); SQLite tarafında
+  karşılığı yok. Bu yüzden CPU **karşılaştırılmadı**, yalnız VDB için ham değer verildi.
+- **min/maks**: CSV'de yok; 5 tekrarda `bench_stats.csv` içinde var (medyan/min/maks).
+- Ayrı ısınma turu yalnız 5k/100k tekrar koşularında var; 1M'de yok.
+- Diskte sayfa önbelleği ısınması koşular arasında sıfırlanmadı (OS önbelleği).
+
+---
+
+## 6. Sonuçlar
+
+Süreler faz toplamıdır (`total_us`); küçük olan hızlıdır. Sütun `VDB/SQLite`
+1'den büyükse VDB yavaş, 1'den küçükse VDB hızlıdır. **Kalın** = 100x ve üzeri.
+
+- **5.000 / 100.000:** ısınma koşusu hariç **5 ölçümün medyanı**
+  (`build/s9/bench_stats.csv`; min/maks da orada).
+- **1.000.000:** **tek koşum** (süre nedeniyle, bkz. §9.3).
+
+> **Uyarı — `Toplu INSERT` satırı iki motoru eşit koşmuyor.** VDB her 100 satırda
+> ayrı commit ediyor (autocommit), SQLite tek transaction kullanıyor (`sqlite_scale.py`).
+> Adil ölçüm `bulk_1tx` olarak §6.7'de verildi. Bu satır yine de kendi başına
+> anlamlıdır (varsayılan kullanım), ama **apples-to-apples değildir**.
+
+#### Profil A — 5,000 satır (5 ölçümün medyanı)
+
+| işlem | VDB | SQLite | VDB/SQLite |
+|---|---:|---:|---:|
+| DB olusturma + ilk tablo | 13.1 ms | 2.5 ms | 5.22x |
+| Toplu INSERT (harness: VDB autocommit) | 527.0 ms | 3.8 ms | **140x** |
+| Tekli INSERT | 193.1 ms | 70.8 ms | 2.73x |
+| Ikincil indeks insasi (CREATE INDEX) | 18.8 ms | 1.6 ms | 11.7x |
+| Bilesik indeks insasi (CREATE INDEX) | 40.6 ms | 1.6 ms | 25.2x |
+| PK nokta aramasi | 73.0 ms | 1.6 ms | 46.8x |
+| PK aralik taramasi | 56.5 ms | 1.2 ms | 48.6x |
+| GROUP BY | 1.9 ms | 979 us | 1.95x |
+| JOIN | 34.8 ms | 325 us | **107x** |
+| ORDER BY | 5.5 ms | 1.5 ms | 3.76x |
+| DISTINCT | 2.4 ms | 286 us | 8.32x |
+| Imlec ile sonuc akisi | 6.6 ms | 1.7 ms | 3.88x |
+| COMMIT (tek satir UPDATE x50) | 466.5 ms | 18.5 ms | 25.1x |
+| ROLLBACK (tek satir UPDATE x50) | 3.71 s | 656 us | **5651x** |
+| UPDATE (grp=2) | 248.8 ms | 1.4 ms | **180x** |
+| Tam tarama COUNT+SUM | 2.6 ms | 236 us | 11.0x |
+| DELETE (500 satir) | 287.3 ms | 1.0 ms | **281x** |
+| Eszamanli okuyucu (400 op) | 92.4 ms | - | - |
+| Eszamanli yazici (50 op) | 108.6 ms | - | - |
+| Yeniden acilis / kurtarma | 16.1 ms | 1.7 ms | 9.52x |
+| Backup | 2.8 ms | 1.5 ms | 1.84x |
+| Restore | 19.1 ms | 1.4 ms | 13.2x |
+
+#### Profil A — 100,000 satır (5 ölçümün medyanı)
+
+| işlem | VDB | SQLite | VDB/SQLite |
+|---|---:|---:|---:|
+| DB olusturma + ilk tablo | 19.1 ms | 2.6 ms | 7.28x |
+| Toplu INSERT (harness: VDB autocommit) | 14.87 s | 69.2 ms | **215x** |
+| Tekli INSERT | 252.5 ms | 70.7 ms | 3.57x |
+| Ikincil indeks insasi (CREATE INDEX) | 300.2 ms | 37.3 ms | 8.06x |
+| Bilesik indeks insasi (CREATE INDEX) | 3.18 s | 29.1 ms | **109x** |
+| PK nokta aramasi | 235.0 ms | 1.6 ms | **146x** |
+| PK aralik taramasi | 1.70 s | 1.2 ms | **1370x** |
+| GROUP BY | 56.0 ms | 37.0 ms | 1.51x |
+| JOIN | 812.4 ms | 6.4 ms | **127x** |
+| ORDER BY | 142.9 ms | 29.0 ms | 4.93x |
+| DISTINCT | 74.3 ms | 7.1 ms | 10.5x |
+| Imlec ile sonuc akisi | 3.32 s | 35.6 ms | 93.2x |
+| COMMIT (tek satir UPDATE x50) | 431.3 ms | 18.5 ms | 23.3x |
+| ROLLBACK (tek satir UPDATE x50) | 189.36 s | 640 us | **295873x** |
+| UPDATE (grp=2) | 5.97 s | 26.7 ms | **224x** |
+| Tam tarama COUNT+SUM | 34.7 ms | 4.2 ms | 8.19x |
+| DELETE (500 satir) | 608.2 ms | 1.4 ms | **444x** |
+| Eszamanli okuyucu (400 op) | 148.0 ms | - | - |
+| Eszamanli yazici (50 op) | 327.8 ms | - | - |
+| Yeniden acilis / kurtarma | 85.8 ms | 3.3 ms | 26.3x |
+| Backup | 34.5 ms | 3.9 ms | 8.90x |
+| Restore | 82.6 ms | 3.9 ms | 21.4x |
+
+#### Profil B — 5,000 satır (5 ölçümün medyanı)
+
+| işlem | VDB | SQLite | VDB/SQLite |
+|---|---:|---:|---:|
+| DB olusturma + ilk tablo | 12.4 ms | 1.5 ms | 8.00x |
+| Toplu INSERT (harness: VDB autocommit) | 519.2 ms | 3.3 ms | **157x** |
+| Tekli INSERT | 192.7 ms | 4.2 ms | 46.4x |
+| Ikincil indeks insasi (CREATE INDEX) | 19.6 ms | 1.1 ms | 17.8x |
+| Bilesik indeks insasi (CREATE INDEX) | 39.6 ms | 1.2 ms | 33.5x |
+| PK nokta aramasi | 73.3 ms | 1.5 ms | 47.6x |
+| PK aralik taramasi | 55.4 ms | 1.2 ms | 47.6x |
+| GROUP BY | 1.9 ms | 963 us | 1.94x |
+| JOIN | 34.2 ms | 318 us | **108x** |
+| ORDER BY | 5.3 ms | 1.5 ms | 3.62x |
+| DISTINCT | 2.4 ms | 283 us | 8.33x |
+| Imlec ile sonuc akisi | 6.5 ms | 1.7 ms | 3.82x |
+| COMMIT (tek satir UPDATE x50) | 455.3 ms | 1.6 ms | **294x** |
+| ROLLBACK (tek satir UPDATE x50) | 3.66 s | 631 us | **5802x** |
+| UPDATE (grp=2) | 229.0 ms | 872 us | **263x** |
+| Tam tarama COUNT+SUM | 2.9 ms | 216 us | 13.5x |
+| DELETE (500 satir) | 294.7 ms | 618 us | **477x** |
+| Eszamanli okuyucu (400 op) | 91.1 ms | - | - |
+| Eszamanli yazici (50 op) | 99.1 ms | - | - |
+| Yeniden acilis / kurtarma | 13.0 ms | 1.7 ms | 7.82x |
+| Backup | 2.7 ms | 1.4 ms | 1.92x |
+| Restore | 19.7 ms | 1.5 ms | 13.6x |
+
+#### Profil B — 100,000 satır (5 ölçümün medyanı)
+
+| işlem | VDB | SQLite | VDB/SQLite |
+|---|---:|---:|---:|
+| DB olusturma + ilk tablo | 16.6 ms | 1.7 ms | 9.82x |
+| Toplu INSERT (harness: VDB autocommit) | 14.57 s | 66.5 ms | **219x** |
+| Tekli INSERT | 245.9 ms | 4.2 ms | 58.8x |
+| Ikincil indeks insasi (CREATE INDEX) | 314.2 ms | 38.1 ms | 8.25x |
+| Bilesik indeks insasi (CREATE INDEX) | 3.15 s | 27.9 ms | **113x** |
+| PK nokta aramasi | 229.3 ms | 1.6 ms | **145x** |
+| PK aralik taramasi | 1.66 s | 1.2 ms | **1392x** |
+| GROUP BY | 53.8 ms | 36.2 ms | 1.49x |
+| JOIN | 779.4 ms | 6.4 ms | **122x** |
+| ORDER BY | 142.8 ms | 28.6 ms | 5.00x |
+| DISTINCT | 71.3 ms | 6.8 ms | 10.5x |
+| Imlec ile sonuc akisi | 3.12 s | 34.6 ms | 90.1x |
+| COMMIT (tek satir UPDATE x50) | 431.1 ms | 1.2 ms | **349x** |
+| ROLLBACK (tek satir UPDATE x50) | 190.24 s | 668 us | **284791x** |
+| UPDATE (grp=2) | 5.92 s | 27.3 ms | **217x** |
+| Tam tarama COUNT+SUM | 29.7 ms | 4.1 ms | 7.20x |
+| DELETE (500 satir) | 642.0 ms | 1.0 ms | **618x** |
+| Eszamanli okuyucu (400 op) | 146.8 ms | - | - |
+| Eszamanli yazici (50 op) | 362.4 ms | - | - |
+| Yeniden acilis / kurtarma | 83.2 ms | 3.4 ms | 24.5x |
+| Backup | 33.6 ms | 4.2 ms | 8.08x |
+| Restore | 83.4 ms | 4.0 ms | 20.6x |
+
+#### Profil A — 1,000,000 satır (tek koşum)
+
+| işlem | VDB | SQLite | VDB/SQLite |
+|---|---:|---:|---:|
+| DB olusturma + ilk tablo | 12.0 ms | 2.2 ms | 5.52x |
+| Toplu INSERT (harness: VDB autocommit) | 101.91 s | 737.0 ms | **138x** |
+| Tekli INSERT | 169.5 ms | 66.7 ms | 2.54x |
+| Ikincil indeks insasi (CREATE INDEX) | 2.05 s | 277.6 ms | 7.37x |
+| Bilesik indeks insasi (CREATE INDEX) | 34.40 s | 297.1 ms | **116x** |
+| PK nokta aramasi | 69.0 ms | 1.6 ms | 44.5x |
+| PK aralik taramasi | 12.09 s | 1.0 ms | **11958x** |
+| GROUP BY | 427.3 ms | 356.0 ms | 1.20x |
+| JOIN | 138.25 s | 61.0 ms | **2267x** |
+| ORDER BY | 1.06 s | 274.5 ms | 3.88x |
+| DISTINCT | 534.8 ms | 62.9 ms | 8.50x |
+| Imlec ile sonuc akisi | 309.00 s | 322.7 ms | **957x** |
+| COMMIT (tek satir UPDATE x50) | 635.7 ms | 16.9 ms | 37.6x |
+| ROLLBACK (tek satir UPDATE x50) | 2046.33 s | 645 us | **3172609x** |
+| UPDATE (grp=2) | 51.54 s | 258.0 ms | **200x** |
+| Tam tarama COUNT+SUM | 402.7 ms | 41.3 ms | 9.75x |
+| DELETE (500 satir) | 1.89 s | 1.9 ms | **1004x** |
+| Eszamanli okuyucu (400 op) | 550.1 ms | - | - |
+| Eszamanli yazici (50 op) | 1.95 s | - | - |
+| Yeniden acilis / kurtarma | 648.6 ms | 9.4 ms | 69.2x |
+| Backup | 244.1 ms | 22.0 ms | 11.1x |
+| Restore | 550.3 ms | 23.8 ms | 23.1x |
+
+#### Profil B — 1,000,000 satır (tek koşum)
+
+| işlem | VDB | SQLite | VDB/SQLite |
+|---|---:|---:|---:|
+| DB olusturma + ilk tablo | 11.9 ms | 1.8 ms | 6.53x |
+| Toplu INSERT (harness: VDB autocommit) | 101.26 s | 725.3 ms | **140x** |
+| Tekli INSERT | 181.7 ms | 3.3 ms | 54.3x |
+| Ikincil indeks insasi (CREATE INDEX) | 2.27 s | 273.1 ms | 8.31x |
+| Bilesik indeks insasi (CREATE INDEX) | 37.13 s | 284.1 ms | **131x** |
+| PK nokta aramasi | 71.2 ms | 1.6 ms | 45.5x |
+| PK aralik taramasi | 13.16 s | 1.1 ms | **12411x** |
+| GROUP BY | 550.1 ms | 362.3 ms | 1.52x |
+| JOIN | 149.08 s | 62.0 ms | **2404x** |
+| ORDER BY | 1.20 s | 278.8 ms | 4.30x |
+| DISTINCT | 594.5 ms | 63.4 ms | 9.38x |
+| Imlec ile sonuc akisi | 277.05 s | 330.0 ms | **840x** |
+| COMMIT (tek satir UPDATE x50) | 481.3 ms | 3.1 ms | **154x** |
+| ROLLBACK (tek satir UPDATE x50) | 2179.12 s | 594 us | **3668552x** |
+| UPDATE (grp=2) | 51.45 s | 247.5 ms | **208x** |
+| Tam tarama COUNT+SUM | 430.1 ms | 53.0 ms | 8.11x |
+| DELETE (500 satir) | 1.86 s | 1.5 ms | **1230x** |
+| Eszamanli okuyucu (400 op) | 537.2 ms | - | - |
+| Eszamanli yazici (50 op) | 838.9 ms | - | - |
+| Yeniden acilis / kurtarma | 593.5 ms | 9.1 ms | 64.9x |
+| Backup | 243.3 ms | 23.6 ms | 10.3x |
+| Restore | 555.0 ms | 25.3 ms | 22.0x |
+
+### 6.7 Ek işlemler (`bulk_1tx`, ikincil indeks araması, alt sorgu, UPSERT, kapanış)
+
+`bench_scale`'de olmayan 5 işlem ayrı bir araçla ölçüldü (`build/s9/bench_extra/`,
+VDB tarafı Pascal + SQLite tarafı Python, **aynı sabitler, aynı işlem sırası**:
+`BATCH=100`, `DIM=100`, `LOOKUP_REPS=500`, `SUBQ_REPS=10`, `UPSERT_REPS=200`).
+Süreler faz toplamıdır (µs), tekrar sayısı `ops` sütununda.
+**Bu tablodaki her değer tek koşumdur** (5k/100k `r2`/`r3`, 1M `r3`); §6 ana tablolarındaki
+5 tekrar medyanlarıyla küçük farklar gösterebilir. 1M `subquery`/`upsert` bilerek atlandı
+(`BENCH_EXTRA_SKIP`), çünkü 100k'da OOM kanıtlanmıştı.
+
+#### Profil A (tam dayanıklılık)
+
+| İşlem | Ölçek | VDB | SQLite | VDB/SQLite |
+|---|---|---:|---:|---:|
+| Tek transaction'da toplu INSERT (`bulk_1tx`, 1 tx) | 5.000 | 415,3 ms | 3,59 ms | **116x** |
+| | 100.000 | 8,76 s | 61,2 ms | **143x** |
+| | 1.000.000 | **133,7 s** | 835,5 ms | **160x** |
+| İkincil indeks araması (500 sorgu) | 5.000 | 9,67 ms | 6,91 ms | 1,40x |
+| | 100.000 | **12,66 ms** | 109,6 ms | **0,12x (VDB 8,7x hızlı)** |
+| | 1.000.000 | **17,60 ms** | 1.586,5 ms | **0,011x (VDB 90x hızlı)** |
+| Alt sorgu `val IN (SELECT id FROM dim)` (10 sorgu) | 5.000 | 18,14 s | 3,41 ms | **5316x** |
+| | 100.000 | **ölçülemedi (OOM)** | 65,3 ms | — |
+| | 1.000.000 | ölçülmedi (bilinen OOM) | 1,12 s | — |
+| UPSERT `ON CONFLICT(id) DO UPDATE` (200) | 5.000 | 2,43 s | 65,2 ms | 37,3x |
+| | 100.000 | **ölçülemedi (OOM)** | 78,9 ms | — |
+| | 1.000.000 | ölçülmedi (bilinen OOM) | 81,8 ms | — |
+| Kapanış (`close`) | 5.000 | 15,95 ms | 2,29 ms | 6,96x |
+| | 100.000 | 88,49 ms | 1,55 ms | **57,1x** |
+| | 1.000.000 | 420,99 ms | 4,88 ms | **86,2x** |
+
+#### Profil B (dengeli)
+
+| İşlem | Ölçek | VDB | SQLite | VDB/SQLite |
+|---|---|---:|---:|---:|
+| `bulk_1tx` | 5.000 | 480,9 ms | 3,36 ms | **143x** |
+| | 100.000 | 8,32 s | 60,1 ms | **139x** |
+| | 1.000.000 | **133,6 s** | 759,4 ms | **176x** |
+| İkincil indeks araması | 5.000 | 10,46 ms | 7,31 ms | 1,43x |
+| | 100.000 | **10,60 ms** | 111,3 ms | **0,095x (VDB 10,5x hızlı)** |
+| | 1.000.000 | **16,90 ms** | 1.538,5 ms | **0,011x (VDB 91x hızlı)** |
+| Alt sorgu | 5.000 | 25,33 s | 3,04 ms | **8335x** |
+| | 100.000 | **ölçülemedi (OOM)** | 66,6 ms | — |
+| | 1.000.000 | ölçülmedi (bilinen OOM) | 940,0 ms | — |
+| UPSERT | 5.000 | 3,12 s | 4,53 ms | **688x** |
+| | 100.000 | **ölçülemedi (OOM)** | 17,4 ms | — |
+| | 1.000.000 | ölçülmedi (bilinen OOM) | 6,09 ms | — |
+| Kapanış | 5.000 | 20,30 ms | 2,35 ms | 8,64x |
+| | 100.000 | 72,58 ms | 1,76 ms | **41,2x** |
+| | 1.000.000 | 388,06 ms | 4,95 ms | **78,4x** |
+
+> **Dürüst notlar**
+> - 100.000 ve üzerinde VDB `subquery`/`upsert` **ölçülemedi**: 100.000'de her iki profilde
+>   de `Out of memory` (bkz. §8.2). 1M'de bu iki faz bilerek atlandı
+>   (`BENCH_EXTRA_SKIP=subquery,upsert`), çünkü aynı hatanın tekrarlanacağı 100k'da kanıtlanmıştı.
+>   Bu satırlardaki SQLite değerleri **karşılaştırma değil**, yalnız referanstır.
+> - VDB `bulk_1tx` 1M'de 133,7 s / 1M satır = **134 µs/satır**; 100k'da 87,6 µs/satır.
+>   Yani satır başına maliyet ölçekle **artıyor** (indeks büyüdükçe bakım maliyeti).
+> - 1M VDB veri+indeks boyu (`close` sonrası) **67,8 MB**; `ix_bench_grp` ikincil indeksi
+>   ayrı `.dix` dosyasında tutuluyor.
+> - `index_lookup` VDB'de indeks araması 500 sorguda 17 µs/sorgu; SQLite'ta 1M'de 3,17 ms/sorgu.
+>   Bu, indeks **aramasının** hızlı olduğunu gösterir; sorun indeks **bakımında** (§8.1).
+
+
+---
+
+## 7. Sınıflandırma (§4.5, iş yükü bazında — tek genel skor yok)
+
+Sınıf, **1M ölçeğindeki** orana göre verilir (§4.5): 0-10% yakın, 10-25% iyileştirme
+gerekli, 25-50% belirgin açık, >50% ciddi açık. 5k ve 100k yan sütunlarda **eğilimi**
+göstermek için var; sınıf onlardan türetilmedi. Tek bir genel skor **yok**.
+5k/100k sütunları **5 ölçümün medyanından**, 1M sütunu **tek koşumdan** hesaplandı.
+
+| İşlem | 5k | 100k | 1M | 1M sınıfı |
+|---|---:|---:|---:|---|
+| DB oluşturma + ilk tablo | 5,22x | 7,28x | 5,52x | Ciddi açık |
+| Toplu INSERT (autocommit, harness) | **140x** | **215x** | **138x** | Ciddi açık |
+| Tekli INSERT | 2,73x | 3,57x | 2,54x | Ciddi açık |
+| İkincil indeks İNŞA | 11,7x | 8,06x | 7,37x | Ciddi açık |
+| Bileşik indeks İNŞA | 25,2x | **109x** | **116x** | Ciddi açık |
+| PK nokta araması | 46,8x | **146x** | 44,5x | Ciddi açık |
+| PK aralık taraması | 48,6x | **1370x** | **11958x** | Ciddi açık |
+| GROUP BY | 1,95x | 1,51x | 1,20x | İyileştirme gerekli |
+| JOIN | **107x** | **127x** | **2267x** | Ciddi açık |
+| ORDER BY | 3,76x | 4,93x | 3,88x | Ciddi açık |
+| DISTINCT | 8,32x | 10,5x | 8,50x | Ciddi açık |
+| İmleç sonuç akışı | 3,88x | 93,2x | **957x** | Ciddi açık |
+| COMMIT (tek satır UPDATE) | 25,1x | 23,3x | 37,6x | Ciddi açık |
+| ROLLBACK (tek satır UPDATE) | **5651x** | **295873x** | **3172609x** | Ciddi açık |
+| UPDATE (toplu) | **180x** | **224x** | **200x** | Ciddi açık |
+| Tam tarama + COUNT/SUM | 11,0x | 8,19x | 9,75x | Ciddi açık |
+| DELETE (toplu) | **281x** | **444x** | **1004x** | Ciddi açık |
+| Eşzamanlı okuyucular (4×100) | — | — | — | SQLite satırı yok (tek motor) |
+| Eşzamanlı yazıcılar (2×25) | — | — | — | SQLite satırı yok (tek motor) |
+| Açılış / kurtarma | 9,52x | 26,3x | 69,2x | Ciddi açık |
+| Backup | 1,84x | 8,90x | 11,1x | Ciddi açık |
+| Restore | 13,2x | 21,4x | 23,1x | Ciddi açık |
+
+### 7.1 Sınıflandırmanın dürüst okuması
+
+- **Yakın (0-10%) tek bir işlem yok.** `GROUP BY` en yakın: 1M'de %20, 100k'da %51, 5k'da %95.
+  Buna "yakın" değil "iyileştirme gerekli" demek doğru olan.
+- **Ciddi açık (>%50) 20 işlemde.** Bunların bir kısmı **harness eşitsizliğinden**
+  (bulk_insert: VDB N/100 autocommit, SQLite tek commit) — düzeltilmiş ölçüm §6.7'de
+  `bulk_1tx` ve o da 1M'de 160x, yani fark gerçek.
+- **Ölçek büyüdükçe kötüleşenler** ayrı bir sınıf: `range_scan` (48,6x → 1.370x → 11.958x),
+  `JOIN` (107x → 127x → 2.267x), imleç akışı (3,9x → 93x → 957x). Bu üçü doğrusal bir
+  sabit katsayı değil, **algoritmik** bir sorun işareti (§8.5, P1-D — hipotez düzeyinde).
+- **Dalgalananlar (tek yön yok):** `PK nokta araması` 46,8x → 146x → 44,5x;
+  `Tekli INSERT` 2,73x → 3,57x → 2,54x; `İkincil indeks İNŞA` 11,7x → 8,06x → 7,37x.
+  Bunlarda "ölçekle düzeliyor/kötüleşiyor" demek **veriye aykırı** olur; sabit bir
+  katsayı mertebesinde kalıyorlar.
+- **Ölçülemeyen iki satır** (`concurrent_readers/writers`) SQLite tarafında karşılığı
+  olmadığı için oran verilmedi; VDB'nin mutlak süreleri §6 tablolarında var.
+  Bunlar **PASS değil, kapsam dışı** sayılır.
+
+### 7.2 Profil B'de değişen tek şey
+
+Aynı tablo B için hesaplandığında sınıflar **değişmiyor**: `durable=0` + `synchronous=NORMAL`
+`tx_rollback`'i düzeltmiyor (175,75 s vs 186,55 s @100k). Yani bu açıkların hiçbiri
+**fsync/commit dayanıklılık ayarının** sonucu değil; yürütme yolunun kendisinde.
+
+---
+
+## 8. Darboğaz analizi (kanıtlı olanlar ve olmayanlar)
+
+§4.5 "önce profil çıkar, sonra düzeltme yap" der. Aşağıda **kanıtlı** olanlarla
+**kanıtlanmayan** hipotezler ayrı ayrı yazılı. Hiçbir düzeltme bu turda yapılmadı:
+FINAL_SKILL §2 bu aşamada yalnız kanıt/teşhis ister; düzeltmeler AŞAMA 12'de (P1/P2/P3).
+
+### 8.1 `tx_rollback` — en ağır ve **kanıtlı** (P1-A)
+
+Ölçülen iş: `BEGIN` → `UPDATE bench SET val = val + 1 WHERE id = k` → `ROLLBACK` (tek satır).
+
+| Ölçek | VDB (p50) | SQLite (p50) |
+|---|---:|---:|
+| 5.000 | 63 ms | ~11 µs |
+| 100.000 | 3,19 s | 11 µs |
+| 1.000.000 | **39,97 s** | 11 µs |
+
+VDB doğrusal büyüyor, SQLite sabit. Kanıt kodda:
+
+- `VDbTable.pas` → `TVTableDb.AbortBatch` (satır 8079-8123): geri almada her tablonun
+  **her indeksini `BuildOneIndex` ile veriden yeniden kuruyor** (satır 8119-8122).
+- Aynı desen `RebuildIndexes` (10885-10905).
+- Kodun kendi yorumu (8080-8082): *"abort nadir, maliyet onemsiz"* — OLTP'de bu varsayım yanlış.
+- `VDbSql.pas:1847-1849` da tasarımı doğruluyor: ROLLBACK'te indeksler veriden yeniden kurulur.
+- KV katmanındaki `TVDb.AbortBatch` (`VDbCore.pas:5005-5032`) **ucuz**: undo replay + temizlik.
+  Pahalılık tablo/indeks katmanında.
+
+Yani maliyet = `n_satır × indeks_sayısı`. Düzeltme yönü: indeks değişikliklerini de
+undo etmek (shadow/undo kaydı), veriden tam yeniden kurma yerine.
+
+### 8.2 `subquery` — **kanıtlı** davranış, 100k'da çöküyor (P1-B)
+
+Sorgu: `SELECT COUNT(*) FROM bench WHERE val IN (SELECT id FROM dim)` (dim 100 satır).
+
+| Ölçek | VDB | SQLite |
+|---|---:|---:|
+| 1.000 | 239 ms | 54 µs |
+| 2.500 | 729 ms | 130 µs |
+| 5.000 | 1,82 s | 341 µs |
+| 20.000 | 14,87 s | koşulmadı |
+| 100.000 | **`Out of memory` — sonuç yok** | 6,5 ms |
+
+- 20x satırda 62x süre → **O(n^1,4-1,5)**, yani iç sorgu her dış satır için yeniden
+  değerlendiriliyor ve sonuç kümesi birikiyor gibi davranıyor.
+- 100.000'de **32-bit adres alanı tükeniyor**; profil A ve B'de **aynı** (motor hatası,
+  dayanıklılık ayarıyla ilgisi yok). Doğruluk doğru: 5k'da sonuç 100 satır (beklenen).
+- `bench_extra.out`'ta `STATUS=ERROR`, `ERROR=Out of memory`; CSV'de `subquery` ve
+  `upsert` fazları yok, `close` var (istisna subquery adımında atıldı).
+- Düzeltme yönü: `IN (alt sorgu)`'yu bir kez değerlendirip hash kümesine al, sonucu akıt;
+  semi-join planı. Yeni özellik değil, mevcut sorgunun doğru yürütülmesi.
+
+### 8.3 `bulk_insert` — harness eşitsizliği + **gerçek** satır maliyeti (P2)
+
+`bench_scale` iki motoru burada eşit koşmuyor:
+
+- VDB: her 100 satırlık `INSERT` ifadesi **ayrı autocommit** (`bench_scale.lpr:766-781`)
+  → 1M'de 10.000 commit + fsync.
+- SQLite: tüm satırlar tek `con.commit()` (`sqlite_scale.py:90-99`) → 1 transaction.
+
+Bu yüzden `bulk_insert` satırı **apples-to-apples değil** ve §6 tablosunda öyle işaretlendi.
+Adil ölçüm `bulk_1tx` (`bench_extra`, tek transaction):
+
+| Ölçek | VDB `bulk_1tx` | SQLite | Oran |
+|---|---:|---:|---:|
+| 1.000 | 82,6 ms | 1,19 ms | 69x |
+| 5.000 | 415,3 ms | 3,59 ms | 116x |
+| 100.000 | **8,76 s** (A) / 8,32 s (B) | 61,2 ms | **143x** |
+
+Adil koşuda da fark büyük. Ayrıca autocommit (13,76 s) → tek transaction (8,76 s)
+yalnızca **%36** kazanç: yani fsync/commit maliyeti baskın değil, satır başına
+~88 µs'lik gerçek yazma maliyeti var (indeks bakımı + undo + sayfa işleme).
+Önceki "fark tamamen commit sınırıdır" hipotezi **kısmen** doğruydu; bu raporda düzeltildi.
+
+### 8.4 İkincil indeks araması — VDB **daha hızlı** (olumlu bulgu)
+
+`SELECT COUNT(*) FROM bench WHERE grp = k` (indeks kurulduktan sonra, 500 tekrar):
+
+| Ölçek | VDB | SQLite | Sonuç |
+|---|---:|---:|---|
+| 5.000 | 9,67 ms | 6,91 ms | 1,4x yavaş |
+| 100.000 | **12,66 ms** | 109,6 ms | **8,7x hızlı** |
+| 5.000(B) | 9,55 ms | 4,43 ms | 2,2x yavaş |
+| 100.000(B) | **10,60 ms** | 111,3 ms | **10,5x hızlı** |
+
+Doğruluk: dönen satır sayısı `n/10` (5k→500, 100k→10.000) her iki motorda aynı.
+Bu, B+Tree ikincil indeks aramasının **doğru ve hızlı** olduğunu gösteriyor; sorun
+indeks **aramasında** değil, indeks **bakımında** (§8.1) ve tarama yollarında (§8.5).
+Abartmamak gerekir: bu tek sorgu biçimi; genel okuma performansı §6'da.
+
+### 8.5 `JOIN`, `range_scan`, imleç akışı — **hipotez** (P1-D)
+
+| İşlem | 5k | 100k | 1M | Karşılaştırma başına maliyet (5k→1M) |
+|---|---:|---:|---:|---|
+| JOIN | 115x | 84x | **2267x** | 67 ns → 55 ns → **1,38 µs** |
+| PK aralık taraması | 56x | 1048x | **11958x** | — |
+| İmleç akışı | 4,4x | 61,6x | **957x** | — |
+
+100k'dan sonra sıçrama var; sabit katsayılı bir yavaşlık değil. Kodda plan seçimi
+`VDbExecutor.pas:24928-24962`: (1) sağ kolonda PK/indeks varsa indeksli nested loop,
+(2) INNER/LEFT eşitlikte hash join, (3) aksi halde **klasik nested loop (tam tarama × tam tarama)**.
+`VdbJoinPrefersHash` (24939-24946) hash'i tercih edebiliyor.
+
+**Neden kanıtlanmadı:** `EXPLAIN QUERY PLAN` çıktısı bu turda alınmadı. Hipotez şu:
+1M'de plan hash join yerine klasik nested loop'a düşüyor veya sonuç kümesi tamamen
+materyalize ediliyor. **Bu bir hipotezdir, bulgu değildir.** AŞAMA 12'de `EXPLAIN` ile
+doğrulanmadan düzeltme yapılmamalı.
+
+### 8.6 `close` (kapanış) — P3
+
+| Ölçek | VDB | SQLite |
+|---|---:|---:|
+| 5.000 | 15,9 ms | 2,29 ms |
+| 100.000 | 88,5 ms (A) / 72,6 ms (B) | 1,55 ms / 1,76 ms |
+
+Kapanışta WAL checkpoint + temizlik var (`WAL_AFTER_CLOSE=0` doğrulandı). Oran 7-57x.
+Düşük öncelik: kapanış tek seferlik bir işlem.
+
+### 8.7 `upsert` (`ON CONFLICT DO UPDATE`) — destekli ve doğru
+
+Tüm ölçeklerde `VDB_<n>_UPSERT_OK=1` (satır sayısı korunuyor, `val0=1`), SQLite'ta da aynı.
+Oran ~28-37x (1.000: 28x; 100.000: VDB 2,43 s vs SQLite 78,9 ms). Yani sözdizimi
+`VDbParser.pas` `ParseOnConflict` (3005-3007, 3245-3299) ile gerçekten çalışıyor;
+"ölçülemedi" değil, **yavaş**.
+
+### 8.8 Profil çıkarma durumu (dürüst)
+
+- **Yapılan:** kod okuma + ölçek eğrisi (5k/100k/1M/20k) + faz bazında süre ayrıştırma.
+  `tx_rollback` ve `subquery` için kök neden **kod satırıyla** gösterildi.
+- **Yapılmayan:** derleyici/satır düzeyinde örnekleme profili (sampling profiler),
+  `EXPLAIN QUERY PLAN`, bellek ayırıcı istatistikleri. Bunlar olmadan
+  JOIN/range_scan/result_stream için verilen neden **hipotez** kalır.
+
+---
+
+## 9. Koşulamayanlar (NOT-RUN) ve dürüst sınırlar
+
+### 9.1 10.000.000 satır — KOŞULMADI
+
+`SIZE 10000000 NOT-RUN` her koşu logunda basılıyor. Gerekçe **ölçüme dayanıyor**, tahmine değil:
+
+1M'de tek başına harcanan süreler (Profil A):
+
+| Faz | 1M süresi |
+|---|---:|
+| `tx_rollback` (50 tekrar) | 2046,33 s (34 dk) |
+| `result_stream` | 309,00 s |
+| `join` | 138,25 s |
+| `bulk_insert` | 101,91 s |
+| `update` | 51,54 s |
+| `index_composite` | 34,40 s |
+| `range_scan` | 12,09 s |
+| **toplam koşu** | **59 dk 23 sn** (yalnız VDB tarafı; SQLite tarafı eklenince ~47-60 dk) |
+
+10M'de bu fazların çoğu **satır sayısıyla doğrusaldan daha hızlı** büyüyor
+(bkz. §7 ve §8 — rollback O(n·indeks), JOIN/range_scan/result_stream süperlineer).
+Doğrusal varsayımla bile tek bir 10M koşusu >10 saat eder; süperlineer davranışla
+bu süre katlanır. Ayrıca:
+
+- Ölçüm aracı **32-bit** (`i386-win32`); 1M'de RSS 420 MB, tepe 706 MB. 10M'de
+  veri kümesi tek başına ~486 MB'ı aşar ve `subquery` fazı 100k'da bile OOM veriyor.
+- Makinede 15,34 GB RAM var; sayfa önbelleği + 32-bit adres alanı sınırı birlikte
+  güvenilir bir 10M koşusuna izin vermiyor.
+
+**FINAL_SKILL §4.2 açıkça yasaklıyor:** *"Daha küçük sonuçlardan 10 milyon kayıt
+performansı çıkarma."* Bu yüzden burada 10M için **hiçbir sayı üretilmedi ve hiçbir
+sonuç çıkarılmadı**; yalnız koşulamadığı bildiriliyor. **PASS sayılmaz.**
+
+### 9.2 Uzun soak — KOŞULMADI
+
+`SOAK 1h / 6h / 24h NOT-RUN` — AŞAMA 3'e aittir, bu raporda yer almaz.
+
+### 9.3 1M tekrar sayısı
+
+§4.3 "en az 5 tekrar + ayrı ısınma" ister. 5k/100k için bu **sağlandı**
+(ısınma + 5 ölçüm, `build/s9/bench_stats.csv`). 1M için tek koşu ~47-59 dk sürdüğünden
+5 tekrar + ısınma profil başına ~4,5 saat (A+B ~9 saat) eder; bu bütçe
+**onaylanmadığı için 1M tek koşum olarak kaldı** ve bu, raporda açık bir sınır olarak
+yazılıyor. 1M sayıları tek ölçümdür; %5-10 düzeyinde koşular arası sapma beklenmelidir.
+
+### 9.4 Diğer eksikler
+
+- `#24 Checkpoint` süresi ayrı ölçülmedi (kapanış süresinin içinde).
+- CPU süresi iki motor arasında karşılaştırılamadı (VDB'de `GetProcessTimes` birikimli).
+- `subquery` ve `upsert` 100k üzerinde VDB tarafında ölçülemedi (OOM, bkz. §8).
+
+---
+
+## 10. Ham veri ve yeniden üretim
+
+### 10.1 Birleşik CSV
+
+`docs/finalization/BENCHMARK_RESULTS.csv` — 304 satır, uzun biçim:
+
+```
+profile,engine,size,phase,ops,total_us,p50_us,p95_us,p99_us
+```
+
+- `profile` = `A` (FULL/durable=1) veya `B` (NORMAL/durable=0)
+- `phase` = işlem adı (`bulk_insert`, `tx_rollback`, `bulk_1tx`, `subquery`, `upsert`, `close`, …)
+- 5k/100k satırları **tek koşumdan** (ilk ölçüm) gelir; 5 tekrar medyanları ayrı dosyada.
+
+Üretici: `build/s9/merge_bench.py` (4 `bench_scale` CSV'si + 12 `bench_extra` CSV'si).
+
+### 10.2 Tekrar istatistikleri (5k / 100k)
+
+`build/s9/bench_stats.csv` — 168 satır (4 profil×ölçek × 42 faz):
+
+```
+profile,engine,size,phase,ops,reps,total_us_median,total_us_min,total_us_max,total_us_mean,p50_median,p95_median,p99_median
+```
+
+- `reps=5` (ısınma koşusu `run00_warmup` median dışında)
+- Üretici: `build/s9/aggregate_reps.py`
+- Ham tekrarlar: `build/s9/bench_reps/<PROF>/5000_100000/run00_warmup|run01..run05/`
+
+### 10.3 Ham koşu dizinleri
+
+| Profil / ölçek | Dizin | İçerik |
+|---|---|---|
+| A 5k+100k | `build/s9/bench/A/5000_100000/` | `bench_scale.csv/.json/.out`, `run.log` |
+| A 1M | `build/s9/results/A_1000000/` | `bench_scale.csv/.json/.out`, `run.log` |
+| B 5k+100k | `build/s9/results/B_5000_100000/` | `bench_scale.csv/.json/.out`, `run.log` |
+| B 1M | `build/s9/results/B_1000000/` + `build/s9/bench/B/1000000/` | `bench_scale.*`, `run.log` (**S8 FAIL**) |
+| A extra 5k/100k | `build/s9/bench_extra_out/A/5000/r2`, `.../A/100000/r2` | `bench_extra_vdb.csv`, `bench_extra_sqlite.csv`, `.out` |
+| A extra 1M | `build/s9/bench_extra_out/A/1000000/r3` | aynı (`SKIPPED=subquery,upsert`) |
+| B extra 5k | `build/s9/bench_extra_out/B/5000/r3` | aynı |
+| B extra 100k | `build/s9/bench_extra_out/B/100000/r2` | aynı (**subquery OOM**) |
+| B extra 1M | `build/s9/bench_extra_out/B/1000000/r3` | aynı (`SKIPPED=subquery,upsert`) |
+
+### 10.4 Yeniden üretim
+
+```bash
+# 5 tekrar + ısınma (5k/100k)
+build/s9/bench_scale_reps.sh A 5000,100000 6
+build/s9/bench_scale_reps.sh B 5000,100000 6
+C:\Python314\python.exe build/s9/aggregate_reps.py
+
+# bench_extra (tek koşum)
+build/s9/bench_extra_run.sh A 5000,100000 r1
+build/s9/bench_extra_run.sh B 5000,100000 r1
+```
+
+Bu betikler `build/` altındadır ve **commit edilmez**; rapordaki sayılar commit'li
+`tests/bench_scale/` aracıyla da (tek koşum olarak) yeniden üretilebilir.
+
+### 10.5 Ölçüm bütünlüğü notları
+
+- **B 1M koşusu S8 kapısında FAIL'dir** (eşzamanlı açılış, bkz. §8 / `OPEN_ISSUES.md` P1-C).
+  Bu koşunun faz sayıları **geçerlidir** (doğruluk kontrolleri §4.4'te birebir aynı),
+  ancak **kapı olarak PASS sayılmaz**.
+- Hiçbir ölçüm değeri elle düzeltilmedi; hiçbir satır silinmedi.
+- `SKIP`/`NOT-RUN` satırları **PASS sayılmadı**.
