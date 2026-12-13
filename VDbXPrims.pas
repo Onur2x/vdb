@@ -216,8 +216,6 @@ end;
 procedure TCriticalSectionEx.CreateHandle;
 begin
   FHandle := CreateMutex(nil, False, PChar(FLockNameW));
-  Writeln('DBG CH name=', FLockNameW, ' len=', IntToStr(Length(FLockNameW)), ' handle=', IntToStr(FHandle));
-  Flush(Output);
   if FHandle = 0 then
     raise EPrimsError.CreateFmt('TCriticalSectionEx: mutex yaratilamadi %s', [FLockName]);
 end;
@@ -244,15 +242,8 @@ end;
 function TCriticalSectionEx.Lock;
 var
   Res: DWORD;
-  T0: Int64;
 begin
-  T0 := VdbTickMs;
   Res := WaitForSingleObject(FHandle, 10000);
-  Writeln('DBG Lock FHandle=', IntToStr(FHandle), ' Res=', IntToStr(Res),
-    ' ms=', IntToStr(VdbTickMs - T0), ' Tick=', IntToStr(VdbTickMs));
-  Flush(Output);
-  if Res = WAIT_TIMEOUT then
-    Writeln('DBG Lock LOCK TIMEOUT - mutex baska proses tarafindan tutuluyor, FLocked:=False');
   case Res of
     WAIT_OBJECT_0:
       Result := True;
@@ -267,12 +258,6 @@ begin
     Result := False;
   end;
   FLocked := Result;
-  if Result and (Res = WAIT_OBJECT_0) then
-  begin
-    Writeln('DBG Lock ACQUIRED FHandle=', IntToStr(FHandle), ' Res=', IntToStr(Res),
-      ' ms=', IntToStr(VdbTickMs - T0));
-    Flush(Output);
-  end;
 end;
 
 procedure TCriticalSectionEx.Unlock;
@@ -431,11 +416,7 @@ var
   {$ENDIF}
 begin
   {$IFDEF WINDOWS}
-  Writeln('DBG Enter AMSec=', AMSec, ' Tick=', IntToStr(VdbTickMs), ' FHandle=', IntToStr(FHandle));
-  Flush(Output);
   Res := WaitForSingleObject(FHandle, AMSec);
-  Writeln('DBG Enter Res=', IntToStr(Res), ' Tick=', IntToStr(VdbTickMs));
-  Flush(Output);
   if Res = WAIT_OBJECT_0 then
     FLocked := True
   else
