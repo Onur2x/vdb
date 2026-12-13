@@ -892,3 +892,54 @@ dar/nokta `Index Scan using <t>_pkey`. `range_scan` tabana döndü.
   (`gate_summary10.py`, 3.882 kontrol). `pk_index_agg` A4/A6b zamanlama
   kontrolleri sınırdadır: suite derlemesiyle aynı anda koşarsa yanlış kırmızı
   üretir (boş makinede 14 PASS / 0 FAIL).
+
+---
+
+## 13. P1-B sonrası taze ölçüm (2026-12-13)
+
+Bu bölüm, `IN (SELECT ...)` alt sorgusundaki süperlineer maliyeti ve 100k'daki
+`Out of memory` hatasını kapatan kaynak düzeltmesinin ölçümünü verir.
+
+### 13.1 Kök neden (ölçümle)
+
+İki kusur üst üste biniyordu:
+
+1. `EvalExpr` alt sorguyu `SubResult(sel, Row, ColNames)` ile çağırıyordu; önbellek
+   yalnız `OuterRow = nil` iken çalıştığı için **ilgisiz** alt sorgu her dış satır
+   için yeniden koşuyordu (ve dış satır bağlamı sonucu bozabiliyordu).
+2. INT/BOOL kolonlarda hash kovası yoktu; `ct <> VCT_STR` dalı her dış satır için
+   M satırlık **çizgisel** tarama yapıyordu → O(N×M).
+
+Aynı kusur `ANY/SOME/ALL` ve `EXISTS`/skaler alt sorgu dallarında da vardı.
+
+### 13.2 Düzeltme
+
+- `FInSetInt`: INT kanonik kovası (`IntToStr` anahtarı); çevrilemeyen değer varsa
+  `''` işaretçisi ile tip duyarlı çizgisel yola güvenli düşüş (`'5.0'`/`'5'`
+  semantiği korunur).
+- İlgisiz alt sorgular `SubResult(..., nil, nil)` ile bir kez değerlendirilir →
+  önbellek devreye girer (`IN`, `ANY/ALL`, `EXISTS`/skaler).
+
+### 13.3 Sonuç (aynı sonda, `build/s9/p1b_probe`, dim = 100)
+
+| Ölçek | Önce | Sonra |
+|---|---:|---:|
+| 5.000 | 1,70 s | **12,1 ms** |
+| 20.000 | 14,64 s | **48,1 ms** |
+| 100.000 | **Out of memory** | **252,7 ms** |
+| 200.000 | — | **550,2 ms** |
+| 1.000.000 | — | **2,78 s** (OOM yok, heap 49,2 MB sabit) |
+
+Referans `val < 100` 209-230 µs. Alt sorgu boyutu 1/10/100/1000 satır için
+20k dış satırda 1.575 / 1.618 / 1.696 / 2.341 µs → maliyet M'ye bağlı değil.
+
+### 13.4 Dürüst sınırlar (bu bölümün)
+
+- Kırmızı→yeşil kanıtı geçici `-dVDB_P1B_OLD` define'ı ile üretildi (eski yol
+  kodda bırakılmadı): kırmızı 20k = 16,17 s, `A5` yanlış sonuç (0 yerine 3).
+- Genel satır-satır değerlendirme yolu akışlı yoldan ~10x pahalı; akışlı yol IN
+  alt sorgusunu desteklemiyor (ayrı iş).
+- SQLite 100k'da ~6,5 ms → VDB hâlâ ~39x. 32-bit 1M'de 2,78 s > 500 ms hedefi.
+- Ölçümler tek makinede; RSS ölçümü bu FPC/Windows kurulumunda yok (heap
+  `TotalAllocated` + 1M'de sabit heap kullanıldı).
+

@@ -149,6 +149,7 @@ build_gate page_integrity "$ROOT/tests/page_integrity/page_integrity.lpr"
 build_gate btree_integrity "$ROOT/tests/btree_integrity/btree_integrity.lpr"
 build_gate index_rollback "$ROOT/tests/index_rollback/index_rollback.lpr"
 build_gate pk_index_agg   "$ROOT/tests/pk_index_agg/pk_index_agg.lpr"
+build_gate subquery_in     "$ROOT/tests/subquery_in/subquery_in.lpr"
 build_gate perf_baseline  "$ROOT/tests/perf_baseline/perf_baseline.lpr"
 build_gate single_file    "$ROOT/tests/single_file/single_file.lpr"
 build_gate region_stream  "$ROOT/tests/region_stream/region_stream.lpr"
@@ -369,6 +370,7 @@ run_gate page_integrity "$WORK/page_integrity" page_integrity
 run_gate btree_integrity "$WORK/btree_integrity" btree_integrity
 run_gate index_rollback "$WORK/index_rollback" index_rollback
 run_gate pk_index_agg   "$WORK/pk_index_agg"   pk_index_agg
+run_gate subquery_in     "$WORK/subquery_in"     subquery_in
 run_gate perf_baseline  "$WORK/perf_baseline"  perf_baseline
 run_gate single_file    "$WORK/single_file"    single_file
 run_gate region_stream  "$WORK/region_stream"  region_stream

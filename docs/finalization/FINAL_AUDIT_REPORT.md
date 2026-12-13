@@ -53,6 +53,32 @@ extension 1.0, SHM 1
 > Doğru başlık artık: **99 tanımlı kapı → 95 PASS, 4 SKIP, 0 FAIL.**
 > 95 + 4 = 99.
 >
+> ### REVİZYON 4 (2026-12-13, P1-B sonrası son koşu)
+>
+> P1-B (`IN (SELECT ...)` ilgisiz alt sorgusunun her dış satırda yeniden koşması
+> ve INT kolonlarda O(N×M) çizgisel tarama) düzeltildikten ve kalıcı kapı
+> `subquery_in` eklendikten sonra 100 kapılık suite **kendi kod tabanından**
+> yeniden derlenip koşuldu (`gates_full11.sh`):
+>
+> | Ölçü | Önceki (`gates_full10`) | Taze koşu (`gates_full11`) |
+> |---|---:|---:|
+> | Tanımlı kapı | 99 | **100** |
+> | PASS kapı | 95 | **96** |
+> | SKIP kapı | 4 | **4** (aynı dördü) |
+> | FAIL kapı | 0 | **0** |
+> | BUILD FAIL / MISSING | 0 / 0 | **0 / 0** |
+> | Toplanan PASS kontrolü | 3.882 | **3.897** |
+> | Toplanan SKIP alt testi | 11 | **11** |
+> | NOT-RUN (kapı içi) | 7 | **7** |
+> | Log | `build/s9/gates_full10.log` | `build/s9/gates_full11.log`, `build/gates_full11/<gate>.run.log` |
+>
+> `gate_summary.csv` / `notrun_register.csv` makine ile tazelendi
+> (`build/s9/gate_summary11.py`: `gates=100 gate_pass=96 gate_skip=4 gate_fail=0
+> checks_pass=3897 checks_fail=0 checks_skip=11 notrun=7`).
+> Doğru başlık artık: **100 tanımlı kapı → 96 PASS, 4 SKIP, 0 FAIL.** 96 + 4 = 100.
+> Yeni kapı `subquery_in` suite içinde 15 PASS / 0 FAIL; `pk_index_agg` 14 PASS / 0 FAIL.
+> Zamanlama sınırı notu (A4/A6b) geçerliliğini koruyor.
+
 > ### REVİZYON 3 (2026-12-13, P1-D/2 sonrası son koşu)
 >
 > P1-D/2 (PK dilimi kararını maliyet karşılaştırmasına çeviren `VdbPkIndexBeatsStream`

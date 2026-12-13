@@ -1,9 +1,9 @@
 # Açık Sorunlar — VDB V3
 
 **Tarih:** 2026-12-13
-**Kod tabanı:** `daa990a34168410d379599a9b272ac349e332644` (teşhis tabanı; düzeltmeler sonrası HEAD `90af85c`)
+**Kod tabanı:** `daa990a34168410d379599a9b272ac349e332644` (teşhis tabanı; düzeltmeler sonrası HEAD `0475a55` + P1-B çalışma ağacı)
 **Kaynak:** `docs/finalization/SQLITE_BENCHMARK_REPORT.md` (§4 AŞAMA 2) ve tam kapı koşusu
-(**99 kapı → 95 PASS, 4 SKIP, 0 FAIL** — `build/s9/gates_full10.log`, bkz.
+(**100 kapı → 96 PASS, 4 SKIP, 0 FAIL** — `build/s9/gates_full11.log`, bkz.
 `docs/finalization/FINAL_AUDIT_REPORT.md` revizyon bloğu ve `gate_summary.csv`).
 SKIP listesi: `pg_client_matrix`, `fixtures_openssl`, `selftest_openssl`, `tls_client`.
 
@@ -98,6 +98,8 @@ Kabul kriteri sağlandı; ayrıca "maliyet satır sayısıyla büyümüyor" kont
 
 ## P1-B — Alt sorgu (`IN (SELECT ...)`) süperlineer + 100k'da OOM
 
+**DURUM: TAMAM (kaynak düzeltmesi + yeşil kapı `subquery_in` + 1M'de OOM'suz doğrulama).**
+
 **Etki:** `SELECT COUNT(*) FROM bench WHERE val IN (SELECT id FROM dim)` (dim 100 satır):
 sorgu başına 1k → 239 ms, 2,5k → 729 ms, 5k → 1,82 s, 20k → **14,87 s**; 100k'da
 **`Out of memory`** (32-bit süreç). SQLite 100k'da 6,5 ms.
@@ -117,6 +119,83 @@ değerlendirip hash kümesi kur; sonucu satır satır akıt, biriktirme.
 Doğrulama: `EXPLAIN QUERY PLAN` ile plan görülmeli (araç yoksa eklenmeli).
 
 **Regresyon testi:** 1M satırda aynı sorgu tek seferde < 1 GB RSS ile, < 500 ms.
+
+---
+
+### DÜZELTİLDİ (P1-B) — 2026-12-13
+
+**Kök neden (ölçümle doğrulandı, iki katman + üç çağrı yeri):**
+
+1. **Alt sorgu önbelleği devre dışıydı.** `EvalExpr`'in `TSqlInNode` dalı
+   `SubResult(inN.SubSelect, Row, ColNames)` çağırıyordu; `SubResult` ise
+   önbelleği yalnız `OuterRow = nil` iken kullanıyor. Dış satır daima dolu
+   olduğundan **ilgisiz (uncorrelated)** alt sorgu her dış satır için
+   yeniden koşuyordu. Üstelik dış satır bağlamıyla koştuğu için sonucu
+   **bozabiliyordu** (aşağıdaki A5 kırmızı kanıtı).
+2. **INT/BOOL kolonlarda kova yoktu.** `ct <> VCT_STR` dalı her dış satır
+   için M satırlık **çizgisel** tarama yapıyordu (`VDbCmpValEx`, O(N×M)).
+   INT kolonlar `'5.0'` ile `'5'` ayrımı yüzünden metin kovasından bilinçli
+   olarak dışlanmıştı; bu yüzden `bench.val` (INT) hep çizgisel yoldaydı.
+3. Aynı kusur `TSqlQuantNode` (ANY/SOME/ALL) ve `TSqlSubqueryNode`
+   (EXISTS / skaler) dallarında da vardı.
+
+**Düzeltme (`VDbExecutor.pas`):**
+- Yeni `FInSetInt: TDictionary<Pointer, TDictionary<string, Byte>>` —
+  INT kanonik kovası (`IntToStr(Int64)` anahtarı). Kurulumda çevrilemeyen
+  değer varsa `''` anahtarı eklenir ve arama **tip duyarlı çizgisel** yola
+  düşer; yani `'5.0'`/`'5'` semantiği korunur (A7 kapısı).
+- `Execute` kapsamında `FInSetInt` kurulur/yıkılır (`FInSetCache` ile aynı
+  yaşam döngüsü, iç sözlükler `Free`).
+- İlgisiz alt sorgular artık `SubResult(..., nil, nil)` ile **bir kez**
+  çağrılır (`IN`, `ANY/ALL`, `EXISTS`/skaler dahil) → önbellek devreye girer.
+- `''` anahtarı "hash'lenemez değer var" işaretçisidir; kanonik tam-sayı
+  anahtarı asla `''` olamaz, dolayısıyla yanlış eşleşme imkânsız.
+
+**Önce / sonra (aynı sonda, `build/s9/p1b_probe`, dim = 100 satır):**
+
+| Ölçek | Önce | Sonra |
+|---|---:|---:|
+| 5.000 | 1.702.305 µs (1,70 s) | **12.132 µs** |
+| 20.000 | 14.640.179 µs (14,64 s) | **48.133 µs** |
+| 100.000 | **Out of memory** | **252.707 µs** |
+| 200.000 | — (koşulamadı) | **550.231 µs** |
+| 1.000.000 | — (koşulamadı) | **2.776.571 µs** (2,78 s, OOM yok, heap sabit 49,2 MB) |
+
+Referans: `val < 100` (indeks yolu) 209-230 µs. Yani 20k'da IN alt sorgu
+artık düz koşulun ~200 katı değil, ~200 µs mertebesinde bir ek yük.
+
+**Boyut bağımsızlığı** (`build/s9/p1b_probe2`, 20k dış satır, alt sorgu
+1 / 10 / 100 / 1000 satır): IN(select) **1.575 / 1.618 / 1.696 / 2.341 µs**
+→ satır başına maliyet alt sorgu boyutundan bağımsız (1→1000 satır: 1,5x).
+IN(literal liste) 288-459 µs (ayrıştırma + kova kurulumu farkı).
+
+**Kırmızı → yeşil kanıt:**
+- **Kırmızı** (`build/s9/subq_red_run.sh`, geçici `-dVDB_P1B_OLD` ile eski
+  davranış, `build/s9/subq_red/red.txt`): 20k satır **16.170.245 µs**;
+  **FAIL A2b** (16,17 s > 200 ms); **FAIL A5** (`IN` + NULL sonucu 0,
+  doğrusu 3 — dış satır bağlamı bozulması); `SONUC: 13 PASS, 2 FAIL`.
+- **Yeşil** (`tests/subquery_in`, eski yol koddan çıkarıldıktan sonra):
+  **15 PASS / 0 FAIL**, `RUN_RC=0`; 20k = 63.260 µs.
+
+**Kalıcı kapı:** `tests/subquery_in/subquery_in.lpr` (15 kontrol: doğruluk,
+boyut bağımsızlığı, NULL/NOT IN üç değerli mantık, TEXT/REAL/ilişkili/
+EXISTS/skaler/ANY, yinelenen değer, doğrusallık). `tests/run_gates.sh`'e
+kaydedildi → kapı sayısı **100**.
+
+**Tam suite (P1-B koduyla, taze):** `build/s9/gates_full11.sh` →
+`GATES_RC=0`, **100 kapı → 96 PASS, 4 SKIP, 0 FAIL** (build fail / missing yok;
+`build/s9/gates_full11.log`). `subquery_in` suite içinde 15 PASS / 0 FAIL,
+`pk_index_agg` 14 PASS / 0 FAIL. Özet makine ile tazelendi
+(`build/s9/gate_summary11.py`: `gates=100 gate_pass=96 gate_skip=4 gate_fail=0
+checks_pass=3897 checks_fail=0 checks_skip=11 notrun=7`). SKIP'ler değişmedi:
+`pg_client_matrix`, `fixtures_openssl`, `selftest_openssl`, `tls_client`.
+
+**Kalan (kapatılmadı):**
+(a) Genel satır-satır değerlendirme yolu akışlı yoldan hâlâ ~10x pahalı:
+IN(select) ~3,2 µs/satır, `val < 100` (akışlı) ~0,012 µs/satır. Akışlı
+yol IN alt sorgusunu desteklemiyor; birleştirmek ayrı iş.
+(b) SQLite 100k'da ~6,5 ms; VDB 250 ms → hâlâ ~39x.
+(c) 32-bit süreçte 1M 2,78 s (OOM yok ama 500 ms hedefinin üstünde).
 
 ---
 

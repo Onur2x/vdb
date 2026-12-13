@@ -182,6 +182,13 @@ type
     // anahtari artik GERCEK bos metin degeridir; NULL ayri bayrakta tutulur.
     // Anahtar = alt sorgu AST dugumu (FInSetCache ile ayni yasam dongusu).
     FInSetNull: TDictionary<Pointer, Boolean>;
+    // SKILL22 P1-B: tam-sayi (VCT_INT) IN (alt sorgu) kumesi. Metin kovasi
+    // '5.0' ile '5' ayrimini tasidigi icin INT/BOOL kolonlarda kullanilmazdi
+    // ve her dis satir icin M satirlik cizgisel tarama yapiliyordu (20k
+    // satirda 14,6 s; 100k'da 32-bit bellek tukenmesi). Anahtar kanonik
+    // IntToStr'dur; '' anahtari "hash'lenemez deger var -> cizgisel yol"
+    // isaretidir (kanonik tam-sayi anahtari asla '' olamaz).
+    FInSetInt: TDictionary<Pointer, TDictionary<string, Byte>>;
     // P5-CTE: WITH adlari (cumle basi kapsam; sirayla doldurulur,
     // sonrakiler oncekileri gorur).
     FCteTables: TDictionary<string, TCteTable>;
@@ -3534,6 +3541,7 @@ var
   fn: TSqlFuncCallNode;
   rv, itemVal: string;
   ct: Byte;
+  iv: Int64;              // SKILL22 P1-B: IN (alt sorgu) kanonik anahtar
   idx, i, ci, nd: Integer;
   matched: Boolean;
   { F-49 asama 2: iki tarafin NULL (UNKNOWN) durumu. }
@@ -3872,13 +3880,19 @@ begin
     begin
       // P5-2: IN (SELECT ...) - ic sorgu tek kolon dondurmelidir.
       // SKILL09: NULL karari RowNulls maskesinden; '' gercek degerdir.
-      subR := SubResult(inN.SubSelect, Row, ColNames);
+      // SKILL22 P1-B: iliskisiz alt sorgu TEK KEZ calistirilir ve onbelleklenir.
+      // Eskiden burada her dis satir icin SubResult(..., Row, ...) cagriliyordu;
+      // Row <> nil oldugu icin SubCache devre disi kaliyor ve ic sorgu N kez
+      // kosuyordu (olculdu: 5k -> 1,70 s, 20k -> 14,64 s, 100k -> 32-bit
+      // surecte Out of memory). Iliskili alt sorgu (F-03) dis satira baglidir;
+      // orada onbellek KULLANILMAZ.
+      if IsCorrelatedSel(inN.SubSelect) then
+        subR := SubResult(inN.SubSelect, Row, ColNames)
+      else
+        subR := SubResult(inN.SubSelect, nil, nil);
       if Length(subR.Fields) <> 1 then
         raise EVDbException.Create(ecInvalidArgument,
           'IN alt sorgusu tek kolon dondurmeli');
-      // F2-20: iliskisiz alt sorguda degerler TEK KEZ hash kovaya yazilir
-      // (O(N+M)). F-03: iliskili alt sorguda sonuc dis satira baglidir;
-      // onbellek KULLANILMAZ.
       if IsCorrelatedSel(inN.SubSelect) then
       begin
         matched := False; hasNull := False;
@@ -3891,6 +3905,50 @@ begin
           else if (not matched) and VDbCmpValEx(subR.Rows[i][0], lv, '=', ct, True) then
             matched := True;
         end;
+      end
+      // SKILL22 P1-B: tam-sayi kolonlarda kanonik IntToStr kovasi. Eskiden
+      // '5.0'/'5' ayrimi yuzunden burada her dis satir icin M satirlik
+      // cizgisel tarama yapiliyordu (O(N*M)). Kanonik anahtar tam-sayi
+      // degerleri birebir korur; bir deger hash'lenemezse ('' isaretcisi)
+      // tip-duyarli cizgisel yola donulur, semantik degismez.
+      else if ct = VCT_INT then
+      begin
+        inSet := nil;
+        if FInSetInt.TryGetValue(Pointer(inN.SubSelect), inSet) then
+        begin
+          hasNull := False;
+          FInSetNull.TryGetValue(Pointer(inN.SubSelect), hasNull);
+        end
+        else
+        begin
+          inSet := TDictionary<string, Byte>.Create;
+          hasNull := False;
+          for i := 0 to High(subR.Rows) do
+          begin
+            if Length(subR.Rows[i]) = 0 then Continue;
+            if CellIsNull(subR, i, 0, subR.Rows[i][0]) then
+              hasNull := True
+            else if TryStrToInt64(Trim(subR.Rows[i][0]), iv) then
+              inSet.AddOrSetValue(IntToStr(iv), 0)
+            else
+              inSet.AddOrSetValue('', 0);   // hash'lenemez -> cizgisel yol
+          end;
+          FInSetInt.Add(Pointer(inN.SubSelect), inSet);
+          FInSetNull.AddOrSetValue(Pointer(inN.SubSelect), hasNull);
+        end;
+        if inSet.ContainsKey('') or (not TryStrToInt64(Trim(lv), iv)) then
+        begin
+          matched := False;
+          for i := 0 to High(subR.Rows) do
+          begin
+            if Length(subR.Rows[i]) = 0 then Continue;
+            if CellIsNull(subR, i, 0, subR.Rows[i][0]) then Continue;
+            if VDbCmpValEx(subR.Rows[i][0], lv, '=', ct, True) then
+            begin matched := True; Break; end;
+          end;
+        end
+        else
+          matched := inSet.ContainsKey(IntToStr(iv));
       end
       // P-183/B-2: sayisal/BOOL kolonlarda ham-metin kovasi ('5.0' ile '5'
       // farkli anahtar) eslesmeyi kacirirdi; tip-duyarli cizgisel
@@ -3962,7 +4020,12 @@ begin
   begin
     // F-06: ANY/SOME/ALL. ANY = en az bir satir, ALL = tum satirlar.
     quantN := TSqlQuantNode(Expr);
-    subR := SubResult(quantN.SubSelect, Row, ColNames);
+    // SKILL22 P1-B: iliskisiz ANY/SOME/ALL alt sorgusu da TEK KEZ kosar
+    // (SubResult onbellegi yalniz OuterRow=nil iken devreye girer).
+    if IsCorrelatedSel(quantN.SubSelect) then
+      subR := SubResult(quantN.SubSelect, Row, ColNames)
+    else
+      subR := SubResult(quantN.SubSelect, nil, nil);
     if Length(subR.Fields) <> 1 then
       raise EVDbException.Create(ecInvalidArgument,
         'ANY/SOME/ALL alt sorgusu tek kolon dondurmeli');
@@ -4028,7 +4091,11 @@ begin
   begin
     // P5-2: skaler deger veya EXISTS denetimi.
     subN := TSqlSubqueryNode(Expr);
-    subR := SubResult(subN.Select, Row, ColNames);
+    // SKILL22 P1-B: iliskisiz EXISTS / skaler alt sorgu TEK KEZ kosar.
+    if IsCorrelatedSel(subN.Select) then
+      subR := SubResult(subN.Select, Row, ColNames)
+    else
+      subR := SubResult(subN.Select, nil, nil);
     if subN.Kind = sqExists then
     begin
       matched := Length(subR.Rows) > 0;
@@ -28329,6 +28396,7 @@ var
   prevSub: TDictionary<Pointer, TSqlResult>;
   prevInSet: TDictionary<Pointer, TDictionary<string, Byte>>;
   prevInSetNull: TDictionary<Pointer, Boolean>;
+  prevInSetInt: TDictionary<Pointer, TDictionary<string, Byte>>;
   prevCte: TDictionary<string, TCteTable>;
 begin
 
@@ -28371,12 +28439,14 @@ begin
   prevSub := FSubCache;
   prevInSet := FInSetCache;
   prevInSetNull := FInSetNull;
+  prevInSetInt := FInSetInt;
   prevCte := FCteTables;
   prevTypedCur := FTypedCur;
   FTypedCur := typedHere;
   FSubCache := TDictionary<Pointer, TSqlResult>.Create;
   FInSetCache := TDictionary<Pointer, TDictionary<string, Byte>>.Create;
   FInSetNull := TDictionary<Pointer, Boolean>.Create;
+  FInSetInt := TDictionary<Pointer, TDictionary<string, Byte>>.Create;
   FCteTables := TDictionary<string, TCteTable>.Create;
   // F-36: FOuterRow/FOuterColNames (trigger NEW/OLD baglami) temizligi
   // FireTriggerDef tarafindan yonetilir (kayit/geri yuikleme);
@@ -28506,6 +28576,12 @@ begin
     FInSetCache := prevInSet;
     if FInSetNull <> nil then FInSetNull.Free;
     FInSetNull := prevInSetNull;
+    if FInSetInt <> nil then
+    begin
+      for vSet in FInSetInt.Values do vSet.Free;
+      FInSetInt.Free;
+    end;
+    FInSetInt := prevInSetInt;
     FCteTables.Free;
     FCteTables := prevCte;
   end;
