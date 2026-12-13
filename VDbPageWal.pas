@@ -67,6 +67,11 @@ const
   VDB_WAL_DB_MAGIC    = $33424456;
   VDB_WAL_DB_CREATED  = 28;   // meta: Int64 yaratilis damgasi
   VDB_WAL_DB_IDBYTES  = 36;   // magic(4)+ver(4)+...+created(8 @28)
+  { SKILL22 §1 (P1-C): veritabani kimligi okumasinin EN KISA bekleme butcesi.
+    Cagiran daha uzun bir BusyMs verdiyse o kullanilir; verilmezse eski
+    davranis (100 ms) korunur. Kimlik okumasi GECICI bir kilit/boy uzunlugu
+    yuzunden basarisiz olabilir; kalici bozukluk ASLA beklenmez. }
+  VDB_WAL_ID_WAIT_MS  = 100;
 
 type
   EVdbWal = class(Exception);
@@ -206,6 +211,9 @@ type
       her tazelemede veri dosyasini yeniden acmak istemeyiz). }
     FDbId: TBytes;
     FDbIdKnown: Boolean;
+    { SKILL22 §1 (P1-C): kimlik okumasi icin bekleme butcesi (ms). Motor
+      acilista cagiranin ABusyMs degerini SetBusyTimeoutMs ile gecirir. }
+    FIdWaitMs: Integer;
     { v3.35 DUZELTME (olculen veri kaybi): WAL govde kuyrugunun durumu.
       LSN URETIMI icin baslik YETMEZ: basligi yalnizca Truncate yazar, yani
       iki oturum ayni dosyaya yazdiginda digerinin ekledigi kayitlar baslikta
@@ -268,6 +276,12 @@ type
       boylece eski .wal yeni DB'ye sessizce uygulanmaz. }
     procedure SetDatabaseId(const AId: TBytes);
     property DatabaseId: TBytes read FDbId;
+
+    { SKILL22 §1 (P1-C): veritabani kimliginin okunmasi icin bekleme butcesi.
+      Acilistan ONCE cagrilir; motor cagiranin BusyMs politikasini gecirir.
+      AMs <= 0 ise varsayilan (VDB_WAL_ID_WAIT_MS) kullanilir. }
+    procedure SetBusyTimeoutMs(AMs: Integer);
+    property BusyTimeoutMs: Integer read FIdWaitMs;
 
     { WAL'de uygulanacak (commit edilmis) cerceve var mi? Acilista
       kurtarma gerekip gerekmedigine karar vermek icin. }
@@ -535,6 +549,8 @@ var
   buf: array[0..VDB_WAL_DB_IDBYTES - 1] of Byte;
   magic, ver: LongWord;
   tries: Integer;
+  deadline: QWord;
+  got: Boolean;
 begin
   Result := False;
   AId := nil;
@@ -542,45 +558,50 @@ begin
   if p = '' then Exit;
   if not FileExists(p) then
     Exit;
-  S := nil;
-  try
+
+  { SKILL22 §1 (P1-C) — DEADLINE TABANLI BEKLEME.
+    ONCE (kusur): yalniz OKUMA istisnasi 20 x 5 ms deneniyordu; dosya ACILIS
+    hatasi ve GECICI KISA dosya hic yeniden denenmiyordu ve bekleme cagiranin
+    BusyTimeout/BusyMs politikasini yok sayiyordu. Sonuc: 1M + eszamanli
+    yazici acilisinda
+      "WAL veritabani kimligi dogrulanamadi (veri dosyasi okunamadi)".
+    SIMDI: uc gecici durum (acilis hatasi, kisa dosya, okuma hatasi) AYNI
+    deadline altinda beklenir; butce FIdWaitMs (motor acilista ABusyMs'i
+    gecirir). KALICI durumlar (sihirli sayi / kimlik uyusmazligi) burada
+    BEKLETILMEZ: kimlik okunur okunmaz doner, ReadHeader acik hata verir.
+    Fail-closed korunur: butce dolarsa kimlik YOKTUR ve cagiran hata alir. }
+  deadline := GetTickCount64 + QWord(FIdWaitMs);
+  tries := 0;
+  while True do
+  begin
+    S := nil;
+    got := False;
     try
-      { Kilit istemeyen acilis: motor veri dosyasinda tam/paylasimli kilit
-        tutuyor olabilir (bkz VDbSync.VDbOpenStreamNoFlock). }
-      S := VDbOpenStreamNoFlock(p, True, False);
-    except
-      on E: Exception do
-        Exit;
-    end;
-    if S.Size < VDB_WAL_DB_IDBYTES then
-      Exit;
-    { SKILL9 (Fix 2e): kimlik okumasi KISA SUREN kilit penceresine denk
-      gelebilir. Windows'ta baska surecin bayt-araligi kilidi okumayi
-      ERROR_LOCK_VIOLATION ile reddeder; FPC bunu "Stream read error" yapar.
-      Acik stream uzerinde sinirli sayida yeniden denenir (20 x 5 ms).
-      Bozuk sihirli sayi gibi KALICI durumlar burada YUTULMAZ: dongu kirilir
-      ve asagidaki magic kontrolu reddeder. }
-    tries := 0;
-    while True do
-    begin
       try
-        S.Position := 0;
-        S.ReadBuffer(buf[0], VDB_WAL_DB_IDBYTES);
-        Break;
+        { Kilit istemeyen acilis: motor veri dosyasinda tam/paylasimli kilit
+          tutuyor olabilir (bkz VDbSync.VDbOpenStreamNoFlock). }
+        S := VDbOpenStreamNoFlock(p, True, False);
+        { GECICI KISA DOSYA: baska oturum basligi yeniden yaziyor olabilir
+          (checkpoint/truncate). 36 bayt gelene kadar bekle. }
+        if S.Size >= VDB_WAL_DB_IDBYTES then
+        begin
+          S.Position := 0;
+          S.ReadBuffer(buf[0], VDB_WAL_DB_IDBYTES);
+          got := True;
+        end;
       except
         on E: Exception do
-        begin
-          Inc(tries);
-          { Okunamayan dosya -> kimlik yok; cagiran guvenli tarafa karar
-            verir. }
-          if tries >= 20 then
-            Exit;
-          Sleep(5);
-        end;
+          got := False;
       end;
+    finally
+      S.Free;
     end;
-  finally
-    S.Free;
+    if got then
+      Break;
+    Inc(tries);
+    if GetTickCount64 >= deadline then
+      Exit;   { butce doldu -> kimlik yok; cagiran ACIK hata gorur }
+    Sleep(5);
   end;
   Move(buf[0], magic, 4);
   if magic <> VDB_WAL_DB_MAGIC then
@@ -613,6 +634,14 @@ begin
       [Length(AId), VDB_WAL_DBID_LEN]));
   FDbId := Copy(AId, 0, Length(AId));
   FDbIdKnown := True;
+end;
+
+procedure TVdbPageWal.SetBusyTimeoutMs(AMs: Integer);
+begin
+  if AMs > 0 then
+    FIdWaitMs := AMs
+  else
+    FIdWaitMs := VDB_WAL_ID_WAIT_MS;
 end;
 
 { ------------------------------------------------------------------ baslik }
@@ -776,6 +805,7 @@ begin
   FKeyCheck := nil;
   FDbId := nil;
   FDbIdKnown := False;
+  FIdWaitMs := VDB_WAL_ID_WAIT_MS;
   { R2-C-YENI-1: acik dosya yokken "yazilmis" LSN iddiasi yoktur. }
   FWrittenLsn := 0;
   FWrittenBytes := 0;

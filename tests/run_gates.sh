@@ -169,6 +169,7 @@ build_gate sql_features    "$ROOT/tests/sql_features/sql_features.lpr"
 build_gate sql_authorization "$ROOT/tests/sql_authorization/sql_authorization.lpr"
 build_gate sql_atomicity   "$ROOT/tests/sql_atomicity/sql_atomicity.lpr"
 build_gate wal_recovery    "$ROOT/tests/wal_recovery/wal_recovery.lpr"
+build_gate wal_db_id       "$ROOT/tests/wal_db_id/wal_db_id.lpr"
 build_gate freelist        "$ROOT/tests/freelist/freelist.lpr"
 
 # SKILL9 (Fix 9n): bayat WAL imaji temiz cercevenin uzerine yazilamaz.
@@ -325,6 +326,7 @@ build_gate events_jobs_concurrency "$ROOT/tests/events_jobs_concurrency/ejc.lpr"
 # ACK EVENTS idempotenttir, lease dolunca yeniden teslim edilir, surec olumu
 # acik teslimati diskten kurtarir. 56 kontrol (D1..D13).
 build_gate events_delivery_migration "$ROOT/tests/events_delivery_migration/edm.lpr"
+build_gate events_delivered "$ROOT/tests/events_delivered/events_delivered.lpr"
 
 # SKILL14: kesin DECIMAL/NUMERIC. Cekirdek kutuphane kendi kendini dogrular;
 # decimal_numeric motorun tam yolunu (tip, aritmetik, karsilastirma, kumeleme,
@@ -385,6 +387,7 @@ run_gate sql_features   "$WORK/sql_features"    sql_features
 run_gate sql_authorization "$WORK/sql_authorization" sql_authorization
 run_gate sql_atomicity  "$WORK/sql_atomicity"   sql_atomicity
 run_gate wal_recovery   "$WORK/wal_recovery"    wal_recovery
+run_gate wal_db_id      "$WORK/wal_db_id"       wal_db_id
 run_gate freelist       "$WORK/freelist"        freelist
 run_gate limits         "$WORK/limits"          limits_gate
 run_gate sql_memory     "$WORK/sql_memory"     sql_memory
@@ -450,6 +453,7 @@ run_gate events_jobs_concurrency "$WORK/events_jobs_concurrency" ejc
 
 # SKILL21 §1: POLL/ACK teslimat garantisi kapisi.
 run_gate events_delivery_migration "$WORK/events_delivery_migration" edm
+run_gate events_delivered "$WORK/events_delivered" events_delivered
 
 # SKILL14: kesin DECIMAL. decimal_core saf kutuphane testidir (hizli);
 # decimal_numeric motorun SQL, kalicilik ve Arrow/Parquet DECIMAL yolunu

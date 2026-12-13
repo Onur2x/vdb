@@ -866,6 +866,10 @@ begin
   if FStore.Encrypted then
     FWal.SetEncryptionKey(FStore.Key, FStore.Salt);
   FStore.Trace('eng:wal');
+  { SKILL22 §1 (P1-C): WAL kimlik okumasi cagiranin bekleme politikasini
+    KULLANIR. Onceden sabit ~100 ms idi; 5000 ms busy ile acilan eszamanli
+    yazici yine de kimlik hatasi aliyordu. }
+  FWal.SetBusyTimeoutMs(ABusyMs);
   FWal.Open(AReadOnly);
   Mark(VDB_OPEN_PROBE_WAL);
   FStore.OnSpill := OnSpill;

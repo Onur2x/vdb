@@ -117,6 +117,10 @@ type
     PendUpTo: Int64;        // acik teslimatin son seq'i (dahil)
     PendExpires: Int64;     // lease bitis unix saniyesi
     LastAckId: Int64;       // en son ACK edilen kimlik (tekrar ACK icin)
+    { SKILL22 §4: acik teslimatta GERCEKTEN gonderilen olay adedi. ACK,
+      sayaci bu degerle dogrular ve artirir; global Seq aralik uzunlugu
+      olay adedi degildir. 0 = bilinmiyor (eski 12 alanli dosya). }
+    PendCount: Integer;
   end;
   TVdbSubscriptionArray = array of TVdbSubscription;
   { SKILL21 §3: segment listesi ve kanal->seq okuma indeksi. }
@@ -1071,11 +1075,12 @@ begin
         f := SplitTab(sl[i]);
         try
           { SKILL21 §1: eski dosya 6 alan; teslimat durumu eklenmis dosya
-            12 alan. 7..11 alan yarim/eski bicim -> fail-closed. }
-          if (f.Count <> 6) and (f.Count < 12) then
+            12 alan; SKILL22 §4 ile teslimat olay ADEDI eklendi -> 13 alan.
+            7..11 alan yarim/eski bicim -> fail-closed. }
+          if (f.Count <> 6) and (f.Count <> 12) and (f.Count <> 13) then
           begin
             FLastErr := Format(
-              'abone satiri %d: 6 veya 12 alan bekleniyordu, %d bulundu',
+              'abone satiri %d: 6, 12 veya 13 alan bekleniyordu, %d bulundu',
               [i + 1, f.Count]);
             Exit(False);
           end;
@@ -1091,6 +1096,8 @@ begin
           sb.PendUpTo := 0;
           sb.PendExpires := 0;
           sb.LastAckId := 0;
+          { SKILL22 §4: alan yoksa adet BILINMIYOR (0). }
+          sb.PendCount := 0;
           if f.Count >= 12 then
           begin
             sb.DSeq := StrToInt64Def(f[6], -1);
@@ -1099,9 +1106,15 @@ begin
             sb.PendUpTo := StrToInt64Def(f[9], -1);
             sb.PendExpires := StrToInt64Def(f[10], -1);
             sb.LastAckId := StrToInt64Def(f[11], -1);
+            { SKILL22 §4: 13. alan teslimat olay ADEDI. 12 alanli eski
+              dosyada 0 = bilinmiyor (ACK kanal bazinda yeniden sayar). }
+            if f.Count >= 13 then
+              sb.PendCount := StrToIntDef(f[12], -1)
+            else
+              sb.PendCount := 0;
             if (sb.DSeq < 0) or (sb.PendId < 0) or (sb.PendFrom < 0) or
                (sb.PendUpTo < 0) or (sb.PendExpires < 0) or
-               (sb.LastAckId < 0) then
+               (sb.LastAckId < 0) or (sb.PendCount < 0) then
             begin
               FLastErr := Format('abone satiri %d: teslimat alanlari bozuk',
                 [i + 1]);
@@ -1110,7 +1123,7 @@ begin
             if sb.PendId = 0 then
             begin
               if (sb.PendFrom <> 0) or (sb.PendUpTo <> 0) or
-                 (sb.PendExpires <> 0) then
+                 (sb.PendExpires <> 0) or (sb.PendCount <> 0) then
               begin
                 FLastErr := Format(
                   'abone satiri %d: acik teslimat yok ama aralik dolu', [i + 1]);
@@ -1123,6 +1136,13 @@ begin
               begin
                 FLastErr := Format(
                   'abone satiri %d: acik teslimat araligi gecersiz', [i + 1]);
+                Exit(False);
+              end;
+              { 13 alanli dosyada acik teslimat adedi POZITIF olmali. }
+              if (f.Count >= 13) and (sb.PendCount < 1) then
+              begin
+                FLastErr := Format(
+                  'abone satiri %d: acik teslimat adedi gecersiz', [i + 1]);
                 Exit(False);
               end;
               if (sb.PendUpTo >= FNextSeq) or (sb.PendUpTo <= sb.Cursor) or
@@ -2589,7 +2609,8 @@ begin
         IntToStr(FSubs[i].DSeq) + #9 + IntToStr(FSubs[i].PendId) + #9 +
         IntToStr(FSubs[i].PendFrom) + #9 + IntToStr(FSubs[i].PendUpTo) + #9 +
         IntToStr(FSubs[i].PendExpires) + #9 +
-        IntToStr(FSubs[i].LastAckId));
+        IntToStr(FSubs[i].LastAckId) + #9 +
+        IntToStr(FSubs[i].PendCount));
     Result := SaveOne(FSubsPath, VDB_SUBS_MAGIC, VDB_SUBS_ENC_MAGIC, sl,
       FLastErr);
   finally
@@ -2751,6 +2772,7 @@ begin
     sb.PendFrom := 0;
     sb.PendUpTo := 0;
     sb.PendExpires := 0;
+    sb.PendCount := 0;
     sb.LastAckId := 0;
 
     SetLength(FSubs, Length(FSubs) + 1);
@@ -2812,6 +2834,7 @@ var
   take: TVdbEventArray;
   newCursor, pfrom, pup, pid, pexp: Int64;
   oldDSeq, oldPend, oldFrom, oldUp, oldExp: Int64;
+  oldCount: Integer;
   guard: TVdbStoreLock;
   lerr: string;
 begin
@@ -2910,12 +2933,16 @@ begin
     oldFrom := FSubs[si].PendFrom;
     oldUp := FSubs[si].PendUpTo;
     oldExp := FSubs[si].PendExpires;
+    oldCount := FSubs[si].PendCount;
     pid := oldDSeq + 1;
     FSubs[si].DSeq := pid;
     FSubs[si].PendId := pid;
     FSubs[si].PendFrom := pfrom;
     FSubs[si].PendUpTo := pup;
     FSubs[si].PendExpires := ANowUnix + VDB_EV_DELIVERY_LEASE_SEC;
+    { SKILL22 §4: GERCEK teslimat adedi kalici olarak saklanir; ACK sayaci
+      bu degerle dogrulanir (global Seq aralik uzunlugu olay adedi degil). }
+    FSubs[si].PendCount := cnt;
     if not SaveSubs then
     begin
       FSubs[si].DSeq := oldDSeq;
@@ -2923,6 +2950,7 @@ begin
       FSubs[si].PendFrom := oldFrom;
       FSubs[si].PendUpTo := oldUp;
       FSubs[si].PendExpires := oldExp;
+      FSubs[si].PendCount := oldCount;
       AErr := 'abonelik defteri yazilamadi: ' + FLastErr;
       Exit;
     end;
@@ -2944,9 +2972,13 @@ var
   si: Integer;
   guard: TVdbStoreLock;
   lerr: string;
+  { SKILL22 §4: kanal bazinda gercek teslimat adedi. }
+  cnt: Integer;
+  take: TVdbEventArray;
   oldCursor, oldLast, oldAck: Int64;
   oldDelivered: Integer;
   oldPend, oldFrom, oldUp, oldExp: Int64;
+  oldCount: Integer;
 begin
   Result := False;
   AErr := '';
@@ -2978,6 +3010,56 @@ begin
 
     if FSubs[si].PendId = ADeliveryId then
     begin
+      { SKILL22 §4 (NEW BUG): `Delivered` GERCEK ACK edilen olay adedini
+        sayar. Global Seq aralik uzunlugu (PendUpTo - PendFrom + 1) olay
+        ADEDI DEGILDIR: Seq tum kanallar icin artar, abonelik ise yalniz
+        kendi kanalindaki olaylari alir. Ornek: orders kanalinda seq 1,3,5
+        teslim edildiginde boy 3 iken eski hesap 5-1+1 = 5 veriyordu.
+        Adet simdi gunlukten KANAL BAZINDA yeniden sayilir; bu ayni zamanda
+        ACK oncesi gunluk tutarlilik denetimidir (BeginWrite gunlugu diskten
+        tazeler). Teslimat araligindaki olaylar gunlukte yoksa (kayip/kesik
+        gunluk) ACK SESSIZCE 0 saymaz: ACIK hata verir, durum degismez. }
+      SetLength(take, 0);
+      PollRange(FSubs[si].Channel, FSubs[si].PendFrom,
+        FSubs[si].PendUpTo, 0, take);
+      cnt := Length(take);
+      if FSubs[si].PendCount > 0 then
+      begin
+        { POLL'da saklanan GERCEK adet ile gunlukten sayilan adet
+          karsilastirilir. Uyusmazlik = gunluk kaybi/kesigi; sessizce
+          yanlis sayim yapmak yerine ACK reddedilir. }
+        if cnt <> FSubs[si].PendCount then
+        begin
+          AErr := Format('teslimat gunlugu ile tutarsiz (beklenen %d, ' +
+            'bulunan %d); ACK reddedildi', [FSubs[si].PendCount, cnt]);
+          Exit;
+        end;
+      end
+      else
+      begin
+        { Eski 12 alanli dosya: adet bilinmiyor; kanal bazinda sayilir.
+          Hic olay yoksa gunluk kaybi var demektir -> ACIK hata. }
+        if cnt <= 0 then
+        begin
+          AErr := 'teslimat araligindaki olaylar gunlukte bulunamadi; ' +
+            'ACK reddedildi (sessiz sayim yok)';
+          Exit;
+        end;
+      end;
+      if cnt <= 0 then
+      begin
+        AErr := 'teslimat araligindaki olaylar gunlukte bulunamadi; ' +
+          'ACK reddedildi (sessiz sayim yok)';
+        Exit;
+      end;
+      { Tasma denetimi: toplama Int64'te yapilir, sonuc Integer'a SIGMAZSA
+        ACK reddedilir (sayac negatife donmez). }
+      if Int64(FSubs[si].Delivered) + Int64(cnt) > High(Integer) then
+      begin
+        AErr := Format('teslimat sayaci tasmasi (Delivered=%d, +%d)',
+          [FSubs[si].Delivered, cnt]);
+        Exit;
+      end;
       oldCursor := FSubs[si].Cursor;
       oldDelivered := FSubs[si].Delivered;
       oldLast := FSubs[si].LastDeliveredUnix;
@@ -2986,15 +3068,16 @@ begin
       oldFrom := FSubs[si].PendFrom;
       oldUp := FSubs[si].PendUpTo;
       oldExp := FSubs[si].PendExpires;
+      oldCount := FSubs[si].PendCount;
       FSubs[si].Cursor := FSubs[si].PendUpTo;
-      Inc(FSubs[si].Delivered,
-        Integer(FSubs[si].PendUpTo - FSubs[si].PendFrom + 1));
+      Inc(FSubs[si].Delivered, cnt);
       FSubs[si].LastDeliveredUnix := ANowUnix;
       FSubs[si].LastAckId := ADeliveryId;
       FSubs[si].PendId := 0;
       FSubs[si].PendFrom := 0;
       FSubs[si].PendUpTo := 0;
       FSubs[si].PendExpires := 0;
+      FSubs[si].PendCount := 0;
       if not SaveSubs then
       begin
         FSubs[si].Cursor := oldCursor;
@@ -3005,6 +3088,7 @@ begin
         FSubs[si].PendFrom := oldFrom;
         FSubs[si].PendUpTo := oldUp;
         FSubs[si].PendExpires := oldExp;
+        FSubs[si].PendCount := oldCount;
         AErr := 'abonelik defteri yazilamadi: ' + FLastErr;
         Exit;
       end;

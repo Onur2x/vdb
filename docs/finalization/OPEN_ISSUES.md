@@ -62,6 +62,8 @@ Doğrulama: `EXPLAIN QUERY PLAN` ile plan görülmeli (araç yoksa eklenmeli).
 
 ## P1-C — Eşzamanlı açılışta `WAL veritabanı kimliği doğrulanamadı` (100 ms retry bütçesi)
 
+**DURUM: TAMAM (kaynak düzeltmesi + yeşil kapı + 1M uçtan uca doğrulama).**
+
 **Etki:** 1M satır + `DurableOnFlush=0` + 2 eşzamanlı yazıcı: bir yazıcı açılışta sert hata
 aldı (`bench_scale` S8 FAIL: 25 başarılı, 0 ret — **veri kaybı yok**, işlem reddedilmedi/sessizce
 yutulmadı, hata açıkça yükseldi). 5k/100k'da aynı yol geçti.
@@ -88,6 +90,77 @@ WAL kimliği 16 bayt — eşleme gerekir).
 
 **Regresyon testi:** başka bir handle ile veri dosyasının 0..35 baytını `LockFileEx` ile
 >200 ms kilitleyip `VdbOpenWithBusyTimeout` çağırmak; açılış başarılı olmalı.
+
+**UYGULANAN DÜZELTME (kaynak):**
+
+- `VDbPageWal.pas`: yeni `VDB_WAL_ID_WAIT_MS = 100` (varsayılan/eski davranış), yeni
+  `FIdWaitMs` alanı ve `SetBusyTimeoutMs` / `BusyTimeoutMs`. `DeriveDbId` artık **deadline
+  tabanlı**: `deadline := GetTickCount64 + FIdWaitMs`, her turda dosya yeniden açılır ve
+  ÜÇ geçici durum (açılış istisnası, `Size < 36`, okuma istisnası) aynı bütçe altında
+  `Sleep(5)` ile beklenir. Bütçe dolarsa kimlik yoktur → çağıran `ReadHeader`'da **açık
+  hata** alır (fail-closed korunur). Kalıcı bozukluk (magic/kimlik) bekletilmez.
+- `VDbPageEngine.pas` `Open`: `FWal.SetBusyTimeoutMs(ABusyMs)` — çağıranın `BusyMs`
+  politikası kimlik okumasına geçer (bench_scale S8: 5000 ms).
+- Hata metni ve güvenlik semantiği **değişmedi**.
+
+**Yeni kalıcı kapı:** `tests/wal_db_id/wal_db_id.lpr` (W1..W6).
+- Kırmızı (düzeltme öncesi): `SONUC: 7 PASS, 5 FAIL` (W1 bekleme yok, W3/W4 beklenen
+  açık hata yok, W5 yanlış kimlik kabul).
+- Yeşil (düzeltme sonrası): `SONUC: 12 PASS, 0 FAIL`; W1 süre 391 ms, W4 süre 313 ms
+  (bütçe aşılmadı).
+- Regresyon: `wal_recovery` 27/0, `multi_writer` 12/0, `wal_crash` PASS, `kv_wal` PASS.
+
+**1M uçtan uca doğrulama (aynı S8 senaryosu, düzeltme sonrası):**
+- `build/s9/bench_fix2/b1m2/run.log` satır 7: `PASS S8 1000000 es zamanli yazici: 50 basarili, 0 ret (veri kaybi yok)`
+  — düzeltme öncesi 25 başarılı + 1 yazıcı açılış hatasıydı; şimdi **ret yok**.
+- Aynı koşuda: `PASS S8b` (yeniden açılış satır sayısı doğru), `PASS S7` (yedek+geri yükleme
+  999500 satır), `PASS S9` (eşzamanlı okuyucu, yanlış=0), `SONUC: 11 PASS, 0 FAIL`.
+- Koşu süresi 07:24:44 → 08:10:10 (~46 dk), profil `vdb DurableOnFlush=0 / sqlite
+  synchronous=NORMAL`, 32-bit kapı. Önceki FAIL kanıtı `build/s9/bench/B/1000000/run.log`
+  silinmedi.
+- Not: bir önceki deneme (etiket `b1m`) 40 dakikalık araç zaman aşımıyla SIGTERM aldı ve
+  kanıt üretmedi; yarım dizin `build/s9/bench_fix2/b1m` olduğu gibi bırakıldı, geçerli
+  sonuç taze dizin `b1m2`'de.
+
+---
+
+## YENİ (SKILL22 §4) — Event ACK `Delivered` sayacı global Seq aralığını olay adedi sayıyor
+
+**DURUM: TAMAM (kaynak düzeltmesi + yeşil kapı).**
+
+**Etki:** `TVdbEventStore.Ack` sayacı `Inc(Delivered, PendUpTo - PendFrom + 1)` ile
+artırıyordu. Seq tüm kanallarda global arttığı için tek kanallı abonelik, aralıktaki
+BAŞKA kanalların olaylarını da sayıyordu (ör. 1,3,5 teslim → 3 yerine 5). Ayrıca
+`Integer` taşmasında sayaç negatife dönüyordu (ölçüldü: -2147483648).
+
+**Kırmızı kanıt:** `tests/events_delivered` düzeltme öncesi `SONUC: 56 PASS, 19 FAIL`
+(E1 5, E2 10/4, E3 23, E4 3/6/7, E5 3, E6 3, E7 3/7, E9 negatif sayaç).
+
+**UYGULANAN DÜZELTME (kaynak):**
+
+- `TVdbSubscription.PendCount: Integer` — açık teslimatta GERÇEK olay adedi; `Poll`'da
+  `Length(take)` ile yazılır, abonelik defterinde 13. alan olarak kalıcılaşır.
+- Yükleme geriye uyumlu: 6 alan (eski), 12 alan (PendCount yok → 0 = bilinmiyor),
+  13 alan. Tutarsız kombinasyonlar (PendId=0 iken adet dolu; PendId>0 iken adet < 1)
+  fail-closed reddedilir.
+- `Ack`: kilitten sonra `PollRange(channel, PendFrom, PendUpTo)` ile kanal bazında
+  yeniden sayar; `PendCount > 0` ise **eşitlik zorunlu**, değilse
+  `teslimat gunlugu ile tutarsiz (beklenen N, bulunan M); ACK reddedildi` ve sayaç/imleç
+  değişmez. Eski 12 alanlı dosyada (adet bilinmiyor) sayım 0 ise ACK yine reddedilir
+  (sessiz sayım yok).
+- Taşma denetimi: `Int64(Delivered) + Int64(cnt) > High(Integer)` →
+  `teslimat sayaci tasmasi`, sayaç bozulmaz.
+- İdempotentlik ve lease yeniden teslimi korunur: tekrar ACK sayaç artırmaz; lease
+  dolunca aynı aralık yeni kimlikle açılır, `PendCount` yeniden yazılır.
+
+**Yeni kalıcı kapı:** `tests/events_delivered/events_delivered.lpr` (E1..E9 + E8b).
+- Yeşil: `SONUC: 81 PASS, 0 FAIL`.
+- E8: segment gövdesi kesilip sicil boşluğu oluşursa yükleme **reddedilir** (fail-closed).
+- E8b: defterdeki adet 99'a bozulursa ACK `tutarsiz` hatası verir, sayaç/imleç 0 kalır.
+- E9: `Delivered = MaxInt-1` → `tasma` hatası, sayaç bozulmaz.
+
+**Regresyon:** `events_delivery_migration` 238/0, `events_jobs_concurrency` 154/0,
+`event_scale` (evbench) 30/0.
 
 ---
 
