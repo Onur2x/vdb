@@ -7,6 +7,63 @@ extension 1.0, SHM 1
 **Program:** `VDB_V3_FINAL_SKILL.md` §15 — 12 zorunlu belgeden 1. sıradaki rapor
 (audit özeti)
 
+> ### REVİZYON (2026-12-13, taze tam suite)
+>
+> §1-§2 aşağıdaki **95 kapılık ilk tabanın** (`gates_full7`, commit `daa990a`)
+> tarihsel kaydıdır; değiştirilmedi. Araya P1-A, P1-C ve event ACK `Delivered`
+> düzeltmeleriyle **3 yeni kalıcı kapı** eklendi (`index_rollback`, `wal_db_id`,
+> `events_delivered`) ve tam suite yeniden koşuldu:
+>
+> | Ölçü | İlk taban (`gates_full7`) | Taze koşu (`gates_full8`) |
+> |---|---:|---:|
+> | Tanımlı kapı | 95 | **98** |
+> | PASS kapı | 91 | **94** |
+> | SKIP kapı | 4 | **4** (aynı dördü) |
+> | FAIL kapı | 0 | **0** |
+> | Toplanan PASS kontrolü | 3.723 | **3.868** |
+> | Toplanan SKIP alt testi | 14 | **11** |
+> | NOT-RUN (kapı içi) | 7 | **7** |
+> | Log | `build/s9/gates_full7.log` | `build/s9/gates_full8.log`, `build/gates_full8/<gate>.run.log` |
+>
+> `gate_summary.csv` ve `notrun_register.csv` bu taze koşudan **makine ile**
+> yeniden üretildi (`build/s9/gate_summary8.py`). Doğru başlık artık:
+> **98 tanımlı kapı → 94 PASS, 4 SKIP, 0 FAIL.** SKIP'ler PASS sayılmadı.
+> 94 + 4 = 98; kapı dışı NOT-RUN kaydı 10 satır (`notrun_register.csv`).
+>
+> ### REVİZYON 2 (2026-12-13, P1-D düzeltmesi sonrası)
+>
+> P1-D/1 (PK aralığında plan seçimi) düzeltmesi ve ona ait kalıcı kapı
+> `pk_index_agg` eklendikten sonra tam suite **yeniden** koşuldu:
+>
+> | Ölçü | Önceki (`gates_full8`) | Taze koşu (`gates_full9`) |
+> |---|---:|---:|
+> | Tanımlı kapı | 98 | **99** |
+> | PASS kapı | 94 | **95** |
+> | SKIP kapı | 4 | **4** (aynı dördü) |
+> | FAIL kapı | 0 | **0** |
+> | BUILD FAIL / MISSING | 0 / 0 | **0 / 0** |
+> | Toplanan PASS kontrolü | 3.868 | **3.882** |
+> | Toplanan SKIP alt testi | 11 | **11** |
+> | NOT-RUN (kapı içi) | 7 | **7** |
+> | Log | `build/s9/gates_full8.log` | `build/s9/gates_full9.log`, `build/gates_full9/<gate>.run.log` |
+>
+> `gate_summary.csv` / `notrun_register.csv` makine ile tazelendi
+> (`build/s9/gate_summary9.py`: `gates=99 gate_pass=95 gate_skip=4 gate_fail=0
+> checks_pass=3882 checks_fail=0 checks_skip=11 notrun=7`).
+> Doğru başlık artık: **99 tanımlı kapı → 95 PASS, 4 SKIP, 0 FAIL.**
+> 95 + 4 = 99.
+>
+> ### REVİZYON 3 (2026-12-13, P1-D/2 sonrası son koşu)
+>
+> P1-D/2 (PK dilimi kararını maliyet karşılaştırmasına çeviren `VdbPkIndexBeatsStream`
+> + `VdbPkSliceFromWhere`) sonrası 99 kapılık suite **kendi kod tabanından** yeniden
+> derlenip koşuldu (`gates_full10.sh`). Sonuç değişmedi: **99 kapı → 95 PASS, 4 SKIP,
+> 0 FAIL, 0 BUILD FAIL, 0 MISSING**; toplanan 3.882 PASS / 0 FAIL / 11 SKIP, 7 NOT-RUN.
+> `gate_summary.csv` + `notrun_register.csv` `build/s9/gate_summary10.py` ile tazelendi
+> (aynı sayılar). Tek fark: `pk_index_agg`'ın A4/A6b zamanlama kontrolleri sınırdadır;
+> suite derlemesiyle aynı anda koşarsa yanlış kırmızı üretir (bkz `OPEN_ISSUES.md`
+> P1-D/2 "Kalan (e)"). Boş makinede kapı 14 PASS / 0 FAIL.
+
 ---
 
 ## 1. Zorunlu alanlar (§15)

@@ -677,6 +677,12 @@ type
     function TryStreamGroupBy(Stmt: TSqlSelectStmt; const td: TTableDef;
       const ColNames: TStrArray; const ColTypes: TByteArray;
       out Res: TSqlResult; out OutTypes: TByteArray): Boolean;
+    { SKILL22 P1-D/2: WHERE PK'yi (nokta/aralik) SINIRLIYORSA ve indeks
+      dilimi akisli tam taramadan ucuzsa True -> akisli GROUP BY atlanir,
+      genel yol (NarrowRows) yalniz dilimi okur. Aksi halde False -> akisli
+      yol korunur (1000/100k gibi %1 dilimlerde olculdu: 57 ms vs 198 ms). }
+    function PkSliceBeatsStream(Stmt: TSqlSelectStmt;
+      const td: TTableDef): Boolean;
     { H1 (2026-10-18): Indekssiz tek-tablo LIMIT'li SELECT'te satirlari HAM
       akistan okuyup LIMIT kadar eslesen bulunca DURUR (tum tabloyu cozmez).
       Sekil/guvenlik uymazsa False -> genel yol AYNEN calisir. }
@@ -6184,6 +6190,22 @@ var
 begin
   // Varsayilan: karar YOK -> indeks korunur (eski davranis).
   Result := True;
+  { SKILL22 P1-D: PK indeksi Td.Idx listesinde DEGILDIR (Id.sifir), bu
+    yuzden asagidaki ixPos<0 dalina dusup karar verilmeden "secici"
+    sayiliyordu; sonuc: PK araligi slice boyutundan bagimsiz olarak her
+    zaman indeksten, satir basina rastgele okumayla geliyordu (olculdu:
+    30k satirda 10.000 satirlik aralik 1,35 s, tam tarama 3,5 ms).
+    PK icin tablo satir sayisi ve dilim, indeks kaynagindan sayilir ve
+    gercek rastgele okuma bedeliyle karar verilir. }
+  if (Td.PkIndex >= 0) and (AIdxCol = Td.PkIndex) then
+  begin
+    total := IdxSourceCountAll(ASrc);
+    if total <= 0 then Exit;   // bos tablo / kaynak yok: karar veremeyiz
+    slice := IdxSourceCountBounds(ASrc, ALoVal, AHiVal,
+      AHasLo, AHasHi, ALoInc, AHiInc);
+    Result := VdbPkRangeIsSelective(total, slice, ACovAll);
+    Exit;
+  end;
   ixPos := FT.IdxPosOfCol(Td.TableId, AIdxCol);
   if (ixPos < 0) or (ixPos > High(Td.Idx)) then Exit;
   // PARTIAL / IFADE indeksi: indeksteki girdi sayisi TABLO satir sayisi
@@ -6194,6 +6216,30 @@ begin
   slice := IdxSourceCountBounds(ASrc, ALoVal, AHiVal,
     AHasLo, AHasHi, ALoInc, AHiInc);
   Result := VdbIndexIsSelective(total, slice, ACovAll);
+end;
+
+function VdbPkSliceFromWhere(E: TSqlExprNode; const Name: string;
+  out ACount: Int64): Boolean; forward;
+
+function TVSqlExecutor.PkSliceBeatsStream(Stmt: TSqlSelectStmt;
+  const td: TTableDef): Boolean;
+// True: PK dilimi indeksten okunmali (akisli tam tarama atlanir).
+// False: karar verilemiyor / akisli yol daha ucuz -> akisli yol korunur.
+var
+  src: TIdxSource;
+  total, slice: Int64;
+begin
+  Result := False;
+  if (td.PkIndex < 0) or (Stmt.WhereClause = nil) then Exit;
+  if not VdbPkSliceFromWhere(Stmt.WhereClause,
+    td.Cols[td.PkIndex].Name, slice) then Exit;   // dilim bilinmiyor
+  if slice <= 0 then Exit;
+  if not FT.TryGetIdxSource(td.TableId, td.PkIndex, src) then Exit;
+  total := IdxSourceCountAll(src);               // O(1)
+  if total <= 0 then Exit;
+  // Dolu tabloda dilim zaten tamami kapliyorsa indeks anlamsizdir.
+  if slice >= total then Exit;
+  Result := VdbPkIndexBeatsStream(total, slice);
 end;
 
 function TVSqlExecutor.JoinRowCountViaIdx(const Td: TTableDef): Int64;
@@ -6472,6 +6518,7 @@ var
   nParts: Integer;
   covPos: Integer;      // F-19: index-only tarama icin indeks konumu
   covAll: Boolean;
+  isPkCol: Boolean;     // SKILL22 P1-D: dilim PK kolonunda mi
   st: TVDbTableStats;   // R-15 Full CBO: ANALYZE istatistigi
   mcvCnt: Int64;        // H8: esitlik degeri icin MCV sayimi
   // H3: skiplist/dizi ortak aralik kaynagi
@@ -6827,16 +6874,31 @@ begin
     // ---- R-15 Full CBO: indeks dilimi secici degilse tam tarama ----
     covPos := FT.IdxPosOfCol(Td.TableId, bestCol);
     covAll := (covPos >= 0) and FT.IdxCoversAll(Td, covPos);
+    isPkCol := (Td.PkIndex >= 0) and (bestCol = Td.PkIndex);
     if GetTableStats(Td.Name, st) then
     begin
       // H8: tek esitlikte MCV varsa dilimi saymadan karar ver. Boylece
       // 500k ayni degerli skew'te indeks girdilerini bosuna saymayiz.
       if (not hasIn) and hasLo and hasHi and bestLoInc and bestHiInc and
          (bestLoVal = bestHiVal) and
-         VdbStatsMCVLookup(st, Td.Cols[bestCol].Name, bestLoVal, mcvCnt) and
-         (not VdbIndexIsSelective(st.RowCount, mcvCnt, covAll)) then
-        Exit;
-      if not VdbIndexIsSelective(st.RowCount,
+         VdbStatsMCVLookup(st, Td.Cols[bestCol].Name, bestLoVal, mcvCnt) then
+      begin
+        if isPkCol then
+        begin
+          if not VdbPkRangeIsSelective(st.RowCount, mcvCnt, covAll) then Exit;
+        end
+        else if not VdbIndexIsSelective(st.RowCount, mcvCnt, covAll) then Exit;
+      end;
+      { SKILL22 P1-D: PK'da gercek rastgele okuma bedeli (VdbPkRangeIsSelective),
+        diger indekslerde mevcut model. }
+      if isPkCol then
+      begin
+        if not VdbPkRangeIsSelective(st.RowCount,
+          IdxSourceCountBounds(bestSrc, bestLoVal, bestHiVal,
+            hasLo, hasHi, bestLoInc, bestHiInc), covAll) then
+          Exit;
+      end
+      else if not VdbIndexIsSelective(st.RowCount,
         IdxSourceCountBounds(bestSrc, bestLoVal, bestHiVal,
           hasLo, hasHi, bestLoInc, bestHiInc), covAll) then
         Exit;  // False -> cagri FT.ScanRows ile tam tarama yapar
@@ -16331,6 +16393,109 @@ begin
   end;
 end;
 
+// SKILL22 P1-D/2: WHERE'de PK kolonunu SINIRLAYAN literalleri cozer ve
+// dilimin satir sayisini tahmin eder. Yalniz AND ile bagli basit
+// karsilastirmalar (veya BETWEEN) sayilir; OR / alt sorgu / ifade -> False.
+// Tahmin BASIT aritmetiktir (hi-lo+1); PK araligi seyrekse fazla tahmin
+// eder, bu da akisli yolu (guvenli taraf) secer.
+procedure VdbPkCollectBounds(E: TSqlExprNode; const Name: string;
+  var HasEq, HasLo, HasHi: Boolean; var EqV, LoV, HiV: Int64);
+// AND agacini dolasip PK kolonunun sabit sinirlarini toplar. OR / NOT /
+// ifade -> yok sayilir (yalnizca dilimi BUYUTMEZ, tahmin ust sinir kalir).
+var
+  b: TSqlBinaryOpNode;
+  C: TSqlExprNode;
+  lit: TSqlLiteralNode;
+  v: Int64;
+  op: TSqlBinaryOp;
+begin
+  if E = nil then Exit;
+  if E is TSqlUnaryOpNode then Exit;   // NOT: guvenli taraf
+  if E is TSqlBetweenNode then
+  begin
+    C := TSqlBetweenNode(E).Expr;
+    if not ((C is TSqlColumnRefNode) and
+            (VDbNorm(TSqlColumnRefNode(C).ColumnName) = VDbNorm(Name))) then Exit;
+    if not ((TSqlBetweenNode(E).LowBound is TSqlLiteralNode) and
+            (TSqlBetweenNode(E).HighBound is TSqlLiteralNode)) then Exit;
+    if (TSqlLiteralNode(TSqlBetweenNode(E).LowBound).LitType <> sltInt) or
+       (TSqlLiteralNode(TSqlBetweenNode(E).HighBound).LitType <> sltInt) then Exit;
+    v := TSqlLiteralNode(TSqlBetweenNode(E).LowBound).IntVal;
+    if (not HasLo) or (v > LoV) then begin HasLo := True; LoV := v; end;
+    v := TSqlLiteralNode(TSqlBetweenNode(E).HighBound).IntVal;
+    if (not HasHi) or (v < HiV) then begin HasHi := True; HiV := v; end;
+    Exit;
+  end;
+  if not (E is TSqlBinaryOpNode) then Exit;
+  b := TSqlBinaryOpNode(E);
+  if b.Op = sboAnd then
+  begin
+    VdbPkCollectBounds(b.Left, Name, HasEq, HasLo, HasHi, EqV, LoV, HiV);
+    VdbPkCollectBounds(b.Right, Name, HasEq, HasLo, HasHi, EqV, LoV, HiV);
+    Exit;
+  end;
+  if not (b.Op in [sboEq, sboLt, sboLte, sboGt, sboGte]) then Exit;
+  op := b.Op;
+  lit := nil;
+  if (b.Left is TSqlColumnRefNode) and (b.Right is TSqlLiteralNode) then
+  begin
+    C := b.Left;
+    lit := TSqlLiteralNode(b.Right);
+  end
+  else if (b.Right is TSqlColumnRefNode) and (b.Left is TSqlLiteralNode) then
+  begin
+    C := b.Right;
+    lit := TSqlLiteralNode(b.Left);
+    // ters yazim: 5 < id  ->  id > 5
+    case op of
+      sboLt:  op := sboGt;
+      sboLte: op := sboGte;
+      sboGt:  op := sboLt;
+      sboGte: op := sboLte;
+    end;
+  end
+  else
+    Exit;
+  if VDbNorm(TSqlColumnRefNode(C).ColumnName) <> VDbNorm(Name) then Exit;
+  if (lit = nil) or (lit.LitType <> sltInt) then Exit;
+  v := lit.IntVal;
+  case op of
+    sboEq:
+      begin
+        if HasEq then EqV := v else begin HasEq := True; EqV := v; end;
+      end;
+    sboGt:  begin v := v + 1; if (not HasLo) or (v > LoV) then begin HasLo := True; LoV := v; end; end;
+    sboGte: if (not HasLo) or (v > LoV) then begin HasLo := True; LoV := v; end;
+    sboLt:  begin v := v - 1; if (not HasHi) or (v < HiV) then begin HasHi := True; HiV := v; end; end;
+    sboLte: if (not HasHi) or (v < HiV) then begin HasHi := True; HiV := v; end;
+  end;
+end;
+
+function VdbPkSliceFromWhere(E: TSqlExprNode; const Name: string;
+  out ACount: Int64): Boolean;
+// PK kolonunu sinirlayan sabitlerden dilim satir sayisi tahmini.
+// Esitlik -> 1; iki tarafli sinir -> Hi-Lo+1; tek tarafli -> bilinmiyor.
+var
+  HasEq, HasLo, HasHi: Boolean;
+  EqV, LoV, HiV: Int64;
+begin
+  HasEq := False; HasLo := False; HasHi := False;
+  EqV := 0; LoV := 0; HiV := 0;
+  VdbPkCollectBounds(E, Name, HasEq, HasLo, HasHi, EqV, LoV, HiV);
+  Result := False;
+  ACount := 0;
+  if HasEq then
+  begin
+    ACount := 1;
+    Exit(True);
+  end;
+  if HasLo and HasHi and (HiV >= LoV) then
+  begin
+    ACount := HiV - LoV + 1;
+    Exit(True);
+  end;
+end;
+
 function VdbStreamSelCb(Key: QWord; Buf: PByte; Len: Integer;
   PageNo: LongWord; User: Pointer): Boolean; forward;
 
@@ -18376,7 +18541,15 @@ begin
           Exit;
         end;
         // H13: GROUP BY + basit aggregate -> ham akistan tek pass.
-        if (not td.HasNulls) and (not Stmt.ForUpdate) and
+        // SKILL22 §3 (P1-D/2): PK'yi SINIRLAYAN bir kosul varsa akisli yol
+        // TUM tabloyu okumak zorundadir; ama dilim kucukse indeks yolu daha
+        // ucuzdur (olculdu: 30k satirda nokta 8,2 ms akisli / 183 us indeks).
+        // Dilim buyudukce akisli yol kazanir (olculdu, bench semasi 100k:
+        // 1000 satir akisli 57 ms < indeks 198 ms < seq 375 ms). Karar
+        // maliyetle verilir: PkSliceBeatsStream. Sonuc kumesi degismez:
+        // iki yol da ayni WHERE'i uygular (kapi A9 tam tarama ile karsilastirir).
+        if (not PkSliceBeatsStream(Stmt, td))
+           and (not td.HasNulls) and (not Stmt.ForUpdate) and
            TryStreamGroupBy(Stmt, td, colNames, colTypes, Res, outTypes) then
         begin
           SetPlanTag('stream_groupby');

@@ -1,9 +1,11 @@
 # Açık Sorunlar — VDB V3
 
 **Tarih:** 2026-12-13
-**Kod tabanı:** `daa990a34168410d379599a9b272ac349e332644`
-**Kaynak:** `docs/finalization/SQLITE_BENCHMARK_REPORT.md` (§4 AŞAMA 2) ve 95 kapı koşusu
-(91 PASS, 4 SKIP, 0 FAIL — bkz. `docs/finalization/FINAL_AUDIT_REPORT.md`).
+**Kod tabanı:** `daa990a34168410d379599a9b272ac349e332644` (teşhis tabanı; düzeltmeler sonrası HEAD `90af85c`)
+**Kaynak:** `docs/finalization/SQLITE_BENCHMARK_REPORT.md` (§4 AŞAMA 2) ve tam kapı koşusu
+(**99 kapı → 95 PASS, 4 SKIP, 0 FAIL** — `build/s9/gates_full10.log`, bkz.
+`docs/finalization/FINAL_AUDIT_REPORT.md` revizyon bloğu ve `gate_summary.csv`).
+SKIP listesi: `pg_client_matrix`, `fixtures_openssl`, `selftest_openssl`, `tls_client`.
 
 Bu dosya **düzeltilmemiş** sorunları listeler. FINAL_SKILL §2 gereği AŞAMA 2 yalnız
 teşhis üretir; düzeltmeler AŞAMA 12'de (P0→P3) yapılacak. Her sorun için kırmızı kanıt
@@ -235,6 +237,151 @@ araç/çıktı yok.
 
 **Sıradaki adım:** 1M'de üç sorgu için gerçek planı yakala (EXPLAIN çıktısı veya geçici
 plan izleme), ardından darboğazı sınıflandır (planner mı, bellek mi, sayfa önbelleği mi).
+
+### DÜZELTİLDİ (P1-D/1) — WHERE'li aggregate PK aralığında tam taramayı hiç seçmiyordu
+
+**Bulgu (ölçüldü, 30.000 satır `t(id PK, val, grp)`):** PK'yı sınırlayan bir `WHERE`
+varken aggregate, PK daraltmasını (NarrowRows + indeks dilimi) hiç kullanmıyor; ya ham
+akışla tüm tabloyu tarayıp WHERE'i satır başına çözüyordu ya da her satırı rastgele
+`ReadRowEx` ile okuyordu. Nokta araması tam taramadan **yavaştı**:
+
+| sorgu | düzeltme öncesi | düzeltme sonrası |
+|---|---|---|
+| `SUM(val)` tam tarama (taban) | 3.216 µs | 3.542 µs |
+| `SUM(val) WHERE id = 15000` | 8.226 µs | **183 µs** |
+| `SUM(val) WHERE id BETWEEN 100 AND 109` | 12.875 µs | **1.479 µs** |
+| `SUM(val) WHERE id BETWEEN 100 AND 10099` | 1.347.497 µs | **117.188 µs** |
+| `COUNT(*)` aynı aralık | 51 µs | 52 µs |
+
+**Kök neden (iki katman):**
+1. `ExecSelect` WHERE'li aggregate'ı genel yoldan **önce** `TryStreamGroupBy`'ye veriyordu;
+   o yol tüm ham akışı tarar (`VDbExecutor.pas`, H13 dalı). PK kısıtı varsa bu tercih yanlış.
+2. Genel yola düşüldüğünde `NoStatsIndexSelective` (CBO) PK için karar veremiyordu: PK
+   indeksi (`t_pkey`) `Td.Idx` listesinde yok → `IdxPosOfCol = -1` → fonksiyon "seçici"
+   varsayıp `Exit` ediyordu. Sonuç: dilim ne kadar geniş olursa olsun indeks yolu + satır
+   başına ~135 µs rastgele okuma. Kırılma noktası ölçümle ~25 satır (10 satır: 1,47 ms <
+   tam tarama 3,2 ms; 100 satır: 13,6 ms > tam tarama).
+
+**Düzeltme (kaynak):**
+- `VDbCost.pas`: `VDB_C_PK_FETCH = 1000.0` (ölçülen ~135 µs rastgele PK okuması ≈ 1000
+  sıralı satır) + `VDB_C_PRED_ROW = 40.0` (ölçülen PK filtreli tam tarama satırı ≈ 5,2-5,6 µs
+  ≈ 40 birim) + `VdbPkRangeIsSelective(RowCount, EstRows, IndexOnly)`.
+  `VDB_C_PRED_ROW` şart: `build/s9/p1d_scan` ölçümü, PK kolonu filtresiyle tam taramanın
+  satır başına **5,2 µs** (30k) / **5,6 µs** (100k) olduğunu, buna karşılık WHERE'siz akışlı
+  taramanın 0,12-0,15 µs ve PK dışı kolon filtresinin 0,43-0,58 µs olduğunu gösterdi.
+  Model yalnız `RowCount × 1,0` saysaydı, 1000 satır/100k gibi dilimleri yanlışlıkla tam
+  taramaya düşürüyordu (ölçülen: 558 ms'ye karşı indeksle 141 ms). Global `VDB_C_IDX_FETCH`
+  **değiştirilmedi** (ikincil indeks kalibrasyonu ayrı konu).
+- `VDbExecutor.pas`: `TryStreamGroupBy` yalnız PK kısıtı **yokken** deneniyor
+  (`VdbSelBoundsCol` ile PK kolonu sınanıyor); `NoStatsIndexSelective`'e PK dalı eklendi
+  (`IdxSourceCountAll` + `IdxSourceCountBounds` → `VdbPkRangeIsSelective`); `NarrowRows`
+  CBO kararı PK kolonunda aynı fonksiyonu kullanıyor (stats'lı ve stats'sız yol tutarlı).
+  Sonuç kümesi değişmez: iki yol da aynı WHERE'i uygular (kapı A9 bunu doğrular).
+
+**Kanıt:** kırmızı `build/s9/pkagg_red.txt` (8 PASS / 3 FAIL) → yeşil
+`tests/pk_index_agg` **14 PASS / 0 FAIL** (`build/s9/pkagg_run.sh`). Plan kapıları:
+geniş aralık `Seq Scan`, dar aralık ve nokta `Index Scan using t_pkey`. Regresyon:
+`build/s9/p1a_reg.sh` 11/11 kapı geçti; `skill15_evidence` **345 PASS / 0 FAIL**
+(SE6 PK eşitliği, SE11 istatistiksiz dar aralık ve PK nokta araması dahil).
+Kapı `tests/run_gates.sh`'e eklendi: toplam **99 kapı**, tam koşu
+`build/s9/gates_full9.log` = **95 PASS, 4 SKIP, 0 FAIL** (build/missing yok).
+
+**100.000 satır sondası** (`build/s9/p1d_scan`, PK nokta/dilim, `val`/`grp` düz
+kolonlar): nokta 201 µs; 10 satır 1,50 ms; 1000 satır %1 dilim **141 ms ve
+`Index Scan using t_pkey`**; 3333 satır (%3,3) 501 ms. 30.000 satırda 1000 satır
+149 ms (indeks), 10.000 satır 112 ms (tam tarama) — düzeltme öncesi 1.347 ms.
+
+> **UYARI — bu sonda yanıltıcıydı.** Aşağıdaki P1-D/2 bölümü, aynı dilimin
+> gerçek `bench_scale` şemasında (TEXT kolonlu, ikincil indeksli) **4,5x
+> gerilediğini** gösterdi. Sondanın "gerileme yok" sonucu yalnız oyuncak şema
+> için doğruydu; kapı + sonda yeşil olsa da gerçek iş yükü bozulmuştu.
+> **İkinci tuzak:** P1-D/2 düzeltmesinden sonraki ilk bench koşusu (`p1d2`)
+> hâlâ 5,2x gerilemiş göründü; oysa `build/s9/bench_s22_cmp.sh` exe'yi yeniden
+> derlemiyordu ve koşu **P1-D/2 öncesi 17:43 exe'siyle** yapılmıştı
+> (`VDbExecutor.pas` 18:45). Betiğe exe tazelik kontrolü + otomatik derleme
+> eklendi; temiz koşu (`p1d3`) gerçek sonucu verdi (aşağıda).
+
+### DÜZELTİLDİ (P1-D/2) — P1-D/1 gerçek `range_scan` iş yükünü 4,5x bozdu
+
+**Bulgu (gerçek benchmark, `bench_s22_cmp.sh B 5000,100000 p1d`):** P1-D/1 sonrası
+`range_scan` fazı **1.144.418 µs → 5.124.031 µs** (p50 57.195 → 254.563 µs).
+Diğer bütün fazlar ±%10 bant içinde kaldı (gürültü), yani tek yapısal gerileme buydu.
+P1-D/1 bu işlemde PK dilimini indekse vermişti; gerçek şemada indeks yolu daha
+pahalıydı.
+
+**Kök neden (birebir şema sondası, `build/s9/p1d_bench_probe/`):** Bench şeması
+`bench(id INTEGER PRIMARY KEY, grp, val, txt TEXT)` + `ix_grp` + `ix_(val,grp)`,
+100.000 satır, aynı sorgu `COUNT(*), SUM(val) ... WHERE id BETWEEN lo AND lo+999`:
+
+| Yol | Süre (1000 satır) | Satır başına |
+|---|---:|---:|
+| Akışlı (`TryStreamGroupBy`, P1-D/1 öncesi) | **57,2–63,8 ms** | 0,57 µs |
+| Genel + PK `Index Scan` (P1-D/1 sonrası) | 198,0 ms | 198 µs |
+| Genel + `Seq Scan` | 375,5 ms | 3,76 µs |
+
+Akışlı yol tüm tabloyu okur ama WHERE'i **derlenmiş ham ağaçla** (TRawTree) çözer;
+genel yol `EvalBool` ile satır başına pahalı yüklem değerlendirmesi yapar. %1'lik
+dilimde akışlı yol indeksten 3,1x, seq'ten 5,9x hızlıdır; 10 satırlık dilimde ise
+indeks kazanır.
+
+**Düzeltme (kaynak):**
+- `VDbCost.pas`: `VDB_C_STREAM_ROW = 5.0` (ölçülen 0,57 µs/satır ÷ 0,117 µs taban
+  = ~5 birim) + `VdbPkIndexBeatsStream(RowCount, EstRows)`:
+  `EstRows × (VDB_C_IDX_PROBE + VDB_C_PK_FETCH) < RowCount × VDB_C_STREAM_ROW`.
+- `VDbExecutor.pas`: `VdbPkCollectBounds` + `VdbPkSliceFromWhere` (WHERE'deki PK
+  tamsayı sınırlarını AND ağacından toplar; `BETWEEN`, `=`, `<`, `<=`, `>`, `>=`,
+  ters yazım `5 < id` dahil; OR/NOT/ifade/tek taraflı sınır → tahmin yok) ve
+  `TVSqlExecutor.PkSliceBeatsStream` (dilim ≤ 0, toplam ≤ 0, dilim ≥ toplam,
+  indeks kaynağı yok → akışlı korunur). `TryStreamGroupBy` kapısı artık bu maliyet
+  karşılaştırmasını kullanıyor; P1-D/1'in kaba "PK koşulu varsa akışlıyı kapat"
+  kuralı kaldırıldı. Tahmin üst sınırdır (seyrek PK'da fazla tahmin → akışlı seçilir).
+
+**Kanıt:** `build/s9/p1d_bench_probe_run.sh costgate` → range_scan 1000 satır
+**63.835 µs** (P1-D/1 öncesi 57 ms ile aynı sınıf), nokta **200 µs**, %3,3 dilim
+62.237 µs. `tests/pk_index_agg` **14 PASS / 0 FAIL**: nokta 225 µs, 10 satır 1.515 µs
+(indeks), 10.000 satır **15.133 µs** (P1-D/1'de 111.888 µs → 7,4x iyi), GROUP BY +
+aralık 2.076 µs, COUNT + aralık 77 µs. Regresyon: `p1a_reg.sh` 11/11,
+`skill15_evidence` 345 PASS / 0 FAIL (SE6, SE11).
+
+**Gerçek benchmark doğrulaması — P1-D/2 GERİLEMEYİ KAPATTI:**
+Taze exe ile `bench_s22_cmp.sh B 5000,100000 p1d3` (19 PASS / 0 FAIL, dizin
+`build/s9/bench3/B/5000_100000_p1d3/`). `range_scan` p50, tabana göre oran:
+
+| Ölçek | p1a (taban) | p1d (P1-D/1) | p1d2 (bayat exe) | **p1d3 (P1-D/2)** |
+|---|---:|---:|---:|---:|
+| 5.000 | 2.355 µs | 20.296 µs (x8,62) | 18.330 µs (x7,78) | **2.361 µs (x1,00)** |
+| 100.000 | 57.195 µs | 254.563 µs (x4,45) | 299.754 µs (x5,24) | **54.377 µs (x0,95)** |
+
+Diğer fazlar p1d3'te tabanla gürültü bandında: 5000'de point_lookup x1,02,
+group_by x0,94, tx_commit x1,02, tx_rollback x1,00, delete x0,64, update x0,99;
+100k'da point_lookup x1,06, group_by x0,97, tx_commit x1,04, tx_rollback x1,03,
+delete x0,93, update x0,95. İz koşusu (`pksb_trace.sh`, 100k) kararı doğruladı:
+`20 PKSB total=100200 slice=1000 beats=FALSE` → akışlı yol, 54.568 µs.
+
+Yani PK dilimi kazancı korunurken (nokta 8,2 ms → 225 µs; 10.000 satır 1.347 ms →
+15 ms) `range_scan` gerilemesi tamamen kapandı.
+
+**Kalan (kapatılmadı):**
+(b) İkincil indekslerde stats'sız CBO hâlâ iyimser (`VDB_C_IDX_FETCH` global kalibrasyonu
+`SE11` beklentisini bozacağı için dokunulmadı).
+(c) Bu bölümün özgün hipotezi (1M JOIN/`result_stream` süperlineerliği) ayrıca açık.
+(d) `VDB_C_STREAM_ROW = 5.0` ve `VDB_C_PK_FETCH = 1000.0` tek makinede ölçüldü; başka
+donanımda akışlı/indeks kırılma noktası kayabilir. Sınır kontrolü `pk_index_agg` A10/A11
+(geniş/dar plan etiketi) ile korunuyor, ama sabitlerin kendisi kalibre edilmedi.
+(e) **`pk_index_agg` A4/A6b zamanlama kapıları sınırdadır.** Ölçüm: boş makinede 10 satır
+1.515-1.621 µs, tam tarama 3.322-3.590 µs (marj ~%10); 99 kapılık suite'in derleme
+aşaması sürerken (tek `fpc.exe` yükte) aynı kapı 2.238 µs / 4.446 µs ile **2 FAIL**
+verdi (A4 2.238 > 2.223; A6b 3.610 > ~2.9). Yani kırılma kodda değil ölçüm
+koşulundadır. Karar: eşik gevşetilmedi; kapı **boş makinede** koşulur. Suite sonrası
+tekrar koşu yeşil: **14 PASS / 0 FAIL** (tam tarama 3.590 µs, 10 satır 1.621 µs).
+Bu kapıyı başka bir testle paralel koşturmak yanlış kırmızı üretir.
+
+**Taze tam suite (P1-D/2 koduyla):** `gates_full10.sh` → **99 kapı, 95 PASS, 4 SKIP,
+0 FAIL, 0 BUILD FAIL, 0 MISSING** (`build/s9/gates_full10.log`); `pk_index_agg`
+**14 PASS / 0 FAIL**, `index_rollback` 53/0, `events_delivered` 81/0. `gate_summary.csv`
+ve `notrun_register.csv` bu koşudan makine ile yeniden üretildi
+(`build/s9/gate_summary10.py`: aynı sonuç — `gates=99 gate_pass=95 gate_skip=4
+gate_fail=0 checks_pass=3882`).
 
 ---
 

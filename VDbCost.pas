@@ -39,6 +39,60 @@ const
   VDB_C_IDX_FETCH = 4.0;   // indeks -> tablo rastgele erisim
   VDB_C_IDX_ONLY  = 0.2;   // index-only: tabloya hic gidilmez
 
+  { SKILL22 P1-D: PRIMARY KEY araligi icin OLCULMUS maliyetler.
+    PK indeksi Td.Idx listesinde degildir (daima ayri tutulur), bu yuzden
+    yukaridaki VDB_C_IDX_FETCH ona hic uygulanmiyordu ve PK araligi
+    buyuklugunden bagimsiz olarak "indeks secici" sayiliyordu.
+
+    Olcum 1 - PK dilimi (indeks yolu, satir basina rastgele ReadRowEx):
+      build/s9/p1d_plan, 30.000 satir t(id PK, val, grp)
+        10 satirlik PK araligi            1469 us  = 147 us/satir
+        100 satirlik PK araligi          13620 us  = 136 us/satir
+        10000 satirlik PK araligi      1347497 us  = 135 us/satir
+
+    Olcum 2 - TAM TARAMA iki ayri maliyet (build/s9/p1d_scan):
+      30.000 satir: WHERE'siz akisli SUM      3531 us = 0.117 us/satir
+                    filtreli (val, non-PK)   14004 us = 0.47 us/satir
+                    filtreli (id = PK)      156572 us = 5.22 us/satir
+      100.000 satir: WHERE'siz akisli SUM    14801 us = 0.148 us/satir
+                    filtreli (val, non-PK)   80172 us = 0.80 us/satir
+                    filtreli (id = PK)      558171 us = 5.58 us/satir
+
+    DERS: PK filtresiyle tam tarama, WHERE'siz taramanin ~45 KATI pahalidir
+    (satır basina 5,2-5,6 us). Nedeni: yuklem genel EvalBool ile cozulur,
+    akisli yolun derlenmis ham agaci (TRawTree) kullanilmaz (bkz.
+    OPEN_ISSUES P1-D/1 "kalan" notu). Bu yuzden PK dilimi kararinda SEQ
+    tarafini VDB_C_SEQ_ROW ile degil VDB_C_PRED_ROW ile olcmek zorunludur;
+    aksi halde 1000/100k gibi araliklar yanlislikla tam taramaya duserdi.
+
+    Birim: VDB_C_SEQ_ROW = 1.0 birim = 0.117-0.148 us.
+      PK fetch 135-140 us  -> ~1000 birim
+      PK filtreli satir 5,2-5,6 us -> ~40 birim
+    Oran ~25: 30k tabloda ~1200, 100k tabloda ~4000 satirlik dilime kadar
+    indeks kazanir (olculen kirilma: 30k'da 1000 satir indeks lehine,
+    10000 satir tam tarama lehine). }
+  VDB_C_PK_FETCH  = 1000.0;
+  VDB_C_PRED_ROW  = 40.0;
+
+  { SKILL22 P1-D/2: AKISLI aggregate yolunun satir maliyeti.
+    `TryStreamGroupBy` tum tabloyu ham akistan gecer ve WHERE'i derlenmis
+    ham agacla (TRawTree) cozer; bu yuzden GENEL filteli yoldan ~8-10 kat
+    ucuzdur ama dilimden bagimsiz olarak TUM tabloyu okur.
+
+    Olcum (build/s9/p1d_bench_probe, bench_scale semasi: bench(id PK, grp,
+    val, txt TEXT) + ix_grp + ix_(val,grp), 100.000 satir, ayni sorgu
+    `SELECT COUNT(*), SUM(val) FROM bench WHERE id BETWEEN lo AND hi`):
+
+      akisli (P1-D/1 oncesi bench_scale range_scan p50)   57.195 us = 0,57 us/satir
+      genel + PK Index Scan (1000 satir dilim)           198.025 us
+      genel + Seq Scan     (1000 satir dilim)            375.529 us
+
+    Yani 1000 satirlik (%1) dilimde AKISLI yol kazanir; 10 satirlik dilimde
+    indeks kazanir (10 x 1000 birim = 10.000 << 100.000 x 5 birim). Karar
+    "PK kosulu var mi" degil, "indeks dilimi akisli tam taramasindan ucuz mu"
+    olmalidir. 0,57 us / 0,117 us ~= 5 birim (muhafazakar). }
+  VDB_C_STREAM_ROW = 5.0;
+
   { SK15-10: JOIN yol secimi icin OLCULMUS sabitler. Tek tablo taramasi
     icin yukaridaki sabitler yeterliydi, ama join'de her DIS satir icin
     ayri bir indeks araligi acilir ve her eslesen satir icin tablodan
@@ -85,6 +139,16 @@ function VdbIndexScanCost(RowCount, EstRows: Int64; IndexOnly: Boolean): Double;
   Verilen satir sayisi ve tahmini eslesen satir icin indeks, sirali
   taramadan daha ucuz mu? }
 function VdbIndexIsSelective(RowCount, EstRows: Int64; IndexOnly: Boolean): Boolean;
+
+{ SKILL22 P1-D: PK (birincil anahtar) araligi icin ayni karar, ama PK
+  diliminde satirlarin TABLODAN RASTGELE okundugu gercek bedelle
+  (VDB_C_PK_FETCH). IndexOnly ise tabloya gidilmez, ucuz model gecerli. }
+function VdbPkRangeIsSelective(RowCount, EstRows: Int64;
+  IndexOnly: Boolean): Boolean;
+
+{ SKILL22 P1-D/2: PK dilimini indeksten okumak, AKISLI tam taramadan
+  (VDB_C_STREAM_ROW) daha ucuz mu? Akisli yol tum tabloyu okur. }
+function VdbPkIndexBeatsStream(RowCount, EstRows: Int64): Boolean;
 
 { Kolon istatistiklerinden + kullanilabilir indeks bilgisinden tarama sec. }
 function VdbChooseScan(RowCount, DistinctCount, NullCount: Int64;
@@ -158,6 +222,29 @@ begin
     Result := True
   else
     Result := False;
+end;
+
+function VdbPkRangeIsSelective(RowCount, EstRows: Int64;
+  IndexOnly: Boolean): Boolean;
+// SKILL22 P1-D: PK dilimi. IndexOnly'de tabloya gidilmez -> ucuz model.
+// Aksi halde her satir rastgele okunur (VDB_C_PK_FETCH) ve SEQ tarafi PK
+// filtresiyle satir basina VDB_C_PRED_ROW oder (olculdu, bkz. const blogu).
+begin
+  if RowCount <= 0 then Exit(True);
+  if IndexOnly then
+    Result := VDB_C_IDX_PROBE + EstRows * (VDB_C_IDX_PROBE + VDB_C_IDX_ONLY) <
+      VdbSeqScanCost(RowCount)
+  else
+    Result := VDB_C_IDX_PROBE + EstRows * (VDB_C_IDX_PROBE + VDB_C_PK_FETCH) <
+      RowCount * VDB_C_PRED_ROW;
+end;
+
+function VdbPkIndexBeatsStream(RowCount, EstRows: Int64): Boolean;
+begin
+  if EstRows < 0 then EstRows := 0;
+  if RowCount < 1 then RowCount := 1;
+  Result := VDB_C_IDX_PROBE + EstRows * (VDB_C_IDX_PROBE + VDB_C_PK_FETCH) <
+    RowCount * VDB_C_STREAM_ROW;
 end;
 
 function VdbChooseScan(RowCount, DistinctCount, NullCount: Int64;

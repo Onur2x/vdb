@@ -824,6 +824,71 @@ kalan ~600 µs, sabit bir maliyet (transaction açma/kapama + KV undo replay).
 `page_integrity` 14/0 · `index_rollback` 53/0 · `wal_db_id` 12/0 ·
 `events_delivered` 81/0.
 
-Kapı sayısı **95 → 98** (`wal_db_id`, `events_delivered`, `index_rollback` eklendi).
-`docs/finalization/gate_summary.csv` bu üç yeni kapıyı **henüz içermiyor**; tam
-`tests/run_gates.sh` koşusu yapıldığında tazelenecek.
+Kapı sayısı **95 → 98** (`wal_db_id`, `events_delivered`, `index_rollback` eklendi);
+P1-D/1 ile `pk_index_agg` de eklenince **99** oldu. Tam koşu
+`build/s9/gates_full9.log` = **95 PASS, 4 SKIP, 0 FAIL**; `gate_summary.csv` ve
+`notrun_register.csv` bu koşudan makine ile tazelendi (`build/s9/gate_summary9.py`).
+
+---
+
+## 12. P1-D sonrası taze ölçüm (2026-12-13)
+
+P1-D, PK aralığında plan seçimini düzeltir: dar dilim (nokta, onlarca satır) PK
+indeksinden, geniş dilim akışlı tam taramadan okunur. Bölüm iki turludur, çünkü
+ilk tur gerçek iş yükünü bozdu ve bu ancak benchmark ile görüldü.
+
+### 12.1 P1-D/1: kapı yeşil, gerçek iş yükü kırmızı
+
+| Ölçek | `range_scan` p50 (taban) | P1-D/1 sonrası | Oran |
+|---|---:|---:|---:|
+| 5.000 | 2.355 µs | 20.296 µs | 8,62x kötü |
+| 100.000 | 57.195 µs | 254.563 µs | 4,45x kötü |
+
+P1-D/1 "PK'yı sınırlayan koşul varsa akışlı yolu kapat" diyordu; oysa 100.000
+satırlık tabloda 1000 satırlık (%1) dilim için akışlı tam tarama indeksten
+**3,1x**, seq taramadan **5,9x** hızlıydı (birebir şema sondası,
+`build/s9/p1d_bench_probe/`: akışlı 57,2–63,8 ms, PK indeks 198,0 ms, seq 375,5 ms).
+Neden: akışlı yol WHERE'i derlenmiş ham ağaçla (TRawTree) çözer, genel yol satır
+başına `EvalBool` öder.
+
+### 12.2 P1-D/2: maliyet karşılaştırması
+
+`VDbCost.pas` `VdbPkIndexBeatsStream(RowCount, EstRows)` +
+`VDB_C_STREAM_ROW = 5.0`; `VDbExecutor.pas` WHERE'den PK dilimini çıkarır
+(`VdbPkSliceFromWhere`, BETWEEN/=/</<=/>/>=) ve `PkSliceBeatsStream` ile karar
+verir. Sonuç kümesi değişmez (kapı A9 tam tarama ile karşılaştırır).
+
+### 12.3 Gerçek benchmark — gerileme kapandı
+
+Taze exe, `bench_s22_cmp.sh B 5000,100000 p1d3` (19 PASS / 0 FAIL):
+
+| Faz (p50) | p1a taban | p1d3 | Oran |
+|---|---:|---:|---:|
+| 5.000 `range_scan` | 2.355 µs | **2.361 µs** | 1,00x |
+| 100.000 `range_scan` | 57.195 µs | **54.377 µs** | 0,95x |
+| 5.000 `point_lookup` | 119 µs | 121 µs | 1,02x |
+| 100.000 `point_lookup` | 280 µs | 298 µs | 1,06x |
+| 100.000 `group_by` | 41.450 µs | 40.402 µs | 0,97x |
+| 100.000 `tx_commit` | 6.769 µs | 7.044 µs | 1,04x |
+| 100.000 `tx_rollback` | 609 µs | 626 µs | 1,03x |
+
+PK dilimi kazancı korunuyor: `pk_index_agg` nokta aggregate 8,2 ms → **225 µs**,
+10.000 satırlık aralık 1.347 ms → **15,1 ms**; plan etiketleri geniş `Seq Scan`,
+dar/nokta `Index Scan using <t>_pkey`. `range_scan` tabana döndü.
+
+### 12.4 Dürüst sınırlar (bu bölümün)
+
+- **Ölçüm tuzağı belgelendi:** `bench_s22_cmp.sh` exe'yi yeniden derlemiyordu;
+  P1-D/2 sonrası ilk koşu (`p1d2`) bayat exe ile 5,2x gerileme gösterdi. Betiğe
+  kaynak zaman damgasına bakan tazelik kontrolü + otomatik derleme eklendi
+  (yorumda tuzağın tarihi ve nedeni yazılı). `p1d`, `p1d2` satırları bu yüzden
+  tarihsel/bayat kayıttır, silinmedi.
+- Kalibrasyon sabitleri (`VDB_C_STREAM_ROW`, `VDB_C_PK_FETCH`, `VDB_C_PRED_ROW`)
+  tek makinede ölçüldü; başka donanımda kırılma noktası kayabilir.
+- İkincil indekslerde stats'sız CBO hâlâ iyimser (P1-D kapsamı dışı;
+  `VDB_C_IDX_FETCH` `SE11` beklentisini bozacağı için dokunulmadı).
+- **Kapı sayıları:** P1-D/2 koduyla 99 kapılık suite yeniden derlenip koşuldu
+  (`gates_full10.sh`) → 95 PASS, 4 SKIP, 0 FAIL; `gate_summary.csv` aynı
+  (`gate_summary10.py`, 3.882 kontrol). `pk_index_agg` A4/A6b zamanlama
+  kontrolleri sınırdadır: suite derlemesiyle aynı anda koşarsa yanlış kırmızı
+  üretir (boş makinede 14 PASS / 0 FAIL).

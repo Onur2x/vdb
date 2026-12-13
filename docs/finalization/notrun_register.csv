@@ -1,6 +1,6 @@
 item,reason
-platform_91_gates_win322,91 kapi suiti Windows FPC 3.2.2 ile kosulmadi (yalniz 3 temsili program)
-platform_91_gates_wsl322,91 kapi suiti WSL FPC 3.2.2 linux-x86_64 ile kosulmadi (yalniz 3 temsili program)
+platform_99_gates_win322,99 kapi suiti Windows FPC 3.2.2 ile bastan kosulmadi (yalniz temsili programlar)
+platform_99_gates_wsl322,99 kapi suiti WSL FPC 3.2.2 linux-x86_64 ile bastan kosulmadi (yalniz temsili programlar)
 platform_x86_64_win64,64-bit derleme (x86_64-win64) bu turda denenmedi
 platform_arm_macos_bsd,ARM / macOS / BSD ortami yok
 platform_linux32_bigendian,32-bit Linux ve buyuk-endian ortami yok
