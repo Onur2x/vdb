@@ -53,6 +53,36 @@ extension 1.0, SHM 1
 > Doğru başlık artık: **99 tanımlı kapı → 95 PASS, 4 SKIP, 0 FAIL.**
 > 95 + 4 = 99.
 >
+> ### REVİZYON 5 (2026-12-14, yazma yolu sonrası son koşu)
+>
+> Yazma yolu düzeltmeleri (W-2 `CommitBatch` fsync sözleşmesi, W-3 indeks meta
+> okumasının açık akıştan yapılması, W-1 disk indeks `SyncOnCommit`, W-4 ikincil
+> indeks damga doğrulaması — ayrıntı `OPEN_ISSUES.md` §P1-E) ve kalıcı kapı
+> `write_path` eklendikten sonra 101 kapılık suite **kendi kod tabanından**
+> yeniden derlenip koşuldu (`gates_full12.sh`):
+>
+> | Ölçü | Önceki (`gates_full11`) | Taze koşu (`gates_full12`) |
+> |---|---:|---:|
+> | Tanımlı kapı | 100 | **101** |
+> | PASS kapı | 96 | **97** |
+> | SKIP kapı | 4 | **4** (aynı dördü) |
+> | FAIL kapı | 0 | **0** |
+> | BUILD FAIL / MISSING | 0 / 0 | **0 / 0** |
+> | Toplanan PASS kontrolü | 3.897 | **3.918** |
+> | Toplanan SKIP alt testi | 11 | **13** |
+> | Log | `build/s9/gates_full11.log` | `build/s9/gates_full12.log`, `build/gates_full12/<gate>.run.log` |
+>
+> `gate_summary.csv` / `notrun_register.csv` makine ile tazelendi
+> (`build/s9/gate_summary12.py`: `gates=101 gate_pass=97 gate_skip=4 gate_fail=0
+> checks_pass=3918 checks_fail=0 checks_skip=13 notrun=15`).
+> Doğru başlık artık: **101 tanımlı kapı → 97 PASS, 4 SKIP, 0 FAIL.** 97 + 4 = 101.
+> Yeni kapı `write_path` suite içinde 20 PASS / 0 FAIL (zamanlama eşiği yok;
+> fsync ve meta-peek **sayacı** ile deterministik). Gerçek bench'te `tx_commit`
+> p50 7.044 µs → **841 µs** (8,4x), `single_insert` 819 → 483 µs.
+> W-4 ayrıca **gerçek bir doğruluk hatası** kapattı: iki oturum arka arkaya commit
+> ettiğinde ikincil indeksten okuyan sorgu sessizce eksik sonuç döndürüyordu.
+> `bulk_insert` (P2) ve `close` (P3) kapanmadı.
+>
 > ### REVİZYON 4 (2026-12-13, P1-B sonrası son koşu)
 >
 > P1-B (`IN (SELECT ...)` ilgisiz alt sorgusunun her dış satırda yeniden koşması

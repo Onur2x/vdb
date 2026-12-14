@@ -1,11 +1,16 @@
-item,reason
-platform_100_gates_win322,100 kapi suiti Windows FPC 3.2.2 ile bastan kosulmadi (yalniz temsili programlar)
-platform_100_gates_wsl322,100 kapi suiti WSL FPC 3.2.2 linux-x86_64 ile bastan kosulmadi (yalniz temsili programlar)
-platform_x86_64_win64,64-bit derleme (x86_64-win64) bu turda denenmedi
-platform_arm_macos_bsd,ARM / macOS / BSD ortami yok
-platform_linux32_bigendian,32-bit Linux ve buyuk-endian ortami yok
-bench_10m,10M satir benchmark: 1M kanitiyla gerekceli atlandi (32-bit adres alani)
-bench_subquery_upsert_1m,1M subquery/upsert: 100k'da OOM kanitli oldugu icin atlandi (BENCH_EXTRA_SKIP)
-tls_replication,TLS'li replikasyon: TLS dogrulanmadigi icin kanitlanmadi
-soak_long_1h_6h_24h,Uzun sureli soak (sizinti/doygunluk) yapilmadi
-asan_valgrind,Bellek guvenligi (ASan/Valgrind) Windows+FPC ortaminda yapilmadi
+item,count,reason
+gate:sql_differential,1,canli PostgreSQL karsilastirmasi kosmadi (--pg= verilmedi); 4 vaka bilincli fark
+gate:soak,3,1h / 6h / 24h uzun soak kosulari; yalniz kisa soak kosuldu
+gate:tls_client,1,TLS istemcisi kosmadi: OpenSSL/libcrypto yuklenemedi (atlandi)
+gate:network_limits,1,NL15/NL22/NL23 TLS alt testleri OpenSSL yoklugundan atlandi
+gate:crypto_kat,1,Page envelope icin resmi RFC/NIST vektoru yok (ozel bicim)
+platform_100_gates_win322,1,101 kapi suiti Windows FPC 3.2.2 ile bastan kosulmadi (yalniz temsili programlar)
+platform_100_gates_wsl322,1,101 kapi suiti WSL FPC 3.2.2 linux-x86_64 ile bastan kosulmadi (yalniz temsili programlar)
+platform_x86_64_win64,1,64-bit derleme (x86_64-win64) bu turda denenmedi
+platform_arm_macos_bsd,1,ARM / macOS / BSD ortami yok
+platform_linux32_bigendian,1,32-bit Linux ve buyuk-endian ortami yok
+bench_10m,1,10M satir benchmark: 1M kanitiyla gerekceli atlandi (32-bit adres alani)
+bench_subquery_upsert_1m,1,1M subquery/upsert: 100k'da OOM kanitli oldugu icin atlandi (BENCH_EXTRA_SKIP)
+tls_replication,1,TLS'li replikasyon: TLS dogrulanmadigi icin kanitlanmadi
+soak_long_1h_6h_24h,1,Uzun sureli soak (sizinti/doygunluk) yapilmadi
+asan_valgrind,1,Bellek guvenligi (ASan/Valgrind) Windows+FPC ortaminda yapilmadi

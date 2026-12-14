@@ -1,9 +1,9 @@
 # Açık Sorunlar — VDB V3
 
-**Tarih:** 2026-12-13
-**Kod tabanı:** `daa990a34168410d379599a9b272ac349e332644` (teşhis tabanı; düzeltmeler sonrası HEAD `0475a55` + P1-B çalışma ağacı)
-**Kaynak:** `docs/finalization/SQLITE_BENCHMARK_REPORT.md` (§4 AŞAMA 2) ve tam kapı koşusu
-(**100 kapı → 96 PASS, 4 SKIP, 0 FAIL** — `build/s9/gates_full11.log`, bkz.
+**Tarih:** 2026-12-13 (revizyon: 2026-12-14, yazma yolu)
+**Kod tabanı:** `daa990a34168410d379599a9b272ac349e332644` (teşhis tabanı; düzeltmeler sonrası HEAD `5cba6fb` + yazma yolu çalışma ağacı)
+**Kaynak:** `docs/finalization/SQLITE_BENCHMARK_REPORT.md` (§4 AŞAMA 2, §14 yazma yolu) ve tam kapı koşusu
+(**101 kapı → 97 PASS, 4 SKIP, 0 FAIL** — `build/s9/gates_full12.log`, bkz.
 `docs/finalization/FINAL_AUDIT_REPORT.md` revizyon bloğu ve `gate_summary.csv`).
 SKIP listesi: `pg_client_matrix`, `fixtures_openssl`, `selftest_openssl`, `tls_client`.
 
@@ -461,6 +461,69 @@ Bu kapıyı başka bir testle paralel koşturmak yanlış kırmızı üretir.
 ve `notrun_register.csv` bu koşudan makine ile yeniden üretildi
 (`build/s9/gate_summary10.py`: aynı sonuç — `gates=99 gate_pass=95 gate_skip=4
 gate_fail=0 checks_pass=3882`).
+
+---
+
+## P1-E — Yazma yolu: her commit'te WAL fsync + indeks meta kontrolü (DÜZELTİLDİ)
+
+**DURUM: TAMAM (W-1, W-2, W-3, W-4 kaynak düzeltmeleri + 101. kapı `write_path` 20/0).**
+
+**Bulgu (ölçüldü, `build/s9/w1_probe`, 100k satır, `DurableOnFlush=0`):**
+Tek satırlık autocommit `UPDATE` **6,4-7,0 ms**; aynı iş bir transaction içinde satır başına
+~0,34 ms. Fark commit yolunda. Parçalı sonda (`err_trace.txt`) maliyeti ikiye ayırdı:
+
+| Aşama | Ölçüm |
+|---|---|
+| `TB peek` (indeks meta kontrolü) | 3-8 ms |
+| `TB treecommit` (indeks commit) | 0 ms |
+| `flushdisk` toplamı | 4-6 ms |
+| backend `CM prep/wal/maint/await` | ~0-1 ms |
+
+**Kök neden 1 (W-2):** `TVdbBackendV3.CommitBatch` toplu commit yolunda `syncLsn <> 0`
+iken `DurableOnFlush` bayrağını **yok sayıp** HER commit'te WAL'i fsync ediyordu;
+`Flush` yolu ise bayrağa uyuyordu. `VDbSync.VdbFlushStreamHook` ile sayıldı: 1 → 0.
+
+**Kök neden 2 (W-3):** `VDbTable.FlushDiskIdxOnCommit` her mutasyonlu disk indeksi için
+`VDbDixPeekMeta` çağırıyordu; o da `VDbOpenStreamNoFlock` ile **dosyayı her commit'te
+yeniden açıp** iki meta sayfası okuyordu. Bu okuma zaten açık akıştan yapılabilir.
+Yeni `TVDbDiskIdx.PeekMetaOnStream` aynı doğrulamayı (`Magic/Ver/PageSize/Height/Crc`,
+en yüksek `Seq`) açık `FStream` üzerinden yapar ve konumu geri alır; Windows'ta dosya
+açıkken silinemez (`FILE_SHARE_DELETE` yok), dolayısıyla tanıtıcı yerinde kalır. UNIX'te
+unlink mümkün olduğu için `{$IFDEF UNIX}` altında eski taze-açan kontrol korunur.
+
+**Kök neden 3 (W-1):** `TVDbDiskIdx` commit fsync'i `DurableOnFlush` sözleşmesine bağlı
+değildi. `SyncOnCommit` eklendi (varsayılan `True` = tam dayanıklılık); `WriteMeta` ve
+`Commit` koşullu fsync eder; `VDbTable` bunu **commit anında** okur.
+
+**Ayrıca bulunan GERÇEK DOĞRULUK HATASI (W-4, önceden vardı):**
+İki oturum arka arkaya commit ettiğinde ikincil indeksten okuyan sorgu **sessizce eksik**
+sonuç döndürüyordu. Ölçüm: A oturumu `id=10`'u, B oturumu `id=11`'i commit eder;
+A'da `SELECT g WHERE id=11` = 501 (heap doğru) ama `SELECT COUNT(*) WHERE g=501` = **0**
+(indeks eksik). Sebep: `TryGetDiskIdx` önbellekteki tutucuyu **damga doğrulamadan**
+döndürüyordu; doğrulama yalnız ilk attach'ta yapılıyordu. Düzeltme: `IndexStamp`
+(memory-mapped `.gen`'den 1 QWord, dosya açma maliyeti yok) okunup `DixStampOk` ile
+karşılaştırılır; bayatsa `DropDiskIdx` + dosyadan yeniden açma (o yol damgayı tekrar
+doğrular). Kilit sırası commit yoluyla aynı (`FIdxCs` → `h.Lock`), deadlock yok.
+
+**Kazanç (gerçek bench, `B` profili, 100k, `build/s9/bench_s22_cmp.sh B 5000,100000 w2`):**
+
+| Faz | Önce (p50) | Sonra (p50) |
+|---|---|---|
+| `tx_commit` | 7.044 µs | **841 µs** (8,4x) |
+| `single_insert` | 819 µs | **483 µs** |
+| `tx_commit` toplam (50 op) | 349.057 µs | **46.795 µs** |
+| `bulk_insert` (100k) | 9,24 s | 8,91 s |
+| `tx_rollback` | 626 µs | 635 µs (değişmedi, beklenen) |
+
+Sonda (`w1i`, 100k): tek UPDATE 895 µs, `DurableOnFlush=0` fsync=0, indekssiz kolon 532 µs,
+200 UPDATE tek tx 347 µs/satır. `DurableOnFlush=1`'de tek UPDATE fsync=3 (sözleşme korunur).
+
+**Kalıcı kapı:** `tests/write_path` (101. kapı): 20 kontrol, **zamanlama eşiği yok** —
+fsync `VdbFlushStreamHook` ile, meta kontrolü `VDbDixMetaPeekCounters` ile deterministik
+sayılır. Kapsam: W1/W2 fsync sözleşmesi, W3/W4 taze-açan peek = 0, kapat/aç kalıcılığı,
+tek/aralık DELETE, rollback, indeksli sayım = heap sayımı, iki oturum commit'i.
+
+**Kalan (kapatılmadı):** aşağıdaki P2 (`bulk_insert` satır başına maliyeti) ve P3 (close).
 
 ---
 

@@ -12407,24 +12407,48 @@ var
   h, h2: TDixHolder;
   sig, stamp: Int64;
   orphan: Boolean;
+  stale: Boolean;
 begin
   Result := False;
+  stale := False;
   FIdxCs.Enter;
   try
     if FDiskIdx.TryGetValue(k, h) then
     begin
-      // R1 deseni: yasam referansi KILIT ALTINDA alinir; bu arada baska
-      // bir parcacik indeksi kaldirsa bile nesne okuma bitene kadar yasar.
-      Src.Keep := h;
-      Src.Disk := h.Tree;
-      Src.Holder := h;
-      Src.Ctype := ACtype;
-      Inc(FDiskIdxHits);   // SKILL12: diskten servis edildi
-      Exit(True);
+      { SKILL22 W-4 (olculdu, tests/write_path F8): ONBELLEKTEKI agac
+        damga/imza dogrulanmadan donduruluyordu. Baska bir oturum/surec
+        arada commit edince bu agac onun satirlarini ICERMEZ; ikincil
+        indeksten okunan sorgu sessizce EKSIK satir dondurur (or. iki
+        oturumlu senaryoda `WHERE g=501` = 0, oysa heap'te satir var).
+        Karsilastirma UCUZDUR: IndexStamp -> `.gen` kapsam alani
+        memory-mapped okunur (dosya acilmaz, 1 QWord), dolayisiyla
+        surecler arasi commit de ANINDA gorunur.
+        Damga tutmuyorsa agac dusurulur ve asagidaki DOSYADAN ACMA yolu
+        calisir; o da damgayi dogrular, tutmazsa veriden yeniden insa. }
+      stamp := IndexStamp(Word(k shr 32));
+      h.Lock.Enter;
+      try
+        stale := not DixStampOk(h.Tree, stamp);
+      finally
+        h.Lock.Leave;
+      end;
+      if not stale then
+      begin
+        // R1 deseni: yasam referansi KILIT ALTINDA alinir; bu arada baska
+        // bir parcacik indeksi kaldirsa bile nesne okuma bitene kadar yasar.
+        Src.Keep := h;
+        Src.Disk := h.Tree;
+        Src.Holder := h;
+        Src.Ctype := ACtype;
+        Inc(FDiskIdxHits);   // SKILL12: diskten servis edildi
+        Exit(True);
+      end;
     end;
   finally
     FIdxCs.Leave;
   end;
+  if stale then
+    DropDiskIdx(k);   // FIdxCs DISINDA: kendi kilidini alir
 
   path := DiskIdxPath(k);
   if not FileExists(path) then Exit;
@@ -12445,6 +12469,10 @@ begin
     cmp.Free;
     Exit;
   end;
+  // SKILL22 W-1: durabilite sozlesmesi. Backend `DurableOnFlush=0` iken
+  // indeks commit'i fsync etmez (yazim yine yapilir; yalniz disk bariyeri
+  // atlanir). Varsayilan True: tam dayaniklilik.
+  tree.SyncOnCommit := (FKvB = nil) or FKvB.DurableOnFlush;
   h := TDixHolder.Create(tree, cmp);
   // TInterfacedObject.Create referans sayacini 0 baslatir. Nesneyi YASATAN
   // taban referans burada alinir; sozluge devredilir (sahiplik transferi).
@@ -12598,6 +12626,8 @@ begin
     cmp.Free;
     Exit;
   end;
+  // SKILL22 W-1: bkz. TryGetIdxSource aciklamasi.
+  tree.SyncOnCommit := (FKvB = nil) or FKvB.DurableOnFlush;
   h := TDixHolder.Create(tree, cmp);
   h._AddRef;   // taban referans (sozluge sahiplik transferi)
   orphan := True;
@@ -12770,6 +12800,7 @@ var
   stamp, fstamp, fsig: Int64;
   freason: string;
   drop: Boolean;
+  peekOk: Boolean;
 begin
   lst := TList<Int64>.Create;
   FIdxCs.Enter;
@@ -12794,7 +12825,8 @@ begin
           // bu agac onun satirlarini ICERMEZ. Uzerine yazmak o commit'i
           // silerdi (sessiz eksik satir). Dosya dokunulmadan birakilir;
           // sonraki okuma damga uyusmazligini gorup veriden yeniden kurar.
-          if (not VDbDixPeekMeta(h.Tree.FileName, fstamp, fsig, freason)) or
+          peekOk := h.Tree.PeekMetaOnStream(fstamp, fsig, freason);
+          if (not peekOk) or
              (fstamp <> h.BaseStamp) or (fsig <> h.Tree.Signature) then
           begin
             h.Mutated := False;
@@ -12803,6 +12835,9 @@ begin
           else
           begin
             h.Tree.Stamp := stamp;
+            // SKILL22 W-1: durabilite sozlesmesi commit ANINDA okunur; araya
+            // giren bir `DurableOnFlush` degisikligi dogru uygulanir.
+            h.Tree.SyncOnCommit := (FKvB = nil) or FKvB.DurableOnFlush;
             try
               h.Tree.Commit;
               h.Mutated := False;

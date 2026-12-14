@@ -127,6 +127,12 @@ type
     FTxnOps: Integer;
     FAutoCommit: Integer;
     FCommitOnClose: Boolean;
+    { SKILL22 W-1: durabilite sozlesmesi. Backend `DurableOnFlush=0` iken
+      true olur; commit fsync YAPMAZ (WAL/heap tarafi da ayni sozlesmeyi
+      uygular: fsync checkpoint/kapanisa ertelenir). Yazimlar yine
+      yapilir; yalniz disk bariyeri atlanir. Varsayilan True = eski
+      davranis (tam dayaniklilik). }
+    FSyncOnCommit: Boolean;
     FSyncCount: Int64;
     FPagesWritten: Int64;
     FPagesRead: Int64;
@@ -186,6 +192,14 @@ type
     function FreePageCount: Integer;
     function Verify(out AReport: string): Boolean;
     procedure Commit;
+    { SKILL22 W-3: yazma guard'i icin meta okumasi, ZATEN ACIK akis
+      uzerinden. `VDbDixPeekMeta` dosyayi her commit'te yeniden acar
+      (olculen: tekil autocommit UPDATE'te 3-8 ms; commit'in tamami 5-7 ms).
+      Ayni tanitici uzerinden okumak ayni garantiyi verir: baska bir
+      oturum/surec indekse yazdiysa DOSYA ICERIGI degisir ve buradaki
+      damga/imza uyusmaz. Cagiran, agacin kilidini tutmalidir. }
+    function PeekMetaOnStream(out AStamp, ASig: Int64;
+      out AReason: string): Boolean;
     property Stamp: Int64 read FStamp write FStamp;
     property Signature: Int64 read FSig write FSig;
     property FileName: string read FFileName;
@@ -194,6 +208,8 @@ type
       oldugundan bu sayac "indeksin tamami yuklendi mi" sorusunu olcer. }
     property PagesRead: Int64 read FPagesRead;
     property SyncCount: Int64 read FSyncCount;
+    { SKILL22 W-1: False = commit fsync etmez (DurableOnFlush=0). }
+    property SyncOnCommit: Boolean read FSyncOnCommit write FSyncOnCommit;
     property CommitOnClose: Boolean read FCommitOnClose write FCommitOnClose;
     property AutoCommitEvery: Integer read FAutoCommit write FAutoCommit;
     property ReadOnly: Boolean read FReadOnly;
@@ -207,6 +223,13 @@ function DixCellSize(const AKey, AVal, ACov: string): Integer;
   tam agaci acmadan anlar. Dogrulama kurallari LoadMeta ile AYNIDIR. }
 function VDbDixPeekMeta(const AFileName: string; out AStamp, ASig: Int64;
   out AReason: string): Boolean;
+
+{ SKILL22 W-3 TESHIS: meta kontrolunun KAYNAGI. Kalici kapi
+  (tests/write_path) "commit basina TAZE DOSYA ACILMIYOR" kosulunu
+  zamanlamaya bagli olmadan bununla dogrular. Uretimde yalniz sayac
+  artar; davranis degismez. }
+procedure VDbDixMetaPeekCounters(out AStreamPeeks, AOpenPeeks: Int64);
+procedure VDbDixMetaPeekReset;
 
 { SKILL12: cokme enjeksiyonu. Ikisi de varsayilan olarak ETKISIZDIR. }
 var
@@ -284,6 +307,24 @@ begin
   Result := Hd(P)^.Crc = PageCrc(P);
 end;
 
+var
+  { SKILL22 W-3 TESHIS sayaclari (yalniz kapilar okur). LongInt: FPC'nin
+    InterlockedIncrement imzasi `var LongInt` ister. }
+  GDixMetaStreamPeeks: LongInt = 0;
+  GDixMetaOpenPeeks: LongInt = 0;
+
+procedure VDbDixMetaPeekCounters(out AStreamPeeks, AOpenPeeks: Int64);
+begin
+  AStreamPeeks := GDixMetaStreamPeeks;
+  AOpenPeeks := GDixMetaOpenPeeks;
+end;
+
+procedure VDbDixMetaPeekReset;
+begin
+  InterlockedExchange(GDixMetaStreamPeeks, 0);
+  InterlockedExchange(GDixMetaOpenPeeks, 0);
+end;
+
 function VDbDixPeekMeta(const AFileName: string; out AStamp, ASig: Int64;
   out AReason: string): Boolean;
 var
@@ -293,6 +334,7 @@ var
   M: PDixMetaRec;
   bestSeq: Int64;
 begin
+  InterlockedIncrement(GDixMetaOpenPeeks);
   Result := False;
   AStamp := 0;
   ASig := 0;
@@ -457,6 +499,7 @@ begin
   Result.FCmp := ACmp;
   Result.FReadOnly := False;
   Result.FCommitOnClose := True;
+  Result.FSyncOnCommit := True;
   Result.FAutoCommit := 4096;
   Result.FMap := TDictionary<LongWord, Integer>.Create;
   Result.FCache := TDictionary<LongWord, TDixPageBuf>.Create;
@@ -492,6 +535,7 @@ begin
   T.FCmp := ACmp;
   T.FReadOnly := AReadOnly;
   T.FCommitOnClose := True;
+  T.FSyncOnCommit := True;
   T.FAutoCommit := 4096;
   T.FMap := TDictionary<LongWord, Integer>.Create;
   T.FCache := TDictionary<LongWord, TDixPageBuf>.Create;
@@ -832,6 +876,88 @@ begin
   FModified := True;
 end;
 
+function TVDbDiskIdx.PeekMetaOnStream(out AStamp, ASig: Int64;
+  out AReason: string): Boolean;
+var
+  i, best: Integer;
+  P: TDixPageBuf;
+  M: PDixMetaRec;
+  bestSeq: Int64;
+  oldPos: Int64;
+begin
+  Result := False;
+  AStamp := 0;
+  ASig := 0;
+  AReason := '';
+  {$IFDEF UNIX}
+  { SKILL22 W-3: UNIX'te acik dosya UNLINK edilebilir; bu durumda bu
+    tanitici SILINMIS eski dosyayi gosterir ve yazim sessizce kaybolur.
+    Orada eski (taze acan) kontrol kullanilir: dogru dosya kimligini
+    gorur. Windows'ta dosya acikken silinemez (FILE_SHARE_DELETE yok),
+    bu yuzden tanitici yerinde kalir. }
+  if FFileName <> '' then
+    Exit(VDbDixPeekMeta(FFileName, AStamp, ASig, AReason));
+  {$ENDIF}
+  if FStream = nil then
+  begin
+    AReason := 'akis yok';
+    Exit;
+  end;
+  InterlockedIncrement(GDixMetaStreamPeeks);
+  if FStream.Size < Int64(DIX_META_PAGES) * DIX_PAGE_SIZE then
+  begin
+    AReason := 'dosya cok kisa';
+    Exit;
+  end;
+  best := -1;
+  bestSeq := 0;
+  oldPos := FStream.Position;
+  try
+    try
+      for i := 0 to DIX_META_PAGES - 1 do
+      begin
+        FStream.Position := Int64(i) * DIX_PAGE_SIZE;
+        if FStream.Read(P, DIX_PAGE_SIZE) <> DIX_PAGE_SIZE then Continue;
+        if Hd(P)^.Kind <> DIX_META then Continue;
+        if not CrcOk(P) then Continue;
+        M := PDixMetaRec(@P[DIX_HDR_SIZE]);
+        if (M^.Magic <> DIX_MAGIC) or (M^.Ver <> DIX_VER) or
+           (M^.PageSize <> DIX_PAGE_SIZE) then
+          Continue;
+        if (M^.PageCount < DIX_FIRST_DATA) or (M^.Root >= M^.PageCount) then
+          Continue;
+        if (M^.Height < 1) or (M^.Height > 64) then
+          Continue;
+        if (best < 0) or (M^.Seq > bestSeq) then
+        begin
+          best := i;
+          bestSeq := M^.Seq;
+          AStamp := M^.Stamp;
+          ASig := M^.Sig;
+        end;
+      end;
+    except
+      on E: Exception do
+      begin
+        AReason := E.ClassName + ': ' + E.Message;
+        Exit;
+      end;
+    end;
+  finally
+    { Konum geri alinir: okuma yolu bu akisin konumunu korudugunu varsayar. }
+    try
+      FStream.Position := oldPos;
+    except
+    end;
+  end;
+  if best < 0 then
+  begin
+    AReason := 'gecerli meta yok';
+    Exit;
+  end;
+  Result := True;
+end;
+
 procedure TVDbDiskIdx.WriteMeta;
 var
   P: TDixPageBuf;
@@ -863,8 +989,13 @@ begin
   { Yeni meta cekirdege gecti ama fsync YOK. SUREC olumunde (guclu kapanma
     degil) yazma gorunur kalir: sonraki acilis yeni Seq/Stamp'i okur. }
   CrashPoint(DIX_CRASH_POST_META);
-  VDbFlushStream(FStream);
-  Inc(FSyncCount);
+  { SKILL22 W-1: DurableOnFlush=0 -> fsync ertelenir (checkpoint/kapanis).
+    Yazma yine yapildi; yalniz disk bariyeri atlanir. }
+  if FSyncOnCommit then
+  begin
+    VDbFlushStream(FStream);
+    Inc(FSyncCount);
+  end;
 end;
 
 procedure TVDbDiskIdx.Commit;
@@ -902,8 +1033,12 @@ begin
   end;
   if written then
   begin
-    VDbFlushStream(FStream);
-    Inc(FSyncCount);
+    { SKILL22 W-1: fsync yalniz tam dayaniklilikta. }
+    if FSyncOnCommit then
+    begin
+      VDbFlushStream(FStream);
+      Inc(FSyncCount);
+    end;
     { Sayfalar diske indi, META henuz yazilmadi: eski commit gecerli. }
     CrashPoint(DIX_CRASH_POST_PAGE);
   end;

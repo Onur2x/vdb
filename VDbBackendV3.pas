@@ -4936,8 +4936,17 @@ begin
   p1 := CpuProfNow;
 {$ENDIF}
   { v3.19: durabilite beklemesi kilitlerin DISINDA. C-6: commit yolu
-    istisnayla bitse bile (syncLsn <> 0) bekleme GARANTI edilir. }
-  if syncLsn <> 0 then
+    istisnayla bitse bile (syncLsn <> 0) bekleme GARANTI edilir.
+
+    SKILL22 W-2: DurableOnFlush=False (SQLite synchronous=NORMAL karsiligi)
+    iken bu fsync checkpoint'e/kapanisa ERTELENIR. `Flush` yolu zaten ayni
+    sozlesmeyi uyguluyordu (bkz. 5320-5327), ama toplu commit yolu bu
+    bayragi yok sayip HER commit'te WAL'i fsync ediyordu. Olculen bedel
+    (build/s9/w1_probe, 100k satir, profil B): tek satir UPDATE autocommit
+    6,4-7,0 ms; bu surenin ~4,8 MB'lik `t.odb.wal` FlushFileBuffers'i.
+    Opt-in durabil gunluk (FDurableChangeLog) yolu fsync'i yukarida zaten
+    yapip syncLsn'i sifirlar; orada davranis degismez. }
+  if (syncLsn <> 0) and FDurableOnFlush then
   begin
     { SKILL9 (Fix 9av, TESHIS): aclik kosusunda ana oturum 'commit:compact'
       etiketiyle 201 sn gorunuyor ve PAYLASIMLI kilidi birakmiyor. O etiket

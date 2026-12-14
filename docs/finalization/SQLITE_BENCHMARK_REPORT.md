@@ -943,3 +943,63 @@ Referans `val < 100` 209-230 µs. Alt sorgu boyutu 1/10/100/1000 satır için
 - Ölçümler tek makinede; RSS ölçümü bu FPC/Windows kurulumunda yok (heap
   `TotalAllocated` + 1M'de sabit heap kullanıldı).
 
+---
+
+## 14. Yazma yolu sonrası taze ölçüm (2026-12-14)
+
+Bu bölüm, commit yolundaki üç maliyet kaynağını ve ikincil indekste bulunan bir
+**doğruluk** hatasını kapatan düzeltmelerin ölçümünü verir. Ayrıntılı kök neden
+`docs/finalization/OPEN_ISSUES.md` §P1-E.
+
+### 14.1 Kök nedenler (ölçümle)
+
+Tek satırlık autocommit `UPDATE` 100k satırda **6,4-7,0 ms**; aynı iş transaction
+içinde satır başına ~0,34 ms. Parçalı sonda (`build/s9/w1_probe`):
+
+| Aşama | Ölçüm |
+|---|---:|
+| `TB peek` (indeks meta okuma) | 3-8 ms |
+| `TB treecommit` | 0 ms |
+| `flushdisk` toplamı | 4-6 ms |
+| backend `CM prep/wal/maint/await` | ~0-1 ms |
+
+1. **W-2:** `CommitBatch`, `DurableOnFlush=0` iken de her commit'te WAL fsync
+   ediyordu (`Flush` yolu bayrağa uyuyordu). Ölçülen fsync sayısı 1 → **0**.
+2. **W-3:** Her commit'te indeks meta sayfaları dosya **yeniden açılarak**
+   okunuyordu; okuma açık akıştan yapılır oldu (ayrıntı: OPEN_ISSUES §P1-E).
+3. **W-1:** Disk indeksinin kendi commit fsync'i `DurableOnFlush` sözleşmesine
+   bağlandı (varsayılan tam dayanıklılık korunur).
+4. **W-4 (doğruluk):** İki oturum arka arkaya commit ettiğinde ikincil indeksten
+   okuyan sorgu sessizce eksik sonuç döndürüyordu (önbellekteki indeks tutucusu
+   damga doğrulaması yapılmadan kullanılıyordu). Düzeltme: her erişimde
+   memory-mapped `.gen` damgası okunur; bayatsa indeks yeniden açılır.
+
+### 14.2 Sonuç — gerçek bench (`B` profili, 100k)
+
+`build/s9/bench_s22_cmp.sh B 5000,100000 w2` (VDB `DurableOnFlush=0`,
+SQLite `synchronous=NORMAL`):
+
+| Faz | Önce (p50) | Sonra (p50) | Kazanç |
+|---|---:|---:|---:|
+| `tx_commit` | 7.044 µs | **841 µs** | 8,4x |
+| `single_insert` | 819 µs | **483 µs** | 1,7x |
+| `tx_commit` toplam (50 op) | 349.057 µs | **46.795 µs** | 7,5x |
+| `bulk_insert` (100k, autocommit ölçümü) | 9,24 s | 8,91 s | ~%4 |
+| `tx_rollback` | 626 µs | 635 µs | değişmedi |
+
+Sonda (`build/s9/w1_probe`, N=100k, `DurableOnFlush=0`): tek indeksli UPDATE
+**895 µs**, fsync=0; indekssiz kolon 532 µs; tek DELETE 476 µs; 200 UPDATE tek
+tx 347 µs/satır; 200 UPDATE indekssiz tabloda 115 µs/satır. `DurableOnFlush=1`
+profilinde tek UPDATE fsync=3 → sözleşme korunur.
+
+### 14.3 Dürüst sınırlar (bu bölümün)
+
+- `bulk_insert` (P2) ve `close` (P3) **kapanmadı**; satır başına maliyet ve
+  kapanış checkpoint'i ayrı iş.
+- Kazanç `tx_commit` hâlâ SQLite'ın üstünde (841 µs vs ~40-60 µs); kazanç
+  commit başına sabit maliyetlerden (WAL, meta) geliyor, satır işlemeden değil.
+- Ölçümler tek makinede, `B` profili; `A` (tam dayanıklılık) profili bu turda
+  yeniden koşulmadı (fsync sayacı sonda ile doğrulandı).
+- Kapı zamanlama eşiği kullanmaz (fsync ve peek **sayacı** ile deterministik);
+  makine yükünden bağımsız.
+
