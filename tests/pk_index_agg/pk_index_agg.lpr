@@ -95,12 +95,12 @@ type
     Sq: TVSql;
   end;
 
-function OpenEnv(const ADir: string): TEnv;
+procedure OpenEnv(const ADir: string; out R: TEnv);
 begin
-  Result.Be := TVdbBackendV3.Create(IncludeTrailingPathDelimiter(ADir) + 't.odb');
-  Result.Tb := TVTableDb.CreateBackend(Result.Be);
-  Result.Tb.Open(ADir);
-  Result.Sq := TVSql.Create(Result.Tb);
+  R.Be := TVdbBackendV3.Create(IncludeTrailingPathDelimiter(ADir) + 't.odb');
+  R.Tb := TVTableDb.CreateBackend(R.Be);
+  R.Tb.Open(ADir);
+  R.Sq := TVSql.Create(R.Tb);
 end;
 
 procedure CloseEnv(var E: TEnv);
@@ -209,7 +209,7 @@ begin
   GDir := GetTempDir + 'vdb_pkagg_' + IntToStr(GetProcessID);
   Wipe(GDir);
   try
-    E := OpenEnv(GDir);
+    OpenEnv(GDir, E);
     try
       Run(E, 'CREATE TABLE t (id INTEGER PRIMARY KEY, val INTEGER, grp INTEGER)');
       Fill(E, 't', 1, N_ROWS);

@@ -1063,6 +1063,56 @@ SQLite'ın 100-200 katı değil, tek haneli katı.
 - `update`/`delete` satır başına yolu hâlâ yavaş (2,53 s / 256 ms); bu bölümdeki
   düzeltme onları yalnız teşhis defteri payı kadar hızlandırdı.
 - P3 (`close` 88,5 ms) değişmedi.
+
+---
+
+## 16. Kapanış yolu (P3) sonrası taze ölçüm (2026-12-14)
+
+Kapanışta checkpoint + WAL budama **kaldırılmadı** (tek dosya sözleşmesi, `WAL_AFTER_CLOSE=0`);
+yalnız maliyeti ölçülüp bir kısmı düşürüldü. Ayrıntılı kök neden `OPEN_ISSUES.md` §P3.
+
+### 16.1 Kapanış bütçesi (sonda `build/s9/p3_probe`, 100k)
+
+| Katman / parça | Süre |
+|---|---:|
+| `TVTableDb.Destroy` (`FMemIdx.Free` ~12-15 ms + `FreeIdxSkips` ~7-8 ms) | ~21-23 ms |
+| checkpoint `recover` (WAL taraması + sayfa uygulama) | 26,5 → **23,7 ms** |
+| checkpoint `flush` (kirli sayfa yazımı) | ~8,7 ms |
+| checkpoint `trunc` (`FWal.Truncate` + fsync) | ~5,8 ms |
+| `DropSideFiles` (`.idx`/`.wal` silme) | ~5,8-6,4 ms |
+| `TVDbPageStore.Close` (ikinci flush + trim) | ~1,9 ms |
+
+`recover` içi: başlık 1,6 ms + yük 2,7 ms + CRC 2,3 ms + bekleyen liste 3,4 ms + 1157 tekil
+sayfa uygulaması 5,8 ms + döngü/konum ~5,7 ms. Yani gerçek okuma yalnız ~4,3 ms; **küçük
+`ReadFile` çağrıları varsayımı ölçümle çürütüldü.**
+
+### 16.2 Düzeltme — döngü koşulundaki `FStream.Size`
+
+`TVdbPageWal.Recover` döngüsü her karede `FStream.Size` okuyordu; `THandleStream.Size` her
+erişimde `FileSeek(0, soFromEnd)` yapar (1164 kare). Boy döngüden önce bir kez `scanEnd`'e
+alınır. Semantik değişmez: tarama sırasında dosya yalnız büyür ve büyüme sonraki artımsal
+taramada (`FScanPos`) görülür. Kazanç: `recover` 26,5 → 23,7 ms.
+
+### 16.3 Sonuç — gerçek bench (`A` profili, 100k, `bench_extra`)
+
+| Faz | Önce | Şimdi | SQLite |
+|---|---:|---:|---:|
+| `close` | 88.489 µs | **42.563 µs** (2,08x) | 1.527 µs |
+| `bulk_1tx` | 367.494 µs | 376.347 µs | 60.465 µs |
+| `index_lookup` (500) | 10.090 µs | 9.916 µs | 110.803 µs |
+| `subquery` (10) | 3.274.576 µs | 2.792.063 µs | 64.209 µs |
+| `upsert` (200) | 21.263.065 µs | 18.627.642 µs | 75.050 µs |
+
+Kapanış hâlâ SQLite'ın ~27,9 katı; fark artık tamamen yukarıdaki gerçek işlerden geliyor
+(tablo yıkımı + checkpoint G/Ç'si), tek bir hata noktasından değil.
+
+### 16.4 Dürüst sınırlar (bu bölümün)
+
+- **Tablo yıkımı (~21-23 ms) kapatılmadı:** 100k girişlik bellek indeksi ve skiplist düğümleri
+  tek tek serbest bırakılıyor. Arena/toplu serbest bırakma ayrı, riskli bir tasarım işi.
+- `checkpoint flush`/`trunc` gerçek G/Ç'dir; kaldırılamaz (veri kaybı riski).
+- Test yardımcılarındaki kapanış sızıntısı (`OpenEnv` managed-record dönüşü) düzeltildi; bu,
+  altı kapıyı **güçlendirdi** — artık kapanış gerçekten çalışıyor.
 - Yeni kalıcı kapı `tests/bulk_insert` zamanlama eşiği kullanmaz; doğruluk
   (satır sayıları, indeks sayımı, rollback, kalıcılık) ile karar verir.
 

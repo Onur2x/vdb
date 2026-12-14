@@ -152,6 +152,7 @@ build_gate pk_index_agg   "$ROOT/tests/pk_index_agg/pk_index_agg.lpr"
 build_gate subquery_in     "$ROOT/tests/subquery_in/subquery_in.lpr"
 build_gate write_path      "$ROOT/tests/write_path/write_path.lpr"
 build_gate bulk_insert     "$ROOT/tests/bulk_insert/bulk_insert.lpr"
+build_gate close_path      "$ROOT/tests/close_path/close_path.lpr"
 build_gate perf_baseline  "$ROOT/tests/perf_baseline/perf_baseline.lpr"
 build_gate single_file    "$ROOT/tests/single_file/single_file.lpr"
 build_gate region_stream  "$ROOT/tests/region_stream/region_stream.lpr"
@@ -375,6 +376,7 @@ run_gate pk_index_agg   "$WORK/pk_index_agg"   pk_index_agg
 run_gate subquery_in     "$WORK/subquery_in"     subquery_in
 run_gate write_path      "$WORK/write_path"      write_path
 run_gate bulk_insert     "$WORK/bulk_insert"     bulk_insert
+run_gate close_path      "$WORK/close_path"      close_path
 run_gate perf_baseline  "$WORK/perf_baseline"  perf_baseline
 run_gate single_file    "$WORK/single_file"    single_file
 run_gate region_stream  "$WORK/region_stream"  region_stream

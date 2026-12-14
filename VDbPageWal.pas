@@ -1404,6 +1404,7 @@ function TVdbPageWal.Recover(Apply: TVdbWalApplyProc;
   AIncremental: Boolean): Boolean;
 var
   startPos, goodPos: Int64;
+  scanEnd: Int64;
   hdrLsn: LongWord;
   maxLsn: LongWord;
   appliedMaxLsn: LongWord;
@@ -1458,7 +1459,13 @@ begin
   goodPos := startPos;
   Stats.Bytes := FStream.Size - startPos;
   FStream.Position := startPos;
-  while FStream.Position < FStream.Size do
+  { SKILL22 (P3): `THandleStream.Size` ozelligi HER okumada
+    FileSeek(0, soFromEnd) sistem cagrisi yapar. Dongu kosulu bunu kare
+    basina bir kez tetikliyordu (olculen: 1164 kare). Boy bir kez
+    okunur; tarama boyunca dosya yalniz BUYuyebilir ve buyume sonraki
+    artimsal taramada (FScanPos) gorulur - semantik degismez. }
+  scanEnd := FStream.Size;
+  while FStream.Position < scanEnd do
   begin
     got := FStream.Read(hdr[0], VDB_WAL_REC_HDR);
     if got <> VDB_WAL_REC_HDR then

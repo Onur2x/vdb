@@ -53,6 +53,53 @@ extension 1.0, SHM 1
 > Doğru başlık artık: **99 tanımlı kapı → 95 PASS, 4 SKIP, 0 FAIL.**
 > 95 + 4 = 99.
 >
+> ### REVİZYON 7 (2026-12-14, P3 kapanış yolu sonrası son koşu)
+>
+> P3 (`close` 88,5 ms) iki kalıcı düzeltmeyle ele alındı. Kök neden 1:
+> `TVdbPageWal.Recover` döngüsü her karede `FStream.Size` okuyordu;
+> `THandleStream.Size` her erişimde `FileSeek(0, soFromEnd)` yapar (ölçülen
+> 1164 kare). Boy döngüden önce bir kez `scanEnd`'e alındı; semantik değişmedi
+> (tarama sırasında dosya yalnız büyür, büyüme sonraki artımsal taramada
+> görülür). Kök neden 2 (test altyapısı): altı kapının `function
+> OpenEnv(...): TEnv;` yardımcısı FPC 3.2.4'te dönen managed record'un geçici
+> kopyasını finalize etmiyordu → backend referansı süreç sonuna kadar canlı
+> kalıyor, **kapanış hiç çalışmıyordu**; `procedure OpenEnv(..., out R: TEnv)`
+> yapıldı. Bu testleri gevşetmedi, güçlendirdi. Yeni kalıcı kapı `close_path`
+> (17 kontrol, zamanlama eşiği yok) eklendi ve 103 kapılık suite kendi kod
+> tabanından yeniden derlenip koşuldu (`build/s9/gates_full14.sh`):
+>
+> | Ölçü | Önceki (`gates_full13`) | Taze koşu (`gates_full14`) |
+> |---|---:|---:|
+> | Tanımlı kapı | 102 | **103** |
+> | PASS kapı | 98 | **99** |
+> | SKIP kapı | 4 | **4** (aynı dördü) |
+> | FAIL kapı | 0 | **0** |
+> | BUILD FAIL / MISSING | 0 / 0 | **0 / 0** |
+> | Toplanan PASS kontrolü | 3.930 | **3.947** |
+> | Toplanan SKIP alt testi | 13 | **13** |
+> | Log | `build/s9/gates_full13.log` | `build/s9/gates_full14.log`, `build/gates_full14/<gate>.run.log` |
+>
+> `gate_summary.csv` / `notrun_register.csv` makine ile tazelendi
+> (`build/s9/gate_summary14.py`: `gates=103 gate_pass=99 gate_skip=4
+> gate_fail=0 checks_pass=3947 checks_fail=0 checks_skip=13 notrun=15`).
+> Doğru başlık artık: **103 tanımlı kapı → 99 PASS, 4 SKIP, 0 FAIL.** 99 + 4 = 103.
+> Yeni kapı `close_path` suite içinde 17 PASS / 0 FAIL; `write_path` 20/0,
+> `bulk_insert` 12/0.
+>
+> Gerçek bench (100k, `DurableOnFlush=0`): `close` **88.489 → 42.563 µs**
+> (2,08x; SQLite 1.527 µs → hâlâ ~27,9x). Diğerleri: `bulk_1tx` 376.347,
+> `index_lookup` 9.916, `subquery` 2.792.063, `upsert` 18.627.642 µs.
+> Kapanışta WAL = 0 korunur (`WAL_AFTER_CLOSE=0`); checkpoint + WAL budama
+> kaldırılmadı, ertelenmedi (tek dosya sözleşmesi, veri kaybı riski kabul
+> edilmez).
+> Regresyon: `p1a_reg` 11/11, `skill15_chk` 345/0, `pkagg_run` 14/0,
+> `subquery_in` 15/0, `write_path` 20/0, `bulk_insert` 12/0, `close_path` 17/0.
+> **Açık kalan:** tablo yıkımı ~21-23 ms (`FMemIdx` ~12-15 + `FreeIdxSkips`
+> ~7-8; arena/toplu serbest bırakma ayrı tasarım işi), checkpoint `flush`
+> ~8,7 ms ve `trunc` ~5,8 ms (gerçek G/Ç), recover kalan ~5,7 ms döngü gideri.
+> Ayrıca P2 kök neden 2 (ikincil indekse toplu yazım ~68 µs/girdi) ve
+> `update`/`delete` satır yolu açık.
+>
 > ### REVİZYON 6 (2026-12-14, P2 toplu yazma düzeltmesi sonrası son koşu)
 >
 > P2 (`bulk_insert` satır başına ~88 µs) kök neden 1 düzeltildi: teşhis defteri

@@ -106,12 +106,12 @@ type
     Sq: TVSql;
   end;
 
-function OpenEnv(const ADir: string): TEnv;
+procedure OpenEnv(const ADir: string; out R: TEnv);
 begin
-  Result.Be := TVdbBackendV3.Create(IncludeTrailingPathDelimiter(ADir) + 't.odb');
-  Result.Tb := TVTableDb.CreateBackend(Result.Be);
-  Result.Tb.Open(ADir);
-  Result.Sq := TVSql.Create(Result.Tb);
+  R.Be := TVdbBackendV3.Create(IncludeTrailingPathDelimiter(ADir) + 't.odb');
+  R.Tb := TVTableDb.CreateBackend(R.Be);
+  R.Tb.Open(ADir);
+  R.Sq := TVSql.Create(R.Tb);
 end;
 
 procedure CloseEnv(var E: TEnv);
@@ -192,53 +192,53 @@ begin
   Run(E, 'COMMIT');
 end;
 
-function BuildEnv(const ADir: string; N: Integer): TEnv;
+procedure BuildEnv(const ADir: string; N: Integer; out R: TEnv);
 var
   i: Integer;
   b: string;
 begin
   Wipe(ADir);
-  Result := OpenEnv(ADir);
-  Run(Result, 'CREATE TABLE t (id INTEGER PRIMARY KEY, val INTEGER, txt TEXT, f REAL)');
-  FillRows(Result, 't', 0, N - 1);
-  Run(Result, 'CREATE TABLE dim (id INTEGER PRIMARY KEY)');
+  OpenEnv(ADir, R);
+  Run(R, 'CREATE TABLE t (id INTEGER PRIMARY KEY, val INTEGER, txt TEXT, f REAL)');
+  FillRows(R, 't', 0, N - 1);
+  Run(R, 'CREATE TABLE dim (id INTEGER PRIMARY KEY)');
   b := '';
   for i := 0 to 99 do
   begin
     if i > 0 then b := b + ',';
     b := b + '(' + IntToStr(i) + ')';
   end;
-  Run(Result, 'BEGIN');
-  Run(Result, 'INSERT INTO dim (id) VALUES ' + b);
-  Run(Result, 'COMMIT');
+  Run(R, 'BEGIN');
+  Run(R, 'INSERT INTO dim (id) VALUES ' + b);
+  Run(R, 'COMMIT');
   { NULL iceren alt sorgu (A4/A5) }
-  Run(Result, 'CREATE TABLE dimn (id INTEGER)');
-  Run(Result, 'BEGIN');
-  Run(Result, 'INSERT INTO dimn (id) VALUES (0),(1),(2)');
-  Run(Result, 'INSERT INTO dimn (id) VALUES (NULL)');
-  Run(Result, 'COMMIT');
+  Run(R, 'CREATE TABLE dimn (id INTEGER)');
+  Run(R, 'BEGIN');
+  Run(R, 'INSERT INTO dimn (id) VALUES (0),(1),(2)');
+  Run(R, 'INSERT INTO dimn (id) VALUES (NULL)');
+  Run(R, 'COMMIT');
   { SKILL22 P1-B (A2): alt sorgu boyutu 1 vs 1000. Satir basina maliyet
     alt sorgu satir sayisindan BAGIMSIZ olmali; bagimliysa semi-join
     duzeltmesi kaybolmustur (ariza: 20k satirda 14,6 s). }
-  Run(Result, 'CREATE TABLE dim1 (id INTEGER PRIMARY KEY)');
-  Run(Result, 'BEGIN');
-  Run(Result, 'INSERT INTO dim1 (id) VALUES (0)');
-  Run(Result, 'COMMIT');
-  Run(Result, 'CREATE TABLE dim1k (id INTEGER PRIMARY KEY)');
+  Run(R, 'CREATE TABLE dim1 (id INTEGER PRIMARY KEY)');
+  Run(R, 'BEGIN');
+  Run(R, 'INSERT INTO dim1 (id) VALUES (0)');
+  Run(R, 'COMMIT');
+  Run(R, 'CREATE TABLE dim1k (id INTEGER PRIMARY KEY)');
   b := '';
   for i := 0 to 999 do
   begin
     if i > 0 then b := b + ',';
     b := b + '(' + IntToStr(i * 7) + ')';
   end;
-  Run(Result, 'BEGIN');
-  Run(Result, 'INSERT INTO dim1k (id) VALUES ' + b);
-  Run(Result, 'COMMIT');
+  Run(R, 'BEGIN');
+  Run(R, 'INSERT INTO dim1k (id) VALUES ' + b);
+  Run(R, 'COMMIT');
   { TEXT alt sorgusu (A6) ve yinelenen degerler (A12) }
-  Run(Result, 'CREATE TABLE dimt (txt TEXT)');
-  Run(Result, 'BEGIN');
-  Run(Result, 'INSERT INTO dimt (txt) VALUES (''v5''),(''v7''),(''v7''),(''v99'')');
-  Run(Result, 'COMMIT');
+  Run(R, 'CREATE TABLE dimt (txt TEXT)');
+  Run(R, 'BEGIN');
+  Run(R, 'INSERT INTO dimt (txt) VALUES (''v5''),(''v7''),(''v7''),(''v99'')');
+  Run(R, 'COMMIT');
 end;
 
 var
@@ -252,7 +252,7 @@ begin
   GDir := GetTempDir + 'vdb_subq_' + IntToStr(GetProcessID);
   GDir2 := GDir + '_s';
   try
-    E := BuildEnv(GDir, N_ROWS);
+    BuildEnv(GDir, N_ROWS, E);
     try
       Chk('A0 fikstur hazir', Q(E, 'SELECT COUNT(*) FROM t') = IntToStr(N_ROWS),
         Q(E, 'SELECT COUNT(*) FROM t'));
@@ -314,7 +314,7 @@ begin
     end;
 
     { Kucuk tabloda ayni sorgu: maliyet N ile dogrusal artmali. }
-    E := BuildEnv(GDir2, N_SMALL);
+    BuildEnv(GDir2, N_SMALL, E);
     try
       t5 := MedianUs(E, 'SELECT COUNT(*) FROM t WHERE val IN (SELECT id FROM dim)');
       WriteLn('OLCUM IN(SELECT) ', N_SMALL, ' satir: ', t5, ' us');

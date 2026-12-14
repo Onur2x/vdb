@@ -1,9 +1,9 @@
 # Açık Sorunlar — VDB V3
 
-**Tarih:** 2026-12-13 (revizyon: 2026-12-14, P2 toplu yazma)
-**Kod tabanı:** `daa990a34168410d379599a9b272ac349e332644` (teşhis tabanı; düzeltmeler sonrası HEAD `5c797f9` + P2 çalışma ağacı)
-**Kaynak:** `docs/finalization/SQLITE_BENCHMARK_REPORT.md` (§4 AŞAMA 2, §14 yazma yolu, §15 toplu yazma) ve tam kapı koşusu
-(**102 kapı → 98 PASS, 4 SKIP, 0 FAIL** — `build/s9/gates_full13.log`, bkz.
+**Tarih:** 2026-12-13 (revizyon: 2026-12-14, P3 kapanış yolu)
+**Kod tabanı:** `daa990a34168410d379599a9b272ac349e332644` (teşhis tabanı; düzeltmeler sonrası HEAD `29ca4ba` + P3 çalışma ağacı)
+**Kaynak:** `docs/finalization/SQLITE_BENCHMARK_REPORT.md` (§4 AŞAMA 2, §14 yazma yolu, §15 toplu yazma, §16 kapanış) ve tam kapı koşusu
+(**103 kapı → 99 PASS, 4 SKIP, 0 FAIL** — `build/s9/gates_full14.log`, bkz.
 `docs/finalization/FINAL_AUDIT_REPORT.md` revizyon bloğu ve `gate_summary.csv`).
 SKIP listesi: `pg_client_matrix`, `fixtures_openssl`, `selftest_openssl`, `tls_client`.
 
@@ -523,7 +523,8 @@ fsync `VdbFlushStreamHook` ile, meta kontrolü `VDbDixMetaPeekCounters` ile dete
 sayılır. Kapsam: W1/W2 fsync sözleşmesi, W3/W4 taze-açan peek = 0, kapat/aç kalıcılığı,
 tek/aralık DELETE, rollback, indeksli sayım = heap sayımı, iki oturum commit'i.
 
-**Kalan (kapatılmadı):** aşağıdaki P2 (`bulk_insert` satır başına maliyeti) ve P3 (close).
+**Kalan (kapatılmadı):** P2'nin kök neden 2'si (ikincil indekse toplu yazım) ve P3'ün kalan
+maliyeti (tablo yıkımı ~21-23 ms, checkpoint flush/trunc). İkisi de bu dosyada ayrıntılı.
 
 ---
 
@@ -597,11 +598,86 @@ commit, SQLite 1 commit); `bench_extra` `bulk_1tx` adil ölçüdür.
 
 ---
 
-## P3 — Kapanış (close) 7-57x yavaş
+## P3 — Kapanış (close) 7-57x yavaş — **DÜZELTİLDİ (kısmen), kalan maliyet belgelendi**
 
-**Etki:** 100k'da 88,5 ms vs 1,5 ms. Kapanışta checkpoint/WAL temizliği maliyeti.
+**Etki (ölçülen, düzeltmeden önce):** 100k'da **88.489 µs** vs SQLite 1.551 µs. Kapanışta
+checkpoint/WAL temizliği maliyeti.
 **Kanıt:** `build/s9/bench_extra_out/A/100000/r2/bench_extra_vdb.csv` (`close`), `..._sqlite.csv`.
 **Not:** WAL'ın 0'a indiği doğrulandı (`WAL_AFTER_CLOSE=0`), yani temizlik yapılıyor; pahalı.
+
+### Kapanış bütçesi (sonda `build/s9/p3_probe`, 100k, `DurableOnFlush=0`)
+
+Kapanış iki ayrı katmanda ölçüldü (mikrosaniye, QPC):
+
+| Aşama | Süre |
+|---|---|
+| `TVDbSql.Destroy` | 0,1 ms |
+| `TVTableDb.Destroy` (sözlükler + bellek indeksleri) | ~21-23 ms |
+| `TVdbPageEngine.Close` = checkpoint + yan dosya silme + store kapat | ~46-49 ms |
+
+Motor tarafının iç dağılımı:
+
+| Parça | Süre | Ne yapıyor |
+|---|---|---|
+| checkpoint `recover` | **26,5 → 23,7 ms** | WAL'i baştan sona tarar, sayfaları uygular |
+| checkpoint `flush` | ~8,7 ms | kirli sayfaları veri dosyasına yazar |
+| checkpoint `trunc` | ~5,8 ms | `FWal.Truncate` (boy 4096 + başlık + fsync) |
+| `DropSideFiles` | ~5,8-6,4 ms | `.idx` / `.wal` silme, boy sorgusu |
+| `TVDbPageStore.Close` | ~1,9 ms | ikinci `Flush(True)`, trim, `.gen` kapatma |
+
+`recover`'in içi (geçici sayaçlarla, sonradan silindi): `hdr` oku 1,6 ms + yük oku 2,7 ms +
+sayfa CRC 2,3 ms + bekleyen liste 3,4 ms + tekil sayfa uygulama 5,8 ms (1157 sayfa, ~4,8 µs/sayfa)
++ döngü/konum gideri ~5,7 ms. Yani **küçük `ReadFile` çağrıları varsayımı yanlıştı**: gerçek
+okuma toplamı yalnız ~4,3 ms.
+
+### Düzeltme 1 (KALICI) — döngü koşulundaki `FStream.Size`
+
+`TVdbPageWal.Recover` döngüsü `while FStream.Position < FStream.Size do` idi. `THandleStream.Size`
+her erişimde `FileSeek(0, soFromEnd)` sistem çağrısı yapar; bu **kare başına bir kez** (ölçülen
+1164 kare) tetikleniyordu. Boy bir kez `scanEnd`'e okunur; tarama boyunca dosya yalnız
+büyüyebildiği ve büyüme sonraki artımsal taramada (`FScanPos`) görüldüğü için semantik değişmez.
+Ölçülen kazanç: `recover` 26,5 → 23,7 ms, kapanış toplamı ~3 ms azaldı.
+
+### Düzeltme 2 (KALICI, test altyapısı) — kapı yardımcılarında kapanış sızıntısı
+
+Altı kapının (`write_path`, `close_path`, `bulk_insert`, `index_rollback`, `pk_index_agg`,
+`subquery_in`) `function OpenEnv(...): TEnv;` biçimindeki yardımcısı, FPC 3.2.4'te döndürülen
+managed record'un geçici kopyasını finalize etmiyordu → backend referansı süreç sonuna kadar
+canlı kalıyor, **kapanış hiç çalışmıyordu**. Kanıt: düz yerel değişkenli sonda
+`WAL be=nil sonrası=0` (doğru), record döndüren fonksiyonlu sonda `wal=864400` (kapanmadı).
+Düzeltme: `procedure OpenEnv(..., out R: TEnv)`. Bu, testleri **güçlendirdi**: `write_path`
+F2/F3 ve `close_path` K1/K5 artık gerçekten kapatıp açıyor (gevşetme değil).
+
+### Yeşil kanıt
+
+| Ölçüm | Önce | Sonra |
+|---|---|---|
+| `bench_extra` `close` (100k, profil A) | 88.489 µs | **42.563 µs** (2,08x) |
+| SQLite `close` referansı | 1.551 µs | 1.527 µs |
+| sonda kapanış toplamı | ~72 ms | **~68 ms** (tb 21,1 + be 46,7) |
+
+Kapanışta **WAL = 0** korunur (`WAL_AFTER_CLOSE=0`); "tek dosya" sözleşmesi ve mevcut
+crash/checkpoint kapıları değişmedi.
+
+### Kalan maliyet (kapatılmadı, dürüst sınır)
+
+1. **`TVTableDb.Destroy` ~21-23 ms:** `FMemIdx.Free` (100k girişlik dinamik dizi) ~11,5-14,9 ms +
+   `FreeIdxSkips` (skiplist düğümleri) ~7-8 ms. Çözüm arena/toplu serbest bırakma gerektirir;
+   ayrı ve riskli bir tasarım işi.
+2. **checkpoint `flush` 8,7 ms + `trunc` 5,8 ms:** ikisi de gerçek G/Ç. `flush` kirli sayfa
+   yazımıdır (kaçınılmaz); `trunc` WAL başlığını yeniden yazıp fsync eder.
+3. **`recover` 23,7 ms:** kalan ~5,7 ms döngü + bekleyen listesi yönetimi; toplu `Read`'e geçmek
+   ölçüme göre yalnız birkaç ms kazandırır (gerçek okuma zaten 4,3 ms).
+
+**Neden checkpoint kaldırılmadı/ertelenmedi:** kapanışta checkpoint + WAL budama zorunludur
+("tek dosya", `WAL_AFTER_CLOSE=0` kapıları, v3.18 veri kaybı düzeltmesi, SKILL9 Fix 9ad,
+SKILL10 kalıcı checkpoint sınırı). Ertelemek veri kaybı riski demektir; kabul edilmedi.
+
+**Kalıcı kapı:** `tests/close_path` (103. kapı): 17 kontrol, **zamanlama eşiği yok** — dosya
+boyu ve içerik tabanlı. Kapsam: K0 WAL gövdesi kapanış öncesi var, K1 kapanış sonrası
+WAL ≤ 4096, K2 yeniden açılışta sayım, K3/K3b indeksli sayım = heap sayımı, K4 PK nokta
+okuması, K5 ikinci çevrim, K6 +100 satır kalıcılığı, K7 DELETE sonrası kalıcılık + indeks/heap
+tutarlılığı, K8 kalıntı `.tmp` yok / veri dosyası var / WAL boş.
 
 ---
 

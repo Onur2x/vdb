@@ -116,13 +116,13 @@ type
     Sq: TVSql;
   end;
 
-function OpenEnv(const ADir: string; ADurable: Boolean): TEnv;
+procedure OpenEnv(const ADir: string; ADurable: Boolean; out R: TEnv);
 begin
-  Result.Be := TVdbBackendV3.Create(IncludeTrailingPathDelimiter(ADir) + 't.odb');
-  Result.Be.DurableOnFlush := ADurable;
-  Result.Tb := TVTableDb.CreateBackend(Result.Be);
-  Result.Tb.Open(ADir);
-  Result.Sq := TVSql.Create(Result.Tb);
+  R.Be := TVdbBackendV3.Create(IncludeTrailingPathDelimiter(ADir) + 't.odb');
+  R.Be.DurableOnFlush := ADurable;
+  R.Tb := TVTableDb.CreateBackend(R.Be);
+  R.Tb.Open(ADir);
+  R.Sq := TVSql.Create(R.Tb);
 end;
 
 procedure CloseEnv(var E: TEnv);
@@ -222,7 +222,7 @@ begin
     Wipe(GDir);
     { NORMAL mod (SQLite synchronous=NORMAL karsiligi) ile kur: W-2/W-3
       bu profilde olculdu. }
-    E := OpenEnv(GDir, False);
+    OpenEnv(GDir, False, E);
     try
       BuildFixture(GDir, E);
       Chk('B0 fikstur hazir', Qi(E, 'SELECT COUNT(*) FROM w') = N_ROWS,
@@ -277,7 +277,7 @@ begin
     end;
 
     { --- F2/F3: kapat/ac sonrasi kalicilik + indeks dogru ------------- }
-    E := OpenEnv(GDir, True);
+    OpenEnv(GDir, True, E);
     try
       Chk('F2 kapat/ac sonrasi veri kalici',
         Q(E, 'SELECT v FROM w WHERE id = 3') = 'row-3', 
@@ -324,7 +324,7 @@ begin
     end;
 
     { --- F8/F9: iki oturum arka arkaya commit (yazma guard'i) --------- }
-    E := OpenEnv(GDir, True);
+    OpenEnv(GDir, True, E);
     try
       B := nil;
       VdbOpen(GDb, B, False, False);
@@ -348,7 +348,7 @@ begin
     end;
 
     { --- F9..F13: taze oturum + indeks/heap tutarliligi -------------- }
-    E := OpenEnv(GDir, True);
+    OpenEnv(GDir, True, E);
     try
       Chk('F9 taze oturum iki oturumun yazimini gorur',
         (Qi(E, 'SELECT g FROM w WHERE id = 10') = 500) and

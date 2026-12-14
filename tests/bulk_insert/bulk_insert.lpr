@@ -100,13 +100,13 @@ type
     Sq: TVSql;
   end;
 
-function OpenEnv(const ADir: string): TEnv;
+procedure OpenEnv(const ADir: string; out R: TEnv);
 begin
-  Result.Be := TVdbBackendV3.Create(IncludeTrailingPathDelimiter(ADir) + 't.odb');
-  Result.Be.DurableOnFlush := False;
-  Result.Tb := TVTableDb.CreateBackend(Result.Be);
-  Result.Tb.Open(ADir);
-  Result.Sq := TVSql.Create(Result.Tb);
+  R.Be := TVdbBackendV3.Create(IncludeTrailingPathDelimiter(ADir) + 't.odb');
+  R.Be.DurableOnFlush := False;
+  R.Tb := TVTableDb.CreateBackend(R.Be);
+  R.Tb.Open(ADir);
+  R.Sq := TVSql.Create(R.Tb);
 end;
 
 procedure CloseEnv(var E: TEnv);
@@ -172,7 +172,7 @@ begin
   if GDir <> IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0))) + 'work' then
     Wipe(GDir);
 
-  E := OpenEnv(GDir);
+  OpenEnv(GDir, E);
 
   { --- B: tek tx'te toplu yazma ------------------------------------- }
   Run(E, 'CREATE TABLE c (id INTEGER PRIMARY KEY, g INTEGER, v TEXT)');
@@ -226,7 +226,7 @@ begin
 
   { --- F3: kapat/ac kalicilik --------------------------------------- }
   CloseEnv(E);
-  E := OpenEnv(GDir);
+  OpenEnv(GDir, E);
   Chk('F3 kapat/ac satir', Qi(E, 'SELECT COUNT(*) FROM c') = N_ROWS,
     'sayim=' + IntToStr(Qi(E, 'SELECT COUNT(*) FROM c')));
   Chk('F3b kapat/ac indeks', Qi(E, 'SELECT COUNT(*) FROM c WHERE g=107') = 500,

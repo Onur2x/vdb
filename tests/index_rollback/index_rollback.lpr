@@ -91,12 +91,12 @@ type
     Sq: TVSql;
   end;
 
-function OpenEnv(const ADir: string): TEnv;
+procedure OpenEnv(const ADir: string; out R: TEnv);
 begin
-  VdbOpen(ADir, Result.Be, True, True);
-  Result.Tb := TVTableDb.CreateBackend(Result.Be);
-  Result.Tb.Open(ADir);
-  Result.Sq := TVSql.Create(Result.Tb);
+  VdbOpen(ADir, R.Be, True, True);
+  R.Tb := TVTableDb.CreateBackend(R.Be);
+  R.Tb.Open(ADir);
+  R.Sq := TVSql.Create(R.Tb);
 end;
 
 procedure CloseEnv(var E: TEnv);
@@ -166,7 +166,7 @@ var
   E: TEnv;
   s: string;
 begin
-  E := OpenEnv(FreshDir('r1'));
+  OpenEnv(FreshDir('r1'), E);
   try
     BaseT(E);
     Run(E, 'BEGIN');
@@ -190,7 +190,7 @@ var
   E: TEnv;
   s: string;
 begin
-  E := OpenEnv(FreshDir('r2'));
+  OpenEnv(FreshDir('r2'), E);
   try
     BaseT(E);
     Run(E, 'BEGIN');
@@ -214,7 +214,7 @@ var
   E: TEnv;
   s: string;
 begin
-  E := OpenEnv(FreshDir('r3'));
+  OpenEnv(FreshDir('r3'), E);
   try
     BaseT(E);
     Run(E, 'BEGIN');
@@ -235,7 +235,7 @@ var
   E: TEnv;
   s: string;
 begin
-  E := OpenEnv(FreshDir('r4'));
+  OpenEnv(FreshDir('r4'), E);
   try
     BaseT(E);
     Run(E, 'BEGIN');
@@ -260,7 +260,7 @@ var
   s, code, msg: string;
   raised: Boolean;
 begin
-  E := OpenEnv(FreshDir('r5'));
+  OpenEnv(FreshDir('r5'), E);
   try
     BaseT(E);
     Run(E, 'CREATE UNIQUE INDEX ux_b ON t (b)');
@@ -297,7 +297,7 @@ var
   E: TEnv;
   s: string;
 begin
-  E := OpenEnv(FreshDir('r6'));
+  OpenEnv(FreshDir('r6'), E);
   try
     BaseT(E);
     Run(E, 'CREATE INDEX ix_ba ON t (b, a)');
@@ -322,7 +322,7 @@ var
   E: TEnv;
   s: string;
 begin
-  E := OpenEnv(FreshDir('r7'));
+  OpenEnv(FreshDir('r7'), E);
   try
     BaseT(E);
     Run(E, 'CREATE INDEX ix_b ON t (b)');
@@ -352,7 +352,7 @@ var
   gridIx, gridScan, gridIx2: string;
   i: Integer;
 begin
-  E := OpenEnv(FreshDir('r8'));
+  OpenEnv(FreshDir('r8'), E);
   try
     Run(E, 'CREATE TABLE ti (id INTEGER PRIMARY KEY, a TEXT, b TEXT)');
     Run(E, 'CREATE INDEX ix_ti_a ON ti (a)');
@@ -419,7 +419,7 @@ var
 begin
   Result := False;
   AMedMs := 0;
-  E := OpenEnv(ADir);
+  OpenEnv(ADir, E);
   try
     Run(E, 'CREATE TABLE big (id INTEGER PRIMARY KEY, a TEXT, b TEXT)');
     Fill(E, 'big', 1, AN);
@@ -549,7 +549,7 @@ var
   ok: Boolean;
 begin
   d := FreshDir('r10');
-  E := OpenEnv(d);
+  OpenEnv(d, E);
   try
     BaseT(E);
     { SKILL22 (P2): toplu yazma maliyeti ~25x dustukten sonra 200 cevrim
@@ -615,7 +615,7 @@ var
   E: TEnv;
   s: string;
 begin
-  E := OpenEnv(FreshDir('r11'));
+  OpenEnv(FreshDir('r11'), E);
   try
     BaseT(E);
     { Partial (a IS NOT NULL) + INCLUDE (b): Cov alani indekste tasinir. }
@@ -645,7 +645,7 @@ var
   E: TEnv;
   s: string;
 begin
-  E := OpenEnv(FreshDir('r12'));
+  OpenEnv(FreshDir('r12'), E);
   try
     BaseT(E);
     Run(E, 'BEGIN');

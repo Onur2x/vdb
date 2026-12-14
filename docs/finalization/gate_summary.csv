@@ -12,6 +12,7 @@ cache_metrics,PASS,21,0,0,0
 cache_pressure,PASS,8,0,0,0
 checkpoint_view_consistency,PASS,34,0,0,0
 close_gen_delete,PASS,9,0,0,0
+close_path,PASS,17,0,0,0
 copy_read_lock,PASS,26,0,0,0
 crash_points,PASS,36,0,0,0
 crypto_base64,PASS,26,0,0,0
