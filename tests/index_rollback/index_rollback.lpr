@@ -552,7 +552,11 @@ begin
   E := OpenEnv(d);
   try
     BaseT(E);
-    w := TWriter.Create(d, 200);
+    { SKILL22 (P2): toplu yazma maliyeti ~25x dustukten sonra 200 cevrim
+      okuyucuya 5 ornek birakmadan bitebiliyordu (olculen: 4 okuma). Cevrim
+      sayisi ARTIRILDI (gevsetme degil, tersine yazara daha cok is); okuyucu
+      artik kosullu olarak degil, gercekten es zamanli kosuyor. }
+    w := TWriter.Create(d, 2000);
     reads := 0;
     badReads := 0;
     errs := 0;

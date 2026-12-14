@@ -1506,13 +1506,30 @@ end;
 
 { SKILL9 (Fix 9bb, TESHIS): kilit defteri. Yalniz VDB_LOCKLOG=1 iken
   doldurulur; her gecis tek satir, halka 16 kayit. Amac: bosta kalan
-  paylasimli kilidin hangi cagridan sonra birakilmadigini olcmek. }
+  paylasimli kilidin hangi cagridan sonra birakilmadigini olcmek.
+
+  SKILL22 (P2): ortam degiskeni COZULDUGUNDE BIR KEZ okunur. Onceki surum
+  her `NoteL` cagrisinda `GetEnvironmentVariable` + `Trim` yapiyordu; bu iki
+  islem Windows'ta ~18 us suruyor ve NoteL sicak yolda (her okuma/yazma
+  gecisinde 5 kez) cagriliyor. Olculen: 100k satirlik tek tx bulk INSERT'te
+  satir basina ~90 us, yani bulk_insert maliyetinin TAMAMI bu teshis
+  defterinin ortam sorgusuydu. Defter kapaliyken maliyet artik tek bir
+  tamsayi okumasidir; davranis aynidir (deger surec boyunca sabittir). }
+var
+  GLockLogCache: Integer = -1; { -1: henuz cozulmedi, 0: kapali, 1: acik }
+
 function LockLogOn: Boolean;
 var
   v: string;
 begin
+  if GLockLogCache >= 0 then
+    Exit(GLockLogCache = 1);
   v := Trim(SysUtils.GetEnvironmentVariable('VDB_LOCKLOG'));
-  Result := (v = '1') or SameText(v, 'true');
+  if (v = '1') or SameText(v, 'true') then
+    GLockLogCache := 1
+  else
+    GLockLogCache := 0;
+  Result := GLockLogCache = 1;
 end;
 
 procedure TVDbPageStore.NoteL(const AWhat: string);

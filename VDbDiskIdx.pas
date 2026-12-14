@@ -115,6 +115,16 @@ type
     FSig: Int64;
     FPages: array of TDixPageBuf;
     FPageNo: array of LongWord;
+    { SKILL22 P2: tampon dizileri ARTIMLI buyur. Onceki surum her yeni
+      sayfa/islem icin `SetLength(..., N+1)` yapiyordu; FPC bu durumda
+      diziyi yeniden tahsis edip eski TUM ogeleri kopyalar (O(N^2) bellek
+      trafigi). 100k girdili bir indekste binlerce sayfa acildigi icin
+      commit saniyelerce suruyordu. `FPageBufN` GERCEK oge sayisidir;
+      `FPageBufCap` ayrilan kapasitedir. }
+    FPageBufN: Integer;
+    FPageBufCap: Integer;
+    FFreeCap: Integer;
+    FPendingCap: Integer;
     FMap: TDictionary<LongWord, Integer>;
     FFree: array of LongWord;
     FFreeCount: Integer;
@@ -586,14 +596,18 @@ begin
   FSig := 0;
   FPages := nil;
   FPageNo := nil;
+  FPageBufN := 0;
+  FPageBufCap := 0;
   FMap.Clear;
   FCache.Clear;
   FCacheQ := nil;
   FCacheN := 0;
   FFree := nil;
   FFreeCount := 0;
+  FFreeCap := 0;
   FPending := nil;
   FPendingCount := 0;
+  FPendingCap := 0;
   FModified := False;
   FTxnOps := 0;
   FPagesRead := 0;
@@ -722,7 +736,6 @@ begin
   begin
     Dec(FFreeCount);
     Result := FFree[FFreeCount];
-    SetLength(FFree, FFreeCount);
   end
   else
   begin
@@ -744,12 +757,20 @@ begin
     FPages[idx] := P;
     Exit;
   end;
-  idx := Length(FPages);
-  SetLength(FPages, idx + 1);
-  SetLength(FPageNo, idx + 1);
+  idx := FPageBufN;
+  if idx >= FPageBufCap then
+  begin
+    if FPageBufCap = 0 then
+      FPageBufCap := 64
+    else
+      FPageBufCap := FPageBufCap * 2;
+    SetLength(FPages, FPageBufCap);
+    SetLength(FPageNo, FPageBufCap);
+  end;
   FPages[idx] := P;
   FPageNo[idx] := ANo;
   FMap.Add(ANo, idx);
+  Inc(FPageBufN);
 end;
 
 procedure TVDbDiskIdx.LoadBuf(ANo: LongWord; out P: TDixPageBuf);
@@ -828,14 +849,28 @@ end;
 
 procedure TVDbDiskIdx.PushPending(ANo: LongWord);
 begin
-  SetLength(FPending, FPendingCount + 1);
+  if FPendingCount >= FPendingCap then
+  begin
+    if FPendingCap = 0 then
+      FPendingCap := 64
+    else
+      FPendingCap := FPendingCap * 2;
+    SetLength(FPending, FPendingCap);
+  end;
   FPending[FPendingCount] := ANo;
   Inc(FPendingCount);
 end;
 
 procedure TVDbDiskIdx.PushFree(ANo: LongWord);
 begin
-  SetLength(FFree, FFreeCount + 1);
+  if FFreeCount >= FFreeCap then
+  begin
+    if FFreeCap = 0 then
+      FFreeCap := 64
+    else
+      FFreeCap := FFreeCap * 2;
+    SetLength(FFree, FFreeCap);
+  end;
   FFree[FFreeCount] := ANo;
   Inc(FFreeCount);
 end;
@@ -1010,7 +1045,7 @@ begin
   CrashPoint(DIX_CRASH_PRE_PAGE);
   written := False;
   midDone := False;
-  for i := 0 to High(FPages) do
+  for i := 0 to FPageBufN - 1 do
   begin
     if FPageNo[i] = 0 then
       Continue;
@@ -1048,9 +1083,12 @@ begin
     PushFree(FPending[i]);
   FPending := nil;
   FPendingCount := 0;
+  FPendingCap := 0;
   FMap.Clear;
   FPages := nil;
   FPageNo := nil;
+  FPageBufN := 0;
+  FPageBufCap := 0;
   DropCache;
   FTxnOps := 0;
   FModified := False;

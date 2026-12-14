@@ -53,6 +53,46 @@ extension 1.0, SHM 1
 > Doğru başlık artık: **99 tanımlı kapı → 95 PASS, 4 SKIP, 0 FAIL.**
 > 95 + 4 = 99.
 >
+> ### REVİZYON 6 (2026-12-14, P2 toplu yazma düzeltmesi sonrası son koşu)
+>
+> P2 (`bulk_insert` satır başına ~88 µs) kök neden 1 düzeltildi: teşhis defteri
+> `VDbPageStore.LockLogOn` her `NoteL` çağrısında `GetEnvironmentVariable` +
+> `Trim` yapıyordu (~18 µs × satır başına ~5 çağrı = ~90 µs/satır); değer artık
+> süreç başına bir kez çözülüp önbelleğe alınıyor. Yan bulgu olarak `VDbDiskIdx`
+> tampon dizilerindeki gizli O(N²) büyüme artımlı kapasiteye çevrildi. Yeni
+> kalıcı kapı `bulk_insert` eklendi (12 kontrol, zamanlama eşiği yok) ve 102
+> kapılık suite kendi kod tabanından yeniden derlenip koşuldu
+> (`build/s9/gates_full13.sh`):
+>
+> | Ölçü | Önceki (`gates_full12`) | Taze koşu (`gates_full13`) |
+> |---|---:|---:|
+> | Tanımlı kapı | 101 | **102** |
+> | PASS kapı | 97 | **98** |
+> | SKIP kapı | 4 | **4** (aynı dördü) |
+> | FAIL kapı | 0 | **0** |
+> | BUILD FAIL / MISSING | 0 / 0 | **0 / 0** |
+> | Toplanan PASS kontrolü | 3.918 | **3.930** |
+> | Toplanan SKIP alt testi | 13 | **13** |
+> | Log | `build/s9/gates_full12.log` | `build/s9/gates_full13.log`, `build/gates_full13/<gate>.run.log` |
+>
+> `gate_summary.csv` / `notrun_register.csv` makine ile tazelendi
+> (`build/s9/gate_summary13.py`: `gates=102 gate_pass=98 gate_skip=4 gate_fail=0
+> checks_pass=3930 checks_fail=0 checks_skip=13 notrun=15`).
+> Doğru başlık artık: **102 tanımlı kapı → 98 PASS, 4 SKIP, 0 FAIL.** 98 + 4 = 102.
+> Yeni kapı `bulk_insert` suite içinde 12 PASS / 0 FAIL; `write_path` yine
+> 20 PASS / 0 FAIL. Gerçek bench'te (100k, tek tx) `bulk_insert`
+> 8.908.408 → **518.744 µs** (17,2x; SQLite 59.364 µs → 8,7x),
+> `single_insert` 97.618 → **22.875 µs**, `point_lookup` 143.200 → **19.186 µs**
+> (okuma yolu da aynı defter maliyetini taşıyordu), `tx_commit` 46.795 → 28.380 µs,
+> `tx_rollback` 31.859 → **9.812 µs**.
+> Regresyon: `p1a_reg` 11/11 (index_rollback yazar çevrimi 200→2000; yazma yolu
+> hızlandığı için eski 200 çevrim okuyucuya 5 örnek bırakmıyordu — gevşetme
+> değil, yazara daha çok iş), `skill15_chk` 345/0, `pkagg_run` 14/0,
+> `subquery_in` 15/0, `write_path` 20/0, `bulk_insert` 12/0.
+> **Açık kalan:** P2 kök neden 2 (ikincil indekse toplu yazım, girdi başına
+> ~68 µs — toplu birleştirme/sıfırdan ağaç inşası ayrı tasarım işi), P3 (close
+> 88,5 ms), `update`/`delete` satır yolu. Hiçbiri bu koşuda kapanmadı.
+>
 > ### REVİZYON 5 (2026-12-14, yazma yolu sonrası son koşu)
 >
 > Yazma yolu düzeltmeleri (W-2 `CommitBatch` fsync sözleşmesi, W-3 indeks meta

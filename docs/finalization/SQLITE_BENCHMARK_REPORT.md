@@ -1003,3 +1003,66 @@ profilinde tek UPDATE fsync=3 → sözleşme korunur.
 - Kapı zamanlama eşiği kullanmaz (fsync ve peek **sayacı** ile deterministik);
   makine yükünden bağımsız.
 
+## 15. Toplu yazma (P2) sonrası taze ölçüm (2026-12-14)
+
+Bu bölüm, tek transaction içinde toplu `INSERT` maliyetini satır başına ~88 µs'den
+indiren düzeltmenin ölçümüdür. Ayrıntılı kök neden `docs/finalization/OPEN_ISSUES.md`
+§P2.
+
+### 15.1 Kök neden (ölçümle)
+
+Sonda `build/s9/w2_probe` (N=100k, tek tx, 100'lük çok satırlı `INSERT`,
+`DurableOnFlush=0`):
+
+| Vaka | Satır başına | Not |
+|---|---:|---|
+| PK'li çok satırlı INSERT | 85-92 µs | hedef yol |
+| PK'siz (aynı tablo) | 85 µs | PK indeks bakımı maliyet değil |
+| `SkipDupCheck=True` | 3,2-3,7 µs | ~81 µs tamamen `FKvB.Exists` |
+| `Be.Exists` tek başına | 78-89 µs/çağrı | tx içinde ve dışında aynı |
+| Exists içi engine/set/map/RecordRead/Contains/SnapView | 0,03-0,06 µs/satır | asıl iş bedava |
+| `FEngCs.Enter` + `Leave` | ~80 µs/çağrı | kilit/dal maliyeti DEĞİL |
+
+`FEngCs` kapısı zaten `ar:hold` hızlı yoluna giriyordu (100.003 çağrıda 100.002'si
+hold, dosya kilidi yok). Maliyet, kapının her geçişinde çalışan teşhis defteri
+`TVdbPageStore.NoteL` içindeydi: `LockLogOn` **her çağrıda**
+`Trim(GetEnvironmentVariable('VDB_LOCKLOG'))` yapıyordu (~18 µs × satır başına ~5
+çağrı). Düzeltme: ortam değişkeni süreç başına bir kez çözülüp önbelleğe alınır
+(`GLockLogCache`), davranış değişmez.
+
+### 15.2 Sonuç — gerçek bench (`B` profili, 100k)
+
+`build/s9/bench_s22_cmp.sh B 5000,100000 p2` (VDB `DurableOnFlush=0`, SQLite
+`synchronous=NORMAL`):
+
+| Faz | Bölüm 14 (p50) | Şimdi (p50) | Kazanç |
+|---|---:|---:|---:|
+| `bulk_insert` (100k, tek tx) | 8,91 s | **518.744 µs** | 17,2x |
+| `single_insert` | 483 µs | **107 µs** | 4,5x |
+| `point_lookup` | 284 µs | **37 µs** | 7,7x |
+| `tx_commit` | 841 µs | **436 µs** | 1,9x |
+| `tx_rollback` | 635 µs | **189 µs** | 3,4x |
+| `update` (tam tablo) | 3,53 s | **2,53 s** | 1,4x |
+| `delete` (toplu) | 315 ms | **256 ms** | 1,2x |
+| `concurrent_readers` (400) | 131 ms | **50 ms** | 2,6x |
+
+5.000 satırda `bulk_insert` 436.907 → **22.363 µs** (19,5x). Okuma fazlarındaki
+kazanç da aynı kökten: okuma yolu da her geçişte `NoteL` çağırıyordu.
+
+SQLite ile fark (100k `bulk_insert`): **518.744 µs vs 59.364 µs → 8,7x**
+(önceki 150x'den). Kalan fark satır başına ~4,6 µs; satır başına maliyet artık
+SQLite'ın 100-200 katı değil, tek haneli katı.
+
+### 15.3 Dürüst sınırlar (bu bölümün)
+
+- **P2 kök neden 2 kapanmadı:** ikincil indekse toplu yazımda girdi başına ~68 µs
+  var (`ApplyOpsToDisk` → `TVdbDiskIdx.Insert`, leaf sayfasını string'lere çözüp
+  yeniden kodluyor). `bench_scale`'in `bulk_insert` tablosunda ikincil indeks yok,
+  bu yüzden yukarıdaki kazanç onu içermiyor. Çözüm toplu birleştirme + ağacı
+  sıfırdan inşa etmek; riskli, ayrı iş olarak açık.
+- `update`/`delete` satır başına yolu hâlâ yavaş (2,53 s / 256 ms); bu bölümdeki
+  düzeltme onları yalnız teşhis defteri payı kadar hızlandırdı.
+- P3 (`close` 88,5 ms) değişmedi.
+- Yeni kalıcı kapı `tests/bulk_insert` zamanlama eşiği kullanmaz; doğruluk
+  (satır sayıları, indeks sayımı, rollback, kalıcılık) ile karar verir.
+

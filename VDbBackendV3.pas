@@ -2813,6 +2813,12 @@ var
   scN: Integer;
   scOver: Boolean;
   scK: Integer;
+  { APPLPROF: ApplyBatch icindeki Insert/Tag/Log alt zamanlari. Bildirim
+    eksikti; tanı derlemesi (-dAPPLPROF) bu yuzden derlenmiyordu. Uretim
+    derlemesinde hic yok. }
+  {$IFDEF APPLPROF}
+  apt: Int64;
+  {$ENDIF}
 
   procedure AddScopeTag(T: Integer);
   var

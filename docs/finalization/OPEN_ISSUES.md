@@ -1,9 +1,9 @@
 # Açık Sorunlar — VDB V3
 
-**Tarih:** 2026-12-13 (revizyon: 2026-12-14, yazma yolu)
-**Kod tabanı:** `daa990a34168410d379599a9b272ac349e332644` (teşhis tabanı; düzeltmeler sonrası HEAD `5cba6fb` + yazma yolu çalışma ağacı)
-**Kaynak:** `docs/finalization/SQLITE_BENCHMARK_REPORT.md` (§4 AŞAMA 2, §14 yazma yolu) ve tam kapı koşusu
-(**101 kapı → 97 PASS, 4 SKIP, 0 FAIL** — `build/s9/gates_full12.log`, bkz.
+**Tarih:** 2026-12-13 (revizyon: 2026-12-14, P2 toplu yazma)
+**Kod tabanı:** `daa990a34168410d379599a9b272ac349e332644` (teşhis tabanı; düzeltmeler sonrası HEAD `5c797f9` + P2 çalışma ağacı)
+**Kaynak:** `docs/finalization/SQLITE_BENCHMARK_REPORT.md` (§4 AŞAMA 2, §14 yazma yolu, §15 toplu yazma) ve tam kapı koşusu
+(**102 kapı → 98 PASS, 4 SKIP, 0 FAIL** — `build/s9/gates_full13.log`, bkz.
 `docs/finalization/FINAL_AUDIT_REPORT.md` revizyon bloğu ve `gate_summary.csv`).
 SKIP listesi: `pg_client_matrix`, `fixtures_openssl`, `selftest_openssl`, `tls_client`.
 
@@ -527,17 +527,73 @@ tek/aralık DELETE, rollback, indeksli sayım = heap sayımı, iki oturum commit
 
 ---
 
-## P2 — `bulk_insert` satır başına ~88 µs (harness düzeltildikten sonra da)
+## P2 — `bulk_insert` satır başına ~88 µs — **DÜZELTİLDİ (kök neden 1), kısmen açık (kök neden 2)**
 
-**Etki:** Tek transaction içinde 100k satır: VDB **8,76 s** vs SQLite **61 ms** (143x).
-`bench_scale`'in autocommit ölçümü 13,76 s idi → tek transaction yalnızca ~%36 kazanç.
-Yani farkın ana kısmı fsync/commit değil, **satır başına yazma maliyeti** (indeks bakımı,
-undo, sayfa işleme).
+**Etki (ölçülen, düzeltmeden önce):** Tek transaction içinde 100k satır: VDB **8,76 s** vs
+SQLite **61 ms** (143x). `bench_scale`'in autocommit ölçümü 13,76 s idi → tek transaction
+yalnızca ~%36 kazanç.
 
-**Kırmızı kanıt:** `build/s9/bench_extra_out/A/100000/r2/bench_extra_vdb.csv` (`bulk_1tx`).
-Karşılaştırma: `build/s9/bench/A/5000_100000/bench_scale.csv` (`bulk_insert`).
-**Not:** `bench_scale`'in `bulk_insert` sayısı iki motor arasında adil değildir (VDB N/100
-commit, SQLite 1 commit); rapor bunu ayrıca işaretler, `bulk_1tx` adil ölçümdür.
+### Kök neden 1 — teşhis defterinin ortam değişkeni sorgusu (DÜZELTİLDİ)
+
+`VDbPageStore.LockLogOn` her `NoteL` çağrısında `Trim(GetEnvironmentVariable('VDB_LOCKLOG'))`
+yapıyordu. `NoteL` sıcak yolda (satır başına ~5 çağrı) ve bu ikili işlem Windows'ta **~18 µs**.
+Yani defter kapalıyken bile satır başına ~90 µs'lik bir maliyet vardı; ölçülen 85-88 µs/satır
+tam olarak buydu.
+
+**Düzeltme:** değer süreç başına **bir kez** çözülüp önbelleğe alınır (`GLockLogCache`;
+`-1` = çözülmedi, `0` = kapalı, `1` = açık). Davranış aynıdır: değer zaten süreç boyunca
+sabittir.
+
+**Yeşil kanıt (sonda, `build/s9/w2_run.sh`, 100k, tek tx, `DurableOnFlush=0`):**
+
+| Faz | Önce | Sonra |
+|---|---|---|
+| P0 çok satırlı INSERT, PK var | 83.660 µs/1000 | **4.219 µs/1000** (23x) |
+| P4 tek satırlı INSERT | 94.588 µs/1000 | **12.196 µs/1000** |
+| P6 aynı INSERT, çakışma denetimi kapalı | ~3.000 µs/1000 | 3.912 µs/1000 (değişmedi, beklenen) |
+
+Bağımsız kanıt: geçici sayaçlarla (sonradan silindi) `AcquireRead` çağrı 100.003 → `hold`
+dalı 100.002, kilit dalı 1; `AcquireRead` 0,17 µs/çağrı, `NoteL` 0,20 µs/çağrı. Yani kilit
+yolu zaten ucuzdu; maliyet tamamen ortam sorgusuydu.
+
+**Gerçek bench (`bench_s22_cmp.sh B 5000,100000 p2`, 19 PASS/0 FAIL):**
+
+| Faz (vdb, 100k) | Önce (`w2`) | Sonra (`p2`) |
+|---|---|---|
+| `bulk_insert` | 8.908.408 µs | **518.744 µs** (17,2x) |
+| `single_insert` | 97.618 µs | **22.875 µs** (4,3x) |
+| `tx_commit` | 46.795 µs | **28.380 µs** |
+| `update` | 3.525.935 µs | **2.528.487 µs** |
+| `delete` | 314.774 µs | **256.356 µs** |
+
+### Kök neden 2 — ikincil indekse toplu yazım (KISMEN AÇIK)
+
+Sondada PK + ikincil indeksli aynı INSERT hâlâ **~85 µs/satır** (`P5`). Zaman çizelgesi:
+`INSERT=418 ms`, `COMMIT=8,09 s`; `TCB prepare≈6,4-8,8 s` → `FLP n=100000 skiplist=464 ms,
+sözlük=175 ms, disk=6.848 ms`, heap commit 53-80 ms, ağaç `Commit` 9-24 ms. Yani maliyet
+`ApplyOpsToDisk` → `TVdbDiskIdx.Insert` içinde, **girdi başına ~68 µs**: her Insert yaprağı
+`DecodeLeaf` ile string'lere çözüp `SetLeaf` ile yeniden kodluyor.
+
+**Neden kapatılmadı:** doğru çözüm, toplu hâlde sıralı birleştirme + sıfırdan ağaç inşası
+(`BuildSorted` benzeri O(N) yol); tek satır yolu `Insert` olarak kalmalı. Bu, commit sırası
+(heap commit'ten **önce** indeks hazırlığı) ve çökme noktaları açısından ayrı bir tasarım işi;
+yarım bırakılmış bir sürüm veri kaybı riski taşır. `bench_scale`'in `bulk_insert` tablosunda
+ikincil indeks olmadığı için gerçek bench'te bu maliyet görünmüyor; sonda şemasında görünüyor.
+
+**Yan bulgu (DÜZELTİLDİ, latent):** `VDbDiskIdx` tampon dizileri her yeni sayfa/işlem için
+`SetLength(..., N+1)` yapıyordu = O(N²) kopya (100k girdili bir indekste binlerce sayfa).
+Artık kapasite ikiye katlanarak büyür (`FPageBufN/FPageBufCap/FFreeCap/FPendingCap`).
+Bugünkü ölçümde etkisi yok (tetiklenmiyordu) ama toplu indeks yolunda gerçek bir tuzaktı.
+
+**Kalıcı kapı:** `tests/bulk_insert` (102. kapı): 12 kontrol, **zamanlama eşiği yok**.
+Kapsam: tek tx'te 20.000 satırlık çok satırlı INSERT sonrası sayım + PK içeriği, ikincil
+indeksli COUNT = heap COUNT, diske yazılmış `.dix`, çakışan PK hatası + geri alma, ROLLBACK,
+kapat/aç kalıcılığı, toplu UPDATE (anahtar değişimi), toplu DELETE sonrası indeks = heap.
+
+**Kırmızı kanıt (başlangıç):** `build/s9/bench_extra_out/A/100000/r2/bench_extra_vdb.csv`
+(`bulk_1tx`); sonda `build/s9/w2_probe/out_*.txt`.
+**Not:** `bench_scale`'in `bulk_insert` sayısı iki motor arasında tam adil değildir (VDB N/100
+commit, SQLite 1 commit); `bench_extra` `bulk_1tx` adil ölçüdür.
 
 ---
 
