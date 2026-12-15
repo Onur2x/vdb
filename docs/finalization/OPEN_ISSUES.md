@@ -663,7 +663,7 @@ crash/checkpoint kapıları değişmedi.
 
 1. **`TVTableDb.Destroy` ~21-23 ms:** `FMemIdx.Free` (100k girişlik dinamik dizi) ~11,5-14,9 ms +
    `FreeIdxSkips` (skiplist düğümleri) ~7-8 ms. Çözüm arena/toplu serbest bırakma gerektirir;
-   ayrı ve riskli bir tasarım işi.
+   ayrı ve riskli bir tasarım işi (P6'da kapatılmadı; bkz. §P6).
 2. **checkpoint `flush` 8,7 ms + `trunc` 5,8 ms:** ikisi de gerçek G/Ç. `flush` kirli sayfa
    yazımıdır (kaçınılmaz); `trunc` WAL başlığını yeniden yazıp fsync eder.
 3. **`recover` 23,7 ms:** kalan ~5,7 ms döngü + bekleyen listesi yönetimi; toplu `Read`'e geçmek
@@ -757,13 +757,14 @@ bekler (`WaitFlag`, 30 s). Yeni kontrol `*_cocuk_yazmaya_basladi` eklendi → 62
 Profil A'da `update` 669.082 µs. SQLite aynı koşuda 26.095 µs → oran **~97x → ~25,6x**.
 İzli ölçümde 3,44 s → 0,636-0,668 s ile tutarlı.
 
-### Kalan maliyet (kapatılmadı, dürüst sınır)
+### Kalan maliyet (P6'da ölçüldü; ayrıntı ve denenen tasarımlar için §P6)
 
 1. **Skiplist uygulaması ~250 ms** — kanonik *bellek* indeksi; ertelenmedi (okuma yolu bekleyen
-   kümeden beslenir, atlanırsa "pending" semantiği değişirdi).
+   kümeden beslenir, atlanırsa "pending" semantiği değişirdi). P6: `VDbParseInt` hızlı yolu ile
+   kıyaslama maliyeti düştü; toplu yeniden kurma denemesi ölçümle reddedildi.
 2. **`Tree.All` ~150 ms** — 100k girdiyi string'lere çözmek. Sayfa ikilisi (binary) kopyalayan bir
-   yol tasarım değişikliği gerektirir.
-3. **`BuildSorted` 20-35 ms**.
+   yol tasarım değişikliği gerektirir (P6'da kapatılmadı).
+3. **`BuildSorted` 20-35 ms** — O(N) kodlama + yazma (P6'da kapatılmadı).
 4. Kalan ~25x farkın büyük kısmı SQLite'ın B-tree sayfa düzenini yerinde güncellemesinden gelir;
    VDB'nin "tek dosya + ayrı `.dix` + damga guard'ı" sözleşmesini koruyarak bunu kapatmak ayrı bir
    tasarım işidir.
@@ -867,6 +868,82 @@ sınıfların indeks toplamı = satır sayısı (çift/kayıp girdi yok).
 **Kalan maliyet:** yabancı commit sonrası ilk indeksli okuma, kopyayı yeniden kurmak zorundadır
 (disk ağacından okuma ya da yeniden inşa). Bu, doğruluk için kaçınılmaz; sıcak yolda ek maliyet
 yok (damga eşitse kopya kullanılır).
+
+---
+
+## P6 — Kalan maliyet kalemleri (P3/P4 artıkları) — **KISMEN DÜZELTİLDİ (1 kalem), kalanlar ölçümle belgelendi**
+
+**Kapsam:** P3'te kalan `TVTableDb.Destroy` ~21-23 ms; P4'te kalan skiplist uygulaması ~250 ms,
+`Tree.All` ~150 ms, `BuildSorted` 20-35 ms ve `delete`/`tx_rollback` %10-16 farkı.
+
+### Düzeltme (KALICI) — `VDbParseInt` hızlı yolu (tüm INT anahtarlı karşılaştırmalar)
+
+`VDbTable.pas` `VDbParseInt` (satır 1927): taşma denetimi her rakamda
+`if uq > (lim - QWord(d)) div 10 then Exit(False);` biçiminde bir **QWord bölmesi** yapıyordu.
+Bu bölme; `VDbIdxCmp` (INT/BOOL anahtar) → `TIdxSkipCmp.FullCompare` → skiplist ekle/sil,
+`TDixCmpAdapter.CompareEntries` → `SortDixEntries` / `RebuildDiskIdxBulk` birleştirmesi ve
+disk ağacı aramaları gibi **her kıyaslamada iki kez** çalışıyordu (100k'lık toplu UPDATE'te
+milyonlarca kez). Düzeltme: **18 haneye kadar** (`<= 999.999.999.999.999.999 < High(Int64)`)
+denetimsiz birikim; 19. haneden itibaren eski denetimli (taşmalı) yol aynen çalışır. Davranış
+değişmez (taşma reddi, negatif `Low(Int64)` özel durumu, baştaki/sondaki boşluklar).
+
+**Ölçüm (profil B, 100k satır, `bench_scale`):**
+
+| Metrik | Taban (d5ac6d4) | `VDbParseInt` hızlı yolu |
+|---|---|---|
+| `update` | 707.910 µs | **657.852 µs** (-%7; aynı gün en iyi tekrar 594.978 µs, -%16) |
+| `delete` | 317.824 µs | **307.139 µs** (en iyi tekrar 281.587 µs, -%11) |
+| `bulk_insert` | 556.591 µs | 517.957 µs |
+| `tx_commit` | 29.118 µs | 28.617 µs |
+| `tx_rollback` | 12.910 µs | 12.140 µs |
+
+Dürüst sınır: aynı gün makinede koşu gürültüsü %20-50 aralığında değişti (SQLite `update`
+25,2-31,7k µs arası); bu yüzden yüzde değerleri yön göstergesidir, ölçülen tekrar aralığı
+verilmiştir. Mekanizma kesindir (bölme kalkar), davranış mevcut `sql_memory` taşma/CAST
+testleriyle (`CAST('9999999999999999999999' ...)` reddi) korunur.
+
+### Denenip GERİ ALINAN iki tasarım (ölçümle reddedildi)
+
+1. **Toplu skiplist yeniden kurma (`FlushIdxSkipBulk`, `lastOp.Count >= 512`):**
+   `TVDbBTree.All` + silinenleri at + yeni girdileri sırala + O(N) birleştir + `LoadSorted`.
+   Derlendi, doğru çalıştı; ancak `bench_scale` update **820-1021k µs**, delete **680-779k µs**,
+   bulk_insert **560-590k µs** —**belirgin regresyon**. Geçici iz (`VDB_P6TRACE`): 100k için
+   `all=15 ms, keep=31, new=94, sort=78, merge=47, load=31` — karşılaştırma (~0,4-0,5 µs/kıyas)
+   artı 4 kez 100k string kopyalaması artımsal `Insert`'ten pahalı. **Tümü geri alındı.**
+2. **`RebuildDiskIdxBulk` sıralı `dels` dizisi + `BuildSorted` `EncodeLeafSlice`:**
+   Derlendi; ölçüm 752-1272k update / 346-535k delete ile gürültü içinde kaldı ve geri alındı
+   (davranış aynı, kazanç doğrulanamadı; doğrulanmayan tasarım değişikliği bırakılmadı).
+
+### Kalan kalemler (kapatılmadı — yapısal, dürüst sınır)
+
+1. **`Tree.All` ~150 ms:** `TVDbDiskIdx.All` → `CursorFirst`/`CursorNext` → `DecodeLeaf` →
+   `ReadLeafCell` her giriş için 3 managed string (`Key/Val/Cov`) ayırır (100k×3 = 300k tahsis).
+   Azaltmak için ya sayfa ikilisini çözmeyen/decode etmeyen ikili (binary) kopyalama yolu ya da
+   farklı depolama düzeni gerekir — tasarım değişikliği.
+2. **`BuildSorted` 20-35 ms:** zaten O(N) tek geçiş + sayfa kodlama + yazma; kalan maliyet
+   `EncodeLeaf`/`EncodeInt` + `SetLength` büyümeleri. Sayfa yazımı G/Ç'siyle birlikte taban çizgi.
+3. **`TVTableDb.Destroy` ~21-23 ms:** `FMemIdx.Free` (~11,5-14,9 ms: 100k giriş × 3 string
+   refcount serbest bırakma) + `FreeIdxSkips` (~7-8 ms: skiplist düğümleri). Arena/toplu serbest
+   bırakma ayrı ve riskli tasarım işi; P3'teki değerlendirme geçerliliğini koruyor.
+4. **`delete`/`tx_rollback` %10-16 farkı:** ölçüldü — `VDbParseInt` hızlı yolu delete'i
+   iki tarafta da iyileştirdi (taban 317.824 → 281-307k µs); tx_rollback farkı ~12k µs'de
+   koşu gürültüsü (P4: 9,8-10,7k; P6 tabanı 12,9k) içindedir, ayrı bir regresyon kaynağı
+   ölçülmedi.
+
+### Regresyon ve tam suite (P6 sonrası)
+
+| Kapı | Sonuç |
+|---|---|
+| `reg_p4a` (write_path, bulk_insert, close_path, index_rollback) | 20/0, 12/0, 17/0, 53/0 (p50=0 ms) |
+| `p1a_reg` (10 kapı) | wal_recovery 27/0, multi_writer 12/0, wal_crash PASS, kv_wal PASS, sql_matrix 61/0, sql_differential 33/0, btree_integrity 152/0, page_integrity 14/0, index_rollback 53/0, wal_db_id 12/0, events_delivered 81/0 |
+| `tests/update_path` | **55 PASS, 0 FAIL** |
+| `skill15_chk` / `pkagg` | 345/0 / 14/0 |
+| `tests/stale_idx` | **22 PASS, 0 FAIL** (tam suite içinde) |
+| **Tam suite (`build/s9/gates_full18.log`)** | **105 kapı: 101 PASS, 4 SKIP, 0 FAIL** — `checks_pass=4026`, `checks_fail=0` |
+
+**Geçici iz temizliği:** `VDB_P6TRACE` izi geri alınan blokla birlikte koddan tamamen silindi
+(`grep -n "VDB_P6\|P6TRACE\|EncodeLeafSlice\|SKIP_BULK_MIN\|FlushIdxSkipBulk" VDbTable.pas VDbDiskIdx.pas`
+→ yalnız kalıcı `VDbParseInt` yorumu eşleşir).
 
 ---
 

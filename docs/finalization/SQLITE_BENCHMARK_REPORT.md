@@ -1210,3 +1210,46 @@ doğruluğu bozuluyordu (45 PASS / 8 FAIL; R1/R2/R4/R6).
   guard görmez. Bu varsayım `VDbPageStore.ReadGenScope/BumpGenScope` sözleşmesine dayanır.
 - P4'ten kalan `delete`/`tx_rollback` ~%10-16 farkı bu turda da ölçülmedi; açık kalem olarak duruyor.
 
+
+## 19. P6 — kalan maliyet kalemleri: `VDbParseInt` hızlı yolu (2026-12-15)
+
+Kapsam: P3/P4'te açık kalan kalemler — skiplist uygulaması (~250 ms), `Tree.All` (~150 ms),
+`BuildSorted` (20-35 ms), `delete`/`tx_rollback` %10-16 farkı, P3 `TVTableDb.Destroy` (~21-23 ms).
+
+### 19.1 Düzeltme ve ölçüm
+
+`VDbParseInt` taşma denetimi her rakamda `div 10` (QWord bölme) yapıyordu; bu, INT anahtarlı her
+indeks karşılaştırmasında (skiplist ekle/sil, disk birleştirme, toplu sıralama) iki kez çalışıyordu.
+Düzeltme: 18 haneye kadar denetimsiz birikim; 19. haneden itibaren eski denetimli yol. Davranış
+aynıdır (`sql_memory` CAST taşma reddi testleri geçer, `Low(Int64)` korunur).
+
+| Profil B / 100k (`bench_scale`) | Taban (d5ac6d4) | `VDbParseInt` hızlı yolu | En iyi tekrar |
+|---|---:|---:|---:|
+| `update` | 707.910 µs | 657.852 µs | 594.978 µs (-%16) |
+| `delete` | 317.824 µs | 307.139 µs | 281.587 µs (-%11) |
+| `bulk_insert` | 556.591 µs | 517.957 µs | 534.877 µs |
+| `tx_commit` | 29.118 µs | 28.617 µs | 28.095 µs |
+| `tx_rollback` | 12.910 µs | 12.140 µs | 12.115 µs |
+
+Aynı gün makine gürültüsü %20-50 bandındaydı (SQLite `update` 25,2-31,7k µs arası değişti);
+yüzdeler yön göstergesidir, mekanizma kesindir.
+
+### 19.2 Denenip geri alınan tasarımlar
+
+- **Toplu skiplist yeniden kurma** (`FlushIdxSkipBulk`, eşik 512): derlendi, doğru çalıştı, ama
+  update 820-1021k, delete 680-779k µs ile **regresyon**. Geçici iz (100k): `all=15 ms, keep=31,
+  new=94, sort=78, merge=47, load=31` — karşılaştırma + 4× 100k string kopyalama artımsal
+  `Insert`'ten pahalı. Tamamı geri alındı.
+- **Sıralı `dels` dizisi + `BuildSorted` `EncodeLeafSlice`**: ölçüm gürültü içinde kaldı, kazanç
+  doğrulanamadı, geri alındı.
+
+### 19.3 Dürüst sınırlar (bu bölümün)
+
+- `Tree.All` ~150 ms (100k × 3 string çözme; ikili kopyalama tasarım değişikliği) **kapatılmadı**.
+- `BuildSorted` 20-35 ms (O(N) kodlama + yazma) **kapatılmadı**.
+- `TVTableDb.Destroy` ~21-23 ms (`FMemIdx.Free` + `FreeIdxSkips`; arena/toplu serbest bırakma
+  riskli tasarım işi) **kapatılmadı**.
+- `delete`/`tx_rollback` farkı ölçüldü: `VDbParseInt` delete'i iki tarafta da iyileştirdi;
+  `tx_rollback`'te ayrı bir regresyon kaynağı ölçülmedi (~12k µs, gürültü bandında).
+- Tam suite (`build/s9/gates_full18.log`): **105 kapı → 101 PASS, 4 SKIP, 0 FAIL**, `checks_pass=4026`.
+- Geçici `VDB_P6TRACE` izi koddan tamamen silindi (yalnız kalıcı `VDbParseInt` yorumu kaldı).

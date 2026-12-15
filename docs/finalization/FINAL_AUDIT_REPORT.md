@@ -112,6 +112,48 @@ extension 1.0, SHM 1
 > kanıt `build/s9/p4_diag` senaryo 6) → P5 adayı, kapatılmadı. P3'ten devam eden
 > tablo yıkımı ~21-23 ms (`FMemIdx` ~12-15 + `FreeIdxSkips` ~7-8) açık.
 >
+> ### REVİZYON 10 (2026-12-15, P6 kalan maliyet kalemleri turu sonrası son koşu)
+>
+> P3/P4'te açık kalan maliyet kalemleri (skiplist ~250 ms, `Tree.All` ~150 ms,
+> `BuildSorted` 20-35 ms, `delete`/`tx_rollback` %10-16, `TVTableDb.Destroy`
+> ~21-23 ms) ele alındı. **Kalıcı düzeltme (1 kalem):** `VDbParseInt` taşma
+> denetimi her rakamda `div 10` (QWord bölme) yapıyordu; INT anahtarlı her
+> indeks kıyaslamasında iki kez çalışıyordu. 18 haneye kadar denetimsiz
+> birikim, 19+ hanede eski denetimli yol (davranış aynı; `sql_memory` CAST
+> taşma testleri geçer). Ölçüm (profil B, 100k): update 707.910 → 657.852 µs
+> (en iyi tekrar 594.978, -%16), delete 317.824 → 307.139 µs (en iyi 281.587,
+> -%11); günün gürültüsü %20-50 bandında olduğundan yüzdeler yön göstergesi.
+>
+> **Denenip geri alınan (ölçümle reddedilen) iki tasarım:** toplu skiplist
+> yeniden kurma (`FlushIdxSkipBulk`: update 820-1021k, delete 680-779k µs —
+> regresyon; iz: `all=15 keep=31 new=94 sort=78 merge=47 load=31 ms`);
+> `RebuildDiskIdxBulk` sıralı `dels` + `BuildSorted` `EncodeLeafSlice`
+> (gürültü içinde kaldı, kazanç doğrulanamadı). İkisi de koddan tamamen geri
+> alındı; geçici `VDB_P6TRACE` izi silindi (kalan tek değişiklik:
+> `VDbParseInt` hızlı yolu ve kalıcı yorumu).
+>
+> **Kapatılmayan yapısal kalemler (dürüst sınır):** `Tree.All` ~150 ms (100k×3
+> string çözme; ikili kopyalama tasarım değişikliği), `BuildSorted` 20-35 ms,
+> `TVTableDb.Destroy` ~21-23 ms (`FMemIdx.Free` + `FreeIdxSkips`; arena/toplu
+> serbest bırakma riskli tasarım işi). `delete`/`tx_rollback` farkı ölçüldü;
+> `tx_rollback`'te ayrı regresyon kaynağı görülmedi (~12k µs, gürültü bandı).
+>
+> | Ölçü | Önceki (`gates_full17`) | Taze koşu (`gates_full18`) |
+> |---|---:|---:|
+> | Tanımlı kapı | 105 | **105** |
+> | PASS kapı | 101 | **101** |
+> | SKIP / FAIL / BUILD FAIL / MISSING | 4 / 0 / 0 / 0 | **4 / 0 / 0 / 0** |
+> | Toplanan PASS kontrolü | 4.026 | **4.026** |
+> | Toplanan SKIP alt testi | 13 | **13** |
+> | NOT-RUN (kapı içi) | 15 | **15** |
+> | Log | `build/s9/gates_full17.log` | `build/s9/gates_full18.log` |
+>
+> `gate_summary.csv` / `notrun_register.csv` `gate_summary15.py` ile tazelendi
+> (`gates=105 gate_pass=101 gate_skip=4 gate_fail=0 checks_pass=4026
+> checks_fail=0 checks_skip=13 notrun=15`). Regresyon: `reg_p4a` 20/0, 12/0,
+> 17/0, 53/0; `p1a_reg` 11 kapı yeşil; `update_path` 55/0; `skill15_chk`
+> 345/0; `pkagg` 14/0; `stale_idx` 22/0.
+>
 > ### REVİZYON 9 (2026-12-15, P5 bayat bellek indeksi düzeltmesi sonrası son koşu)
 >
 > P4 notundaki **"bayat bellek indeksi"** açık bulgusu kapatıldı. Ölçülen hata:
