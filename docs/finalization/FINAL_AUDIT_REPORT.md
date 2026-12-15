@@ -112,6 +112,39 @@ extension 1.0, SHM 1
 > kanıt `build/s9/p4_diag` senaryo 6) → P5 adayı, kapatılmadı. P3'ten devam eden
 > tablo yıkımı ~21-23 ms (`FMemIdx` ~12-15 + `FreeIdxSkips` ~7-8) açık.
 >
+> ### REVİZYON 11 (2026-12-16, P7 result_stream erken duruş düzeltmesi sonrası son koşu)
+>
+> P1-D/3 (`result_stream`, akışlı SELECT imleci) kapandı. Ölçülen hata: 1M satır,
+> 256 satır/parça `NextChunk` toplamı **351,8 s** (3.908 parça; her parça kalan
+> tüm dosyayı baştan tarıyordu). Kök neden: `VDbPageHeap.pas` `TScanRawPageProc`
+> `procedure` idi — `ScanAllRawPaged` callback'in `False` dönüşünü yok sayıyordu;
+> `VDbBackendV3.pas` `StreamCbRawPaged` yalnız `FStreamAbort := True` deyip
+> sonraki çağrılarda erken çıkıyordu. Düzeltme: callback `Boolean` döndürür,
+> `ScanAllRawPaged` hücre/overflow/pencere döngülerinde `False` → anında `Break`;
+> backend `not FStreamAbort` döner. Aynı sonda yeşil: **828.255 µs (~0,83 s)**,
+> 1.000.200 satır → **~425x**.
+>
+> Kalıcı kapı: `tests/result_stream/result_stream.lpr` (**106. kapı, 11 kontrol,
+> zamanlama eşiği yok**): S1 ilk parçada erişilen sayfa (hit+miss) < dosya
+> sayfası/3 (eski kod `erisilen_sayfa=10025`, yeni 460; eşik 1690 — kırmızı
+> `c40fcd6` worktree'de 10 PASS/1 FAIL, yeşil 11/0); S2/S3 tüm parçalar
+> eksiksiz/tekrarsız/payload birebir + tükenmiş imleç; S4 `LIMIT 300`.
+>
+> Regresyon: `reg_p4a` 20/0, 12/0, 17/0, 53/0; `p1a_reg` 11 kapı yeşil;
+> `update_path` 55/0; `skill15_chk` 345/0; `pkagg` 14/0. Geçici `P7TRACE`
+> izleri `VDbExecutor.pas`'tan tamamen temizlendi (yalnız `VDbPageHeap.pas` +
+> `VDbBackendV3.pas` değişti). Tam suite (`build/s9/gates_full19.log`):
+> **106 kapı → 102 PASS, 4 SKIP, 0 FAIL**; `gate_summary15.py` çıktısı
+> `gates=106 gate_pass=102 gate_skip=4 gate_fail=0 checks_pass=4037
+> checks_fail=0 checks_skip=13 notrun=15`. SKIP listesi aynı dördü
+> (`pg_client_matrix`, `fixtures_openssl`, `selftest_openssl`, `tls_client`).
+>
+> **Açık kalan:** 1M JOIN maliyeti (sayım ~43,1 s; GROUP BY'lı JOIN ~6,36 s;
+> WHERE'siz GROUP BY ~0,34 s) — sıradaki iş; `range_scan` 1M'de CSV'deki
+> 595-653 ms `bench_fix2` DB'sinde tekrarlanmadı (p50 ~34 ms), düşük öncelikli
+> açık not. P6'daki yapısal kalemler (`Tree.All` ~150 ms, `BuildSorted` 20-35 ms,
+> `TVTableDb.Destroy` ~21-23 ms) ve P2 kök neden 2 / P3 recover hâlâ açık.
+>
 > ### REVİZYON 10 (2026-12-15, P6 kalan maliyet kalemleri turu sonrası son koşu)
 >
 > P3/P4'te açık kalan maliyet kalemleri (skiplist ~250 ms, `Tree.All` ~150 ms,

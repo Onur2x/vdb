@@ -171,6 +171,13 @@ build_gate update_path      "$ROOT/tests/update_path/upd_path.lpr"
 # yalniz toplu yolu degistirdigi icin hatayi gormedi.)
 build_gate stale_idx      "$ROOT/tests/stale_idx/stale_idx.lpr"
 
+# SKILL22 (P7): akisli SELECT imleci (result_stream) erken durus. Eski kodda
+# NextChunk her parca icin tum heap sayfalarini yeniden tariyordu (1M satirda
+# ~351 s); duzeltme callback False donunce ScanAllRawPaged dongusunu kirar.
+# Kapi ilk parcada erisilen sayfa sayisini (cache hit+miss) dosya sayfa
+# sayisina gore sinirlar; eski kodda ~2x dosya sayfasi, yeni kodda <1/3.
+build_gate result_stream "$ROOT/tests/result_stream/result_stream.lpr"
+
 build_gate perf_baseline  "$ROOT/tests/perf_baseline/perf_baseline.lpr"
 build_gate single_file    "$ROOT/tests/single_file/single_file.lpr"
 build_gate region_stream  "$ROOT/tests/region_stream/region_stream.lpr"
@@ -397,6 +404,7 @@ run_gate bulk_insert     "$WORK/bulk_insert"     bulk_insert
 run_gate close_path      "$WORK/close_path"      close_path
 run_gate update_path     "$WORK/update_path"     upd_path
 run_gate stale_idx       "$WORK/stale_idx"       stale_idx
+run_gate result_stream  "$WORK/result_stream"  result_stream
 run_gate perf_baseline  "$WORK/perf_baseline"  perf_baseline
 run_gate single_file    "$WORK/single_file"    single_file
 run_gate region_stream  "$WORK/region_stream"  region_stream

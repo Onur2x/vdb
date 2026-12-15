@@ -1253,3 +1253,57 @@ yüzdeler yön göstergesidir, mekanizma kesindir.
   `tx_rollback`'te ayrı bir regresyon kaynağı ölçülmedi (~12k µs, gürültü bandında).
 - Tam suite (`build/s9/gates_full18.log`): **105 kapı → 101 PASS, 4 SKIP, 0 FAIL**, `checks_pass=4026`.
 - Geçici `VDB_P6TRACE` izi koddan tamamen silindi (yalnız kalıcı `VDbParseInt` yorumu kaldı).
+
+---
+
+## 20. P7 — `result_stream` 1M imleçte O(n²) gezi (2026-12-16)
+
+Kapsam: P1-D/3 — `TVdbRowCursor.NextChunk(256)` ile 1M satırı parça parça okuma.
+İçerik zaten doğruydu; sorun performanstı.
+
+### 20.1 Kırmızı kanıt (düzeltme öncesi)
+
+`build/s9/p7_cur1m_run.sh` (1M satır, 256 satır/parça): toplam **351.768.201 µs (~351,8 s)**,
+3.908 parça. Parça süreleri tarama ilerledikçe azalıyordu (chunk 1: 202.593 µs →
+chunk 3500: 15.374 µs): her parça kalan tüm dosyayı baştan sona tarıyordu. Geçici `P7TRACE`
+izi her parçanın tüm dosyayı ~125 ms'de gezdiğini gösterdi (`resume=0 scanms=125 stopPage=4`).
+
+### 20.2 Kök neden ve düzeltme (kalıcı, iki kaynak dosya)
+
+- `VDbPageHeap.pas`: `TScanRawPageProc` bir `procedure` idi; `TVdbHeap.ScanAllRawPaged`
+  geri çağrımın `False` dönüşünü yok sayıyordu. Düzeltme: tür
+  `function(...): Boolean of object`; `aborted` bayrağı ile normal hücre, overflow ve
+  pencere döngülerinde `False` dönüşünde anında kırılır.
+- `VDbBackendV3.pas`: parça dolunca `StreamCbRawPaged` yalnız `FStreamAbort := True` yapıp
+  sonraki çağrılarda erken çıkıyordu; motor ise tüm sayfaları gezmeye devam ediyordu.
+  Düzeltme: callback `Boolean` döndürür; `False` → `Exit(False)`; `ScanRawIterAllPaged`
+  sonucu `not FStreamAbort`. Eski `ScanRawIterAll` (prosedür callback) etkilenmez.
+
+### 20.3 Yeşil ölçüm ve kalıcı kapı
+
+Aynı sonda (1M, 256 satır/parça): open 115 µs; chunk 1 340 µs, chunk 2 205, chunk 3 188,
+chunk 500 199, chunk 1000 203, chunk 3500 223; **3.908 parça, 1.000.200 satır, toplam
+828.255 µs (~0,83 s)** → **~425x hızlanma**.
+
+Kalıcı kapı: `tests/result_stream/result_stream.lpr` (**106. kapı, 11 kontrol, zamanlama
+eşiği yok**): S0 5.000 satır (1.000 bayt payload); S1 ilk `NextChunk(256)` sonrası erişilen
+sayfa sayısı (cache hit+miss deltası) dosya sayfa sayısının 1/3'ünden küçük; S2/S3 tüm
+parçalar eksiksiz, tekrarsız, payload birebir doğru, tükenmiş imleç tekrar `False`;
+S4 `LIMIT 300` akışı.
+
+| Kapı koşusu | Sonuç |
+|---|---|
+| Eski kod (`c40fcd6` worktree, `build/s9/rs_gate_red.sh`) | **10 PASS, 1 FAIL** — S1b `erisilen_sayfa=10025` (hits_delta=5000, misses_delta=5025; dosya 5071 sayfa, eşik 1690) |
+| Düzeltilmiş kod (`build/s9/rs_gate_run.sh`) | **11 PASS, 0 FAIL** — S1b `erisilen_sayfa=460` (hits_delta=202, misses_delta=258) |
+| Tam suite (`build/s9/gates_full19.log`) | **106 kapı → 102 PASS, 4 SKIP, 0 FAIL** — `checks_pass=4037`, `checks_fail=0`, `checks_skip=13`, `notrun=15` |
+
+Regresyon: `reg_p4a` 20/0, 12/0, 17/0, 53/0; `p1a_reg` 11 kapı yeşil; `update_path` 55/0;
+`skill15_chk` 345/0; `pkagg` 14/0. Geçici `P7TRACE` izleri `VDbExecutor.pas`'tan tamamen
+temizlendi (`git diff --numstat` boş).
+
+### 20.4 Açık kalan
+
+1M JOIN maliyeti (sayım ~43,1 s; GROUP BY'lı JOIN ~6,36 s; WHERE'siz GROUP BY ~0,34 s)
+kapatılmadı — join materyalizasyonu/hızlı yol incelemesi sıradaki iş. `range_scan` 1M'de
+CSV'deki 595-653 ms `bench_fix2` DB'sinde tekrarlanmadı (p50 ~34 ms); fark açıklanmadı,
+düşük öncelikli açık not.

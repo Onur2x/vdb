@@ -88,9 +88,11 @@ type
         gecerlidir (sayfa ici hucreye isaret eder; tasma hucrelerinde gecici
         tampona). Geri cagirim motoru yeniden cagirmamalidir. }
       TScanRawProc = procedure(Key: QWord; Data: PByte; Len: Integer) of object;
-      { v3.2: sayfa numarali tarama (bkz. ScanAllRawPaged). }
-      TScanRawPageProc = procedure(Key: QWord; Data: PByte; Len: Integer;
-        PageNo: LongWord) of object;  private
+      { v3.2: sayfa numarali tarama (bkz. ScanAllRawPaged).
+        P7-D: geri cagirim False donerse tarama DERHAL durur (kalan
+        sayfalar acilmaz); parcali imlec/LIMIT erken durusunu saglar. }
+      TScanRawPageProc = function(Key: QWord; Data: PByte; Len: Integer;
+        PageNo: LongWord): Boolean of object;  private
     FStore: TVDbPageStore;
     FDir: array of TDirEntry;   // P-66: AoS — tek dizi, 16 bayt/girdi
     FCap: LongWord;
@@ -209,7 +211,7 @@ type
     { v3.2: sayfa numarasini da veren tarama. `Skip[i] <> 0` olan sayfa HIC
       acilmaz (disk okumasindan once atlanir); `SkipCount` Skip dizisinin
       boyudur, `Skip = nil` ise budama yoktur. Kayitlar sayfa numarasi ARTAN
-      sirada gelir. }
+      sirada gelir. Cb False donerse tarama aninda kesilir. }
     procedure ScanAllRawPaged(Cb: TScanRawPageProc; Skip: PByte;
       SkipCount: Integer);
 
@@ -1853,8 +1855,10 @@ var
   ogOvf: array of LongWord;
   ogLen: array of Integer;
   v: TBytes;
+  aborted: Boolean;
 begin
   if not Assigned(Cb) then Exit;
+  aborted := False;
   total := FStore.PageCount;
   if total = 0 then Exit;
   { P-177: sayfa araligi pencerelere bolunur. Her pencere basinda eksik
@@ -1902,23 +1906,39 @@ begin
         end;
         { R2-A-4: bkz. ScanAllRaw. }
         if len > LongWord(dl - VDB_CELL_HDR) then Continue;
-        Cb(key, d + VDB_CELL_HDR, Integer(len), pno);
+        if not Cb(key, d + VDB_CELL_HDR, Integer(len), pno) then
+        begin
+          aborted := True;
+          Break;
+        end;
       end;
     finally
       FStore.Release(pno, False);
     end;
+    if aborted then Break;
     for j := 0 to High(ogKey) do
       if ReadOverflow(ogOvf[j], ogLen[j], v) then
       begin
         if Length(v) > 0 then
-          Cb(ogKey[j], @v[0], Length(v), pno)
-        else
-          Cb(ogKey[j], nil, 0, pno);
+        begin
+          if not Cb(ogKey[j], @v[0], Length(v), pno) then
+          begin
+            aborted := True;
+            Break;
+          end;
+        end
+        else if not Cb(ogKey[j], nil, 0, pno) then
+        begin
+          aborted := True;
+          Break;
+        end;
       end;
+    if aborted then Break;
   end;
     finally
       FStore.PrefetchEnd;
     end;
+    if aborted then Break;
     first := last + 1;
   end;
 end;

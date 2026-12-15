@@ -748,9 +748,10 @@ type
     procedure AsOfCb(Key: QWord; const Value: TBytes);
     { v3.1: streaming tarama geri cagirimi (sifir-kopya: Data sayfa icindedir). }
     procedure StreamCbRaw(Key: QWord; Data: PByte; Len: Integer);
-    { v3.3: sayfa numarali akitma (sayfa duzeyi zone map budamasi). }
-    procedure StreamCbRawPaged(Key: QWord; Data: PByte; Len: Integer;
-      PageNo: LongWord);
+    { v3.3: sayfa numarali akitma (sayfa duzeyi zone map budamasi).
+      P7-D: False donusu motor taramasini aninda durdurur. }
+    function StreamCbRawPaged(Key: QWord; Data: PByte; Len: Integer;
+      PageNo: LongWord): Boolean;
     { v3.1: etiket sayaci yardimcilari. }
     function TagOf(Data: PByte; Len: Integer): Integer;
     procedure TagAdd(Tag: Integer; Delta: Int64);
@@ -4282,22 +4283,26 @@ end;
 
 { ------------------------------------------------- v3.3: sayfa zone map }
 
-procedure TVdbBackendV3.StreamCbRawPaged(Key: QWord; Data: PByte;
-  Len: Integer; PageNo: LongWord);
+function TVdbBackendV3.StreamCbRawPaged(Key: QWord; Data: PByte;
+  Len: Integer; PageNo: LongWord): Boolean;
 var
   tag: Integer;
 begin
-  if FStreamAbort then Exit;
-  if BatchIsMine and BatchMap.ContainsKey(Key) then Exit;
+  if FStreamAbort then Exit(False);
+  if BatchIsMine and BatchMap.ContainsKey(Key) then Exit(True);
   if (FStreamFilter >= 0) and Assigned(FRowTag) then
   begin
     { P-38: FRowTag PByte aldigindan ara tampona kopyalama YOK. }
     tag := FRowTag(Data, Len);
     if tag < 0 then FScanUnknownTag := True;
-    if (tag >= 0) and (tag <> FStreamFilter) then Exit;
+    if (tag >= 0) and (tag <> FStreamFilter) then Exit(True);
   end;
   if not FStreamPageCb(Key, Data, Len, PageNo, FStreamPageUser) then
+  begin
     FStreamAbort := True;
+    Exit(False);
+  end;
+  Result := True;
 end;
 
 function TVdbBackendV3.ScanRawIterAllPaged(TableFilter: Integer;

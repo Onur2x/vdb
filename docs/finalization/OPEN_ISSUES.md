@@ -1,9 +1,9 @@
 # Açık Sorunlar — VDB V3
 
-**Tarih:** 2026-12-13 (revizyon: 2026-12-15, P5 bellek indeksi damgası)
-**Kod tabanı:** `daa990a34168410d379599a9b272ac349e332644` (teşhis tabanı; düzeltmeler sonrası HEAD `c40fcd6` + P5 çalışma ağacı)
-**Kaynak:** `docs/finalization/SQLITE_BENCHMARK_REPORT.md` (§4 AŞAMA 2, §14 yazma yolu, §15 toplu yazma, §16 kapanış, §17 UPDATE yolu, §18 bellek indeksi damgası) ve tam kapı koşusu
-(**105 kapı → 101 PASS, 4 SKIP, 0 FAIL** — `build/s9/gates_full17.log`, bkz.
+**Tarih:** 2026-12-16 (revizyon: P7 result_stream erken duruş)
+**Kod tabanı:** `daa990a34168410d379599a9b272ac349e332644` (teşhis tabanı; düzeltmeler sonrası P4 `c40fcd6`, P5 `d5ac6d4`, P6 `9d8bf65` + P7 çalışma ağacı)
+**Kaynak:** `docs/finalization/SQLITE_BENCHMARK_REPORT.md` (§4 AŞAMA 2, §14 yazma yolu, §15 toplu yazma, §16 kapanış, §17 UPDATE yolu, §18 bellek indeksi damgası, §19 P6, §20 P7) ve tam kapı koşusu
+(**106 kapı → 102 PASS, 4 SKIP, 0 FAIL** — `build/s9/gates_full19.log`, bkz.
 `docs/finalization/FINAL_AUDIT_REPORT.md` revizyon bloğu ve `gate_summary.csv`).
 SKIP listesi: `pg_client_matrix`, `fixtures_openssl`, `selftest_openssl`, `tls_client`.
 
@@ -304,6 +304,11 @@ BAŞKA kanalların olaylarını da sayıyordu (ör. 1,3,5 teslim → 3 yerine 5)
 ---
 
 ## P1-D — JOIN / aralık taraması / imleç akışı 1M'de süperlineer (kanıtlanmadı)
+
+**Durum (2026-12-16):** P1-D/1 ve P1-D/2 düzeltildi; **result_stream (P1-D/3) §P7'de kapatıldı**.
+JOIN 1M maliyeti hâlâ açık (1M JOIN sayımı ~43 s, GROUP BY'lı JOIN ~6,36 s); sıradaki iş.
+`range_scan` 1M için mevcut `bench_fix2` DB'sinde p50 ~34 ms ölçüldü; CSV'deki 595-653 ms
+tekrarlanmadı (fark henüz açıklanmadı, düşük öncelik).
 
 **Etki:** `JOIN` oranı 5k 115x → 100k 84x → **1M 2267x** (karşılaştırma başına 67 ns → 55 ns →
 **1,38 µs**). `range_scan` 1048x → **11958x**. `result_stream` 61,6x → **957x**.
@@ -944,6 +949,74 @@ testleriyle (`CAST('9999999999999999999999' ...)` reddi) korunur.
 **Geçici iz temizliği:** `VDB_P6TRACE` izi geri alınan blokla birlikte koddan tamamen silindi
 (`grep -n "VDB_P6\|P6TRACE\|EncodeLeafSlice\|SKIP_BULK_MIN\|FlushIdxSkipBulk" VDbTable.pas VDbDiskIdx.pas`
 → yalnız kalıcı `VDbParseInt` yorumu eşleşir).
+
+---
+
+## P7 — `result_stream` 1M imleçte O(n²) gezi — **DÜZELTİLDİ**
+
+**Kapsam:** P1-D/3 (`result_stream`): `TVdbRowCursor.NextChunk(256)` ile 1M satırı parça parça
+okuma. İçerik zaten doğruydu; sorun **performanstı**.
+
+**Kırmızı kanıt (düzeltme öncesi, `build/s9/p7_cur1m_run.sh`, 1M satır, 256 satır/parça):**
+toplam **351.768.201 µs (~351,8 s)**, 3.908 parça. Parça süreleri tarama ilerledikçe
+azalıyordu (chunk 1: 202.593 µs → chunk 3500: 15.374 µs): her parça kalan tüm dosyayı
+baştan sona tarıyordu. Geçici `P7TRACE` izi her parçanın tüm dosyayı ~125 ms'de gezdiğini
+gösterdi (`resume=0 scanms=125 stopPage=4`, `resume=4 scanms=125 stopPage=7`).
+
+**Kök neden:**
+- `VDbPageHeap.pas`: `TScanRawPageProc` bir **`procedure`** idi (Boolean dönüş yok);
+  `TVdbHeap.ScanAllRawPaged` geri çağrımın `False` dönüşünü yok sayıyordu.
+- `VDbBackendV3.pas`: parça dolunca `StreamCbRawPaged` yalnız `FStreamAbort := True` yapıp
+  sonraki çağrılarda erken çıkıyordu; motor ise tüm sayfaları (1M satır) gezmeye devam
+  ediyordu. Sonuç: her `NextChunk` kalan dosyanın tamamını bedavaya tarıyordu.
+
+**Düzeltme (KAYNAK, kalıcı):**
+- `VDbPageHeap.pas`: `TScanRawPageProc = function(...): Boolean of object`;
+  `ScanAllRawPaged` `aborted` bayrağı ile normal hücre, overflow ve pencere döngülerinde
+  `False` dönüşünde **anında** kırılır (üst döngü `if aborted then Break`).
+- `VDbBackendV3.pas`: `StreamCbRawPaged` `Boolean` döndürür; callback `False` → `Exit(False)`;
+  `ScanRawIterAllPaged` sonucu `not FStreamAbort` olur. Eski `ScanRawIterAll` (Boolean olmayan
+  `procedure` callback yolu) etkilenmez.
+
+**Yeşil kanıt (aynı sonda, 1M, 256 satır/parça):** open 115 µs; chunk 1 340 µs, chunk 2 205,
+chunk 3 188, chunk 500 199, chunk 1000 203, chunk 3500 223; **3.908 parça, 1.000.200 satır,
+toplam 828.255 µs (~0,83 s)** → **~425x hızlanma**.
+
+**Kalıcı kapı:** `tests/result_stream/result_stream.lpr` (**106. kapı, 11 kontrol, zamanlama
+eşiği yok**):
+- S0: 5.000 satır (`payload` 1.000 bayt) → dosyada ~5.071 sayfa.
+- S1: ilk `NextChunk(256)` sonrası erişilen sayfa sayısı (cache hit + miss deltası)
+  dosya sayfa sayısının 1/3'ünden küçük olmalı. Eski kod her sayfayı iki kez gezer
+  (hit+miss ~2× dosya); yeni kod yalnız ilk prefetch penceresi + meta sayfalarına dokunur.
+- S2/S3: tüm parçalar eksiksiz, tekrarsız, sıralı ve payload birebir doğru; parça boyutları,
+  parça sayısı, toplam satır; tükenmiş imleç tekrar `False`.
+- S4: `LIMIT 300` akışlı imleci doğru satırlarla besler, sonrasında boş döner.
+
+**Kırmızı → yeşil (kapı):**
+- Eski kod tabanı (`c40fcd6` worktree, `build/s9/rs_gate_red.sh`): **10 PASS, 1 FAIL** —
+  S1b `erisilen_sayfa=10025` (hits_delta=5000, misses_delta=5025; dosya 5071 sayfa, eşik 1690).
+- Düzeltilmiş kod (`build/s9/rs_gate_run.sh`): **11 PASS, 0 FAIL** — S1b
+  `erisilen_sayfa=460` (hits_delta=202, misses_delta=258).
+
+**Regresyon ve tam suite (P7 sonrası):**
+
+| Kapı | Sonuç |
+|---|---|
+| `reg_p4a` (write_path, bulk_insert, close_path, index_rollback) | 20/0, 12/0, 17/0, 53/0 |
+| `p1a_reg` (10 kapı + 1) | wal_recovery 27/0, multi_writer 12/0, wal_crash PASS, kv_wal PASS, sql_matrix 61/0, sql_differential 33/0, btree_integrity 152/0, page_integrity 14/0, index_rollback 53/0, wal_db_id 12/0, events_delivered 81/0 |
+| `tests/update_path` | **55 PASS, 0 FAIL** |
+| `skill15_chk` / `pkagg` | 345/0 / 14/0 |
+| `tests/result_stream` | **11 PASS, 0 FAIL** |
+| **Tam suite (`build/s9/gates_full19.log`)** | **106 kapı: 102 PASS, 4 SKIP, 0 FAIL** — `checks_pass=4037`, `checks_fail=0`, `checks_skip=13` |
+
+**Geçici iz temizliği:** `VDbExecutor.pas` içindeki tüm `P7TRACE`/`p7t`/`p7m` izleri
+kaldırıldı (`grep -n "P7TRACE\|p7t\|p7m" VDbExecutor.pas` → eşleşme yok, rc=1);
+`git diff --numstat VDbExecutor.pas` boş (yalnız `VDbPageHeap.pas` ve `VDbBackendV3.pas`
+değişti). P7 commit'i yalnız bu iki kaynak dosya + yeni kapı + `run_gates.sh` + dokümanları içerir.
+
+**Açık kalan (bu turda kapatılmadı):** 1M JOIN maliyeti (sayım ~43,1 s; GROUP BY'lı JOIN
+~6,36 s; WHERE'siz GROUP BY ~0,34 s) — join materyalizasyonu/hızlı yol incelemesi sıradaki iş.
+`range_scan` 1M'de 595-653 ms'nin tekrarlanmaması düşük öncelikli açık not.
 
 ---
 

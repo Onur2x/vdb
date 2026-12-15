@@ -71,6 +71,7 @@ region_stream,PASS,13,0,0,0
 repl_security,PASS,18,0,0,0
 repl_v3,PASS,268,0,0,0
 repl_v3_stress,PASS,1,0,0,0
+result_stream,PASS,11,0,0,0
 selftest_builtin,PASS,14,0,1,0
 serializable_tx,PASS,28,0,0,0
 server_failure,PASS,30,0,0,0
