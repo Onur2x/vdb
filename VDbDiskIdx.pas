@@ -1429,6 +1429,7 @@ var
   P: TDixPageBuf;
   firstKey, firstVal: string;
   cellLen, total: Integer;
+  midDone: Boolean;
 
   function PutPage(var AP: TDixPageBuf): LongWord;
   begin
@@ -1440,14 +1441,27 @@ var
     FStream.Position := Int64(Result) * DIX_PAGE_SIZE;
     FStream.WriteBuffer(AP, DIX_PAGE_SIZE);
     Inc(FPagesWritten);
+    { SKILL22 P4: toplu yeniden insa da AYNI cokme matrisine tabidir.
+      Artimsal yolun `Commit` icindeki MID_PAGES noktasinin esdegeri:
+      ilk sayfa indi, kalanlar inmedi, META yazilmadi. }
+    if not midDone then
+    begin
+      midDone := True;
+      CrashPoint(DIX_CRASH_MID_PAGES);
+    end;
   end;
 
 begin
   EnsureWritable;
   ResetStorage;
+  midDone := False;
   FStamp := AStamp;
   FSig := ASig;
   FNKeys := Length(AEntries);
+
+  { SKILL22 P4: `Commit` icindeki PRE_PAGE ile AYNI nokta — hicbir sayfa
+    yazilmadan once. Toplu yol da cokme matrisinde ayni sekilde gorunur. }
+  CrashPoint(DIX_CRASH_PRE_PAGE);
 
   if Length(AEntries) = 0 then
   begin
@@ -1456,6 +1470,8 @@ begin
     FHeight := 1;
     VDbFlushStream(FStream);
     Inc(FSyncCount);
+    { `Commit` ile ayni: sayfalar indi, META henuz yazilmadi. }
+    CrashPoint(DIX_CRASH_POST_PAGE);
     WriteMeta;
     Exit;
   end;
@@ -1540,6 +1556,8 @@ begin
   FHeight := lvl;
   VDbFlushStream(FStream);
   Inc(FSyncCount);
+  { SKILL22 P4: `Commit` ile ayni — tum sayfalar indi, META yazilmadi. }
+  CrashPoint(DIX_CRASH_POST_PAGE);
   WriteMeta;
   DropCache;
 end;

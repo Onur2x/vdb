@@ -1116,3 +1116,48 @@ Kapanış hâlâ SQLite'ın ~27,9 katı; fark artık tamamen yukarıdaki gerçek
 - Yeni kalıcı kapı `tests/bulk_insert` zamanlama eşiği kullanmaz; doğruluk
   (satır sayıları, indeks sayımı, rollback, kalıcılık) ile karar verir.
 
+## 17. Çok satırlı UPDATE (P4) sonrası taze ölçüm (2026-12-15)
+
+Tek cümlelik çok satırlı `UPDATE` (100k tablo, `UPDATE bench SET val = val + 1 WHERE grp = 2`,
+~9.980 satır) satır başına ~253 µs ile DELETE'in ~94 katı maliyetindeydi. Kök neden ölçümle
+bulundu: daraltma ve satır döngüsü ucuzdu; zamanın tamamı commit içindeki **satır başına
+`Tree.Remove` + `Tree.Insert`** idi (yaprak `DecodeLeaf`/`SetLeaf`, ~220 µs/satır).
+Ayrıntılı kök neden ve düzeltme `OPEN_ISSUES.md` §P4.
+
+### 17.1 Sonuç — gerçek bench (`B` profili, 100k, elma-elma)
+
+| Faz | Önce (`B/5000_100000_p2`) | Şimdi (`B/100000_p5`) | Değişim |
+|---|---:|---:|---:|
+| **`update`** | **2.528.487 µs** | **671.242 µs** | **3,8x** |
+| `delete` | 256.356 µs | 296.277 µs | ~1,16x kötü |
+| `bulk_insert` | 518.744 µs | 530.137 µs | ~1,02x kötü |
+| `tx_commit` | 28.380 µs | 28.484 µs | eşit |
+| `tx_rollback` | 9.812 µs | 10.747 µs | ~1,1x kötü |
+
+`A` profilinde `update` 669.082 µs (aynı mertebe). İzli sonda ölçümü (3,44 s → 0,636-0,668 s)
+gerçek bench ile tutarlı.
+
+### 17.2 VDB / SQLite (aynı koşu, `A/100000_p5`)
+
+| Faz | VDB | SQLite | Oran |
+|---|---:|---:|---:|
+| `update` (~9.980 satır) | 669.082 µs | 26.095 µs | **~25,6x** (önce ~97x) |
+| `delete` (~95k satır) | 289.483 µs | 1.267 µs | ~228x |
+| `bulk_insert` | 913.933 µs | 64.972 µs | ~14x |
+| `tx_commit` | 82.031 µs | 17.067 µs | ~4,8x |
+
+UPDATE'teki fark bir çırpıda 97x'ten 25,6x'e indi; **kapanmadı**.
+
+### 17.3 Dürüst sınırlar (bu bölümün)
+
+- **Kalan ~250 ms skiplist uygulaması kapatılmadı:** bellek indeksi kanoniktir ve bekleyen kümeden
+  beslenir; ertelenirse okuma yolunun "pending" semantiği değişirdi.
+- **`Tree.All` ~150 ms:** 100k girdiyi string'lere çözmek. İkili (binary) sayfa kopyalayan bir yol
+  tasarım değişikliği ister.
+- `BuildSorted` 20-35 ms; artık çökme matrisine dahil (`DIX_CRASH_MID_PAGES`/`PRE_PAGE`/`POST_PAGE`).
+- `delete` ve `tx_rollback` bu turda ~%10-16 yavaşladı (ölçüm gürültüsü mü, skiplist ertelemesinin
+  yan etkisi mi ayrıca ölçülmedi). Küçük ve **tek yönlü olmayan** fark; P4 kazancının yanında
+  kabul edilebilir, ama kayıt altında.
+- Kalan fark esas olarak SQLite'ın B-tree sayfasını **yerinde** güncellemesinden gelir; VDB'nin
+  "tek dosya + ayrı `.dix` + damga guard'ı" sözleşmesi korunarak kapatılması ayrı bir tasarım işi.
+

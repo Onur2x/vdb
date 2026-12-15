@@ -228,6 +228,13 @@ type
       dosyanin damgasi hala buna esit degilse BASKA bir yazar araya girmis
       demektir; bu agac yazilmaz (yoksa digerinin satirlarini silerdi). }
     BaseStamp: Int64;
+    { SKILL22 P4: COK SATIRLI commit'te tek tek Insert/Remove yerine TEK
+      toplu yeniden insa. Kucuk commit'ler artimsal kalir. Kume commit
+      ANINDA (heap commit'i basarili olduktan sonra) uygulanir; boylece
+      rollback/cokme durumunda dosyaya hicbir sey yazilmamis olur.
+      BulkOld: pk -> COMMITLENMIS anahtar (silinecek girdiyi bulmak icin). }
+    BulkOps: TDictionary<string, TIdxOp>;
+    BulkOld: TDictionary<string, string>;
     constructor Create(ATree: TVDbDiskIdx; ACmp: TDixCmpAdapter);
     destructor Destroy; override;
   end;
@@ -863,7 +870,11 @@ type
     procedure PersistPendingDiskIdx;
     procedure ApplyOpsToDisk(const k: Int64; Holder: TDixHolder;
       lastOp: TDictionary<string, TIdxOp>;
-      oldKeys: TDictionary<string, string>);
+      oldKeys: TDictionary<string, string>;
+      var ATook: Boolean);
+    procedure SortDixEntries(var A: TVDbDixEntries; ACmp: TDixCmpAdapter);
+    procedure RebuildDiskIdxBulk(const k: Int64; Holder: TDixHolder;
+      AStamp: Int64);
     procedure DropDiskIdx(const k: Int64);
     procedure FlushDiskIdxOnCommit;
     procedure InvalidateDiskIdx;
@@ -12170,6 +12181,7 @@ var
   dh: TDixHolder;       // SKILL12
   ue: TVDbSkipEntry;    // SKILL22 §2: silinecek girdinin on-goruntusu
   haveUe: Boolean;
+  took: Boolean;        // SKILL22 P4: toplu insa kumesi tutucuya gecti mi
 
 begin
   FIdxCs.Enter;   // B-02
@@ -12235,10 +12247,13 @@ begin
     // Agac commit'te yazilir (bkz. FlushDiskIdxOnCommit); commit'ten once
     // dosyaya hicbir sey gitmedigi icin yarim kalan islem kalici olmaz.
     if FDiskIdx.TryGetValue(k, dh) then
-      ApplyOpsToDisk(k, dh, lastOp, oldKeys);
+      ApplyOpsToDisk(k, dh, lastOp, oldKeys, took);
     FMemIdx.Remove(k);   // dizi cache'i bayat
-    lastOp.Free;
-    oldKeys.Free;
+    if not took then
+    begin
+      lastOp.Free;
+      oldKeys.Free;
+    end;
     ops.Free;
     FIdxOps.Remove(k);
     RemoveDirty(k);        // R2-B-4: tek silme noktasi
@@ -12251,9 +12266,12 @@ begin
   // uygulanir. Aksi halde agac "damgasi guncel" gorunurken bu satirlari
   // icermez ve aralik taramasi SESSIZCE eksik satir dondururdu.
   if FDiskIdx.TryGetValue(k, dh) then
-    ApplyOpsToDisk(k, dh, lastOp, oldKeys);
-  lastOp.Free;
-  oldKeys.Free;
+    ApplyOpsToDisk(k, dh, lastOp, oldKeys, took);
+  if not took then
+  begin
+    lastOp.Free;
+    oldKeys.Free;
+  end;
   ops.Free;
   FIdxOps.Remove(k);
   RemoveDirty(k);        // R2-B-4: tek silme noktasi
@@ -12373,11 +12391,15 @@ begin
   Cmp := ACmp;
   Lock := TCriticalSection.Create;
   Mutated := False;
+  BulkOps := nil;
+  BulkOld := nil;
   if ATree <> nil then BaseStamp := ATree.Stamp else BaseStamp := 0;
 end;
 
 destructor TDixHolder.Destroy;
 begin
+  BulkOps.Free;
+  BulkOld.Free;
   if Lock <> nil then
   begin
     Lock.Enter;
@@ -12720,14 +12742,47 @@ begin
 end;
 
 procedure TVTableDb.ApplyOpsToDisk(const k: Int64; Holder: TDixHolder;
-  lastOp: TDictionary<string, TIdxOp>; oldKeys: TDictionary<string, string>);
+  lastOp: TDictionary<string, TIdxOp>; oldKeys: TDictionary<string, string>;
+  var ATook: Boolean);
 // Bellekte uygulanan AYNI son-durum kumesini disk agacina uygular.
 // Agac commit edilmez; kalici hale gelmesi CommitBatch'te olur.
+//
+// SKILL22 P4: COK SATIRLI commit'te satir basina Insert/Remove yapmak
+// agacin yaprak sayfasini her satirda cozup yeniden kodlamak demek
+// (olculen: 9980 satirlik UPDATE'te 2,0-2,8 s). Bu yuzden buyuk kumeler
+// ERTELENIR ve commit aninda (heap commit'i basarili olduktan sonra) TEK
+// toplu yeniden insa ile uygulanir. Kucuk kumeler artimsal kalir: tek
+// satirlik yazimda tam agac taramasi kazanc saglamaz.
+// ATook = True ise kumelerin SAHIPLIGI tutucuya gecer; cagiran serbest
+// BIRAKMAZ.
+const
+  BULK_MIN = 512;
 var
   p: TPair<string, TIdxOp>;
+  q: TPair<string, string>;
   op: TIdxOp;
   oldKey: string;
 begin
+  ATook := False;
+  if (lastOp.Count >= BULK_MIN) or (Holder.BulkOps <> nil) then
+  begin
+    if Holder.BulkOps = nil then
+    begin
+      Holder.BulkOps := lastOp;
+      Holder.BulkOld := oldKeys;
+      ATook := True;
+    end
+    else
+    begin
+      for p in lastOp do
+        Holder.BulkOps.AddOrSetValue(p.Key, p.Value);
+      for q in oldKeys do
+        if not Holder.BulkOld.ContainsKey(q.Key) then
+          Holder.BulkOld.Add(q.Key, q.Value);
+    end;
+    Holder.Mutated := True;   // kilit altinda: yaris yok
+    Exit;
+  end;
   for p in lastOp do
   begin
     op := p.Value;
@@ -12741,6 +12796,131 @@ begin
     finally
       Holder.Lock.Leave;
     end;
+  end;
+end;
+
+procedure TVTableDb.SortDixEntries(var A: TVDbDixEntries; ACmp: TDixCmpAdapter);
+// SKILL22 P4: yalniz YENI girdiler siralanir (kucuk kume). Yerlesik
+// girdiler zaten agac sirasindadir; birlestirme O(N).
+var
+  buf, sw: TVDbDixEntries;
+  n, w, lo, mid, hi, i, j, k: Integer;
+begin
+  n := Length(A);
+  if n < 2 then Exit;
+  SetLength(buf, n);
+  w := 1;
+  while w < n do
+  begin
+    lo := 0;
+    while lo < n do
+    begin
+      mid := lo + w;
+      if mid > n then mid := n;
+      hi := lo + 2 * w;
+      if hi > n then hi := n;
+      i := lo;
+      j := mid;
+      k := lo;
+      while (i < mid) and (j < hi) do
+      begin
+        if ACmp.CompareEntries(A[i].Key, A[i].Val, A[j].Key, A[j].Val) <= 0 then
+        begin
+          buf[k] := A[i];
+          Inc(i);
+        end
+        else
+        begin
+          buf[k] := A[j];
+          Inc(j);
+        end;
+        Inc(k);
+      end;
+      while i < mid do
+      begin
+        buf[k] := A[i];
+        Inc(i);
+        Inc(k);
+      end;
+      while j < hi do
+      begin
+        buf[k] := A[j];
+        Inc(j);
+        Inc(k);
+      end;
+      lo := hi;
+    end;
+    sw := A;
+    A := buf;
+    buf := sw;
+    w := w * 2;
+  end;
+end;
+
+procedure TVTableDb.RebuildDiskIdxBulk(const k: Int64; Holder: TDixHolder;
+  AStamp: Int64);
+// SKILL22 P4: ertelenmis toplu degisiklikleri TEK gecisde uygular.
+// (1) agacin yerlesik girdileri okunur (sirali gelir), (2) silinecekler
+// atlanir, (3) yeni girdiler siralanip birlestirilir, (4) agac sifirdan
+// yazilir. Semantik artimsal yolun AYNISI: ayni son-durum kumesi, ayni
+// siralama kurali (Holder.Cmp), ayni damga/imza.
+var
+  old, ins, de: TVDbDixEntries;
+  del: TDictionary<string, Boolean>;
+  p: TPair<string, TIdxOp>;
+  q: TPair<string, string>;
+  nOld, nIns, i, ii, n: Integer;
+  sk: string;
+begin
+  nOld := Holder.Tree.All(old);
+  if nOld < 0 then nOld := 0;
+  del := TDictionary<string, Boolean>.Create;
+  nIns := 0;
+  SetLength(ins, Holder.BulkOps.Count);
+  try
+    for q in Holder.BulkOld do
+      del.AddOrSetValue(IntToStr(Length(q.Value)) + ':' + q.Value + q.Key, True);
+    for p in Holder.BulkOps do
+    begin
+      if p.Value.IsDel then Continue;
+      ins[nIns].Key := p.Value.Key;
+      ins[nIns].Val := p.Value.Pk;
+      ins[nIns].Cov := p.Value.Cov;
+      Inc(nIns);
+    end;
+    SortDixEntries(ins, Holder.Cmp);
+    SetLength(de, nOld + nIns);
+    n := 0;
+    ii := 0;
+    for i := 0 to nOld - 1 do
+    begin
+      sk := IntToStr(Length(old[i].Key)) + ':' + old[i].Key + old[i].Val;
+      if del.ContainsKey(sk) then Continue;
+      while (ii < nIns) and
+            (Holder.Cmp.CompareEntries(ins[ii].Key, ins[ii].Val,
+              old[i].Key, old[i].Val) < 0) do
+      begin
+        de[n] := ins[ii];
+        Inc(n);
+        Inc(ii);
+      end;
+      de[n] := old[i];
+      Inc(n);
+    end;
+    while ii < nIns do
+    begin
+      de[n] := ins[ii];
+      Inc(n);
+      Inc(ii);
+    end;
+    SetLength(de, n);
+    Holder.Tree.BuildSorted(de, AStamp, Holder.Tree.Signature);
+  finally
+    del.Free;
+    Holder.BulkOps.Free;
+    Holder.BulkOps := nil;
+    Holder.BulkOld.Free;
+    Holder.BulkOld := nil;
   end;
 end;
 
@@ -12839,7 +13019,11 @@ begin
             // giren bir `DurableOnFlush` degisikligi dogru uygulanir.
             h.Tree.SyncOnCommit := (FKvB = nil) or FKvB.DurableOnFlush;
             try
-              h.Tree.Commit;
+              if h.BulkOps <> nil then
+                // SKILL22 P4: ertelenmis toplu kume -> tek yeniden insa.
+                RebuildDiskIdxBulk(lst[i], h, stamp)
+              else
+                h.Tree.Commit;
               h.Mutated := False;
               h.BaseStamp := stamp;   // dosya artik bu damgada
             except

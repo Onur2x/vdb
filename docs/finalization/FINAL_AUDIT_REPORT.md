@@ -53,6 +53,65 @@ extension 1.0, SHM 1
 > Doğru başlık artık: **99 tanımlı kapı → 95 PASS, 4 SKIP, 0 FAIL.**
 > 95 + 4 = 99.
 >
+> ### REVİZYON 8 (2026-12-15, P4 çok satırlı UPDATE düzeltmesi sonrası son koşu)
+>
+> P4 (`UPDATE ... WHERE` çok satırlı, satır başına ~253 µs, DELETE'in ~94 katı)
+> kök nedeni ölçümle bulundu: daraltma ve satır döngüsü ucuzdu; zamanın tamamı
+> `FT.CommitBatch` → `PrepareDiskIdxCommit` → `ApplyOpsToDisk` içinde, satır
+> başına `Tree.Remove` + `Tree.Insert` (yaprak `DecodeLeaf`/`SetLeaf`, ~220 µs)
+> idi. Kalıcı düzeltme: `BULK_MIN = 512` üstündeki kümeler ertelenip commit
+> anında (heap commit'i başarılı olduktan sonra) `Tree.All` → silinenleri atla →
+> `SortDixEntries` → **O(N) birleştirme** → `Tree.BuildSorted` ile tek toplu
+> yeniden inşa ile uygulanır; küçük kümeler artımsal kalır (tek satırlık yazımda
+> tüm ağacı taramak kazanç sağlamaz). Semantik korundu: aynı son-durum kümesi,
+> aynı sıralama kuralı, aynı damga/imza, mevcut peek/damga guard'ı.
+>
+> Toplu yol `Tree.Commit`'i çağırmadığı için `disk_index_crash` kapısının
+> çökme kancaları tetiklenmiyordu (kapı `CHILD SURVIVED` + `builds=0` ile
+> kırmızıya döndü — test gevşetilmedi). Kancalar `TVDbDiskIdx.BuildSorted`
+> yoluna taşındı: ilk sayfa yazımından sonra `DIX_CRASH_MID_PAGES`, sayfa
+> yazımından önce `DIX_CRASH_PRE_PAGE`, meta yazımından önce
+> `DIX_CRASH_POST_PAGE` (boş tablo yolu dahil) → kapı yine 56/0. Ayrıca
+> `writer_reservation_liveness` eşzamanlılık kapısı yazmalar hızlanınca
+> kırmızıya döndü (`ortusme_ms=0`); eşik düşürülmedi, eşzamanlılık
+> deterministik hale getirildi (thread randevu bariyeri + tur başına CPU
+> bırakma; süreç yolunda `cocuk_basladi.flag`) → 62 kontrol, 0 FAIL.
+>
+> | Ölçü | Önceki (`gates_full14`) | Taze koşu (`gates_full15`) |
+> |---|---:|---:|
+> | Tanımlı kapı | 103 | **104** |
+> | PASS kapı | 99 | **100** |
+> | SKIP kapı | 4 | **4** (aynı dördü) |
+> | FAIL kapı | 0 | **0** |
+> | BUILD FAIL / MISSING | 0 / 0 | **0 / 0** |
+> | Toplanan PASS kontrolü | 3.947 | **4.004** |
+> | Toplanan SKIP alt testi | 13 | **13** |
+> | Log | `build/s9/gates_full14.log` | `build/s9/gates_full15.log`, `build/gates_full15/<gate>.run.log` |
+>
+> `gate_summary.csv` / `notrun_register.csv` makine ile tazelendi
+> (`build/s9/gate_summary15.py`: `gates=104 gate_pass=100 gate_skip=4
+> gate_fail=0 checks_pass=4004 checks_fail=0 checks_skip=13 notrun=15`).
+> Doğru başlık artık: **104 tanımlı kapı → 100 PASS, 4 SKIP, 0 FAIL.** 100 + 4 = 104.
+> Yeni kapı `update_path` suite içinde 55 PASS / 0 FAIL; `disk_index_crash` 56/0,
+> `writer_reservation_liveness` 62/0.
+>
+> Gerçek bench (100k, `B` profili, elma-elma): `update` **2.528.487 → 671.242 µs**
+> (3,8x); SQLite aynı işi 26.095 µs'de yapıyor → oran **~97x → ~25,6x**.
+> `delete` 256.356 → 296.277, `bulk_insert` 518.744 → 530.137, `tx_commit`
+> 28.380 → 28.484, `tx_rollback` 9.812 → 10.747 µs (delete/rollback ~%10-16
+> yavaşladı; küçük ve tek yönlü olmayan fark, kayıt altında).
+> Regresyon: `p1a_reg` 11/11, `skill15_chk` 345/0, `pkagg_run` 14/0,
+> `subquery_in` 15/0, `write_path` 20/0, `bulk_insert` 12/0, `close_path` 17/0,
+> `disk_index_crash` 56/0, `writer_reservation_liveness` 62/0 (5 tekrar, 5/5 yeşil).
+> **Açık kalan:** skiplist uygulaması ~250 ms (kanonik bellek indeksi, ertelenmedi),
+> `Tree.All` ~150 ms (100k girdiyi string'lere çözmek; ikili kopya yolu tasarım
+> işi), `BuildSorted` 20-35 ms; kalan ~25x fark esas olarak SQLite'ın B-tree
+> sayfasını yerinde güncellemesinden gelir. Ayrıca **bayat bellek indeksi**:
+> yabancı commit sonrası bir oturumun bellek indeksi geçersiz kılınmıyor
+> (indeks 0 / heap 300; P4'ten önce de var, tek satırlık artımsal yolda da aynı,
+> kanıt `build/s9/p4_diag` senaryo 6) → P5 adayı, kapatılmadı. P3'ten devam eden
+> tablo yıkımı ~21-23 ms (`FMemIdx` ~12-15 + `FreeIdxSkips` ~7-8) açık.
+>
 > ### REVİZYON 7 (2026-12-14, P3 kapanış yolu sonrası son koşu)
 >
 > P3 (`close` 88,5 ms) iki kalıcı düzeltmeyle ele alındı. Kök neden 1:

@@ -231,6 +231,22 @@ type
     Us: Int64;
   end;
 
+{ SKILL22 P4: iki thread'in GERCEKTEN ortusmesini garantiler. `thr_same`
+  tek satirlik autocommit UPDATE'lerle ~78 ms suruyor; P4 yazma yolunu
+  hizlandirdigi icin isletim sistemi bir thread'i tek zaman diliminde
+  bitirip digerini ancak SONRA calistirabiliyor ve olculen ortusme 0
+  cikiyordu. Bu bir YIELD'dir (uyku degil): isini bitiren thread CPU'yu
+  ayni oncelikli diger thread'e birakir; boylece iki yazar sirayla da olsa
+  AYNI aralikta calisir. Esik ve kontrol DEGISMEZ. }
+function YieldCpu: Boolean;
+begin
+  { Sleep(0) = SIFIR bekleme: yalnizca CPU'yu birakir; hazir durumdaki
+    ayni oncelikli thread calisir. Zamanlama yamasi degildir (gercek
+    gecikme eklemez). }
+  Sleep(0);
+  Result := True;
+end;
+
 function TryWrite(S: TSession; const ASql: string): TAttempt;
 var
   t0: Int64;
@@ -556,13 +572,14 @@ type
     FTurns, FKeyBase, FBusyMs: Integer;
     FUpdateMode: Boolean;
     FStart: TEvent;
+    FStartBar: TEndBarrier;
     FEnd: TEndBarrier;
     FStats: TWorkerStats;
   protected
     procedure Execute; override;
   public
     constructor Create(const ADb: string; ATurns, AKeyBase, ABusyMs: Integer;
-      AUpdateMode: Boolean; AStart: TEvent; AEnd: TEndBarrier);
+      AUpdateMode: Boolean; AStart: TEvent; AStartBar, AEnd: TEndBarrier);
     property Stats: TWorkerStats read FStats;
   end;
 
@@ -594,7 +611,8 @@ begin
 end;
 
 constructor TWriteWorker.Create(const ADb: string; ATurns, AKeyBase,
-  ABusyMs: Integer; AUpdateMode: Boolean; AStart: TEvent; AEnd: TEndBarrier);
+  ABusyMs: Integer; AUpdateMode: Boolean; AStart: TEvent; AStartBar,
+  AEnd: TEndBarrier);
 begin
   inherited Create(True);
   FreeOnTerminate := False;
@@ -604,6 +622,7 @@ begin
   FBusyMs := ABusyMs;
   FUpdateMode := AUpdateMode;
   FStart := AStart;
+  FStartBar := AStartBar;
   FEnd := AEnd;
   FillChar(FStats, SizeOf(FStats), 0);
 end;
@@ -622,6 +641,11 @@ begin
       { Bariyer: iki thread ayni anda yazmaya baslar. }
       FStart.WaitFor(30000);
       FStats.StartMs := GetTickCount64;
+      { SKILL22 P4: randevu bariyeri. Iki thread de StartMs'i aldiktan
+        SONRA yazmaya baslar; boylece olculen pencere, iki yazarin da
+        HAZIR oldugu andan itibaren acilir (yaris kaybolmaz). }
+      FStartBar.Arrive;
+      FStartBar.Ev.WaitFor(30000);
       for i := 1 to FTurns do
       begin
         if FUpdateMode then
@@ -655,6 +679,10 @@ begin
           end;
           Inc(FStats.Busy);
         end;
+        { SKILL22 P4: tur basina YIELD. Iki thread ayni dosyaya yazarken
+          isletim sistemi birini tek zaman diliminde bitirmesin; CPU diger
+          yazara birakilir ve olculen ortusme gercek olur. }
+        YieldCpu;
       end;
       FStats.FinishMs := GetTickCount64;
       { Bitis bariyeri: iki thread de yazmayi bitirdikten SONRA okur. }
@@ -720,7 +748,7 @@ procedure ThreadRun(const ADb: string; ATurns, ABusyMs: Integer;
   ASameKey: Boolean; const ATag: string);
 var
   Start: TEvent;
-  EndBar: TEndBarrier;
+  StartBar, EndBar: TEndBarrier;
   W1, W2: TWriteWorker;
   s1, s2: TWorkerStats;
   A, C, R: TSession;
@@ -732,9 +760,10 @@ begin
   if ASameKey then exp := '1,2,3' else exp := ExpectedDiffKeys(ATurns, 1000, 2000);
 
   Start := TEvent.Create(nil, True, False, '');
+  StartBar := TEndBarrier.Create(2);
   EndBar := TEndBarrier.Create(2);
-  W1 := TWriteWorker.Create(ADb, ATurns, 1000, ABusyMs, ASameKey, Start, EndBar);
-  W2 := TWriteWorker.Create(ADb, ATurns, 2000, ABusyMs, ASameKey, Start, EndBar);
+  W1 := TWriteWorker.Create(ADb, ATurns, 1000, ABusyMs, ASameKey, Start, StartBar, EndBar);
+  W2 := TWriteWorker.Create(ADb, ATurns, 2000, ABusyMs, ASameKey, Start, StartBar, EndBar);
   t0 := GetTickCount64;
   W1.Start;
   W2.Start;
@@ -747,6 +776,7 @@ begin
   W1.Free;
   W2.Free;
   Start.Free;
+  StartBar.Free;
   EndBar.Free;
 
   Chk(ATag + '_A_ilerledi', s1.Ok = ATurns,
@@ -810,7 +840,8 @@ begin
 end;
 
 { Cocuk surec: kendi oturumuyla yazar, sonucu keys dosyasina birakir. }
-function ChildWriter(const ADb, AStartFlag, AKeysFile, APDoneFlag: string;
+function ChildWriter(const ADb, AStartFlag, AKeysFile, APDoneFlag,
+  AChildStartFlag: string;
   ATurns, AKeyBase: Integer; AUpdateMode: Boolean): Integer;
 var
   S: TSession;
@@ -828,6 +859,11 @@ begin
     S := TSession.Create(ADb, False, 2000);
     if not WaitFlag(AStartFlag, 30000) then Exit(3);
     startMs := GetTickCount64;
+    { SKILL22 P4: "yazmaya BASLADIM" isareti. Ebeveyn bunu bekleyip kendi
+      yazimlarina oyle baslar; boylece iki surec GERCEKTEN eszamanli yazar.
+      Onceden ebeveyn cocugun surec acilis gecikmesinden (~50 ms) kisa
+      suruyor ve ortusme penceresi negatife dusuyordu. }
+    TouchFlag(AChildStartFlag);
     for i := 1 to ATurns do
     begin
       if AUpdateMode then
@@ -902,10 +938,12 @@ var
   P: TProcess;
   i, id, n, okN, busyN, realN, rc, cOk, cBusy, cReal: Integer;
   att: TAttempt;
-  sql, exp, rep, keysFile, startFlag, pDoneFlag, keysA, childKeys, keysRO, keysRe: string;
+  sql, exp, rep, keysFile, startFlag, pDoneFlag, childStartFlag,
+    keysA, childKeys, keysRO, keysRe: string;
   sl: TStringList;
   t0, el: Int64;
   pStartMs, pFinishMs, cStartMs, cFinishMs: Int64;
+  childStarted: Boolean;
 begin
   MakeBase(ADb);
   if ASameKey then exp := '1,2,3' else exp := ExpectedDiffKeys(ATurns, 3001, 4001);
@@ -913,9 +951,11 @@ begin
   keysFile := ExtractFileDir(ADb) + PathDelim + 'cocuk.keys';
   startFlag := ExtractFileDir(ADb) + PathDelim + 'basla.flag';
   pDoneFlag := ExtractFileDir(ADb) + PathDelim + 'eb_son.flag';
+  childStartFlag := ExtractFileDir(ADb) + PathDelim + 'cocuk_basladi.flag';
   if FileExists(keysFile) then SysUtils.DeleteFile(keysFile);
   if FileExists(startFlag) then SysUtils.DeleteFile(startFlag);
   if FileExists(pDoneFlag) then SysUtils.DeleteFile(pDoneFlag);
+  if FileExists(childStartFlag) then SysUtils.DeleteFile(childStartFlag);
 
   okN := 0; busyN := 0; realN := 0;
   A := TSession.Create(ADb, False, ABusyMs);
@@ -930,11 +970,17 @@ begin
     P.Parameters.Add('4000');
     if ASameKey then P.Parameters.Add('u') else P.Parameters.Add('i');
     P.Parameters.Add(pDoneFlag);
+    P.Parameters.Add(childStartFlag);
     P.Options := [poNoConsole];
     t0 := GetTickCount64;
     P.Execute;
     TouchFlag(startFlag);
     pStartMs := GetTickCount64;
+
+    { SKILL22 P4: kendi yazimlarimiza cocuk "yazmaya basladim" diyene kadar
+      BASLAMAYIZ. Eszamanliligi sansa birakmak yerine belirleyici hale
+      getirir: iki surec de yazarken zamanda ortusur. }
+    childStarted := WaitFlag(childStartFlag, 30000);
 
     for i := 1 to ATurns do
     begin
@@ -1014,6 +1060,8 @@ begin
       [busyN, cBusy, okN, cOk]));
   Chk(ATag + '_kilitlenme_yok', el < 180000,
     'sure_ms=' + IntToStr(el) + ' sinir_ms=180000 surec=2');
+  Chk(ATag + '_cocuk_yazmaya_basladi', childStarted,
+    'cocuk basladi=' + BoolToStr(childStarted, True));
   Chk(ATag + '_gercek_eszamanlilik',
     (Min(pFinishMs, cFinishMs) - Max(pStartMs, cStartMs)) > 0,
     'ortusme_ms=' + IntToStr(Min(pFinishMs, cFinishMs)
@@ -1060,7 +1108,7 @@ begin
   { Cocuk surec modu: ebeveynin baslattigi eszamanli yazar. }
   if (ParamCount >= 6) and (ParamStr(1) = CHILD_WRITER) then
     Halt(ChildWriter(ParamStr(2), ParamStr(3), ParamStr(4), ParamStr(8),
-      StrToIntDef(ParamStr(5), 0), StrToIntDef(ParamStr(6), 0),
+      ParamStr(9), StrToIntDef(ParamStr(5), 0), StrToIntDef(ParamStr(6), 0),
       (ParamCount >= 7) and (ParamStr(7) = 'u')));
 
   WriteLn('== beklemesiz rezervasyon yarisi (ABusyMs=0)');

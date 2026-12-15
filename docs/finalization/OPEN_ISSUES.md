@@ -681,6 +681,120 @@ tutarlılığı, K8 kalıntı `.tmp` yok / veri dosyası var / WAL boş.
 
 ---
 
+## P4 — Çok satırlı UPDATE 94x yavaş — **DÜZELTİLDİ**, kalan maliyet belgelendi
+
+**Etki (ölçülen, düzeltmeden önce):** `bench_scale` 100k'da tek cümle
+`UPDATE bench SET val = val + 1 WHERE grp = 2` (~9.980 satır) **2.528.487 µs** — satır başına
+~253 µs. Aynı tabloda `DELETE ... WHERE id >= keep` (95k satır) 256.356 µs (~2,7 µs/satır).
+Yani **UPDATE, DELETE'in ~94 katı** maliyetindeydi; SQLite aynı işi ~26.000 µs'de yapıyordu.
+
+**Kanıt:** `build/s9/bench3/B/5000_100000_p2/bench_scale.csv` (`update`), `.../p5/...`.
+
+### Kök neden (ölçümle, sonda `build/s9/w1_probe`, 100k, `-dVDB_TRACE_W4`)
+
+Sondanın ilk bulgusu varsayımı çürüttü: daraltma ve satır döngüsü **zaten ucuzdu**.
+`NarrowRows` gerçekten daraltıyordu (rows = pks = 9.980, `exact=TRUE`, `scan=0`); satır döngüsü +
+`RowMatches` ~1 ms, `UpdateRowInPlace` toplamı ~55 ms. Zamanın **tamamı** `FT.CommitBatch`
+içindeydi: 2,8-3,8 s.
+
+| Parça (commit içi) | Süre | Ne yapıyor |
+|---|---|---|
+| `diskprepare` (`PrepareDiskIdxCommit`) | **2,0-2,8 s** | satır başına `Tree.Remove` + `Tree.Insert` |
+| `kvcommit` | 30-140 ms | heap commit |
+| `flushdisk` | 7-10 ms | disk indeks damgası |
+
+`ApplyOpsToDisk` her satır için ağacı ayrı ayrı güncelliyordu: her op, yaprak sayfayı
+`DecodeLeaf` ile string'lere çözüp `SetLeaf` ile yeniden kodluyordu — **satır başına ~220 µs**.
+
+### Düzeltme (KALICI) — büyük kümeler commit anında tek toplu yeniden inşa
+
+`VDbTable.pas`:
+
+1. **`TDixHolder.BulkOps` / `BulkOld`** — sözlük tutucuları (pk → son durum op; pk →
+   **commitlenmiş** eski anahtar). `Create`'te `nil`, `Destroy`'da serbest.
+2. **`ApplyOpsToDisk(..., var ATook: Boolean)`** — `BULK_MIN = 512`. Bu eşiği aşan küme
+   dosyaya **hemen yazılmaz**; tutucuya devredilir (`AddOrSetValue` ile sonraki kümelerle
+   birleşir). Küçük kümeler artımsal kalır: tek satırlık yazımda tüm ağacı taramak kazanç
+   sağlamaz. `ATook=True` ise sözlüklerin sahipliği tutucuya geçer (çift `Free` yok).
+3. **`SortDixEntries`** — yalnız *yeni* girdiler için bottom-up merge sort: yerleşik girdiler
+   zaten ağaç sırasındadır, birleştirme O(N).
+4. **`RebuildDiskIdxBulk`** — (a) yerleşik girdiler `Tree.All` ile sıralı okunur, (b) silinenler
+   atlanır, (c) yeni girdiler sıralanıp iki sıralı dizi `CompareEntries` ile **O(N) birleştirilir**,
+   (d) ağaç `Tree.BuildSorted` ile sıfırdan yazılır.
+5. **`FlushDiskIdxOnCommit`** — `if h.BulkOps <> nil then RebuildDiskIdxBulk(...) else h.Tree.Commit;`
+
+**Semantik korundu:** aynı son-durum kümesi, aynı sıralama kuralı (`Holder.Cmp`), aynı damga/imza
+(`Signature`), mevcut peek/damga guard'ı ve `SyncOnCommit` ataması. Küme **commit anında, heap
+commit'i başarılı olduktan sonra** uygulanır; rollback/çökme durumunda dosyaya hiçbir şey
+yazılmamış olur (tutucular atılır).
+
+### Çökme güvenliği (bu düzeltmenin açtığı boşluk, kapatıldı)
+
+Toplu yol `Tree.Commit`'i **çağırmadığı** için `disk_index_crash` kapısının `prepage` /
+`midpages` / `postpage` çökme kancaları hiç tetiklenmiyordu (kapı `CHILD SURVIVED` +
+`builds=0` ile kırmızıya döndü — test gevşetilmedi). Kancalar `TVDbDiskIdx.BuildSorted` yoluna
+taşındı: ilk sayfa yazımından sonra `DIX_CRASH_MID_PAGES`, sayfa yazımından önce
+`DIX_CRASH_PRE_PAGE`, meta yazımından önce `DIX_CRASH_POST_PAGE` (boş tablo yolu dahil).
+Yani **toplu yeniden inşa da aynı çökme matrisine tabi**; kapı yine 56/56 PASS.
+
+### Yan bulgu kapanışı (test altyapısı, gevşetme değil)
+
+`writer_reservation_liveness` eşzamanlılık kapısı, yazmalar hızlanınca kırmızıya döndü: ebeveyn
+işi çocuğun süreç açılışından (~50 ms) önce bitiyor, ölçülen örtüşme negatife düşüyordu
+(`ortusme_ms=-46/-47`). Eşik **düşürülmedi**; eşzamanlılık deterministik hale getirildi: çocuk
+yazmaya başladığında `cocuk_basladi.flag` yazar, ebeveyn kendi turlarına başlamadan bu bayrağı
+bekler (`WaitFlag`, 30 s). Yeni kontrol `*_cocuk_yazmaya_basladi` eklendi → 62 kontrol, 0 FAIL.
+
+### Yeşil kanıt
+
+| Ölçüm (100k, profil B, elma-elma) | Önce | Sonra |
+|---|---|---|
+| `update` | 2.528.487 µs | **671.242 µs** (3,8x) |
+| `delete` | 256.356 µs | 296.277 µs |
+| `bulk_insert` | 518.744 µs | 530.137 µs |
+| `tx_commit` | 28.380 µs | 28.484 µs |
+
+Profil A'da `update` 669.082 µs. SQLite aynı koşuda 26.095 µs → oran **~97x → ~25,6x**.
+İzli ölçümde 3,44 s → 0,636-0,668 s ile tutarlı.
+
+### Kalan maliyet (kapatılmadı, dürüst sınır)
+
+1. **Skiplist uygulaması ~250 ms** — kanonik *bellek* indeksi; ertelenmedi (okuma yolu bekleyen
+   kümeden beslenir, atlanırsa "pending" semantiği değişirdi).
+2. **`Tree.All` ~150 ms** — 100k girdiyi string'lere çözmek. Sayfa ikilisi (binary) kopyalayan bir
+   yol tasarım değişikliği gerektirir.
+3. **`BuildSorted` 20-35 ms**.
+4. Kalan ~25x farkın büyük kısmı SQLite'ın B-tree sayfa düzenini yerinde güncellemesinden gelir;
+   VDB'nin "tek dosya + ayrı `.dix` + damga guard'ı" sözleşmesini koruyarak bunu kapatmak ayrı bir
+   tasarım işidir.
+
+**Kalıcı kapı:** `tests/update_path/upd_path.lpr` (104. kapı): **55 kontrol, zamanlama eşiği yok**.
+Kapsam: U0 kurulum, U1 tüm satırların anahtarı değişir (yeni anahtar indekste, eskisi gitti),
+U2 tek tx'te iki toplu UPDATE (yalnız son değer kalır), U3 toplu UPDATE + ROLLBACK, U4 toplu +
+`BULK_MIN` altı küçük ifade aynı tx'te (kuyruk birleştirme), U5 toplu UPDATE + toplu DELETE
+(hayalet girdi yok), U6 UNIQUE toplu çakışma → hata + rollback + tutarlılık, U7 kapat/aç
+kalıcılığı, U8 iki oturum (B'nin toplu commit'i taze oturumda doğru okunur, A'nın heap görünümü
+taze), U9 indeks = heap süpürme.
+**Adlandırma notu:** bu makinede `update*` ile başlayan exe adları çalıştırılamıyor
+(RC=126 "Permission denied"), bu yüzden kaynak `upd_path.lpr`, exe `upd_path`.
+
+### AÇIK BULGU (P4'ün parçası değil, P5 adayı) — yabancı commit sonrası bellekte indeks bayat
+
+Bir oturum indeksini ısıttıktan sonra **başka** oturum commit ederse, ilk oturumun **bellek**
+indeksi geçersiz kılınmıyor: indeksli okuma eski sonucu (0 satır) verirken heap taraması yeni
+değeri (300 satır) görüyor — sessiz eksik satır.
+
+- **Kanıt:** `build/s9/p4_diag` senaryo 6, tek satırlık **artımsal** yazma
+  (`UPDATE u SET g = 8 + 1000 WHERE id = 3008`): A ısınma `g=8 → 600`; B commit; A indeks
+  `g=1008 → 0`, A indeks `g=8 → 600`, heap'te `pk 3008 g=1008`.
+- **P4 ile ilgisi yok:** aynı davranış `BULK_MIN` çok altındaki artımsal yolda da oluşuyor.
+- **Sebep:** okuma yolu önce oturum içi skiplist'i kullanıyor; disk ağacının damga guard'ı yalnız
+  disk ağacı okunduğunda devreye giriyor, yabancı commit bellekteki indeksi geçersiz kılmıyor.
+- **Kapsam:** `tests/update_path` bunu *kapı olarak* ölçmez (kapı P4'e ait olanı ölçer: taze
+  oturumda indeks = heap). Bu bulgu **kapatılmadı**; ayrı bir düzeltme gerektirir.
+
+---
+
 ## Ölçüm kapsamı dışında kalanlar (bilgi)
 
 - **10M ölçek koşulmadı** (gerekçe: rapor §9). PASS sayılmıyor.

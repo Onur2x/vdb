@@ -92,12 +92,13 @@ stale_image_guard,PASS,8,0,0,0
 stream_spill,PASS,31,0,0,0
 subquery_in,PASS,15,0,0,0
 txn_limit,PASS,18,0,0,0
+update_path,PASS,55,0,0,0
 wal_crash,PASS,41,0,0,0
 wal_db_id,PASS,12,0,0,0
 wal_limit,PASS,19,0,0,0
 wal_recovery,PASS,27,0,0,0
 write_path,PASS,20,0,0,0
-writer_reservation_liveness,PASS,60,0,0,0
+writer_reservation_liveness,PASS,62,0,0,0
 fixtures_openssl,SKIP,0,0,0,0
 pg_client_matrix,SKIP,1,0,6,0
 selftest_openssl,SKIP,0,0,0,0
