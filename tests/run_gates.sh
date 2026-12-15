@@ -160,6 +160,17 @@ build_gate close_path      "$ROOT/tests/close_path/close_path.lpr"
 # 55 kontrolle dogrular. NOT: exe adi `update...` ile baslayamaz (Windows'ta
 # "Permission denied"), bu yuzden kaynak `upd_path.lpr`.
 build_gate update_path      "$ROOT/tests/update_path/upd_path.lpr"
+
+# SKILL22 (P5): yabanci commit sonrasi oturum ici bellek indeksinin bayat
+# kalmasi. A oturumu indeksi isitir; B oturumu TEK SATIRLIK ya da TOPLU bir
+# UPDATE yapip commit eder. Eski kodda A'nin indeksli okumasi eski sinifi
+# DONDURMAYA DEVAM EDIYORDU (indeks 600, heap 599) ve yeni sinifi hic
+# gormuyordu (indeks 0, heap 1): sessiz eksik/fazla satir. Kapi AYNI oturumda
+# indeks == heap esitligini, sinif toplamini, kendi commit'i sonrasi damga
+# tazelenmesini ve taze oturumu dogrular. (P4 oncesi kodda da vardi; P4
+# yalniz toplu yolu degistirdigi icin hatayi gormedi.)
+build_gate stale_idx      "$ROOT/tests/stale_idx/stale_idx.lpr"
+
 build_gate perf_baseline  "$ROOT/tests/perf_baseline/perf_baseline.lpr"
 build_gate single_file    "$ROOT/tests/single_file/single_file.lpr"
 build_gate region_stream  "$ROOT/tests/region_stream/region_stream.lpr"
@@ -385,6 +396,7 @@ run_gate write_path      "$WORK/write_path"      write_path
 run_gate bulk_insert     "$WORK/bulk_insert"     bulk_insert
 run_gate close_path      "$WORK/close_path"      close_path
 run_gate update_path     "$WORK/update_path"     upd_path
+run_gate stale_idx       "$WORK/stale_idx"       stale_idx
 run_gate perf_baseline  "$WORK/perf_baseline"  perf_baseline
 run_gate single_file    "$WORK/single_file"    single_file
 run_gate region_stream  "$WORK/region_stream"  region_stream

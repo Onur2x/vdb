@@ -88,6 +88,7 @@ sql_matrix,PASS,61,0,0,0
 sql_memory,PASS,55,0,0,0
 sql_scale,PASS,34,0,0,0
 sql_stubs,PASS,25,0,0,0
+stale_idx,PASS,22,0,0,0
 stale_image_guard,PASS,8,0,0,0
 stream_spill,PASS,31,0,0,0
 subquery_in,PASS,15,0,0,0

@@ -1,9 +1,9 @@
 # Açık Sorunlar — VDB V3
 
-**Tarih:** 2026-12-13 (revizyon: 2026-12-14, P3 kapanış yolu)
-**Kod tabanı:** `daa990a34168410d379599a9b272ac349e332644` (teşhis tabanı; düzeltmeler sonrası HEAD `29ca4ba` + P3 çalışma ağacı)
-**Kaynak:** `docs/finalization/SQLITE_BENCHMARK_REPORT.md` (§4 AŞAMA 2, §14 yazma yolu, §15 toplu yazma, §16 kapanış) ve tam kapı koşusu
-(**103 kapı → 99 PASS, 4 SKIP, 0 FAIL** — `build/s9/gates_full14.log`, bkz.
+**Tarih:** 2026-12-13 (revizyon: 2026-12-15, P5 bellek indeksi damgası)
+**Kod tabanı:** `daa990a34168410d379599a9b272ac349e332644` (teşhis tabanı; düzeltmeler sonrası HEAD `c40fcd6` + P5 çalışma ağacı)
+**Kaynak:** `docs/finalization/SQLITE_BENCHMARK_REPORT.md` (§4 AŞAMA 2, §14 yazma yolu, §15 toplu yazma, §16 kapanış, §17 UPDATE yolu, §18 bellek indeksi damgası) ve tam kapı koşusu
+(**105 kapı → 101 PASS, 4 SKIP, 0 FAIL** — `build/s9/gates_full17.log`, bkz.
 `docs/finalization/FINAL_AUDIT_REPORT.md` revizyon bloğu ve `gate_summary.csv`).
 SKIP listesi: `pg_client_matrix`, `fixtures_openssl`, `selftest_openssl`, `tls_client`.
 
@@ -778,20 +778,95 @@ taze), U9 indeks = heap süpürme.
 **Adlandırma notu:** bu makinede `update*` ile başlayan exe adları çalıştırılamıyor
 (RC=126 "Permission denied"), bu yüzden kaynak `upd_path.lpr`, exe `upd_path`.
 
-### AÇIK BULGU (P4'ün parçası değil, P5 adayı) — yabancı commit sonrası bellekte indeks bayat
+### KAPANDI (P5) — yabancı commit sonrası bellek indeksi bayatlığı
 
-Bir oturum indeksini ısıttıktan sonra **başka** oturum commit ederse, ilk oturumun **bellek**
-indeksi geçersiz kılınmıyor: indeksli okuma eski sonucu (0 satır) verirken heap taraması yeni
-değeri (300 satır) görüyor — sessiz eksik satır.
+Bu bölüm P4 turunda **açık bulgu** olarak kaydedilmişti; P5 turunda kök nedeni bulunup
+kapatıldı (aşağıdaki P5 bölümü). Kısa özet: bir oturum indeksini ısıttıktan sonra **başka**
+oturum commit ederse, ilk oturumun bellek indeksi bayat kalıyordu (indeks 0 satır, heap 300
+satır — sessiz eksik satır). Kanıt `build/s9/p4_diag` senaryo 6: A ısınma `g=8 → 600`; B commit;
+A indeks `g=1008 → 0`, A indeks `g=8 → 600`, heap `pk 3008 g=1008`. Kalıcı kapı artık
+`tests/stale_idx` (105. kapı).
 
-- **Kanıt:** `build/s9/p4_diag` senaryo 6, tek satırlık **artımsal** yazma
-  (`UPDATE u SET g = 8 + 1000 WHERE id = 3008`): A ısınma `g=8 → 600`; B commit; A indeks
-  `g=1008 → 0`, A indeks `g=8 → 600`, heap'te `pk 3008 g=1008`.
-- **P4 ile ilgisi yok:** aynı davranış `BULK_MIN` çok altındaki artımsal yolda da oluşuyor.
-- **Sebep:** okuma yolu önce oturum içi skiplist'i kullanıyor; disk ağacının damga guard'ı yalnız
-  disk ağacı okunduğunda devreye giriyor, yabancı commit bellekteki indeksi geçersiz kılmıyor.
-- **Kapsam:** `tests/update_path` bunu *kapı olarak* ölçmez (kapı P4'e ait olanı ölçer: taze
-  oturumda indeks = heap). Bu bulgu **kapatılmadı**; ayrı bir düzeltme gerektirir.
+---
+
+## P5 — Yabancı commit sonrası oturum içi bellek indeksi bayat — **DÜZELTİLDİ**
+
+**Etki (ölçülen):** İndeksli okuma **sessizce yanlış** sonuç veriyordu: aynı oturumda, yabancı
+bir commit'ten sonra `SELECT COUNT(*) ... WHERE g = 1008` indeks yoluyla **0**, heap taraması
+**300** döndürüyordu. Veri kaybı yok; ama uygulama eski/eksik satır kümesi görüyordu. Bu, P4'ten
+önce de vardı (`BULK_MIN` altındaki artımsal yolda da oluşuyor).
+
+**Kök neden:** `TryGetIdxSource` ve `TryGetMemIndex`, oturum içi `FSkipIdx` (skiplist) ve
+`FMemIdx` (dizi ön belleği) kopyalarını **hiçbir damga kontrolü yapmadan** döndürüyordu.
+Disk ağacının damga/imza guard'ı (`DixStampOk`) yalnız disk ağacı okunduğunda devreye giriyor;
+yabancı commit `.gen` kapsam damgasını artırıyor ama oturum içi kopyaları geçersiz kılmıyordu.
+Yani kopyaların *hangi heap durumuna* ait olduğu tutulmuyordu.
+
+### Düzeltme (KALICI) — kopyalar `.gen` damgasına bağlanır
+
+`VDbTable.pas`:
+
+1. **`FMemStamp: TDictionary<Int64, Int64>`** — `IdxKey` → kopyanın kurulduğu andaki `.gen`
+   kapsam damgası. `Create`'te kurulur, `Destroy`'da serbest bırakılır.
+2. **`NoteMemIdxStamp(k)` / `DropMemIdxStamp(k)`** — damga yaz/sil. `DropMemIdxStamp` kendi
+   içinde `FIdxCs` alır (bu yüzden `FIdxCs` tutulurken çağrılmaz).
+3. **Okuma yolu guard'ı** — `TryGetIdxSource` ve `TryGetMemIndex` damgayı karşılaştırır
+   (`IndexStamp(TableId)`; `FKvB = nil` ise 0). Uyuşmazsa `FSkipIdx` girdisi `_Release` edilir,
+   `FMemIdx` / `FMemStamp` temizlenir ve disk yolu (kendi guard'ı ile) ya da yeniden inşa
+   devreye girer.
+4. **Damga yazımı** — `SetIdxSkipFromEntries` kopyayı kurduğu damgayı yazar;
+   `TryGetMemIndex`'in skiplist'ten malzeme ettiği dizi de güncel damgaya bağlanır.
+5. **Kendi commit'imizde tazeleme** — `FlushDiskIdxOnCommit` damgayı tazeler; ayrıca
+   `RefreshMemIdxStamps` (`CommitBatch` içinde, heap commit'inden sonra) bellekteki kopyaların
+   damgasını tazeler. Aksi halde her kendi commit'imizden sonra gereksiz disk yoluna düşülürdü.
+
+**Semantik:** indexli okuma artık **her zaman** heap ile aynı satır kümesini verir; bayat kopya
+atılır, doğru kaynak (disk ya da yeniden inşa) devreye girer.
+
+### Kırmızı → yeşil kanıt
+
+| Kanıt | Eski kod (`c40fcd6`) | Yeni kod |
+|---|---|---|
+| `tests/stale_idx` (22 kontrol) | **14 PASS, 8 FAIL** (S1b indeks=600/heap=599; S1c 0/1; S2b 600/300; S2c 0/3000; S3a/S3b 0/3000) | **22 PASS, 0 FAIL** |
+| `p4_diag` senaryo 6 | A indeks `g=1008 → 0`, `g=8 → 600` | `1` ve `599` (heap ile aynı) |
+
+### Regresyon turunda yakalanan gerçek performans kusuru (düzeltildi)
+
+P5'in ilk hali `index_rollback` kapısını **kırmızıya düşürdü**: `R9 tek satır rollback p50 < 5 ms`
+→ **78-94 ms** (eski kod 0 ms). Kök neden: `ApplyOpsT` bekleyen işlemleri skiplist'e uyguladıktan
+sonra damgayı *siliyordu*; damga bulunamayınca okuma yolu her seferinde O(n) yeniden inşa
+yapıyor, bu da undo günlüğünü geçersiz kılıp ROLLBACK'i tam yeniden inşa yoluna düşürüyordu.
+Düzeltme: (a) `ApplyOpsT` damgayı **korur** (`NoteMemIdxStamp`) — skiplist orada tam günceldir,
+yalnız dizi kopyası bayattır; (b) kendi commit'imizde `RefreshMemIdxStamps`.
+
+İkinci turda damga korunurken **ROLLBACK doğruluğu** bozuldu (`45 PASS, 8 FAIL`: R1/R2/R4/R6 —
+"a='a1'" 1 satır yerine 0 satır). Kök neden `AbortBatch`: başarılı `IdxUndoApply`'den sonra
+`DropMemIdxStamp` çağrılıyordu; damga düşünce sonraki okuma hem diziyi hem **geri alınmış
+skiplist'i** atıyor, `FEngCs` tutulurken yeniden inşa da yapılamadığı için **boş indeks**
+sunuluyordu. Düzeltme: `AbortBatch` damgayı **düşürmez** (undo sonrası heap tx öncesi durumdadır,
+yani damganın temsil ettiği durumdadır); yalnız bayat dizi kopyası (`FMemIdx.Remove`) atılır.
+
+### Yeşil kanıt (nihai, debug izleri temizlendikten sonra)
+
+| Kapı | Sonuç |
+|---|---|
+| `tests/stale_idx` | **22 PASS, 0 FAIL** |
+| `tests/index_rollback` | **53 PASS, 0 FAIL**, `p50=0 ms` (3000 → 30000 satır büyümesi yok) |
+| `tests/update_path` | 55 PASS, 0 FAIL (U8d/U9 indeks=heap=300) |
+| `reg_p4a` (write_path, bulk_insert, close_path) | 20/0, 12/0, 17/0 |
+| `p1a_reg` (11 kapı) | wal_recovery 27/0, multi_writer 12/0, wal_crash PASS, kv_wal PASS, sql_matrix 61/0, sql_differential 33/0, btree_integrity 152/0, page_integrity 14/0, wal_db_id 12/0, events_delivered 81/0 |
+| `skill15_chk` / `pkagg` | 345/0 / 14/0 |
+| **Tam suite (`gates_full17`)** | **105 kapı: 101 PASS, 4 SKIP, 0 FAIL** — `checks_pass=4026`, `checks_fail=0` |
+
+**Kalıcı kapı:** `tests/stale_idx/stale_idx.lpr` (105. kapı, **22 kontrol, zamanlama eşiği yok**):
+S0 kurulum; S1 yabancı **tek satırlık** commit sonrası A'nın indeksli sayımı heap ile aynı
+(eski sınıf 599, yeni sınıf 1); S2 yabancı **toplu** commit (3000 satır, `BULK_MIN` üstü) sonrası
+aynı; S3 A'nın **kendi** commit'i damgayı tazeler (doğruluk korunur); S4 kapat/aç; S5 tüm
+sınıfların indeks toplamı = satır sayısı (çift/kayıp girdi yok).
+
+**Kalan maliyet:** yabancı commit sonrası ilk indeksli okuma, kopyayı yeniden kurmak zorundadır
+(disk ağacından okuma ya da yeniden inşa). Bu, doğruluk için kaçınılmaz; sıcak yolda ek maliyet
+yok (damga eşitse kopya kullanılır).
 
 ---
 

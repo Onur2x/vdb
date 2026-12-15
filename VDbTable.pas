@@ -462,6 +462,11 @@ type
     FById: TDictionary<Word, string>;
     FMemIdx: TDictionary<Int64, TIdxEntries>; // IdxKey -> SIRALI girisler (cache)
     FSkipIdx: TDictionary<Int64, TIdxSkip>;   // H3: kanonik skiplist indeksleri
+    // P5: oturum ici bellek indeksi HANGI heap durumuna ait? Deger, indeks
+    // kuruldugunda okunan `.gen` kapsam damgasidir. Yabanci bir commit bu
+    // damgayi artirir; okuma yolunda karsilastirilir ve bayat girdi atilir.
+    // Aksi halde bayat skiplist sessiz eksik satir uretir (bkz. OPEN_ISSUES P5).
+    FMemStamp: TDictionary<Int64, Int64>;     // IdxKey -> son gorulen damga
     FIdxOps: TDictionary<Int64, TList<TIdxOp>>;         // sirali bekleyen islemler
     FIdxCtype: TDictionary<Int64, Byte>;                // indeks kolon tipi
     // SKILL12: kalici disk indeksleri. Anahtar IdxKeyPos; deger yasam
@@ -851,6 +856,12 @@ type
     procedure FreeIdxPend;
     procedure FlushIdxPending(const k: Int64);
     procedure SetIdxSkipFromEntries(const k: Int64; const E: TIdxEntries);
+    // P5: oturum ici indeks kopyasini guncel `.gen` damgasina baglar.
+    // Yabanci commit damgayi artirinca TryGetIdxSource kopyayi atar.
+    procedure NoteMemIdxStamp(const k: Int64);
+    procedure DropMemIdxStamp(const k: Int64);
+    // P5: kendi commit'imizden sonra TUM damgalari tazele (O(anahtar)).
+    procedure RefreshMemIdxStamps;
     // SKILL12: kalici disk indeksi. Yol adi k'ya baglidir; dosya yoksa,
     // damgasi guncel degilse veya imzasi tanimla uyusmuyorsa
     // TryOpenDiskIdx False doner ve cagiran BELLEK yoluna duser.
@@ -6335,6 +6346,7 @@ begin
   FById := TDictionary<Word, string>.Create;
   FMemIdx := TDictionary<Int64, TIdxEntries>.Create;
   FSkipIdx := TDictionary<Int64, TIdxSkip>.Create;
+  FMemStamp := TDictionary<Int64, Int64>.Create;
   FFunctions := TDictionary<string, TFunctionDef>.Create;
   FProcedures := TDictionary<string, TFunctionDef>.Create;
   FTriggers := TDictionary<string, TTriggerDef>.Create;
@@ -6441,6 +6453,7 @@ begin
   FreeDiskIdx;      // SKILL12: acik disk agaclari birakilir (commit ETMEZ)
   FDiskIdx.Free;    // SKILL12: sozluk nesnesi
   FMemIdx.Free;
+  FMemStamp.Free;
   FreeIdxPend;      // TList'leri serbest birakir
   FIdxOps.Free;
   FIdxCtype.Free;
@@ -8130,6 +8143,14 @@ begin
   except
     on E: Exception do NotePost('disk indeksi yazimi', E);
   end;
+  // P5: commit `.gen`i ilerletti. Oturum ici kopyalar commit edilen her seyi
+  // zaten icerdigi icin yeni damgada gecerlidir; tazelemek commit sonrasi
+  // gereksiz O(n) yeniden insayi onler. (Yabanci commit burada tazelenmez.)
+  try
+    RefreshMemIdxStamps;
+  except
+    on E: Exception do NotePost('bellek indeksi damgasi', E);
+  end;
   // SKILL12: islem icinde kurulan indeksler (DDL batch'i) ertelenmisti;
   // simdi diske yazilir. Sira: once heap damgasi ilerledi, sonra agac.
   try
@@ -8214,6 +8235,14 @@ begin
       for i := 0 to touched.Count - 1 do
       begin
         FMemIdx.Remove(touched[i]);   // dizi cache'i bayat
+        { P5: DAMGA DUSURULMEZ. IdxUndoApply basarili olduysa skiplist
+          degisikligi geri almis ve tx ONCESI heap durumuna donmustur; bu
+          durum da damganin temsil ettigi durumdur. Damgayi burada dusurmek
+          skiplist'i de gecersiz saydiriyordu: sonraki okuma hem dizi hem
+          skiplist'i atiyor, FEngCs tutulurken yeniden insa da yapilamadigi
+          icin BOS indeks sunuluyordu (index_rollback R1/R2/R4 kirildi:
+          "a='a1'" 1 satir yerine 0 satir). Yalniz dizi kopyasi bayattir;
+          skiplist bir sonraki okumada ondan yeniden malzeme edilir. }
         RemoveDirty(touched[i]);
       end;
       if done then
@@ -11038,6 +11067,7 @@ begin
   FIdxCs.Enter;   // B-02: kisa temizlik; insa kilit DISINDA
   try
     FMemIdx.Clear;
+    if FMemStamp <> nil then FMemStamp.Clear;   // P5
     FreeIdxSkips;
     FreeIdxPend;
   finally
@@ -11522,6 +11552,7 @@ begin
       begin
         DropIdxPend(IdxKey(t.TableId, nt.Idx[i].Col));
         FMemIdx.Remove(IdxKey(t.TableId, nt.Idx[i].Col));
+        DropMemIdxStamp(IdxKey(t.TableId, nt.Idx[i].Col));
         if FSkipIdx.ContainsKey(IdxKey(t.TableId, nt.Idx[i].Col)) then
         begin
           FSkipIdx[IdxKey(t.TableId, nt.Idx[i].Col)]._Release;   // R1
@@ -12248,7 +12279,13 @@ begin
     // dosyaya hicbir sey gitmedigi icin yarim kalan islem kalici olmaz.
     if FDiskIdx.TryGetValue(k, dh) then
       ApplyOpsToDisk(k, dh, lastOp, oldKeys, took);
-    FMemIdx.Remove(k);   // dizi cache'i bayat
+    FMemIdx.Remove(k);   // dizi (entries) kopyasi bayat
+    { P5: SKIPLIST TAM GUNCEL — bekleyen islemler yukarida bu anahtara
+      uygulandi. Yalniz dizi kopyasi atilir; DAMGA KORUNUR. Once burada
+      damga da siliniyordu ve okuma yolu damgayi bulamadigi icin her
+      okumada O(n) yeniden insa yapiyordu (olculdu: 30k satirda tek satir
+      rollback dongusu p50 0 ms -> 94 ms). }
+    NoteMemIdxStamp(k);
     if not took then
     begin
       lastOp.Free;
@@ -13026,6 +13063,10 @@ begin
                 h.Tree.Commit;
               h.Mutated := False;
               h.BaseStamp := stamp;   // dosya artik bu damgada
+              // P5: kendi commit'imiz `.gen`'i artirdi; oturum ici
+              // kopyalarin damgasi TAZELENIR ki her commit'ten sonra
+              // gereksiz yere disk yoluna dusulmesin.
+              FMemStamp.AddOrSetValue(lst[i], stamp);
             except
               // Yazilamadi: dosya eski damgasinda kalir, yani gecersizdir;
               // sonraki okuma indeksi veriden yeniden insa eder. Sessiz
@@ -13074,9 +13115,15 @@ var
   sk, old: TIdxSkip;
   ct: Byte;
   cts: TByteArray;
+  st: Int64;   // P5: bu kopyanin ait oldugu heap durumu
 begin
   // B-02: IdxCtypesByKey -> GetTable cagirir; FIdxCs TUTULMADAN hesaplanir.
   cts := IdxCtypesByKey(k);
+  // P5: damga FIdxCs DISINDA cozulur (mmap okumasi, kilit gerekmez).
+  if FKvB = nil then
+    st := 0
+  else
+    st := IndexStamp(Word(k shr 32));
   FIdxCs.Enter;
   try
     if Length(cts) = 0 then
@@ -13099,9 +13146,70 @@ begin
   try
     if FSkipIdx.TryGetValue(k, old) then old._Release;   // R1
     FSkipIdx.AddOrSetValue(k, sk);
+    FMemStamp.AddOrSetValue(k, st);   // P5: kopya bu damgaya ait
   finally
     FIdxCs.Leave;
   end;
+end;
+
+procedure TVTableDb.NoteMemIdxStamp(const k: Int64);
+var
+  st: Int64;
+begin
+  if FMemStamp = nil then Exit;
+  if FKvB = nil then
+    st := 0
+  else
+    st := IndexStamp(Word(k shr 32));
+  FIdxCs.Enter;
+  try
+    if FMemStamp <> nil then
+      FMemStamp.AddOrSetValue(k, st);
+  finally
+    FIdxCs.Leave;
+  end;
+end;
+
+procedure TVTableDb.DropMemIdxStamp(const k: Int64);
+begin
+  if FMemStamp = nil then Exit;
+  FIdxCs.Enter;
+  try
+    if FMemStamp <> nil then
+      FMemStamp.Remove(k);
+  finally
+    FIdxCs.Leave;
+  end;;
+end;
+
+{ P5: kendi commit'imiz `.gen` kapsam damgasini artirir. O anda oturum ici
+  kopyalar bu oturumun GUNCEL gorunumuyle aynidir (commit edilen her sey
+  zaten kopyanin icinde) ve yeni damgada GECERLIDIR. Damgalari topluca
+  tazelemek, commit'ten sonra her indeksli okumada O(n) yeniden insayi
+  onler. YALNIZCA `.gen`i bizim commit'imiz artirdiginda cagrilir; yabanci
+  commit'te damgalar ESKI kalir ve okuma yolu kopyayi atar. }
+procedure TVTableDb.RefreshMemIdxStamps;
+var
+  keys: TArray<Int64>;
+  k: Int64;
+  i: Integer;
+begin
+  if FMemStamp = nil then Exit;
+  // Anahtarlar kilit ALTINDA toplanir, IndexStamp kilit DISINDA cozulur.
+  FIdxCs.Enter;
+  try
+    SetLength(keys, FMemStamp.Count);
+    i := 0;
+    for k in FMemStamp.Keys do
+    begin
+      keys[i] := k;
+      Inc(i);
+    end;
+  finally
+    FIdxCs.Leave;
+  end;
+  for i := 0 to High(keys) do
+    NoteMemIdxStamp(keys[i]);
 end;
 
 function TVTableDb.IdxSourceReady(TableId: Word; ColIdx: Integer): Boolean;
@@ -13137,6 +13245,8 @@ var
   needFlush, hasSkip, hasMem, hasCt: Boolean;   // B-02
   ctypes: TByteArray;      // SKILL12
   ct: Byte;                // SKILL12
+  memStamp, wasStamp: Int64;   // P5
+  sk0: TIdxSkip;               // P5
 begin
   Result := False;
   Src.Keep := nil;   // R1: managed alan; cagiran serbest birakmaz
@@ -13166,13 +13276,34 @@ begin
   if needFlush then
     FlushIdxPending(k);
 
+  // P5: oturum ici indeks YALNIZCA kuruldugu heap durumu icin gecerlidir.
+  // Baska bir oturum commit edince `.gen` kapsam damgasi artar; damga
+  // karsilastirilmadan FSkipIdx/FMemIdx kullanilirsa indeksli okuma ESKI
+  // sonucu (sessiz eksik satir) dondururken heap yeni veriyi gorur.
+  // Uyusmazlikta oturum ici kopyalar atilir ve disk yolu (kendi damga
+  // guard'i ile) devreye girer.
+  if FKvB = nil then
+    memStamp := 0
+  else
+    memStamp := IndexStamp(TableId);
   hasSkip := False;
   hasMem := False;
   FIdxCs.Enter;
   try
-    hasSkip := FSkipIdx.TryGetValue(k, sk);
-    if not hasSkip then
-      hasMem := FMemIdx.TryGetValue(k, e);
+    if (not FMemStamp.TryGetValue(k, wasStamp)) or (wasStamp <> memStamp) then
+    begin
+      if FSkipIdx.TryGetValue(k, sk0) then
+        sk0._Release;
+      FSkipIdx.Remove(k);
+      FMemIdx.Remove(k);
+      FMemStamp.Remove(k);
+    end
+    else
+    begin
+      hasSkip := FSkipIdx.TryGetValue(k, sk);
+      if not hasSkip then
+        hasMem := FMemIdx.TryGetValue(k, e);
+    end;
   finally
     FIdxCs.Leave;
   end;
@@ -13338,6 +13469,8 @@ var
   needFlush, hasMem, hasSkip: Boolean;   // B-02
   sk: TIdxSkip;
   a: TVDbSkipEntryArray;
+  memStamp, wasStamp: Int64;   // P5
+  sk0: TIdxSkip;               // P5
 begin
   // R-22 Full: bu kolon uzerindeki NORMAL indekslerden biri INVALID ise
   // (concurrent insa suruyor / yarida kaldi) indeks OKUNMAZ ve bekleyen
@@ -13364,13 +13497,31 @@ begin
   if needFlush then
     FlushIdxPending(k);
 
+  // P5: bellek kopyasi yalnizca kuruldugu heap durumu icin gecerlidir
+  // (bkz. TryGetIdxSource aciklamasi). Yabanci commit sonrasi bayat kopya
+  // atilir; aksi halde indeksli okuma sessiz eksik satir dondururdu.
+  if FKvB = nil then
+    memStamp := 0
+  else
+    memStamp := IndexStamp(TableId);
   hasMem := False;
   hasSkip := False;
   FIdxCs.Enter;
   try
-    hasMem := FMemIdx.TryGetValue(k, Entries);
-    if not hasMem then
-      hasSkip := FSkipIdx.TryGetValue(k, sk);
+    if (not FMemStamp.TryGetValue(k, wasStamp)) or (wasStamp <> memStamp) then
+    begin
+      if FSkipIdx.TryGetValue(k, sk0) then
+        sk0._Release;
+      FSkipIdx.Remove(k);
+      FMemIdx.Remove(k);
+      FMemStamp.Remove(k);
+    end
+    else
+    begin
+      hasMem := FMemIdx.TryGetValue(k, Entries);
+      if not hasMem then
+        hasSkip := FSkipIdx.TryGetValue(k, sk);
+    end;
   finally
     FIdxCs.Leave;
   end;
@@ -13392,6 +13543,7 @@ begin
     finally
       FIdxCs.Leave;
     end;
+    NoteMemIdxStamp(k);   // P5: dizi kopyasi guncel damgaya baglanir
     hasMem := True;
   end;
   if (not hasMem) and (not EngGateHeldNow) then
@@ -13447,6 +13599,7 @@ begin
     finally
       FIdxCs.Leave;
     end;
+    NoteMemIdxStamp(k);   // P5
     hasMem := True;
   end;
   Result := hasMem;
@@ -13679,6 +13832,7 @@ begin
         FIdxCs.Enter;   // B-02
         try
           FMemIdx.Remove(kk);
+          DropMemIdxStamp(kk);
           if FSkipIdx.ContainsKey(kk) then
           begin
             FSkipIdx[kk]._Release;   // R1
@@ -14037,6 +14191,7 @@ begin
     for j := 0 to High(t.Idx) do
     begin
       FMemIdx.Remove(IdxKey(t.TableId, t.Idx[j].Col));
+      DropMemIdxStamp(IdxKey(t.TableId, t.Idx[j].Col));
       if FSkipIdx.ContainsKey(IdxKey(t.TableId, t.Idx[j].Col)) then
       begin
         FSkipIdx[IdxKey(t.TableId, t.Idx[j].Col)]._Release;   // R1

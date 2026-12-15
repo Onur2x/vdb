@@ -1161,3 +1161,52 @@ UPDATE'teki fark bir çırpıda 97x'ten 25,6x'e indi; **kapanmadı**.
 - Kalan fark esas olarak SQLite'ın B-tree sayfasını **yerinde** güncellemesinden gelir; VDB'nin
   "tek dosya + ayrı `.dix` + damga guard'ı" sözleşmesi korunarak kapatılması ayrı bir tasarım işi.
 
+## 18. P5 — oturum içi bellek indeksinin damgası (2026-12-15)
+
+Bu tur bir **performans** turu değil, **doğruluk** turudur. Ölçülen tek performans etkisi, P5'in ilk
+hâlinin yol açtığı gerçek regresyon ve onun kapanışıdır.
+
+### 18.1 Bulgu ve kanıt
+
+Aynı süreçte iki oturum açıldığında, A oturumu indeksi ısıttıktan sonra B'nin commit'i A'nın
+oturum içi kopyasını geçersiz kılmıyordu. Ölçülen durum (`build/s9/p4_diag` senaryo 6, 6000 satır,
+`ix_u_g`): B `UPDATE u SET g = 1008 WHERE id = 3008` commit ettikten sonra A'nın indeksli
+sayımı `g=1008 → 0`, `g=8 → 600`; heap ise `1` ve `599`. Yani **indeksli okuma sessizce eksik
+satır döndürüyordu**. Kalıcı kapı `tests/stale_idx` bu durumu 22 kontrolle ölçer; eski kod
+`c40fcd6` üzerinde **14 PASS / 8 FAIL**, düzeltmeyle **22 PASS / 0 FAIL**.
+
+### 18.2 Regresyon turunda yakalanan gerçek performans kusuru
+
+Düzeltmenin ilk hâli damgayı `ApplyOpsT` içinde her uygulamada siliyordu. Sonuç: okuma yolu damgayı
+bulamayıp **her okumada** O(n) yeniden inşa ediyor, bu da undo günlüğünü geçersiz kılıp tek satırlık
+`ROLLBACK`'i tam yeniden inşa yoluna düşürüyordu.
+
+| Ölçüm (`tests/index_rollback`, R9) | Eski kod `c40fcd6` | P5 ilk hâli | P5 nihai |
+|---|---:|---:|---:|
+| tek satır rollback p50 | 0 ms | **78-94 ms** | **0 ms** |
+| p50, 3.000 satır | 0 ms | 15 ms | 0 ms |
+| `index_rollback` kapısı | 53/0 | **52/1** | **53/0** |
+
+İki ayrı düzeltme gerekti: (1) `ApplyOpsT` içinde damga **korunur** (yalnız dizi kopyası bayattır,
+skiplist orada tam günceldir), kendi commit'imizde damga `FlushDiskIdxOnCommit` + `RefreshMemIdxStamps`
+ile tazelenir; (2) `AbortBatch` içinde damga **düşürülmez** — `IdxUndoApply` başarılıysa heap tx
+öncesi durumdadır, yani tam olarak damganın temsil ettiği durumdur. İkinci madde olmadan rollback
+doğruluğu bozuluyordu (45 PASS / 8 FAIL; R1/R2/R4/R6).
+
+### 18.3 Nihai ölçüm ve kapılar
+
+- Tam suite: **105 kapı → 101 PASS, 4 SKIP, 0 FAIL**, `checks_pass=4026` (`build/s9/gates_full17.log`).
+- `tests/stale_idx`: 22/0 (yeni kalıcı kapı, 105.).
+- `tests/index_rollback`: 53/0, R9 p50 = 0 ms (P4 öncesiyle aynı).
+- `tests/update_path` (P4 kapısı): 55/0 — P4 kazancı korunuyor.
+- `bench_extra` / P4 bench sayıları bu turda **tekrar ölçülmedi**; sıcak yolda P5'in ek maliyeti
+  yoktur (damga yalnız kopya kurulurken/güncellenirken yazılır, okuma yolunda tek sözlük araması).
+
+### 18.4 Dürüst sınırlar (bu bölümün)
+
+- Yabancı commit'ten sonra **ilk** indeksli okuma kopyayı yeniden kurmak zorunda; bu O(n) bir
+  maliyettir ve kaçınılmazdır (doğru cevap için indeksin yeniden kurulması gerekir).
+- Damga `.gen` kapsamına bağlıdır; `.gen` artmadığı hâlde heap değişen bir yol varsa (bugün yok)
+  guard görmez. Bu varsayım `VDbPageStore.ReadGenScope/BumpGenScope` sözleşmesine dayanır.
+- P4'ten kalan `delete`/`tx_rollback` ~%10-16 farkı bu turda da ölçülmedi; açık kalem olarak duruyor.
+

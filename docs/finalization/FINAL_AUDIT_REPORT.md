@@ -112,6 +112,55 @@ extension 1.0, SHM 1
 > kanıt `build/s9/p4_diag` senaryo 6) → P5 adayı, kapatılmadı. P3'ten devam eden
 > tablo yıkımı ~21-23 ms (`FMemIdx` ~12-15 + `FreeIdxSkips` ~7-8) açık.
 >
+> ### REVİZYON 9 (2026-12-15, P5 bayat bellek indeksi düzeltmesi sonrası son koşu)
+>
+> P4 notundaki **"bayat bellek indeksi"** açık bulgusu kapatıldı. Ölçülen hata:
+> aynı süreçte A oturumu indeksi ısıttıktan sonra B'nin commit'i A'nın oturum içi
+> kopyasını geçersiz kılmıyordu → indeksli okuma **sessizce eksik satır**
+> döndürüyordu (6000 satırlık tabloda `g=1008 → 0` / `g=8 → 600`; heap `1` / `599`).
+> Kök neden: `TryGetIdxSource` ve `TryGetMemIndex` oturum içi kopyayı **hiçbir damga
+> kontrolü yapmadan** döndürüyordu; damga/imza guard'ı yalnız disk yolunda
+> (`DixStampOk`) vardı. Düzeltme: `FMemStamp` (IdxKey → `.gen` kapsam damgası);
+> okuma yolunda damga karşılaştırılır, uyuşmazsa oturum içi kopyalar atılır ve disk
+> yolu/yeniden inşa devreye girer; kendi commit'imizde damga `FlushDiskIdxOnCommit`
+> + `RefreshMemIdxStamps` ile tazelenir.
+>
+> Regresyon turu **iki gerçek kusur** yakaladı ve ikisi de kapatıldı:
+> (1) damga `ApplyOpsT` içinde her uygulamada siliniyordu → okuma her seferinde O(n)
+> yeniden inşa ediyor, tek satır `ROLLBACK` p50 **0 → 78-94 ms** (`index_rollback`
+> 53/0 → 52/1); damga artık korunur (yalnız dizi kopyası bayattır).
+> (2) `AbortBatch` damgayı düşürüyordu → rollback doğruluğu bozuldu
+> (`index_rollback` 45/8; R1/R2/R4/R6); `IdxUndoApply` başarılıysa heap tx öncesi
+> durumdadır, yani damganın temsil ettiği durumdur → damga düşürülmez.
+>
+> | Ölçü | Önceki (`gates_full15`) | Taze koşu (`gates_full17`) |
+> |---|---:|---:|
+> | Tanımlı kapı | 104 | **105** |
+> | PASS kapı | 100 | **101** |
+> | SKIP kapı | 4 | **4** (aynı dördü) |
+> | FAIL kapı | 0 | **0** |
+> | BUILD FAIL / MISSING | 0 / 0 | **0 / 0** |
+> | Toplanan PASS kontrolü | 4.004 | **4.026** |
+> | Toplanan SKIP alt testi | 13 | **13** |
+> | Log | `build/s9/gates_full15.log` | `build/s9/gates_full17.log`, `build/gates_full17/<gate>.run.log` |
+>
+> `gate_summary.csv` / `notrun_register.csv` makine ile tazelendi
+> (`build/s9/gate_summary15.py`: `gates=105 gate_pass=101 gate_skip=4
+> gate_fail=0 checks_pass=4026 checks_fail=0 checks_skip=13 notrun=15`).
+> Doğru başlık artık: **105 tanımlı kapı → 101 PASS, 4 SKIP, 0 FAIL.** 101 + 4 = 105.
+> Yeni kalıcı kapı `stale_idx` (22 kontrol, zamanlama eşiği yok) suite'in 105. kapısı;
+> eski kod tabanında `c40fcd6` **14/8** kırmızı, düzeltmeyle **22/0**.
+> Regresyon: `index_rollback` 53/0 (R9 p50 = 0 ms, 3.000 satırda da 0 ms),
+> `update_path` 55/0 (P4 kazancı korunuyor), `write_path` 20/0, `bulk_insert` 12/0,
+> `close_path` 17/0, `wal_recovery` 27/0, `multi_writer` 12/0, `sql_matrix` 61/0,
+> `sql_differential` 33/0, `btree_integrity` 152/0, `page_integrity` 14/0,
+> `wal_db_id` 12/0, `events_delivered` 81/0, `skill15_chk` 345/0, `pkagg_run` 14/0.
+> P5 performans açısından nötrdür: sıcak yolda tek sözlük araması; maliyet yalnız
+> yabancı commit sonrası **ilk** okumada kopyanın yeniden kurulmasıdır (kaçınılmaz).
+> **Açık kalan (değişmedi):** skiplist uygulaması ~250 ms, `Tree.All` ~150 ms,
+> `BuildSorted` 20-35 ms, `delete`/`tx_rollback` ~%10-16 farkı (ölçülmedi),
+> P3 tablo yıkımı ~21-23 ms.
+>
 > ### REVİZYON 7 (2026-12-14, P3 kapanış yolu sonrası son koşu)
 >
 > P3 (`close` 88,5 ms) iki kalıcı düzeltmeyle ele alındı. Kök neden 1:
