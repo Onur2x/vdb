@@ -53,6 +53,11 @@ type
     FMaxKeys: Integer;
     FCount: Int64;
     FCompare: TVDbSkipCompare;
+    { Yaprak kaydirma tamponu: kayitlar sahiplik transferiyle tasinir
+      (ham Move + kaynak yuvalarin referanssiz sifirlanmasi). Ayni anda
+      yalniz tek bir ekleme/silme kullanir; cagri zincirinde ic dugumler
+      yalniz bolunme/birlestirmede dizi islemi yapar. }
+    FScratch: TVDbSkipEntryArray;
     function Cmp(const A, B: TVDbSkipEntry): Integer;
     function KeyCmp(const A, B: string): Integer;
     function LeafPos(N: TVDbBTreeNode; const E: TVDbSkipEntry;
@@ -60,7 +65,8 @@ type
     function ChildPos(N: TVDbBTreeNode; const E: TVDbSkipEntry): Integer;
     function InsertRec(N: TVDbBTreeNode; const E: TVDbSkipEntry;
       out SplitEntry: TVDbSkipEntry; out RightNode: TVDbBTreeNode): Boolean;
-    function DeleteRec(N: TVDbBTreeNode; const E: TVDbSkipEntry): Boolean;
+    function DeleteRecEx(N: TVDbBTreeNode; const E: TVDbSkipEntry;
+      var Old: TVDbSkipEntry): Boolean;
     function MinKeysOf(N: TVDbBTreeNode): Integer;
     procedure RebalanceChild(P: TVDbBTreeNode; Idx: Integer);
     procedure BorrowLeft(P: TVDbBTreeNode; Idx: Integer);
@@ -83,6 +89,10 @@ type
     function Insert(const Key, Value: string; const Cov: string = ''): Boolean; overload;
     function Insert(const E: TVDbSkipEntry): Boolean; overload;
     function Delete(const Key, Value: string): Boolean;
+    { Silinen girdinin TAM kopyasini (Cov dahil) tek geciste dondurur.
+      FindEntry + Delete ikili aramasini ortadan kaldirir; sozlesme ayni. }
+    function DeleteEntry(const Key, Value: string;
+      out E: TVDbSkipEntry): Boolean;
     { Sirali girdi dizisini O(N) yukler. }
     procedure LoadSorted(const Arr: TVDbSkipEntryArray);
     function LowerBound(const Key: string; out E: TVDbSkipEntry): Boolean;
@@ -127,6 +137,7 @@ begin
   FMaxKeys := AMaxKeys;
   FCompare := ACompare;
   FCount := 0;
+  SetLength(FScratch, FMaxKeys + 2);
   FRoot := TVDbBTreeNode.Create;
   FRoot.IsLeaf := True;
   FRoot.SubCount := 0;
@@ -255,8 +266,13 @@ begin
     if found then Exit;   // ayni Key+Value
     cnt := Length(N.Entries);
     SetLength(N.Entries, cnt + 1);
-    for i := cnt downto pos + 1 do
-      N.Entries[i] := N.Entries[i - 1];
+    if cnt > pos then
+    begin
+      Move(N.Entries[pos], FScratch[0], (cnt - pos) * SizeOf(TVDbSkipEntry));
+      FillChar(N.Entries[pos], (cnt - pos) * SizeOf(TVDbSkipEntry), 0);
+      Move(FScratch[0], N.Entries[pos + 1], (cnt - pos) * SizeOf(TVDbSkipEntry));
+      FillChar(FScratch[0], (cnt - pos) * SizeOf(TVDbSkipEntry), 0);
+    end;
     N.Entries[pos] := E;
     Inc(N.SubCount);
     Result := True;
@@ -332,14 +348,25 @@ end;
 
 function TVDbBTree.Delete(const Key, Value: string): Boolean;
 var
-  e: TVDbSkipEntry;
+  old: TVDbSkipEntry;
+begin
+  Result := DeleteEntry(Key, Value, old);
+end;
+
+function TVDbBTree.DeleteEntry(const Key, Value: string;
+  out E: TVDbSkipEntry): Boolean;
+var
+  probe, oldEntry: TVDbSkipEntry;
   nr: TVDbBTreeNode;
 begin
-  e.Key := Key;
-  e.Value := Value;
-  e.Cov := '';
-  Result := DeleteRec(FRoot, e);
+  E := Default(TVDbSkipEntry);
+  probe.Key := Key;
+  probe.Value := Value;
+  probe.Cov := '';
+  oldEntry := Default(TVDbSkipEntry);
+  Result := DeleteRecEx(FRoot, probe, oldEntry);
   if not Result then Exit;
+  E := oldEntry;
   Dec(FCount);
   { Kok artik ayirici tasimiyorsa (tek cocuk kaldiysa) agac cokertilir:
     yukseklik ve "kok haric minimum doluluk" kurali korunur. }
@@ -354,31 +381,37 @@ begin
   end;
 end;
 
-function TVDbBTree.DeleteRec(N: TVDbBTreeNode; const E: TVDbSkipEntry): Boolean;
+function TVDbBTree.DeleteRecEx(N: TVDbBTreeNode; const E: TVDbSkipEntry;
+  var Old: TVDbSkipEntry): Boolean;
 var
-  pos, i: Integer;
+  pos: Integer;
   found: Boolean;
 begin
   if N.IsLeaf then
   begin
     pos := LeafPos(N, E, found);
     if not found then Exit(False);
-    for i := pos to High(N.Entries) - 1 do
-      N.Entries[i] := N.Entries[i + 1];
-    { Son hucrenin string referanslari temizlenir (dizi kisaltilirken
-      kalan slot sizmasin). }
-    if Length(N.Entries) > 0 then
+    Old := N.Entries[pos];
+    if pos < High(N.Entries) then
     begin
-      N.Entries[High(N.Entries)].Key := '';
-      N.Entries[High(N.Entries)].Value := '';
-      N.Entries[High(N.Entries)].Cov := '';
-    end;
+      Move(N.Entries[pos + 1], FScratch[0],
+        (High(N.Entries) - pos) * SizeOf(TVDbSkipEntry));
+      FillChar(N.Entries[pos + 1],
+        (High(N.Entries) - pos) * SizeOf(TVDbSkipEntry), 0);
+      N.Entries[pos] := Default(TVDbSkipEntry);
+      Move(FScratch[0], N.Entries[pos],
+        (High(N.Entries) - pos) * SizeOf(TVDbSkipEntry));
+      FillChar(FScratch[0],
+        (High(N.Entries) - pos) * SizeOf(TVDbSkipEntry), 0);
+    end
+    else
+      N.Entries[pos] := Default(TVDbSkipEntry);
     SetLength(N.Entries, Length(N.Entries) - 1);
     Dec(N.SubCount);
     Exit(True);
   end;
   pos := ChildPos(N, E);
-  Result := DeleteRec(N.Children[pos], E);
+  Result := DeleteRecEx(N.Children[pos], E, Old);
   if Result then
   begin
     Dec(N.SubCount);

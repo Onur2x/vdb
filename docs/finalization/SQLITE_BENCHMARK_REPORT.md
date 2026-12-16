@@ -1544,3 +1544,45 @@ indeksli tabloda 1200 satır toplu INSERT → 512+ satırlık toplu UPDATE/DELET
 (`build/s9/gates_full24.log`): **108 kapı → 104 PASS, 4 SKIP, 0 FAIL**
 (`checks_pass=4203`, `checks_fail=0`, `checks_skip=13`, `notrun=15`; SKIP'ler yalnız
 `pg_client_matrix`, `fixtures_openssl`, `selftest_openssl`, `tls_client`).
+
+---
+
+## 25. P6-devam — Toplu UPDATE skiplist ve `DeleteEntry` tek geçiş (2026-12-16)
+
+P6 sonrası kalan iki kalem kapatıldı (`OPEN_ISSUES.md` §P6-devam). Kaynak değişiklikleri:
+`VDbBTree.DeleteEntry` silinen girdinin tam kopyasını (`Cov` dahil) tek geçişte döndürür
+(`DeleteRecEx` `var Old` + yerel `oldEntry`); yaprak ekleme/silme `Move` + `FillChar` ile
+`FScratch` tamponu üzerinden sahiplik transferi yapar (kaynak yuvalar sıfırlanır, string
+refcount bozulmaz); `TIdxSkip.RemoveEntry` + `FlushIdxPending` tek geçişle siler ve undo'yu
+yalnız gerçekten silinen girdi için yazar; `VDbIdxCmp` VCT_INT/BOOL için `VDbIdxCanonInt`
+kanonik tam sayı hızlı yolu kullanır (≤18 hane; uymayan her şey eski `VDbParseInt` +
+`CompareStr` yoluna düşer). Geçici `VDB_TMP_TRACE` izleri koddan tamamen silindi.
+
+### 25.1 Ölçüm
+
+Probe (100k girdi, `DurableOnFlush=False`, ix_bench_grp, 10k satır UPDATE grp=2, autocommit;
+`build/s9/tmp_probe/out.log` baz, `run3.out` düzeltme sonrası 3 koşu):
+
+| Ölçüm | Önce | Sonra |
+|---|---:|---:|
+| `skiploop` (rem + add) | 63,3 ms | **38,8-42,8 ms** (`rem` 19,1-21,1 / `add` 14,5-16,3) |
+| `prep` | 14,2 ms | 15,3-16,3 ms |
+| `disk+tail` | 7,3 ms | 8,0-9,4 ms |
+| `total` | 84,7 ms | **62,1-68,5 ms** |
+| `UPDATE_GRP` | 314,1 ms | 299,5-314,8 ms |
+| `Destroy freeidxskips` | 21,9 ms | 17,9-21,2 ms |
+| `CLOSE tb` | 22,2 ms | 18,1-21,4 ms |
+
+### 25.2 Doğrulama
+
+Yeni kalıcı kapı `tests/bulk_update_idx/bulk_update_idx.lpr` (**37 PASS, 0 FAIL**; exe adı `bui`):
+`TVDbBTree.DeleteEntry` alan/invariant/silme sırası testleri (MaxKeys 4/8/96), `VDbIdxCmp`
+INT/BOOL diferansiyel testi, toplu UPDATE (eski anahtar kalkar), toplu UPDATE+ROLLBACK (Cov
+dahil geri gelir), toplu UPDATE+DELETE aynı tx, BULK_MIN altı UPDATE/DELETE, kapat/aç sonrası
+disk indeksi kalıcılığı. Hedefli kapılar (`build/s9/p7_run.out`): `multi_idx_cmp` 117/0,
+`bulk_insert` 47/0, `update_path` 55/0, `index_rollback` 53/0, `stale_idx` 22/0,
+`disk_index_integration` 50/0, `disk_index_scale` 17/0, `bulk_update_idx` 37/0. Tam suite
+(`build/s9/gates_full25b.log`): **109 kapı → 105 PASS, 4 SKIP, 0 FAIL** (`checks_pass=4240`,
+`checks_fail=0`, `checks_skip=13`, `notrun=15`; SKIP'ler `pg_client_matrix`, `fixtures_openssl`,
+`selftest_openssl`, `tls_client`). İlk tam koşuda `copy_read_lock` bir kez geçici `sharing
+violation` verdi (aynı exe 5/5 bireysel koşuda `26 PASS, 0 FAIL`); tekrar koşu temizdir.

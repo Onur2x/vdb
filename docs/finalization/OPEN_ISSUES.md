@@ -1096,6 +1096,75 @@ toplu UPDATE (`RebuildDiskIdxBulk`→`BuildSorted`) ve toplu DELETE, her aşamad
 
 ---
 
+## P6-devam — Toplu UPDATE skiplist uygulaması ve `DeleteEntry` tek geçiş — **DÜZELTİLDİ**
+
+**Kapsam:** P6 sonrası açık kalan iki kalem: (1) toplu UPDATE'te kanonik bellek indeksi
+(`skip`) maliyeti (~107 ms / 250 ms ölçümleri), (2) `TIdxSkip` üzerinde silme+undo kopyası
+için `FindEntry` + `Remove` ikili tam ağaç geçişi.
+
+**Kırmızı kanıt (100k girdi, `DurableOnFlush=False`, ix_bench_grp, 10k satır UPDATE grp=2;
+`build/s9/tmp_probe/out.log`, tek autocommit UPDATE):**
+`prep=14,162 ms`, `skiploop=63,295 ms`, `disk+tail=7,261 ms`, `total=84,719 ms`;
+`UPDATE_GRP=314,100 ms` civarı, `find=10000`. `skiploop` içinde `FindEntry` + `Remove`
+aynı düğümü iki kez geziyordu; ayrıca yaprak içi kaydırmalar string referansı koruyan
+atama döngüsüyle yapılıyordu ve `VDbIdxCmp` INT/BOOL anahtarlarını her kıyaslamada
+`VDbParseInt` ile ayrıştırıyordu.
+
+**Düzeltme (KAYNAK, kalıcı):**
+- `VDbBTree.pas`: `DeleteEntry(const Key, Value; out E): Boolean` eklendi; silinen girdinin
+  TAM kopyasını (`Key`/`Value`/`Cov`) tek geçişte döndürür, `Delete` bunu çağırır.
+  `DeleteRecEx(N; const E; var Old: TVDbSkipEntry)` `Old`'u `var` ile taşır (özyinelemede
+  doğrudan `out` alanları boşaltıyordu); `DeleteEntry` yerel `oldEntry` ile çalışır ve `E`'yi
+  yalnız başarıda doldurur, başarısızlıkta `E` boş kalır.
+- `VDbBTree.pas`: yaprak kaydırma `Move` + `FillChar` ile **sahiplik transferi** yapar;
+  `FScratch: TVDbSkipEntryArray` (`Create`'te `FMaxKeys+2`) iki adımlı tampon olarak kullanılır
+  (kaynak yuvalar sıfırlanır, referans sayımı bozulmaz). Ekleme ve silmede döngüsel string
+  ataması kaldırıldı. Tek adımlı `Move` (kaynağı sıfırlamadan) string refcount'unu bozup
+  `FindEntry`'de `Cov=''`/AV verdirdiği için geri alındı; iki adımlı `FScratch` yolu B+tree
+  kapılarında doğrulandı.
+- `VDbTable.pas`: `TIdxSkip.RemoveEntry(Key, Pk; out E)` `List.DeleteEntry`'yi çağırır;
+  `FlushIdxPending` artık `FindEntry` + `Remove` ikilisi yerine tek `RemoveEntry` kullanır;
+  undo girdisi yalnız gerçekten silinen (`haveUe`) girdi için yazılır (Cov dahil aynen korunur).
+- `VDbTable.pas`: `VDbIdxCmp` VCT_INT/BOOL için `VDbIdxCanonInt` hızlı yolu: kanonik ondalık
+  tam sayı (opsiyonel `-`, boşluksuz, `+` yok, baş sıfır yok, tek `0` pozitif, ≤18 hane)
+  ayrıştırmadan işaret/uzunluk/bayt sırasıyla karşılaştırılır; bu biçime uymayan her anahtar
+  eski `VDbParseInt` + `CompareStr` yoluna düşer. Davranış birebir aynıdır (18 hane sınırı
+  `VDbParseInt` ile aynı).
+
+**Yeşil ölçüm (aynı sonda, 3 koşu; `build/s9/tmp_probe/run3.out`):**
+`skiploop` 63,3 → **38,8-42,8 ms** (`rem` 19,1-21,1 / `add` 14,5-16,3 ms); `prep` 15,3-16,3 ms;
+`disk+tail` 8,0-9,4 ms; `total` 84,7 → **62,1-68,5 ms**; `UPDATE_GRP` 299,5-314,8 ms.
+Kapanışta `Destroy freeidxskips` 17,9-21,2 ms, `CLOSE tb` 18,1-21,4 ms, `CLOSE be`
+8,5-12,6 ms (`skipdict`/`freediskidx`/`memidx`/`memstamp` ~0,01-0,14 ms).
+
+**Kalıcı kapı `tests/bulk_update_idx/bulk_update_idx.lpr`** (run_gates'e eklendi, 109. kapı;
+exe adı `bui` — bu makinede `bulk_update_idx.exe` Permission denied verebildiği için):
+D1/D2 `TVDbBTree.DeleteEntry` alan eşitliği (Key/Value/Cov), silme sonrası `Count`/invariant,
+MaxKeys 4/8/96 ile tüm silme sırası, olmayan girdide `False` + `E` boş; D3 eski `Delete`
+sözleşmesi; C1 `VDbIdxCmp` VCT_INT/BOOL diferansiyel (31 anahtar × 31 × 2; kanonik, baş sıfır,
+boşluk, `+`, 18/19 hane, taşma, bozuk, NULL); U1 toplu UPDATE (autocommit) eski anahtar
+kalmıyor; U2 toplu UPDATE + ROLLBACK (Cov dahil geri gelir); U3 toplu UPDATE + DELETE aynı tx;
+U4 BULK_MIN altı UPDATE/DELETE; U5 kapat/aç sonrası disk indeksi kalıcı → **37 PASS, 0 FAIL**.
+Hedefli kapılar (`build/s9/p7_run.out`): `multi_idx_cmp` 117/0, `bulk_insert` 47/0,
+`update_path` 55/0, `index_rollback` 53/0, `stale_idx` 22/0, `disk_index_integration` 50/0,
+`disk_index_scale` 17/0, `bulk_update_idx` 37/0.
+
+**Geçici iz temizliği:** `VDbTable.pas` içindeki tüm `VDB_TMP_TRACE` iz kodu kaldırıldı
+(`grep` → 0 eşleşme); `VDbBTree.pas` `DeleteRecEx` kullanılmayan değişkeni temizlendi.
+
+**Tam suite (`build/s9/gates_full25b.log`):** 109 kapı → **105 PASS, 4 SKIP, 0 FAIL**
+(`checks_pass=4240`, `checks_fail=0`, `checks_skip=13`, `notrun=15`; SKIP'ler yalnız
+`pg_client_matrix`, `fixtures_openssl`, `selftest_openssl`, `tls_client`). İlk tam koşu
+(`build/s9/gates_full25.log`) `copy_read_lock` kapısında bir kez `child_ready.txt: sharing
+violation` (exit 217) verdi; aynı exe ayrı dizinlerde 5/5 kez `26 PASS, 0 FAIL` döndü
+(`build/s9/crl_rerun1..5.log`), test değiştirilmedi — aralıklı Windows dosya paylaşım
+zamanlaması; tekrarlanan tam koşu temiz geçti.
+
+**Açık kalan:** `TVTableDb.Destroy` (~FMemIdx + `FreeIdxSkips` ~18-22 ms), P3 `recover`
+(~14,3 ms: tarama + `InstallPage`) ve checkpoint G/Ç'si, `range_scan` 1M düşük öncelikli açık not.
+
+---
+
 ## P7 — `result_stream` 1M imleçte O(n²) gezi — **DÜZELTİLDİ**
 
 **Kapsam:** P1-D/3 (`result_stream`): `TVdbRowCursor.NextChunk(256)` ile 1M satırı parça parça

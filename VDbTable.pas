@@ -182,6 +182,7 @@ type
     procedure LoadFromEntries(const E: TIdxEntries);
     function Add(const Key, Pk, Cov: string): Boolean;
     function Remove(const Key, Pk: string): Boolean;
+    function RemoveEntry(const Key, Pk: string; out E: TVDbSkipEntry): Boolean;
     function RangeByOp(const Op, Val: string; out Entries: TIdxEntries): Integer;
     function CountByOp(const Op, Val: string): Int64;
     function RangeBounds(const LoVal, HiVal: string;
@@ -2681,6 +2682,49 @@ begin
   Result := FloatToStr(V, VDbFloatFmt);
 end;
 
+function VDbIdxCanonInt(const S: string; out DigitStart, DigitLen: Integer;
+  out Neg: Boolean): Boolean; inline;
+// Kanonik ondalik tam sayi: isaretsiz/negatif, bosluksuz, arti yok, bas
+// sifir yok, <=18 hane (Int64 tavaninin altinda garanti). Integer indeks
+// karsilastirmasinin sicak yolu bu bicimde ayristirma yapmadan siralar;
+// bu bicime uymayan her sey eski VDbParseInt + CompareStr yoluna duser.
+var
+  i, n: Integer;
+begin
+  Result := False;
+  DigitStart := 1;
+  DigitLen := 0;
+  Neg := False;
+  n := Length(S);
+  if n = 0 then Exit;
+  i := 1;
+  if S[1] = '-' then
+  begin
+    Neg := True;
+    i := 2;
+    if i > n then Exit;
+  end;
+  if n - i + 1 > 18 then Exit;
+  if (S[i] < '1') or (S[i] > '9') then
+  begin
+    if (S[i] = '0') and (i = n) and (not Neg) then
+    begin
+      DigitStart := i;
+      DigitLen := 1;
+      Exit(True);
+    end;
+    Exit;
+  end;
+  while i <= n do
+  begin
+    if (S[i] < '0') or (S[i] > '9') then Exit;
+    Inc(i);
+  end;
+  if Neg then DigitStart := 2 else DigitStart := 1;
+  DigitLen := n - DigitStart + 1;
+  Result := True;
+end;
+
 function VDbIdxCmp(const A, B: string; Ctype: Byte): Integer;
 // Indeks anahtarlarini karsilastirir.
 //
@@ -2700,6 +2744,8 @@ var
   fa, fb: Double;
   da, db: TVdbDec;
   e: string;
+  sa, sb, la, lb, i, d: Integer;
+  na, nb: Boolean;
 begin
   if A = '' then
   begin
@@ -2709,6 +2755,44 @@ begin
   if B = '' then Exit(1);
   if (Ctype = VCT_INT) or (Ctype = VCT_BOOL) then
   begin
+    { Sicak yol: iki anahtar da kanonik tam sayiysa ayristirmadan siralama.
+      Ayni <=18 hane siniriyla deger Int64 araliginda kesindir; davranis
+      VDbParseInt sonucuyla birebir aynidir. }
+    if VDbIdxCanonInt(A, sa, la, na) and
+       VDbIdxCanonInt(B, sb, lb, nb) then
+    begin
+      if na <> nb then
+      begin
+        if na then Exit(-1) else Exit(1);
+      end;
+      if la <> lb then
+      begin
+        if na then
+        begin
+          if la > lb then Exit(-1) else Exit(1);
+        end
+        else
+        begin
+          if la < lb then Exit(-1) else Exit(1);
+        end;
+      end;
+      for i := 0 to la - 1 do
+      begin
+        d := Ord(A[sa + i]) - Ord(B[sb + i]);
+        if d <> 0 then
+        begin
+          if na then
+          begin
+            if d > 0 then Exit(-1) else Exit(1);
+          end
+          else
+          begin
+            if d < 0 then Exit(-1) else Exit(1);
+          end;
+        end;
+      end;
+      Exit(0);
+    end;
     if VDbParseInt(A, ia) and VDbParseInt(B, ib) then
     begin
       if ia < ib then Exit(-1);
@@ -4086,6 +4170,12 @@ end;
 function TIdxSkip.Remove(const Key, Pk: string): Boolean;
 begin
   Result := List.Delete(Key, Pk);
+end;
+
+function TIdxSkip.RemoveEntry(const Key, Pk: string;
+  out E: TVDbSkipEntry): Boolean;
+begin
+  Result := List.DeleteEntry(Key, Pk, E);
 end;
 
 function TIdxSkip.CompareVal(const A, B: string): Integer;
@@ -12417,10 +12507,11 @@ begin
       if oldKeys.TryGetValue(op.Pk, oldKey) then
       begin
         { SKILL22 §2 (P1-A): silinecek girdinin TAM kopyasi (Cov dahil)
-          once alinir; gercekten silindiyse undo gunlugune yazilir. Boylece
+          silme ile AYNI gecise alinir (FindEntry + Remove iki tam agac
+          gecisiydi); gercekten silindiyse undo gunlugune yazilir. Boylece
           ROLLBACK ayni girdiyi aynen geri koyar. }
-        haveUe := sk.List.FindEntry(oldKey, op.Pk, ue);
-        if sk.Remove(oldKey, op.Pk) and haveUe then
+        haveUe := sk.RemoveEntry(oldKey, op.Pk, ue);
+        if haveUe then
           IdxUndoAdd(1, k, ue.Key, ue.Value, ue.Cov, '', False);
       end;
       if not op.IsDel then

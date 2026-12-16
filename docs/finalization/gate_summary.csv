@@ -8,6 +8,7 @@ btree_disk,PASS,78,0,0,0
 btree_integrity,PASS,152,0,0,0
 btree_scale,PASS,15,0,0,0
 bulk_insert,PASS,47,0,0,0
+bulk_update_idx,PASS,37,0,0,0
 cache_metrics,PASS,21,0,0,0
 cache_pressure,PASS,8,0,0,0
 checkpoint_view_consistency,PASS,34,0,0,0

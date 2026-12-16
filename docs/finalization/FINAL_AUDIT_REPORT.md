@@ -150,6 +150,39 @@ extension 1.0, SHM 1
 > (~107 ms; önceki toplu tasarım regresyondan geri alınmıştı), P3 `recover` kalan ~14,3 ms
 > ve checkpoint G/Ç'si, `range_scan` 1M düşük öncelikli açık not.
 >
+> ### REVİZYON 16 (2026-12-16, P6-devam: toplu UPDATE skiplist + `DeleteEntry` tek geçiş)
+>
+> P6 sonrası kalan iki kalem kapatıldı (`VDbBTree.pas`, `VDbTable.pas`):
+> (1) `TVDbBTree.DeleteEntry(const Key, Value; out E): Boolean` silinen girdinin tam kopyasını
+> (`Cov` dahil) tek geçişte döndürür; `Delete` bunu çağırır; `DeleteRecEx` `var Old` + yerel
+> `oldEntry` ile taşınır (özyinelemede doğrudan `out` alanları boşaltıyordu).
+> (2) Yaprak ekleme/silme `Move` + `FillChar` + `FScratch: TVDbSkipEntryArray` ile sahiplik
+> transferi yapar (kaynak yuvalar sıfırlanır; string refcount bozulmaz; tek adımlı `Move`
+> varyantı `Cov=''`/AV verdiği için geri alındı).
+> (3) `TIdxSkip.RemoveEntry` + `FlushIdxPending` tek geçiş silme (`FindEntry`+`Remove` ikilisi
+> kaldırıldı; undo yalnız `haveUe` ise yazılır).
+> (4) `VDbIdxCmp` VCT_INT/BOOL hızlı yolu: `VDbIdxCanonInt` kanonik tam sayıyı ayrıştırmadan
+> karşılaştırır; uymayan her şey eski `VDbParseInt` + `CompareStr` yoluna düşer. Geçici
+> `VDB_TMP_TRACE` izleri koddan tamamen silindi.
+>
+> Ölçüm (100k, `DurableOnFlush=False`, ix_bench_grp, 10k satır UPDATE grp=2; baz
+> `build/s9/tmp_probe/out.log`, sonra 3 koşu `run3.out`): `skiploop` 63,3 → **38,8-42,8 ms**
+> (`rem` 19,1-21,1 / `add` 14,5-16,3), `total` 84,7 → **62,1-68,5 ms**, `UPDATE_GRP`
+> 299,5-314,8 ms, `Destroy freeidxskips` 17,9-21,2 ms, `CLOSE tb` 18,1-21,4 ms.
+>
+> Yeni kalıcı kapı `tests/bulk_update_idx/bulk_update_idx.lpr`: **37 PASS, 0 FAIL** (exe adı
+> `bui`). Hedefli kapılar (`build/s9/p7_run.out`): `multi_idx_cmp` 117/0, `bulk_insert` 47/0,
+> `update_path` 55/0, `index_rollback` 53/0, `stale_idx` 22/0, `disk_index_integration` 50/0,
+> `disk_index_scale` 17/0, `bulk_update_idx` 37/0. Tam suite (`build/s9/gates_full25.log`):
+> 109 kapı → **105 PASS, 4 SKIP, 0 FAIL** (`checks_pass=4240`, `checks_fail=0`, `checks_skip=13`,
+> `notrun=15`; SKIP: `pg_client_matrix`, `fixtures_openssl`, `selftest_openssl`, `tls_client`).
+> İlk koşuda `copy_read_lock` bir kez geçici `sharing violation` verdi; aynı exe 5/5 bireysel
+> koşuda `26 PASS, 0 FAIL` (`build/s9/crl_rerun1..5.log`); tekrar tam koşu temizdir.
+>
+> **Açık kalan:** `TVTableDb.Destroy` (~FMemIdx + `FreeIdxSkips` ~18-22 ms; arena/toplu serbest
+> bırakma riskli tasarım işi), P3 `recover` kalan ~14,3 ms (tarama + `InstallPage`) ve
+> checkpoint G/Ç'si, `range_scan` 1M düşük öncelikli açık not.
+>
 > ### REVİZYON 14 (2026-12-16, P3 recover iyileştirmesi sonrası son koşu)
 >
 > P3'te kalan en büyük kalem checkpoint `recover` (~23,7 ms) düşürüldü. `VDbPageWal.pas`:
