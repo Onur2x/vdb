@@ -584,7 +584,7 @@ begin
   { SKILL10: el sikismasi da MUTLAK son tarihe tabi; eskiden TLS el
     sikismasi sure sinirsizdi (son tarih yalnizca sonraki okumalarda
     denetleniyordu). }
-  if not ACtx.Accept(FSock, sess, err, FBitisTick) then
+  if not ACtx.Accept(FSock, sess, err, FBitisTick, @FWake) then
   begin
     FTlsErr := err;
     RestoreSockTimeouts;

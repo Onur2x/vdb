@@ -255,6 +255,25 @@ begin
   end;
   Chk('C2 var olmayan CA reddedilir', raised, 'EVdbTlsError beklenir');
 
+  { --- 1b. Bozuk/gecersiz sertifika dosyalari reddedilir (SKILL23 §3) --- }
+  raised := False;
+  try
+    sctx := TVdbTlsContext.CreateClient(fx + 'corrupt.crt', 'localhost');
+    sctx.Free;
+  except
+    on E: EVdbTlsError do raised := True;
+  end;
+  Chk('C6 bozuk CA dosyasi reddedilir', raised, 'EVdbTlsError beklenir');
+
+  raised := False;
+  try
+    sctx := TVdbTlsContext.CreateServer(fx + 'corrupt.crt', fx + 'corrupt.key');
+    sctx.Free;
+  except
+    on E: EVdbTlsError do raised := True;
+  end;
+  Chk('S2 bozuk sunucu sertifikasi reddedilir', raised, 'EVdbTlsError beklenir');
+
   { --- 2. Sunucu kur (gercek TLS) --- }
   sctx := TVdbTlsContext.CreateServer(fx + 'server.crt', fx + 'server.key');
   lst := VDB_SOCK_INVALID;
@@ -297,6 +316,39 @@ begin
     thr.Errors.Count >= 1, 'kayit=' + IntToStr(thr.Errors.Count));
   for i := 0 to thr.Errors.Count - 1 do
     WriteLn('  sunucu: ', thr.Errors[i]);
+  thr.Free;
+  VdbSockClose(lst);
+  sctx.Free;
+
+  { --- 6. Negatif: suresi dolmus sunucu sertifikasi (SKILL23 §3) --- }
+  sctx := TVdbTlsContext.CreateServer(fx + 'expired.crt', fx + 'expired.key');
+  lst := VDB_SOCK_INVALID;
+  port := 0;
+  for i := 0 to 40 do
+  begin
+    lst := VdbTcpListen('127.0.0.1', Word(54800 + i));
+    if lst <> VDB_SOCK_INVALID then
+    begin
+      port := 54800 + i;
+      Break;
+    end;
+  end;
+  if lst = VDB_SOCK_INVALID then
+  begin
+    WriteLn('FAIL S3 suresi dolmus sertifika sunucusu kurulamadi');
+    sctx.Free;
+    Halt(1);
+  end;
+  thr := TServerThread.Create(sctx, lst, 1);
+  thr.Start;
+  o := TryClient(fx + 'ca.crt', 'localhost', Word(port));
+  Chk('C7 suresi dolmus sertifika reddedilir',
+    (not o.Ok) and
+    ((Pos('certificate verify failed', o.Err) > 0) or
+     (Pos('sertifika dogrulamasi', o.Err) > 0)), o.Err);
+  thr.WaitFor;
+  Chk('S3 sunucu tarafi suresi dolmus el sikismasini reddetti',
+    thr.Errors.Count >= 1, 'kayit=' + IntToStr(thr.Errors.Count));
   thr.Free;
   VdbSockClose(lst);
   sctx.Free;

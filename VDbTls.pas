@@ -39,7 +39,8 @@ type
     { SKILL10: ASonTick = mutlak son tarih (GetTickCount64 tabani, 0 = eski
       davranis). Verilirse el sikismasi bu tarihi ASAMAZ. }
     function Accept(ASock: TVdbSocket; out ASession: TVdbTlsSession;
-      out AErr: string; ASonTick: QWord = 0): Boolean;
+      out AErr: string; ASonTick: QWord = 0;
+      AWake: Pointer = nil): Boolean;
     function Connect(ASock: TVdbSocket; out ASession: TVdbTlsSession;
       out AErr: string; ASonTick: QWord = 0): Boolean;
     property IsClient: Boolean read FIsClient;
@@ -298,8 +299,9 @@ begin
       GInitOk := True;
       Exit(True);
     end;
-    { Unix: sistemde kurulu OpenSSL. Windows'ta bu adlar hizlica
-      basarisiz olur; zararsiz. }
+    { SKILL23: platforma uygun adaylar. Eskiden Windows'ta da .so/.dylib
+      adlari deneniyor ve son hata macOS adini gosteriyordu. }
+    {$IFDEF UNIX}
     if LoadPair('libssl.so.3', 'libcrypto.so.3', err) then
     begin
       GInitOk := True;
@@ -315,11 +317,14 @@ begin
       GInitOk := True;
       Exit(True);
     end;
+    {$IFDEF DARWIN}
     if LoadPair('libssl.3.dylib', 'libcrypto.3.dylib', err) then
     begin
       GInitOk := True;
       Exit(True);
     end;
+    {$ENDIF}
+    {$ENDIF}
     GInitErr := err;
     Result := False;
   finally
@@ -436,12 +441,20 @@ end;
 { SKILL10: tek bir OpenSSL cagrisi icin soket zaman asimini, kalan toplam
   sureyle sinirla. Boylece TLS el sikismasi/SSL_read/SSL_write mutlak son
   tarihi asamaz. ASonTick = 0 ise eski davranis (dokunulmaz). }
-procedure TlsSliceTimeouts(ASock: TVdbSocket; ASonTick: QWord);
+procedure TlsSliceTimeouts(ASock: TVdbSocket; ASonTick: QWord;
+  AForceSlice: Boolean = False);
 var
   kalan: Int64;
   dilim: Integer;
 begin
-  if (ASonTick = 0) or (ASock = VDB_SOCK_INVALID) then Exit;
+  if ASock = VDB_SOCK_INVALID then Exit;
+  if ASonTick = 0 then
+  begin
+    { SKILL23: iptal bayragi izlenecekse son tarih olmasa da kisa dilim. }
+    if AForceSlice then
+      VdbSockSetTimeouts(ASock, VDB_TLS_SLICE_MS, VDB_TLS_SLICE_MS);
+    Exit;
+  end;
   kalan := Int64(ASonTick) - Int64(GetTickCount64);
   if kalan <= 0 then Exit;
   if kalan > VDB_TLS_SLICE_MS then dilim := VDB_TLS_SLICE_MS
@@ -450,7 +463,8 @@ begin
 end;
 
 function TVdbTlsContext.Accept(ASock: TVdbSocket;
-  out ASession: TVdbTlsSession; out AErr: string; ASonTick: QWord): Boolean;
+  out ASession: TVdbTlsSession; out AErr: string; ASonTick: QWord;
+  AWake: Pointer): Boolean;
 var
   ssl, bio: Pointer;
   r, e: Integer;
@@ -475,20 +489,26 @@ begin
   GSslSetBio(ssl, bio, bio);
   while True do
   begin
+    { SKILL23: sunucu kapanişi (Stop/Wake) el sikismasi boyunca da gorulur;
+      eskiden SSL_accept 30 s son tarihe kadar yeniden deneniyordu (NL15
+      gercek OpenSSL ile 29828 ms olculdu). }
+    if (AWake <> nil) and (PInteger(AWake)^ <> 0) then
+      Exit(FailCtx('TLS el sikismasi iptal edildi'));
     { SKILL10: el sikismasi mutlak son tarihe uyar; tek bir SSL_accept
       kisaltilmis soket zaman asimindan fazla bloklayamaz. }
     if (ASonTick <> 0) and (GetTickCount64 >= ASonTick) then
       Exit(FailCtx('TLS el sikismasi zaman asimi'));
-    TlsSliceTimeouts(ASock, ASonTick);
+    TlsSliceTimeouts(ASock, ASonTick, AWake <> nil);
     r := GSslAccept(ssl);
     if r = 1 then Break;
     e := GSslGetError(ssl, r);
     if (e <> SSL_ERROR_WANT_READ) and (e <> SSL_ERROR_WANT_WRITE) then
     begin
       { Kisaltilmis zaman asimi SSL_ERROR_SYSCALL olarak donebilir; son
-        tarih gelmediyse tekrar denenir. }
-      if (e = SSL_ERROR_SYSCALL) and (ASonTick <> 0) and
-         (GetTickCount64 < ASonTick) then Continue;
+        tarih gelmediyse (veya iptal izleniyorsa) tekrar denenir. }
+      if (e = SSL_ERROR_SYSCALL) and
+         (((ASonTick <> 0) and (GetTickCount64 < ASonTick)) or
+          ((ASonTick = 0) and (AWake <> nil))) then Continue;
       Exit(FailCtx('TLS el sikismasi basarisiz (SSL hata ' + IntToStr(e) + '): ' +
         LastOpenSslError));
     end;

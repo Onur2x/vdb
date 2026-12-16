@@ -8,6 +8,8 @@ depoda tutulur ve baska hicbir yerde kullanilmamalidir.
   server.crt / server.key    - SAN: DNS:localhost, IP:127.0.0.1
   wrong_ca.crt / wrong_ca.key- farkli bir CA (dogrulama reddi testi icin)
   other.crt / other.key      - SAN: DNS:example.invalid (hostname uyusmazligi)
+  expired.crt / expired.key  - SAN: localhost, suresi dolmus (negatif test)
+  corrupt.crt / corrupt.key  - bozuk PEM icerik (negatif test)
 
 Kullanim:  python gen_certs.py
 """
@@ -75,7 +77,7 @@ def ca_cert(cn):
     return key, cert
 
 
-def leaf_cert(cn, ca_key, ca, sans):
+def leaf_cert(cn, ca_key, ca, sans, not_before=NOT_BEFORE, not_after=NOT_AFTER):
     key = new_key()
     builder = (
         x509.CertificateBuilder()
@@ -83,8 +85,8 @@ def leaf_cert(cn, ca_key, ca, sans):
         .issuer_name(ca.subject)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(NOT_BEFORE)
-        .not_valid_after(NOT_AFTER)
+        .not_valid_before(not_before)
+        .not_valid_after(not_after)
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         .add_extension(
             x509.KeyUsage(
@@ -136,7 +138,26 @@ def main():
     write_key(os.path.join(HERE, "other.key"), okey)
     write_cert(os.path.join(HERE, "other.crt"), ocert)
 
-    print("OK: ca.crt ca.key wrong_ca.crt wrong_ca.key server.crt server.key other.crt other.key")
+    ekey, ecert = leaf_cert(
+        "localhost",
+        ca_key,
+        ca,
+        [
+            x509.DNSName("localhost"),
+            x509.IPAddress(__import__("ipaddress").ip_address("127.0.0.1")),
+        ],
+        not_before=dt.datetime(2019, 1, 1, tzinfo=dt.timezone.utc),
+        not_after=dt.datetime(2020, 1, 1, tzinfo=dt.timezone.utc),
+    )
+    write_key(os.path.join(HERE, "expired.key"), ekey)
+    write_cert(os.path.join(HERE, "expired.crt"), ecert)
+
+    with open(os.path.join(HERE, "corrupt.crt"), "w", encoding="ascii") as f:
+        f.write("-----BEGIN CERTIFICATE-----\nAAAAbozuk-sertifika\n-----END CERTIFICATE-----\n")
+    with open(os.path.join(HERE, "corrupt.key"), "w", encoding="ascii") as f:
+        f.write("-----BEGIN PRIVATE KEY-----\nAAAAbozuk-anahtar\n-----END PRIVATE KEY-----\n")
+
+    print("OK: ca.crt ca.key wrong_ca.crt wrong_ca.key server.crt server.key other.crt other.key expired.crt expired.key corrupt.crt corrupt.key")
     return 0
 
 

@@ -1746,6 +1746,34 @@ begin
     VdbSockClose(tlsB);
   end;
 
+  { --- NL25: TLS zorunlu yapilandirmada TLS'siz baglanti RED (SKILL23 §3) }
+  if not tlsOk then
+    Skip('NL25 TLS zorunluyken TLSsiz baglanti', 'OpenSSL yok')
+  else
+  begin
+    Srv.RequireTls := True;
+    s := VdbTcpConnect('127.0.0.1', GPort);
+    ok := s <> VDB_SOCK_INVALID;
+    if ok then
+    begin
+      VdbSockSetTimeouts(s, 5000, 5000);
+      ok := SendRaw(s, StartupPacket(TEST_USER));
+      if ok then
+      begin
+        ok := ReadOneMsg(s, btls, big);
+        Chk('NL25 TLS zorunluyken TLSsiz startup E yaniti aldi',
+          ok and (btls = Ord('E')) and (Pos('TLS zorunlu', big) > 0),
+          'typ=' + IntToStr(btls));
+      end
+      else
+        Chk('NL25 TLSsiz startup gonderilebildi', False, 'send hata');
+      VdbSockClose(s);
+    end
+    else
+      Chk('NL25 TLSsiz baglanti kuruldu', False, 'connect hata');
+    Srv.RequireTls := False;
+  end;
+
   { --- kapanis --------------------------------------------------------- }
   t0 := NowMs;
   Srv.Stop;

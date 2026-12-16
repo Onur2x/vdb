@@ -47,7 +47,7 @@ unit VDbReplication;
 interface
 
 uses SysUtils, Classes, VDbCore, VDbTypes, VDbNet, VDbCrc32,
-  VDbCryptoCore, VDbCrypt;
+  VDbCryptoCore, VDbCrypt, VDbTls;
 
 type
   { Replikasyon rolleri }
@@ -140,6 +140,10 @@ type
     FAccepted: Integer;
     FSent: Integer;
     FLastErr: string;
+    FRequireTls: Boolean;
+    FTlsCert: string;
+    FTlsKey: string;
+    FTlsCtx: TVdbTlsContext;
     function ServeClient(ASock: TVdbSocket): Boolean;
   protected
     procedure Execute; override;
@@ -175,6 +179,9 @@ type
     FApplied: Integer;
     FLastErr: string;
     FConnected: Boolean;
+    FRequireTls: Boolean;
+    FTlsCa: string;
+    FTlsHost: string;
   protected
     procedure Execute; override;
   public
@@ -199,6 +206,14 @@ const
   yapilandirmasindan yukler. Sir yoksa gonderici o slot icin HIC kimseyi
   kabul etmez (fail-closed). }
 procedure SetReplicationAuthSecret(const ASlotName, ASecret: string);
+
+{ SKILL23: TCP replikasyonunda TLS. Sunucu (primary) sertifika+anahtar,
+  istemci (standby) CA + beklenen sunucu adi verir. TLS zorunlu
+  yapildiginda (SetReplicationRequireTls(True)) eksik yapilandirma
+  fail-closed reddedilir; TLS'siz protokol kabul edilmez. }
+procedure SetReplicationTlsServer(const ACertFile, AKeyFile: string);
+procedure SetReplicationTlsClient(const ACaFile, AHostName: string);
+procedure SetReplicationRequireTls(ARequire: Boolean);
 
 { Slot icin ayarli sirri dondurur; yoksa bos dizgi. }
 function GetReplicationAuthSecret(const ASlotName: string): string;
@@ -777,6 +792,172 @@ begin
       Exit(GSecrets[i].Secret);
 end;
 
+{ ---- SKILL23: replikasyon TLS yapilandirmasi ve G/C sarmalayicisi ---- }
+
+var
+  GReplTlsRequired: Boolean = False;
+  GReplTlsServerCert: string = '';
+  GReplTlsServerKey: string = '';
+  GReplTlsClientCa: string = '';
+  GReplTlsClientHost: string = '';
+
+procedure SetReplicationTlsServer(const ACertFile, AKeyFile: string);
+begin
+  GReplTlsServerCert := ACertFile;
+  GReplTlsServerKey := AKeyFile;
+end;
+
+procedure SetReplicationTlsClient(const ACaFile, AHostName: string);
+begin
+  GReplTlsClientCa := ACaFile;
+  GReplTlsClientHost := AHostName;
+end;
+
+procedure SetReplicationRequireTls(ARequire: Boolean);
+begin
+  GReplTlsRequired := ARequire;
+end;
+
+type
+  { Duz TCP ya da TLS oturumu uzerinden ayni protokol G/C'si. }
+  TReplIo = class
+  private
+    FSock: TVdbSocket;
+    FSess: TVdbTlsSession;
+  public
+    constructor Create(ASock: TVdbSocket; ASess: TVdbTlsSession);
+    function SendAll(const ABuf; ALen: Integer): Boolean;
+    function RecvAll(var ABuf; ALen: Integer): Boolean;
+    function SendU8(AV: Byte): Boolean;
+    function RecvU8(out AV: Byte): Boolean;
+    function SendU32(AV: Cardinal): Boolean;
+    function RecvU32(out AV: Cardinal): Boolean;
+    function SendU64(AV: UInt64): Boolean;
+    function RecvU64(out AV: UInt64): Boolean;
+    function SendStr(const S: string): Boolean;
+    function RecvStr(out S: string): Boolean;
+  end;
+
+constructor TReplIo.Create(ASock: TVdbSocket; ASess: TVdbTlsSession);
+begin
+  inherited Create;
+  FSock := ASock;
+  FSess := ASess;
+end;
+
+function TReplIo.SendAll(const ABuf; ALen: Integer): Boolean;
+var
+  sent, n: Integer;
+  p: PByte;
+begin
+  if ALen <= 0 then Exit(True);
+  if FSess = nil then Exit(VdbSendAll(FSock, ABuf, ALen));
+  p := @ABuf;
+  sent := 0;
+  while sent < ALen do
+  begin
+    n := FSess.Write(p + sent, ALen - sent);
+    if n <= 0 then Exit(False);
+    Inc(sent, n);
+  end;
+  Result := True;
+end;
+
+function TReplIo.RecvAll(var ABuf; ALen: Integer): Boolean;
+var
+  got, n: Integer;
+  p: PByte;
+begin
+  if ALen <= 0 then Exit(True);
+  if FSess = nil then Exit(VdbRecvAll(FSock, ABuf, ALen));
+  p := @ABuf;
+  got := 0;
+  while got < ALen do
+  begin
+    n := FSess.Read(p + got, ALen - got);
+    if n <= 0 then Exit(False);
+    Inc(got, n);
+  end;
+  Result := True;
+end;
+
+function TReplIo.SendU8(AV: Byte): Boolean;
+begin
+  Result := SendAll(AV, 1);
+end;
+
+function TReplIo.RecvU8(out AV: Byte): Boolean;
+begin
+  Result := RecvAll(AV, 1);
+end;
+
+function TReplIo.SendU32(AV: Cardinal): Boolean;
+var
+  b: array[0..3] of Byte;
+begin
+  b[0] := Byte(AV and $FF);
+  b[1] := Byte((AV shr 8) and $FF);
+  b[2] := Byte((AV shr 16) and $FF);
+  b[3] := Byte((AV shr 24) and $FF);
+  Result := SendAll(b, 4);
+end;
+
+function TReplIo.RecvU32(out AV: Cardinal): Boolean;
+var
+  b: array[0..3] of Byte;
+begin
+  AV := 0;
+  if not RecvAll(b, 4) then Exit(False);
+  AV := Cardinal(b[0]) or (Cardinal(b[1]) shl 8) or
+    (Cardinal(b[2]) shl 16) or (Cardinal(b[3]) shl 24);
+  Result := True;
+end;
+
+function TReplIo.SendU64(AV: UInt64): Boolean;
+var
+  b: array[0..7] of Byte;
+  i: Integer;
+begin
+  for i := 0 to 7 do
+    b[i] := Byte((AV shr (8 * i)) and $FF);
+  Result := SendAll(b, 8);
+end;
+
+function TReplIo.RecvU64(out AV: UInt64): Boolean;
+var
+  b: array[0..7] of Byte;
+  i: Integer;
+begin
+  AV := 0;
+  if not RecvAll(b, 8) then Exit(False);
+  for i := 0 to 7 do
+    AV := AV or (UInt64(b[i]) shl (8 * i));
+  Result := True;
+end;
+
+function TReplIo.SendStr(const S: string): Boolean;
+var
+  n: Cardinal;
+begin
+  n := Cardinal(Length(S));
+  if not SendU32(n) then Exit(False);
+  if n = 0 then Exit(True);
+  Result := SendAll(Pointer(S)^, Integer(n));
+end;
+
+function TReplIo.RecvStr(out S: string): Boolean;
+var
+  n: Cardinal;
+begin
+  S := '';
+  if not RecvU32(n) then Exit(False);
+  if n > VDBS_MAX_RECV_STR then Exit(False);
+  if n = 0 then Exit(True);
+  SetLength(S, Integer(n));
+  Result := RecvAll(Pointer(S)^, Integer(n));
+  if not Result then S := '';
+end;
+
 function ReplStrToBytes(const S: string): TBytes;
 var
   i: Integer;
@@ -935,6 +1116,10 @@ begin
   FAccepted := 0;
   FSent := 0;
   FLastErr := '';
+  FRequireTls := GReplTlsRequired;
+  FTlsCert := GReplTlsServerCert;
+  FTlsKey := GReplTlsServerKey;
+  FTlsCtx := nil;
   FreeOnTerminate := False;
   inherited Create(False);
 end;
@@ -979,24 +1164,44 @@ var
   data: array of Byte;
   challenge, mac, expected: TBytes;
   sentAny: Boolean;
+  io: TReplIo;
+  sess: TVdbTlsSession;
+  tlsErr: string;
 begin
   Result := False;
+  sess := nil;
+  { SKILL23: TLS zorunluysa protokol el sikismasindan ONCE TLS el sikismasi. }
+  if FRequireTls then
+  begin
+    if FTlsCtx = nil then
+    begin
+      FLastErr := 'TLS: sunucu baglami yok';
+      Exit;
+    end;
+    if not FTlsCtx.Accept(ASock, sess, tlsErr, GetTickCount64 + 5000) then
+    begin
+      FLastErr := 'TLS el sikismasi basarisiz: ' + tlsErr;
+      Exit;
+    end;
+  end;
+  io := TReplIo.Create(ASock, sess);
+  try
   { ---- el sikisma: alici -> gonderici ---- }
-  if not VdbRecvAll(ASock, magic, 4) then Exit;
+  if not io.RecvAll( magic, 4) then Exit;
   if (magic[0] <> NETR_MAGIC[0]) or (magic[1] <> NETR_MAGIC[1]) or
      (magic[2] <> NETR_MAGIC[2]) or (magic[3] <> NETR_MAGIC[3]) then
   begin
     FLastErr := 'TCP el sikisma: bozuk magic';
     Exit;
   end;
-  if not VdbRecvU32(ASock, proto) then Exit;
-  if not VdbRecvStr(ASock, slotName) then Exit;
+  if not io.RecvU32( proto) then Exit;
+  if not io.RecvStr( slotName) then Exit;
   if not SameText(slotName, FSlotName) then
   begin
     { Bilinmeyen slot: reddet ve kapat. }
-    VdbSendAll(ASock, NETR_MAGIC, 4);
-    VdbSendU32(ASock, NETR_PROTO);
-    VdbSendU32(ASock, NETR_STATUS_BADSLOT);
+    io.SendAll( NETR_MAGIC, 4);
+    io.SendU32( NETR_PROTO);
+    io.SendU32( NETR_STATUS_BADSLOT);
     FLastErr := 'TCP: bilinmeyen slot "' + slotName + '"';
     Exit;
   end;
@@ -1005,9 +1210,9 @@ begin
     sebebini gorsun. }
   if proto <> NETR_PROTO then
   begin
-    VdbSendAll(ASock, NETR_MAGIC, 4);
-    VdbSendU32(ASock, NETR_PROTO);
-    VdbSendU32(ASock, NETR_STATUS_BADAUTH);
+    io.SendAll( NETR_MAGIC, 4);
+    io.SendU32( NETR_PROTO);
+    io.SendU32( NETR_STATUS_BADAUTH);
     FLastErr := 'TCP el sikisma: desteklenmeyen protokol surumu ' +
       IntToStr(proto) + ' (kimlik dogrulamali protokol: ' +
       IntToStr(NETR_PROTO) + ')';
@@ -1017,30 +1222,30 @@ begin
   secret := GetReplicationAuthSecret(FSlotName);
   if secret = '' then
   begin
-    VdbSendAll(ASock, NETR_MAGIC, 4);
-    VdbSendU32(ASock, NETR_PROTO);
-    VdbSendU32(ASock, NETR_STATUS_BADAUTH);
+    io.SendAll( NETR_MAGIC, 4);
+    io.SendU32( NETR_PROTO);
+    io.SendU32( NETR_STATUS_BADAUTH);
     FLastErr := 'TCP: slot "' + FSlotName +
       '" icin kimlik dogrulama sirri ayarli degil (fail-closed)';
     Exit;
   end;
   if not ReplNewChallenge(challenge, aerr) then
   begin
-    VdbSendAll(ASock, NETR_MAGIC, 4);
-    VdbSendU32(ASock, NETR_PROTO);
-    VdbSendU32(ASock, NETR_STATUS_BADAUTH);
+    io.SendAll( NETR_MAGIC, 4);
+    io.SendU32( NETR_PROTO);
+    io.SendU32( NETR_STATUS_BADAUTH);
     FLastErr := aerr;
     Exit;
   end;
-  if not VdbSendAll(ASock, challenge[0], Length(challenge)) then Exit;
+  if not io.SendAll( challenge[0], Length(challenge)) then Exit;
   SetLength(mac, Length(challenge));
-  if not VdbRecvAll(ASock, mac[0], Length(mac)) then Exit;
+  if not io.RecvAll( mac[0], Length(mac)) then Exit;
   expected := ReplAuthMac(secret, challenge, FSlotName);
   if (not ReplConstTimeEq(mac, expected)) then
   begin
-    VdbSendAll(ASock, NETR_MAGIC, 4);
-    VdbSendU32(ASock, NETR_PROTO);
-    VdbSendU32(ASock, NETR_STATUS_BADAUTH);
+    io.SendAll( NETR_MAGIC, 4);
+    io.SendU32( NETR_PROTO);
+    io.SendU32( NETR_STATUS_BADAUTH);
     FLastErr := 'TCP: kimlik dogrulama basarisiz (slot "' + FSlotName + '")';
     Exit;
   end;
@@ -1054,9 +1259,9 @@ begin
   slot.Active := True;
   SlotFileUpdate(FSlotFile, slot);
   { ---- el sikisma yanidi: gonderici -> alici ---- }
-  if not VdbSendAll(ASock, NETR_MAGIC, 4) then Exit;
-  if not VdbSendU32(ASock, NETR_PROTO) then Exit;
-  if not VdbSendU32(ASock, NETR_STATUS_OK) then Exit;
+  if not io.SendAll( NETR_MAGIC, 4) then Exit;
+  if not io.SendU32( NETR_PROTO) then Exit;
+  if not io.SendU32( NETR_STATUS_OK) then Exit;
 
   { ---- akis dongusu ---- }
   while not Terminated do
@@ -1088,22 +1293,22 @@ begin
       else
         crc := 0;
       nm := ExtractFileName(files[i]);
-      if not VdbSendU8(ASock, NETR_MSG_SEGMENT) then Exit;
-      if not VdbSendStr(ASock, nm) then Exit;
-      if not VdbSendU64(ASock, UInt64(n)) then Exit;
-      if not VdbSendU32(ASock, crc) then Exit;
+      if not io.SendU8( NETR_MSG_SEGMENT) then Exit;
+      if not io.SendStr( nm) then Exit;
+      if not io.SendU64( UInt64(n)) then Exit;
+      if not io.SendU32( crc) then Exit;
       dataLen := Cardinal(Length(data));
-      if not VdbSendU32(ASock, dataLen) then Exit;
+      if not io.SendU32( dataLen) then Exit;
       if dataLen > 0 then
-        if not VdbSendAll(ASock, Pointer(data)^, Integer(dataLen)) then Exit;
+        if not io.SendAll( Pointer(data)^, Integer(dataLen)) then Exit;
       { ---- ACK bekle ---- }
-      if not VdbRecvU8(ASock, ack) then Exit;
+      if not io.RecvU8( ack) then Exit;
       if ack <> NETR_ACK then
       begin
         FLastErr := 'TCP: beklenmeyen mesaj (ACK degil)';
         Exit;
       end;
-      if not VdbRecvU64(ASock, ackLsn) then Exit;
+      if not io.RecvU64( ackLsn) then Exit;
       Inc(FSent);
       sentAny := True;
       { P-185: ACK kirpma — alici en fazla yeni gonderilen segment
@@ -1117,13 +1322,17 @@ begin
     end;
     if not sentAny then
     begin
-      if not VdbSendU8(ASock, NETR_MSG_HEARTBEAT) then Exit;
+      if not io.SendU8( NETR_MSG_HEARTBEAT) then Exit;
       Sleep(100);
     end;
   end;
   { Kibarca kapan. }
-  VdbSendU8(ASock, NETR_MSG_END);
+  io.SendU8( NETR_MSG_END);
   Result := True;
+  finally
+    io.Free;
+    if sess <> nil then sess.Free;
+  end;
 end;
 
 { Bu, yol haritasindaki WalSenderLoop'un KENDISIDIR: dinle + kabul et +
@@ -1148,6 +1357,20 @@ begin
     FLastErr := 'TCP dinleme kurulamadi (' + host + ':' + IntToStr(FPort) + ')';
     Exit;
   end;
+  if FRequireTls then
+  begin
+    try
+      FTlsCtx := TVdbTlsContext.CreateServer(FTlsCert, FTlsKey);
+    except
+      on E: Exception do
+      begin
+        FLastErr := 'TLS baglami kurulamadi: ' + E.Message;
+        VdbSockClose(FListen);
+        FListen := VDB_SOCK_INVALID;
+        Exit;
+      end;
+    end;
+  end;
   while not Terminated do
   begin
     client := VdbTcpAccept(FListen);
@@ -1167,6 +1390,7 @@ begin
     ve bu cagri etkisizdir; Stop hic cagrilmadiysa (yaris yol) sizinti
     kalmaz. }
   VdbSockClose(FListen);
+  FreeAndNil(FTlsCtx);
 end;
 
 { ---- TVdbWalReceiverThread ---- }
@@ -1191,6 +1415,10 @@ begin
   FApplied := 0;
   FLastErr := '';
   FConnected := False;
+  FRequireTls := GReplTlsRequired;
+  FTlsCa := GReplTlsClientCa;
+  FTlsHost := GReplTlsClientHost;
+  if FTlsHost = '' then FTlsHost := FHost;
   FreeOnTerminate := False;
   inherited Create(False);
 end;
@@ -1216,6 +1444,10 @@ var
   fs: TFileStream;
   tryN: Integer;
   ok: Boolean;
+  io: TReplIo;
+  sess: TVdbTlsSession;
+  ctx: TVdbTlsContext;
+  tlsErr: string;
 begin
   { ---- baglan (gonderici henuz hazir olmayabilir: bir sure deneme) ---- }
   FSock := VDB_SOCK_INVALID;
@@ -1231,8 +1463,36 @@ begin
     FLastErr := 'TCP baglanilamadi: ' + FHost + ':' + IntToStr(FPort);
     Exit;
   end;
+  sess := nil;
+  ctx := nil;
+  io := nil;
   try
     FConnected := True;
+    { SKILL23: TLS zorunluysa protokol el sikismasindan once TLS istemci
+      el sikismasi; eksik yapilandirma fail-closed. }
+    if FRequireTls then
+    begin
+      if FTlsCa = '' then
+      begin
+        FLastErr := 'TLS: istemci CA dosyasi ayarli degil';
+        Exit;
+      end;
+      try
+        ctx := TVdbTlsContext.CreateClient(FTlsCa, FTlsHost);
+      except
+        on E: Exception do
+        begin
+          FLastErr := 'TLS baglami kurulamadi: ' + E.Message;
+          Exit;
+        end;
+      end;
+      if not ctx.Connect(FSock, sess, tlsErr, GetTickCount64 + 5000) then
+      begin
+        FLastErr := 'TLS el sikismasi basarisiz: ' + tlsErr;
+        Exit;
+      end;
+    end;
+    io := TReplIo.Create(FSock, sess);
     { ---- el sikisma: alici -> gonderici ---- }
     secret := GetReplicationAuthSecret(FSlotName);
     if secret = '' then
@@ -1240,30 +1500,30 @@ begin
       FLastErr := 'replikasyon kimlik dogrulama sirri ayarli degil';
       Exit;
     end;
-    if not VdbSendAll(FSock, NETR_MAGIC, 4) then
+    if not io.SendAll( NETR_MAGIC, 4) then
     begin FLastErr := 'el sikisma gonderilemedi'; Exit; end;
-    if not VdbSendU32(FSock, NETR_PROTO) then
+    if not io.SendU32( NETR_PROTO) then
     begin FLastErr := 'el sikisma gonderilemedi'; Exit; end;
-    if not VdbSendStr(FSock, FSlotName) then
+    if not io.SendStr( FSlotName) then
     begin FLastErr := 'el sikisma gonderilemedi'; Exit; end;
     { ---- challenge/response ---- }
     SetLength(challenge, NETR_CHALLENGE_LEN);
-    if not VdbRecvAll(FSock, challenge[0], NETR_CHALLENGE_LEN) then
+    if not io.RecvAll( challenge[0], NETR_CHALLENGE_LEN) then
     begin FLastErr := 'kimlik dogrulama challenge alinamadi'; Exit; end;
     mac := ReplAuthMac(secret, challenge, FSlotName);
-    if not VdbSendAll(FSock, mac[0], Length(mac)) then
+    if not io.SendAll( mac[0], Length(mac)) then
     begin FLastErr := 'kimlik dogrulama yaniti gonderilemedi'; Exit; end;
     { ---- el sikisma yanidi ---- }
-    if not VdbRecvAll(FSock, magic, 4) then
+    if not io.RecvAll( magic, 4) then
     begin FLastErr := 'el sikisma yanidi alinamadi'; Exit; end;
     if (magic[0] <> NETR_MAGIC[0]) or (magic[1] <> NETR_MAGIC[1]) or
        (magic[2] <> NETR_MAGIC[2]) or (magic[3] <> NETR_MAGIC[3]) then
     begin FLastErr := 'TCP el sikisma: bozuk magic'; Exit; end;
-    if not VdbRecvU32(FSock, proto) then
+    if not io.RecvU32( proto) then
     begin FLastErr := 'protokol surumu alinamadi'; Exit; end;
     if proto <> NETR_PROTO then
     begin FLastErr := 'desteklenmeyen protokol surumu'; Exit; end;
-    if not VdbRecvU32(FSock, st) then
+    if not io.RecvU32( st) then
     begin FLastErr := 'durum alinamadi'; Exit; end;
     if st = NETR_STATUS_BADAUTH then
     begin FLastErr := 'kimlik dogrulama reddedildi (sir/slot)'; Exit; end;
@@ -1282,7 +1542,7 @@ begin
     { ---- akis ---- }
     while not Terminated do
     begin
-      if not VdbRecvU8(FSock, msg) then
+      if not io.RecvU8( msg) then
       begin
         FLastErr := 'baglanti koptu';
         Break;
@@ -1290,16 +1550,16 @@ begin
       case msg of
         NETR_MSG_SEGMENT:
           begin
-            if not VdbRecvStr(FSock, nm) then Break;
+            if not io.RecvStr( nm) then Break;
             { P-185: inbox iceri kontrolu — guvenilmez ad reddedilir. }
             if not SafeWalSegName(nm) then
             begin
               FLastErr := 'segment adi gecersiz (inbox reddi): ' + nm;
               Break;
             end;
-            if not VdbRecvU64(FSock, segNo) then Break;
-            if not VdbRecvU32(FSock, crcGot) then Break;
-            if not VdbRecvU32(FSock, dataLen) then Break;
+            if not io.RecvU64( segNo) then Break;
+            if not io.RecvU32( crcGot) then Break;
+            if not io.RecvU32( dataLen) then Break;
             if dataLen > $40000000 then
             begin
               FLastErr := 'segment boyut siniri asildi';
@@ -1307,7 +1567,7 @@ begin
             end;
             SetLength(data, Integer(dataLen));
             if dataLen > 0 then
-              if not VdbRecvAll(FSock, Pointer(data)^, Integer(dataLen)) then
+              if not io.RecvAll( Pointer(data)^, Integer(dataLen)) then
                 Break;
             if dataLen > 0 then
               crcCalc := VDbCrc32Of(Pointer(data)^, Integer(dataLen))
@@ -1351,8 +1611,8 @@ begin
               SlotFileUpdate(FSlotFile, slot);
             end;
             { ACK (atlanan idempotent segmentler icin de olumlu yanit). }
-            if not VdbSendU8(FSock, NETR_ACK) then Break;
-            if not VdbSendU64(FSock, segNo) then Break;
+            if not io.SendU8( NETR_ACK) then Break;
+            if not io.SendU64( segNo) then Break;
           end;
         NETR_MSG_HEARTBEAT:
           ;  { bosluk sinyali: sessizce gec }
@@ -1367,6 +1627,9 @@ begin
     end;
   finally
     FConnected := False;
+    io.Free;
+    if sess <> nil then sess.Free;
+    ctx.Free;
     VdbSockClose(FSock);
     FSock := VDB_SOCK_INVALID;
   end;
@@ -1443,6 +1706,12 @@ begin
       '(SetReplicationAuthSecret ile slot sirri tanimlanmali)';
     Exit;
   end;
+  if GReplTlsRequired and
+     ((GReplTlsServerCert = '') or (GReplTlsServerKey = '')) then
+  begin
+    AErr := 'replikasyon TLS zorunlu ama sunucu sertifikasi/anahtari yok';
+    Exit;
+  end;
   if ix < 0 then
   begin
     SetLength(GNetRepl, Length(GNetRepl) + 1);
@@ -1496,6 +1765,11 @@ begin
     (GNetRepl[ix].Receiver <> nil)) then
   begin
     AErr := 'bu veritabaninda TCP replikasyon zaten aktif';
+    Exit;
+  end;
+  if GReplTlsRequired and (GReplTlsClientCa = '') then
+  begin
+    AErr := 'replikasyon TLS zorunlu ama istemci CA dosyasi yok';
     Exit;
   end;
   if ix < 0 then

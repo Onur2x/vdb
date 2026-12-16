@@ -34,6 +34,7 @@ FPC=${FPC:-fpc}
 # degeri geri koyar. Aksi halde `-n "${VDB_CRYPTO_DLL:-}"` HER ZAMAN bos
 # olur ve OpenSSL kapilari sessizce SKIP edilirdi.
 VDB_USER_CRYPTO_DLL=${VDB_CRYPTO_DLL:-}
+VDB_USER_SSL_DLL=${VDB_SSL_DLL:-}
 
 EXE=""
 NATIVE_PATH=0
@@ -332,6 +333,8 @@ build_gate sql_scale      "$ROOT/tests/sql_scale/sql_scale.lpr"
 build_gate sql_index_scale "$ROOT/tests/sql_index_scale/sql_index_scale.lpr"
 build_gate soak          "$ROOT/tests/soak/soak.lpr"
 build_gate tls_client    "$ROOT/tests/tls_client/tls_client_gate.lpr"
+# SKILL23 §3: TCP replikasyonunda TLS kalici kapisi (OpenSSL yoksa 77 SKIP).
+build_gate repl_tls      "$ROOT/tests/repl_tls/repl_tls.lpr"
 build_gate interop_format "$ROOT/tests/interop_format/interop_format.lpr"
 build_gate interop_external "$ROOT/tests/interop_external/interop_external.lpr"
 build_gate crypto_interop "$ROOT/tests/crypto_interop/crypto_interop.lpr"
@@ -394,6 +397,7 @@ build_gate pg_client_matrix "$ROOT/tests/pg_client_matrix/pg_client_matrix.lpr"
 # --- kosum -----------------------------------------------------------
 unset VDB_CRYPTO_PROVIDER 2>/dev/null || true
 unset VDB_CRYPTO_DLL 2>/dev/null || true
+unset VDB_SSL_DLL 2>/dev/null || true
 
 run_gate sql_stubs      "$WORK/sql_stubs"      sql_stubs
 run_gate sql_matrix     "$WORK/sql_matrix"     sql_matrix
@@ -459,7 +463,12 @@ run_gate oom            "$WORK/oom"            oom
 run_gate btree_scale    "$WORK/btree_scale"    btree_scale
 run_gate wal_limit      "$WORK/wal_limit"      wal_limit
 run_gate net_fuzz       "$WORK/net_fuzz"       net_fuzz
-run_gate network_limits "$WORK/network_limits" network_limits
+if [ -n "${VDB_USER_CRYPTO_DLL:-}" ] && [ -n "${VDB_USER_SSL_DLL:-}" ]; then
+  VDB_CRYPTO_DLL="$VDB_USER_CRYPTO_DLL" VDB_SSL_DLL="$VDB_USER_SSL_DLL" \
+    run_gate network_limits "$WORK/network_limits" network_limits
+else
+  run_gate network_limits "$WORK/network_limits" network_limits
+fi
 run_gate pg_cancel      "$WORK/pg_cancel"      pg_cancel
 run_gate btree_disk     "$WORK/btree_disk"     btree_disk
 run_gate sql_scale      "$WORK/sql_scale"      sql_scale
@@ -557,13 +566,24 @@ else
   skip_gate selftest_openssl "VDB_CRYPTO_DLL yok"
 fi
 
-if [ -n "${VDB_SSL_DLL:-}" ] || [ -z "$EXE" ]; then
+if [ -n "${VDB_USER_SSL_DLL:-}" ] || [ -z "$EXE" ]; then
   VDB_TLS_FIXTURES=${VDB_TLS_FIXTURES:-"$ROOT/tests/tls_fixtures"} \
+  VDB_SSL_DLL="${VDB_USER_SSL_DLL:-}" \
+  VDB_CRYPTO_DLL="${VDB_USER_CRYPTO_DLL:-}" \
     run_gate tls_client "$WORK/tls_client" tls_client_gate
 else
   # Windows'ta libssl adi bilinmiyorsa kapi 77 ile atlar; yine de
   # denemesi zararsiz. Bos VDB_SSL_DLL ile kosar.
   run_gate tls_client "$WORK/tls_client" tls_client_gate
+fi
+
+if [ -n "${VDB_USER_SSL_DLL:-}" ] || [ -z "$EXE" ]; then
+  VDB_TLS_FIXTURES=${VDB_TLS_FIXTURES:-"$ROOT/tests/tls_fixtures"} \
+  VDB_SSL_DLL="${VDB_USER_SSL_DLL:-}" \
+  VDB_CRYPTO_DLL="${VDB_USER_CRYPTO_DLL:-}" \
+    run_gate repl_tls "$WORK/repl_tls" repl_tls
+else
+  run_gate repl_tls "$WORK/repl_tls" repl_tls
 fi
 
 echo "---"
