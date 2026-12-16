@@ -12937,6 +12937,7 @@ begin
       ins[nIns].Cov := p.Value.Cov;
       Inc(nIns);
     end;
+    SetLength(ins, nIns);
     SortDixEntries(ins, Holder.Cmp);
     SetLength(de, nOld + nIns);
     n := 0;

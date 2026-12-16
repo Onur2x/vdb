@@ -112,6 +112,48 @@ extension 1.0, SHM 1
 > kanıt `build/s9/p4_diag` senaryo 6) → P5 adayı, kapatılmadı. P3'ten devam eden
 > tablo yıkımı ~21-23 ms (`FMemIdx` ~12-15 + `FreeIdxSkips` ~7-8) açık.
 >
+> ### REVİZYON 13 (2026-12-16, P2 kök neden 2 + `RebuildDiskIdxBulk` düzeltmesi sonrası son koşu)
+>
+> P2 kök neden 2 kapandı. Kırmızı: `build/s9/w2_probe/out_d1.txt` P5 (100k, tek tx, PK +
+> ikincil indeks) **8.508.703 µs = 85,09 µs/satır** (`INSERT=417.849`, `COMMIT=8.090.854`).
+> Asıl çözüm P4 `c40fcd6` ile gelen toplu disk indeksi yeniden inşasıydı (`ApplyOpsToDisk`
+> `BULK_MIN=512` → `FlushDiskIdxOnCommit` → `RebuildDiskIdxBulk`: `Tree.All` + `BulkOld`
+> filtresi + `SortDixEntries` + `BuildSorted` O(N)); küçük kümeler artımsal `Insert/Remove`.
+> Yeşil: `out_p2cur.txt` 1.075.677 µs = 10,76 µs/satır, düzeltme sonrası `out_p2run2.txt`
+> **1.381.097 µs = 13,81 µs/satır** (`INSERT=386.043`, `COMMIT=995.054`, P0 354.262 µs).
+>
+> Bu turda güçlendirilmiş `tests/bulk_insert` kapısı `VDbTable.pas` `RebuildDiskIdxBulk`
+> içinde gerçek bir doğruluk hatası buldu: `SetLength(ins, Holder.BulkOps.Count)` silinen
+> işlemler için de boş yuva ayırıyor, `SortDixEntries` boş `Key=''` yuvaları başa alınca
+> birleştirme güncellenmiş girdileri düşürüyordu. Karışık tx (3000 UPDATE + 3000 DELETE +
+> 1000 INSERT) sonrası `g=107` indeks sayımı **200** (doğru 500) dönüyordu; `.dix` Count/All
+> 13000 görünüyordu. Kırmızı: **46 PASS, 1 FAIL — `F6c ... g=107 -> 200`**. Düzeltme:
+> `SortDixEntries` öncesi `SetLength(ins, nIns);`. Yeşil: **47 PASS, 0 FAIL**
+> (`build/s9/p2gate.out`).
+>
+> Kalıcı kapı `tests/bulk_insert` (102. kapı, **47 kontrol**, eşiksiz) artık doğrudan
+> `TVDbDiskIdx.TryOpen` ile `.dix` `Count/All/PageCount/Height` doğrular (B4/F5b/F3c/F4c/F6d/F6g)
+> ve karışık toplu tx + kapat/aç sonrası hem indeks sorgusunu hem `.dix` içeriğini kontrol eder.
+>
+> Ayrıca P2 tam suite'inin ilk koşusu (`build/s9/gates_full21.log`, yalnız `gate_idle_lock`
+> 11 PASS/3 FAIL) gerçek bir WAL yarışını ortaya çıkardı: aynı backend'i paylaşan iki yazıcıdan
+> biri `BeginBatch` içinde `TryAcquireWriteHold` sonrası `FEng.RefreshForeign`'i `FEngCs`
+> kapısı DIŞINDA çağırıyor, diğer thread `FEngCs` altında commit/WAL erişirken paylaşılan
+> `FWal.FStream` konumu yarışıyordu (`EReadError` / `EVdbWal gecersiz WAL sihirli sayisi
+> $31574656` = VFW1 çerçeve başlığı). Bağımsız 12 koşu döngüsü 5 hatalıydı
+> (`build/s9/idle_loop.out`). Düzeltme: `VDbBackendV3.BeginBatch` içinde `RefreshForeign`
+> `FEngCs.Enter` sonrasına alındı (test zayıflatılmadı); aynı döngü **12/12 temiz, 14 PASS,
+> 0 FAIL** (`build/s9/idle_loop2.out`).
+>
+> Tam suite (`build/s9/gates_full22.log`): **107 kapı → 103 PASS, 4 SKIP, 0 FAIL**
+> (`gate_idle_lock` 14/0, `bulk_insert` 47/0; `checks_pass=4086`, `checks_fail=0`,
+> `checks_skip=13`, `notrun=15`); SKIP: `pg_client_matrix`, `fixtures_openssl`,
+> `selftest_openssl`, `tls_client`. `gate_summary.csv` 107 satır (makine ile yeniden üretildi).
+>
+> **Açık kalan:** P3 `recover` (~23,7 ms), P6 yapısal kalemler (`Tree.All` ~150 ms,
+> `BuildSorted` 20-35 ms, `TVTableDb.Destroy` ~21-23 ms); `range_scan` 1M düşük öncelikli
+> açık not.
+>
 > ### REVİZYON 12 (2026-12-16, P1-D/4 1M JOIN maliyeti düzeltmesi sonrası son koşu)
 >
 > P1-D/4 (1M JOIN maliyeti) kapandı. Kırmızı kanıt (güncel HEAD, 1M `bench` × 100 `dim`):

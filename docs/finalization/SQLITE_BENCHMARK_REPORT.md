@@ -1055,14 +1055,14 @@ SQLite'ın 100-200 katı değil, tek haneli katı.
 
 ### 15.3 Dürüst sınırlar (bu bölümün)
 
-- **P2 kök neden 2 kapanmadı:** ikincil indekse toplu yazımda girdi başına ~68 µs
-  var (`ApplyOpsToDisk` → `TVdbDiskIdx.Insert`, leaf sayfasını string'lere çözüp
-  yeniden kodluyor). `bench_scale`'in `bulk_insert` tablosunda ikincil indeks yok,
-  bu yüzden yukarıdaki kazanç onu içermiyor. Çözüm toplu birleştirme + ağacı
-  sıfırdan inşa etmek; riskli, ayrı iş olarak açık.
+- **P2 kök neden 2 bu turda kapandı (§22):** ikincil indekse toplu yazım P4 `c40fcd6` toplu
+  yeniden inşası (`RebuildDiskIdxBulk`/`BuildSorted`, ≥512 işlem) ile 85,09 µs/satırdan
+  10,76-13,81 µs/satıra düştü; güçlendirilmiş `bulk_insert` kapısı bu turda `RebuildDiskIdxBulk`
+  içinde gerçek bir `SetLength` hatası (karışık tx'te sessiz eksik indeks girdisi) buldu ve
+  düzeltildi (§22).
 - `update`/`delete` satır başına yolu hâlâ yavaş (2,53 s / 256 ms); bu bölümdeki
   düzeltme onları yalnız teşhis defteri payı kadar hızlandırdı.
-- P3 (`close` 88,5 ms) değişmedi.
+- P3 (`close` 88,5 ms) değişmedi (§16).
 
 ---
 
@@ -1388,6 +1388,73 @@ Geçici `VDB_JTRACE` izleri ve süre değişkenleri `VDbExecutor.pas`'tan tamame
 ### 21.4 Açık kalan
 
 `range_scan` 1M'de 595-653 ms'nin tekrarlanmaması (p50 ~34 ms) düşük öncelikli açık not.
-P2 kök neden 2 (ikincil indekse toplu yazım ~85 µs/satır), P3 `recover` (~23,7 ms) ve P6
-yapısal kalemler (`Tree.All` ~150 ms, `BuildSorted` 20-35 ms, `TVTableDb.Destroy` ~21-23 ms)
-hâlâ açık.
+P2 kök neden 2 §22'de kapandı (`RebuildDiskIdxBulk` SetLength düzeltmesi dahil). P3 `recover`
+(~23,7 ms) ve P6 yapısal kalemler (`Tree.All` ~150 ms, `BuildSorted` 20-35 ms,
+`TVTableDb.Destroy` ~21-23 ms) hâlâ açık.
+
+---
+
+## 22. P2 kök neden 2 — ikincil indekse toplu yazım + `RebuildDiskIdxBulk` SetLength hatası (2026-12-16)
+
+### 22.1 Kırmızı kanıt
+
+Sonda `build/s9/w2_probe/out_d1.txt` (kök neden 1 sonrası, P4 öncesi, 100k satır, tek tx,
+PK + `CREATE INDEX ig ON t(g)`): **P5 8.508.703 µs = 85,09 µs/satır** (`INSERT=417.849`,
+`COMMIT=8.090.854`). Diğer eski koşular: `out_c1` 6.979.737, `out_c2` 6.763.167, `out_r2`
+7.193.782, `out_r4` 7.948.635 µs. Maliyet `FlushIdxPending` → `ApplyOpsToDisk` →
+`TVDbDiskIdx.Insert`, girdi başına ~68 µs (`DecodeLeaf` + `SetLeaf` her satırda).
+
+### 22.2 Düzeltme ve bulunan gerçek hata
+
+- **P4 `c40fcd6` toplu yolu (kök neden 2'nin asıl çözümü):** `ApplyOpsToDisk` `BULK_MIN=512`
+  ve üzeri işlem kümelerini `Holder.BulkOps`/`BulkOld` olarak commit anına erteler;
+  `FlushDiskIdxOnCommit` → `RebuildDiskIdxBulk` eski girdileri `Tree.All` ile okur,
+  silinenleri `BulkOld` anahtarıyla filtreler, yeni girdileri `SortDixEntries` ile sıralar,
+  birleştirip `TVDbDiskIdx.BuildSorted` ile ağacı sıfırdan O(N) kurar. Küçük/tek satır kümeleri
+  artımsal `Insert/Remove` yoluyla kalır.
+- **Bu turda güçlendirilmiş kapıda çıkan hata:** `VDbTable.pas` `RebuildDiskIdxBulk` içinde
+  `SetLength(ins, Holder.BulkOps.Count)` tüm operasyonlar için yer ayırıyor, `IsDel` olanlar
+  yazılmadan atlanıyordu. `SortDixEntries(ins, Holder.Cmp)` dizinin tamamını (boş `Key=''`,
+  `Val=''` yuvalar dahil) sıralayınca boşlar başa geliyor; birleştirme yalnız boşları ve en
+  küçük gerçek girdileri alıp kalanları düşürüyordu. Karışık tx (3000 UPDATE + 3000 DELETE +
+  1000 INSERT) sonrası `SELECT COUNT(*) FROM c WHERE g=107` **200** (doğru 500) döndü;
+  `.dix` `Count/All` yine 13000 görünüyordu. Kırmızı kapı: `build/s9/p2gate.out` **46 PASS,
+  1 FAIL — `F6c karisik tx indeks g=107 g=107 -> 200`**. Düzeltme: `SortDixEntries` öncesi
+  `SetLength(ins, nIns);` (tek satır).
+
+### 22.3 Yeşil ölçüm ve kalıcı kapı
+
+| Ölçüm (P5, 100k, tek tx, PK+ikincil) | Değer |
+|---|---:|
+| Kırmızı `out_d1.txt` | 8.508.703 µs = 85,09 µs/satır |
+| Ara yeşil `out_p2cur.txt` (toplu yol, SetLength öncesi) | 1.075.677 µs = 10,76 µs/satır (`INSERT=360.830`, `COMMIT=714.847`) |
+| Düzeltme sonrası `out_p2run2.txt` | **1.381.097 µs = 13,81 µs/satır** (`INSERT=386.043`, `COMMIT=995.054`) |
+
+P0 (yalnız PK) 354.262 µs; `fsync=1`, `walbayt=1.826.816`. Kazanç eski koda göre ~6-8x;
+satır başına maliyet artık hedef aralıkta.
+
+**Kalıcı kapı:** `tests/bulk_insert` (102. kapı, **47 kontrol**, zamanlama eşiği yok):
+B0-B4 (20k çok satırlı INSERT, indeksli COUNT, PK nokta, `.dix` dosyası ve `TryOpen` ile
+`Count/All/PageCount/Height`), F1-F2 (çakışan PK + rollback), F5/F5b (toplu UPDATE + `.dix`),
+F3/F3c (kapat/aç + `.dix`), F4/F4c (toplu DELETE + `.dix`), **F6** (karışık toplu tx:
+g=107=500, g=9=1700, 13000 satır, `.dix` 13000, kapat/aç sonrası aynı sonuç ve `.dix` 13000).
+Önce 46 PASS/1 FAIL, sonra **47 PASS, 0 FAIL** (`build/s9/p2gate.out`).
+
+Tam suite (P2 düzeltmesi sonrası, `build/s9/gates_full22.log`): **107 kapı → 103 PASS, 4 SKIP,
+0 FAIL** (`gate_summary.csv`: 107 satır; `checks_pass=4086`, `checks_fail=0`, `checks_skip=13`,
+`notrun=15`; SKIP: `pg_client_matrix`, `fixtures_openssl`, `selftest_openssl`, `tls_client`).
+
+### 22.4 Yan bulgu — `gate_idle_lock` WAL yarışı (DÜZELTİLDİ)
+
+İlk P2 tam suite koşusu (`build/s9/gates_full21.log`) yalnız `gate_idle_lock` kapısında
+başarısız oldu (`11 PASS, 3 FAIL`: 3. tur `EReadError: Stream read error`, 359/360).
+Bağımsız 12 koşuluk döngü (`build/s9/idle_loop.out`): 7 temiz, 5 hatalı; hatalar `EReadError`
+ve `EVdbWal: gecersiz WAL sihirli sayisi: $31574656` (`$31574656` = `VDB_WAL_REC_FRAME` 'VFW1',
+`ReadHeader` dosya başlığı yerine çerçeve başlığı okudu). Kök neden: aynı backend'i paylaşan
+iki yazıcıdan biri `BeginBatch` içinde `TryAcquireWriteHold` sonrası `FEng.RefreshForeign`
+çağrısını `FEngCs` kapısı dışında yapıyor; diğer iş parçacığı `FEngCs` altında commit/WAL
+erişirken paylaşılan `FWal.FStream` konumu yarışıyordu. Düzeltme: `VDbBackendV3.BeginBatch`
+içinde `RefreshForeign` `FEngCs.Enter` sonrasına alındı (ek kaynak: `VDbBackendV3.pas`).
+Test zayıflatılmadı; aynı 12 koşu döngüsü **12/12 temiz (14 PASS, 0 FAIL)**
+(`build/s9/idle_loop2.out`), tam suite `build/s9/gates_full22.log` → **107 kapı: 103 PASS,
+4 SKIP, 0 FAIL** (`gate_idle_lock` 14/0).

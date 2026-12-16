@@ -4574,12 +4574,15 @@ begin
     Iyimser mod (before-image + ertelenmis tazeleme) ARTIK KULLANILMAZ. }
   gotReserve := FEng.Store.TryAcquireWriteHold;
   try
-  { SKILL9 (Fix 9h): tazeleme, yazma rezervasyonu ALINDIYSA islem basinda
-    yapilir; rezervasyon tutuldugu icin commit'e kadar gecerlidir. }
-  if gotReserve then
-    FEng.RefreshForeign;
   FEngCs.Enter;
   try
+    { SKILL9 (Fix 9h): tazeleme, yazma rezervasyonu ALINDIYSA islem basinda
+      yapilir; rezervasyon tutuldugu icin commit'e kadar gecerlidir.
+      P2-RACE: tazeleme FEngCs kapisi ALTINDA yapilir; ayni backend'i
+      paylasan baska bir thread'in commit/WAL erisimiyle FWal.FStream
+      konumu yarisamaz (olculen: EReadError / VFW1 sihirli sayi). }
+    if gotReserve then
+      FEng.RefreshForeign;
     if FSets.TryGetValue(sid, s) then
     begin
       { F-45: islem zaten aciksa SET TRANSACTION yok sayilir; bekleyen
