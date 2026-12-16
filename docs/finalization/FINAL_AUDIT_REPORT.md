@@ -112,6 +112,41 @@ extension 1.0, SHM 1
 > kanıt `build/s9/p4_diag` senaryo 6) → P5 adayı, kapatılmadı. P3'ten devam eden
 > tablo yıkımı ~21-23 ms (`FMemIdx` ~12-15 + `FreeIdxSkips` ~7-8) açık.
 >
+> ### REVİZYON 14 (2026-12-16, P3 recover iyileştirmesi sonrası son koşu)
+>
+> P3'te kalan en büyük kalem checkpoint `recover` (~23,7 ms) düşürüldü. `VDbPageWal.pas`:
+> (1) `Recover` WAL gövdesini 128 KB'lik tamponla toplu okur (`EnsureBytes`; kare başına iki
+> küçük `ReadFile` + `FStream.Position` yerine ~37 okuma), `raw` yeniden kullanılır, şifresiz
+> yolda ayrı `payload` kopyası kaldırıldı (`PendingAddTo` artık `PByte` alır; sayfa
+> CRC/PageSeal doğrulaması ve kopyalama doğrudan tampondan yapılır; şifreli yol kendi
+> `raw`/`plain`/`payload` kopyasını korur); ilk COMMIT'te bekleyen dizi/hash `applied`'a
+> kopyalanmadan devralınır (sonraki commit'ler eski yolu kullanır). (2) `WalBodySafeToPrune`
+> (Truncate) aynı tamponla tarar; `FWalVer >= 2`'de sayfa yükü okunmadan atlanır (`SkipBytes`,
+> `Int64(payLen) > remaining → Break`). Torn-tail, MinLSN, artımsal tarama
+> (`FScanPos`/`FScanHdrLsn`), `MaxCommits`, CRC/PageSeal, meta-son uygulama ve
+> `FWrittenLsn` yalnız uygulamış commit LSN'i semantiği değişmedi. Geçici `VDB_P3TRACE`
+> sayaçları koddan tamamen silindi.
+>
+> Ölçüm (100k, `DurableOnFlush=0`, `build/s9/p3_runs.out` izli 3 koşu,
+> `build/s9/p3_runs_clean.out` 5 temiz koşu): `Recover` toplam **23,7 → 14,2-14,4 ms**
+> (`scan_us` ~18 → **6,8-7,0 ms**, `apply_us` 1157 sayfa **6,0-6,2 ms**);
+> `WalBodySafeToPrune`/`trunc` ~5,8 → **~1,7-1,9 ms**; `CLOSE be` 46,6 → **32,8-39,3 ms**
+> (medyan ~36,3 ms), `CLOSE tb` 31,0 → **21,2-33,7 ms** (medyan ~25,0 ms). Kapanış süreleri
+> disk gürültüsüne duyarlıdır; `WAL_BYTES_BEFORE=4782832` → kapanış sonrası `WAL_AFTER_CLOSE=0`,
+> `DB_BYTES_AFTER=4739072`.
+>
+> Hedefli kapılar (`build/s9/p3_gates.out`): `close_path` 17/0, `bulk_insert` 47/0,
+> `gate_idle_lock` 14/0, `wal_crash` 41/0, `wal_recovery` 27/0, `crash_points` 36/0,
+> `checkpoint_view_consistency` 34/0. Tam suite (`build/s9/gates_full23.log`): **107 kapı →
+> 103 PASS, 4 SKIP, 0 FAIL**; `gate_summary.csv` makine ile yeniden üretildi
+> (`checks_pass=4086`, `checks_fail=0`, `checks_skip=13`, `notrun=15`); SKIP:
+> `pg_client_matrix`, `fixtures_openssl`, `selftest_openssl`, `tls_client`.
+>
+> **Açık kalan:** P3 `recover` kalan ~14,3 ms (tarama ~6,9 ms + `InstallPage` ~6,1 ms; veri
+> bütünlüğü doğrulamaları içerir), checkpoint `flush`/`trunc` gerçek G/Ç (kaldırılamaz),
+> P6 yapısal kalemler (`Tree.All` ~150 ms, `BuildSorted` 20-35 ms, `TVTableDb.Destroy`
+> ~21-33 ms), `range_scan` 1M düşük öncelikli açık not.
+>
 > ### REVİZYON 13 (2026-12-16, P2 kök neden 2 + `RebuildDiskIdxBulk` düzeltmesi sonrası son koşu)
 >
 > P2 kök neden 2 kapandı. Kırmızı: `build/s9/w2_probe/out_d1.txt` P5 (100k, tek tx, PK +

@@ -1458,3 +1458,35 @@ içinde `RefreshForeign` `FEngCs.Enter` sonrasına alındı (ek kaynak: `VDbBack
 Test zayıflatılmadı; aynı 12 koşu döngüsü **12/12 temiz (14 PASS, 0 FAIL)**
 (`build/s9/idle_loop2.out`), tam suite `build/s9/gates_full22.log` → **107 kapı: 103 PASS,
 4 SKIP, 0 FAIL** (`gate_idle_lock` 14/0).
+
+## 23. P3 kapanış `recover` iyileştirmesi (2026-12-16)
+
+P3'te kalan en büyük kalem checkpoint `recover` (~23,7 ms) idi. `VDbPageWal.Recover` WAL
+gövdesini 128 KB'lik tamponla toplu okur (`EnsureBytes`; kare başına 2 küçük `ReadFile` +
+`FStream.Position` yerine ~37 okuma), `raw`/`payload` kopyalarını azaltır (şifresiz yolda
+`PendingAddTo` doğrudan tampondan okur) ve ilk COMMIT'te bekleyen dizi/hash'i `applied`'a
+kopyalamadan devralır. `WalBodySafeToPrune` (Truncate) de aynı tamponla tarar; `FWalVer >= 2`
+sayfa yükünü okumadan atlar. Torn-tail, MinLSN, artımsal tarama, CRC/PageSeal ve meta-son
+uygulama semantiği korunur (`OPEN_ISSUES.md` §P3/Düzeltme 3).
+
+### 23.1 Ölçüm (`build/s9/p3_runs.out`, `build/s9/p3_runs_clean.out`)
+
+| Ölçüm (100k, `DurableOnFlush=0`) | Önce | Sonra |
+|---|---:|---:|
+| `Recover` tarama (`scan_us`) | ~18 ms | **6,8-7,0 ms** |
+| `Recover` toplam | **23,7 ms** | **14,2-14,4 ms** (~%40) |
+| `WalBodySafeToPrune`/`trunc` | ~5,8 ms | **~1,7-1,9 ms** |
+| `CLOSE be` (5 temiz koşu) | 46,6 ms (tek ölçüm) | **32,8-39,3 ms** (medyan ~36,3 ms) |
+| `CLOSE tb` (5 temiz koşu) | 31,0 ms (tek ölçüm) | **21,2-33,7 ms** (medyan ~25,0 ms) |
+
+`WAL_BYTES_BEFORE=4782832` → kapanış sonrası `WAL_AFTER_CLOSE=0`, `DB_BYTES_AFTER=4739072`.
+Kapanış süresi disk/antivirus gürültüsüne duyarlıdır; `recover` içi izli koşularda stabildir.
+
+### 23.2 Doğrulama
+
+Hedefli kapılar: `close_path` 17/0, `bulk_insert` 47/0, `gate_idle_lock` 14/0, `wal_crash`
+41/0, `wal_recovery` 27/0, `crash_points` 36/0, `checkpoint_view_consistency` 34/0
+(`build/s9/p3_gates.out`). Tam suite (`build/s9/gates_full23.log`): **107 kapı → 103 PASS,
+4 SKIP, 0 FAIL** (`gate_summary.csv` makine ile yeniden üretildi: `checks_pass=4086`,
+`checks_fail=0`, `checks_skip=13`, `notrun=15`; SKIP: `pg_client_matrix`, `fixtures_openssl`,
+`selftest_openssl`, `tls_client`). Geçici `VDB_P3TRACE` sayaçları koddan temizlendi.

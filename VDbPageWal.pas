@@ -467,7 +467,7 @@ begin
 end;
 
 procedure PendingAddTo(var arr: TPendingArray; var n: Integer;
-  var M: TPendingIndex; ANo: LongWord; const AData: TVDbPageBuf);
+  var M: TPendingIndex; ANo: LongWord; AData: PByte);
 var
   k: Integer;
 begin
@@ -476,7 +476,7 @@ begin
   k := PendingIndexFind(M, ANo);
   if k >= 0 then
   begin
-    Move(AData, arr[k].Data, VDB_PAGE_SIZE);
+    Move(AData[0], arr[k].Data, VDB_PAGE_SIZE);
     Exit;
   end;
   if n >= Length(arr) then
@@ -489,7 +489,7 @@ begin
       SetLength(arr, n * 2);
   end;
   arr[n].PageNo := ANo;
-  Move(AData, arr[n].Data, VDB_PAGE_SIZE);
+  Move(AData[0], arr[n].Data, VDB_PAGE_SIZE);
   if (M.Cap = 0) or ((n + 1) * 4 >= M.Cap * 3) then
     PendingIndexGrow(M);
   PendingIndexRawPut(M, ANo, n);
@@ -1405,6 +1405,8 @@ function TVdbPageWal.Recover(Apply: TVdbWalApplyProc;
 var
   startPos, goodPos: Int64;
   scanEnd: Int64;
+  fileSize: Int64;
+  remaining: Int64;
   hdrLsn: LongWord;
   maxLsn: LongWord;
   appliedMaxLsn: LongWord;
@@ -1422,7 +1424,41 @@ var
   appliedCount: Integer;
   appliedIdx: TPendingIndex;
   i, j: Integer;
-  got: Integer;
+  buf: TBytes;
+  bufPos, bufLen: Integer;
+  payloadOff: Integer;
+  streamLeft: Int64;
+  avail: Integer;
+  skipRest: Int64;
+
+  { P3-2: WAL govdesi 128 KB'lik parcalarla okunur; kare basina iki
+    FileRead yerine ~37 okuma yapilir. Tampon, kare sinirini asan
+    bolumleri tasimak icin EnsureBytes icinde sikistirilir. }
+  function EnsureBytes(ANeed: Integer): Boolean;
+  var
+    need, gotN: Integer;
+  begin
+    if bufLen - bufPos >= ANeed then Exit(True);
+    if bufPos > 0 then
+    begin
+      if bufLen > bufPos then
+        Move(buf[bufPos], buf[0], bufLen - bufPos);
+      Dec(bufLen, bufPos);
+      bufPos := 0;
+    end;
+    while bufLen < ANeed do
+    begin
+      if streamLeft <= 0 then Exit(False);
+      need := Length(buf) - bufLen;
+      if Int64(need) > streamLeft then
+        need := Integer(streamLeft);
+      gotN := FStream.Read(buf[bufLen], need);
+      if gotN <= 0 then Exit(False);
+      Inc(bufLen, gotN);
+      Dec(streamLeft, gotN);
+    end;
+    Result := True;
+  end;
 
 begin
   Result := False;
@@ -1453,26 +1489,43 @@ begin
     tarama gecerli bir konum biraktiysa, (c) WAL basligi DEGISMEDIYSE
     (dosya kesilmedi) ve (d) konum dosya sinirinda ise kullanilir. }
   startPos := VDB_PAGE_SIZE;
+  fileSize := FStream.Size;
   if AIncremental and (FScanPos >= VDB_PAGE_SIZE) and
-     (FScanHdrLsn = hdrLsn) and (FScanPos <= FStream.Size) then
+     (FScanHdrLsn = hdrLsn) and (FScanPos <= fileSize) then
     startPos := FScanPos;
   goodPos := startPos;
-  Stats.Bytes := FStream.Size - startPos;
+  Stats.Bytes := fileSize - startPos;
   FStream.Position := startPos;
-  { SKILL22 (P3): `THandleStream.Size` ozelligi HER okumada
+  { SKILL22 (P3): `THandleStream.Size` ozeligi HER okumada
     FileSeek(0, soFromEnd) sistem cagrisi yapar. Dongu kosulu bunu kare
     basina bir kez tetikliyordu (olculen: 1164 kare). Boy bir kez
     okunur; tarama boyunca dosya yalniz BUYuyebilir ve buyume sonraki
     artimsal taramada (FScanPos) gorulur - semantik degismez. }
-  scanEnd := FStream.Size;
-  while FStream.Position < scanEnd do
+  scanEnd := fileSize;
+  { P3-2: her karede FStream.Position okuyup yazmak, ham yuku her karede
+    yeniden tahsis etmek ve kare basina iki ayri FileRead yapmak yerine
+    kalan bayt sayaci + 128 KB'lik tampon kullanilir. }
+  remaining := scanEnd - startPos;
+  streamLeft := remaining;
+  bufPos := 0;
+  bufLen := 0;
+  if remaining > 0 then
+    SetLength(buf, 131072);
+  while remaining > 0 do
   begin
-    got := FStream.Read(hdr[0], VDB_WAL_REC_HDR);
-    if got <> VDB_WAL_REC_HDR then
+    if remaining < VDB_WAL_REC_HDR then
     begin
       Stats.TornTail := True;
       Break;
     end;
+    if not EnsureBytes(VDB_WAL_REC_HDR) then
+    begin
+      Stats.TornTail := True;
+      Break;
+    end;
+    Move(buf[bufPos], hdr[0], VDB_WAL_REC_HDR);
+    Inc(bufPos, VDB_WAL_REC_HDR);
+    Dec(remaining, VDB_WAL_REC_HDR);
     Move(hdr[0], magic, 4);
     Move(hdr[4], lsn, 4);
     Move(hdr[8], payLen, 4);
@@ -1503,11 +1556,24 @@ begin
     if lsn <= MinLSN then
     begin
       if payLen > 0 then
-        FStream.Position := FStream.Position + payLen;
-      goodPos := FStream.Position;
+      begin
+        avail := bufLen - bufPos;
+        if Int64(avail) >= Int64(payLen) then
+          Inc(bufPos, Integer(payLen))
+        else
+        begin
+          skipRest := Int64(payLen) - avail;
+          bufPos := bufLen;
+          FStream.Position := FStream.Position + skipRest;
+          Dec(streamLeft, skipRest);
+        end;
+        Dec(remaining, Int64(payLen));
+      end;
+      goodPos := scanEnd - remaining;
       Continue;
     end;
     calc := WalCrc(hdr[0], 16, hdr[0], 0);
+    payloadOff := 0;
     if payLen > 0 then
     begin
       if payLen > 65536 then
@@ -1515,18 +1581,17 @@ begin
         Stats.TornTail := True;
         Break;
       end;
-      SetLength(raw, payLen);
-      got := FStream.Read(raw[0], payLen);
-      if got <> Integer(payLen) then
+      if not EnsureBytes(Integer(payLen)) then
       begin
         Stats.TornTail := True;
         Break;
       end;
+      payloadOff := bufPos;
       { P-53: surum 2'de CRC yalniz baslik uzerinden hesaplandi (yukarida);
         yuk butunlugu asagida PageSeal ile dogrulanir. Surum 1'de eski
         bicim: CRC baslik + yuk uzerinden. }
       if FWalVer < 2 then
-        calc := WalCrc(hdr[0], 16, raw[0], payLen);
+        calc := WalCrc(hdr[0], 16, buf[payloadOff], payLen);
     end;
     if calc <> crc then
     begin
@@ -1543,33 +1608,66 @@ begin
     begin
       if FWalEncrypted then
       begin
+        if Length(raw) < Integer(payLen) then
+          SetLength(raw, payLen);
+        Move(buf[payloadOff], raw[0], Integer(payLen));
         if not VDbPageOpen(FKey, FSalt, pageNo, raw, plain) then
           raise EVdbWal.Create(Format(
             'WAL cercevesi %d cozulemedi (yanlis anahtar ya da bozuk kayit)',
             [pageNo]));
         Move(plain[0], payload[0], VDB_PAGE_SIZE);
+        { P-52: sayfa ici CRC dogrulamasi. AppendFrame'de PageSeal ile yazilan
+          deger karsilastirilir. WalCrc tasiyici bozulmayi yakalar; bu denetim
+          sayfa govdesinin ic butunlugunu ayrica dogrular — ileride WalCrc
+          yalniz basliga indirilirse tek guvenlik katmani bu olur. }
+        if PageCrcCalc(PVdbPage(@payload[0])) <>
+           PageCrcStored(PVdbPage(@payload[0])) then
+        begin
+          Stats.TornTail := True;
+          Break;
+        end;
+        PendingAddTo(pending, pendingCount, pendingIdx, pageNo, @payload[0]);
       end
       else
-        Move(raw[0], payload[0], VDB_PAGE_SIZE);
-      { P-52: sayfa ici CRC dogrulamasi. AppendFrame'de PageSeal ile yazilan
-        deger karsilastirilir. WalCrc tasiyici bozulmayi yakalar; bu denetim
-        sayfa govdesinin ic butunlugunu ayrica dogrular — ileride WalCrc
-        yalniz basliga indirilirse tek guvenlik katmani bu olur. }
-      if PageCrcCalc(PVdbPage(@payload[0])) <>
-         PageCrcStored(PVdbPage(@payload[0])) then
       begin
-        Stats.TornTail := True;
-        Break;
+        { P3-2: sifresiz WAL'de ham yuk gecerli sayfa imajidir; ayri
+          `payload` kopyasi (4 KB/kare) kaldirildi, tampondan dogrudan
+          dogrulanip kopyalanir. }
+        if PageCrcCalc(PVdbPage(@buf[payloadOff])) <>
+           PageCrcStored(PVdbPage(@buf[payloadOff])) then
+        begin
+          Stats.TornTail := True;
+          Break;
+        end;
+        PendingAddTo(pending, pendingCount, pendingIdx, pageNo,
+          @buf[payloadOff]);
       end;
-      PendingAddTo(pending, pendingCount, pendingIdx, pageNo, payload);
     end
     else
     begin
-      { Commit: bekleyenleri onaylanmis kumeye tasi. }
-      for j := 0 to pendingCount - 1 do
-        PendingAddTo(applied, appliedCount, appliedIdx, pending[j].PageNo, pending[j].Data);
-      pendingCount := 0;
-      PendingIndexClear(pendingIdx);
+      { Commit: bekleyenleri onaylanmis kumeye tasi. Ilk commit'te (tipik
+        tek-commit'li WAL) bekleyen dizi/hash dogrudan devralinir; her sayfa
+        icin 4 KB kopya + hash yeniden ekleme yapilmaz. Sonraki commit'lerde
+        onceki davranis korunur (birlesik benzersizlik ayni). }
+      if (appliedCount = 0) and (pendingCount > 0) then
+      begin
+        applied := pending;
+        appliedCount := pendingCount;
+        pending := nil;
+        pendingCount := 0;
+        appliedIdx := pendingIdx;
+        pendingIdx.Cap := 0;
+        pendingIdx.Keys := nil;
+        pendingIdx.Idx := nil;
+      end
+      else
+      begin
+        for j := 0 to pendingCount - 1 do
+          PendingAddTo(applied, appliedCount, appliedIdx, pending[j].PageNo,
+            @pending[j].Data);
+        pendingCount := 0;
+        PendingIndexClear(pendingIdx);
+      end;
       Inc(Stats.Commits);
       FLSN := lsn;
       { SKILL9 (Fix 9g): yalniz COMMIT KAYDI okunan LSN "uygulandi"
@@ -1588,13 +1686,19 @@ begin
       begin
         { C-15: kesilmeden once konumu kaydet; aksi halde sonraki artimsal
           tarama ayni commit kaydini yeniden okur. }
-        goodPos := FStream.Position;
+        goodPos := scanEnd - remaining;
         Break;
       end;
     end;
     { v3.29: son TAM dogrulanmis kaydin sonu. Yirtik kuyrukta buradan
-      ileri gidilmez; bir sonraki tarama ayni yerden devam eder. }
-    goodPos := FStream.Position;
+      ileri gidilmez; bir sonraki tarama ayni yerden devam eder. P3-2:
+      konum kalan bayt sayacindan hesaplanir (ek sistem cagrisi yok). }
+    if payLen > 0 then
+    begin
+      Inc(bufPos, Integer(payLen));
+      Dec(remaining, Int64(payLen));
+    end;
+    goodPos := scanEnd - remaining;
   end;
 
   { Commit'siz kuyruk atilir. Meta sayfa (0) EN SON uygulanir: once veri
@@ -1705,25 +1809,83 @@ var
   hdr: array[0..VDB_WAL_REC_HDR - 1] of Byte;
   magic, lsn, payLen, crc, calc: LongWord;
   expectedLen: LongWord;
-  got: Integer;
-  raw: TBytes;
+  buf: TBytes;
+  bufPos, bufLen: Integer;
+  payloadOff: Integer;
+  streamLeft, remaining: Int64;
+
+  function EnsureBytes(ANeed: Integer): Boolean;
+  var
+    need, gotN: Integer;
+  begin
+    if bufLen - bufPos >= ANeed then Exit(True);
+    if bufPos > 0 then
+    begin
+      if bufLen > bufPos then
+        Move(buf[bufPos], buf[0], bufLen - bufPos);
+      Dec(bufLen, bufPos);
+      bufPos := 0;
+    end;
+    while bufLen < ANeed do
+    begin
+      if streamLeft <= 0 then Exit(False);
+      need := Length(buf) - bufLen;
+      if Int64(need) > streamLeft then
+        need := Integer(streamLeft);
+      gotN := FStream.Read(buf[bufLen], need);
+      if gotN <= 0 then Exit(False);
+      Inc(bufLen, gotN);
+      Dec(streamLeft, gotN);
+    end;
+    Result := True;
+  end;
+
+  procedure SkipBytes(ACount: Int64);
+  var
+    av: Integer;
+    rest: Int64;
+  begin
+    av := bufLen - bufPos;
+    if Int64(av) >= ACount then
+      Inc(bufPos, Integer(ACount))
+    else
+    begin
+      rest := ACount - av;
+      bufPos := 0;
+      bufLen := 0;
+      FStream.Position := FStream.Position + rest;
+      Dec(streamLeft, rest);
+    end;
+  end;
+
 begin
   { C-1: FILTRELIDIR. Govde yalnizca TUM gecerli kayitlarin LSN'i
     CheckpointLSN'den kucuk/esitse budanabilir. Checkpoint'in otesinde
     (henuz veri dosyasina inmeyen, or. baska surecin) bir commit varsa
     govdeye DOKUNULMAZ. Kesik/bozuk kuyruk "gecerli kayit" degildir;
     kurtarma da orada durur, dolayisiyla budama guvenlidir.
-    AMaxLsn: CRC'den gecen kayitlarin en buyuk LSN'i. }
+    AMaxLsn: CRC'den gecen kayitlarin en buyuk LSN'i.
+    P3-2: govde 128 KB'lik tamponla okunur; FWalVer >= 2'de CRC yalniz
+    baslik uzerinden oldugundan sayfa yuku okunmadan atlanir. }
   Result := True;
   AMaxLsn := 0;
   fileSize := FStream.Size;
   oldPos := FStream.Position;
   try
     FStream.Position := VDB_PAGE_SIZE;
-    while FStream.Position + VDB_WAL_REC_HDR <= fileSize do
+    remaining := fileSize - VDB_PAGE_SIZE;
+    if remaining < 0 then remaining := 0;
+    streamLeft := remaining;
+    bufPos := 0;
+    bufLen := 0;
+    if remaining > 0 then
+      SetLength(buf, 131072);
+    while remaining >= VDB_WAL_REC_HDR do
     begin
-      got := FStream.Read(hdr[0], VDB_WAL_REC_HDR);
-      if got <> VDB_WAL_REC_HDR then Break;
+      if not EnsureBytes(VDB_WAL_REC_HDR) then Break;
+      Move(buf[bufPos], hdr[0], VDB_WAL_REC_HDR);
+      Inc(bufPos, VDB_WAL_REC_HDR);
+      Dec(remaining, VDB_WAL_REC_HDR);
       Move(hdr[0], magic, 4);
       Move(hdr[4], lsn, 4);
       Move(hdr[8], payLen, 4);
@@ -1742,11 +1904,13 @@ begin
       if payLen > 0 then
       begin
         if payLen > 65536 then Break;
-        SetLength(raw, payLen);
-        got := FStream.Read(raw[0], payLen);
-        if got <> Integer(payLen) then Break;
+        if Int64(payLen) > remaining then Break;
         if FWalVer < 2 then
-          calc := WalCrc(hdr[0], 16, raw[0], payLen);
+        begin
+          if not EnsureBytes(Integer(payLen)) then Break;
+          payloadOff := bufPos;
+          calc := WalCrc(hdr[0], 16, buf[payloadOff], payLen);
+        end;
       end;
       if calc <> crc then Break;
       if lsn > AMaxLsn then
@@ -1755,6 +1919,11 @@ begin
       begin
         Result := False;
         Break;
+      end;
+      if payLen > 0 then
+      begin
+        SkipBytes(Int64(payLen));
+        Dec(remaining, Int64(payLen));
       end;
     end;
   finally

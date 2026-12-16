@@ -669,9 +669,9 @@ Motor tarafının iç dağılımı:
 
 | Parça | Süre | Ne yapıyor |
 |---|---|---|
-| checkpoint `recover` | **26,5 → 23,7 ms** | WAL'i baştan sona tarar, sayfaları uygular |
-| checkpoint `flush` | ~8,7 ms | kirli sayfaları veri dosyasına yazar |
-| checkpoint `trunc` | ~5,8 ms | `FWal.Truncate` (boy 4096 + başlık + fsync) |
+| checkpoint `recover` | **26,5 → 23,7 → 14,2-14,4 ms** | WAL'i baştan sona tarar, sayfaları uygular |
+| checkpoint `flush` | ~6,8-8,7 ms | kirli sayfaları veri dosyasına yazar |
+| checkpoint `trunc` | ~5,8 → **~1,7-1,9 ms** | `FWal.Truncate` (boy 4096 + başlık + fsync) |
 | `DropSideFiles` | ~5,8-6,4 ms | `.idx` / `.wal` silme, boy sorgusu |
 | `TVDbPageStore.Close` | ~1,9 ms | ikinci `Flush(True)`, trim, `.gen` kapatma |
 
@@ -698,6 +698,48 @@ canlı kalıyor, **kapanış hiç çalışmıyordu**. Kanıt: düz yerel değiş
 Düzeltme: `procedure OpenEnv(..., out R: TEnv)`. Bu, testleri **güçlendirdi**: `write_path`
 F2/F3 ve `close_path` K1/K5 artık gerçekten kapatıp açıyor (gevşetme değil).
 
+### Düzeltme 3 (KALICI) — `Recover` ve `WalBodySafeToPrune` tamponlu WAL taraması + ilk commit devralma
+
+`VDbPageWal.pas`:
+
+1. **`Recover` 128 KB tamponlu okuma:** her karede iki ayrı `FStream.Read` (başlık + yük)
+   ve `FStream.Position` okuması yerine WAL gövdesi 128 KB'lik `buf` ile toplu okunur
+   (`EnsureBytes`; ~4,8 MB gövde için ~37 okuma). Kalan bayt sayacı (`remaining`, `streamLeft`)
+   ile `goodPos := scanEnd - remaining` hesaplanır; MinLSN atlama yolu tampon içinde ilerler,
+   gerekiyorsa `FStream.Position` ile dosyada atlar. Kare başına `SetLength(raw)` tahsisi
+   kaldırıldı (`raw` yeniden kullanılır); şifresiz yolda `payload` kopyası kaldırıldı (sayfa
+   CRC/PageSeal doğrulaması ve `PendingAddTo` doğrudan `@buf[payloadOff]`'tan okur;
+   `PendingAddTo` artık `PByte` alır). Şifreli yol kendi `raw`/`plain`/`payload` kopyasını
+   korur.
+2. **İlk commit devralma:** ilk COMMIT'te `(appliedCount = 0) and (pendingCount > 0)` ise
+   `pending` dizisi ve `pendingIdx` hash'i `applied`/`appliedIdx`'e devralınır (her sayfa için
+   4 KB kopya + hash yeniden ekleme yapılmaz). Sonraki commit'ler ve boş commit'ler eski
+   yolu (`PendingAddTo` + `PendingIndexClear`) kullanır; birleşik benzersizlik korunur.
+3. **`WalBodySafeToPrune` (Truncate):** aynı 128 KB tamponlu okuyucu; `FWalVer >= 2`'de CRC
+   yalnız başlık üzerinden hesaplandığından sayfa yükü okunmadan tampon içinde atlanır
+   (`SkipBytes`; dosya sonu kontrolü `Int64(payLen) > remaining → Break` ile korunur).
+   `FStream.Position` `finally` içinde eski konuma döner.
+4. **Semantik:** torn-tail, MinLSN atlama, artımsal tarama (`FScanPos`/`FScanHdrLsn`),
+   `MaxCommits` kesme, CRC/PageSeal doğrulaması, meta-son uygulama, `FWrittenLsn` yalnız
+   uygulanmış commit LSN'i kuralı değişmedi.
+
+**Kırmızı/yeşil ölçüm** (`build/s9/p3_runs.out` 3 süreç izli koşu; `build/s9/p3_runs_clean.out`
+5 temiz koşu; `DurableOnFlush=0`, N=100k, aynı sonda):
+
+| Ölçüm | Önce | Sonra |
+|---|---:|---:|
+| `Recover` tarama | ~18 ms (toplam 23,7 ms) | **6,8-7,0 ms** (`scan_us`) |
+| `Apply` (1157 sayfa `InstallPage`) | ~5,8 ms | **6,0-6,2 ms** (`apply_us`) |
+| `Recover` toplam | **23,7 ms** | **14,2-14,4 ms** (~%40 azalma) |
+| `WalBodySafeToPrune` / `trunc` | ~5,8 ms | **~1,7-1,9 ms** |
+| `CLOSE be` (5 temiz koşu) | 46,6 ms (tek ölçüm) | **32,8-39,3 ms**, medyan ~36,3 ms |
+| `CLOSE tb` (5 temiz koşu) | 31,0 ms (tek ölçüm) | **21,2-33,7 ms**, medyan ~25,0 ms |
+
+Not: kapanış süreleri disk/antivirus gürültüsünden etkilenir; `be` 5 koşuda 32,8-39,3 ms
+aralığında, `tb` 21,2-33,7 ms aralığındadır. Yük ve WAL çıktısı sabit: `DB_BYTES_BEFORE=4796416`,
+`WAL_BYTES_BEFORE=4782832`, kapanış sonrası `DB_BYTES_AFTER=4739072`, `WAL_AFTER_CLOSE=0`.
+Geçici `VDB_P3TRACE` sayaçları iş bitince koddan tamamen silindi.
+
 ### Yeşil kanıt
 
 | Ölçüm | Önce | Sonra |
@@ -716,12 +758,21 @@ crash/checkpoint kapıları değişmedi.
    ayrı ve riskli bir tasarım işi (P6'da kapatılmadı; bkz. §P6).
 2. **checkpoint `flush` 8,7 ms + `trunc` 5,8 ms:** ikisi de gerçek G/Ç. `flush` kirli sayfa
    yazımıdır (kaçınılmaz); `trunc` WAL başlığını yeniden yazıp fsync eder.
-3. **`recover` 23,7 ms:** kalan ~5,7 ms döngü + bekleyen listesi yönetimi; toplu `Read`'e geçmek
-   ölçüme göre yalnız birkaç ms kazandırır (gerçek okuma zaten 4,3 ms).
+3. **`recover` 23,7 ms → 14,2-14,4 ms:** Düzeltme 3 sonrası kalan parçalar tarama ~6,9 ms
+   (4,8 MB toplu okuma + 1157 sayfa CRC/PageSeal + `PendingAddTo` kopyası) ve kayıtlı 1157
+   sayfanın `InstallPage` uygulaması ~6,1 ms (`StaleOnDisk` disk imajı okuma + CRC + çerçeve
+   kurulumu). Her ikisi de veri bütünlüğü doğrulaması içerir; kaldırılmadı.
+   **Kalan maliyet:** `TVTableDb.Destroy` ~21-33 ms (medyan ~25 ms) ve checkpoint G/Ç'si
+   (`flush` ~7-8 ms + `trunc` ~1,8 ms) hâlâ toplamın büyük kısmıdır.
 
 **Neden checkpoint kaldırılmadı/ertelenmedi:** kapanışta checkpoint + WAL budama zorunludur
 ("tek dosya", `WAL_AFTER_CLOSE=0` kapıları, v3.18 veri kaybı düzeltmesi, SKILL9 Fix 9ad,
 SKILL10 kalıcı checkpoint sınırı). Ertelemek veri kaybı riski demektir; kabul edilmedi.
+
+**Tam suite (`build/s9/gates_full23.log`):** **107 kapı → 103 PASS, 4 SKIP, 0 FAIL**
+(`gate_idle_lock` 14/0, `bulk_insert` 47/0, `close_path` 17/0; `gate_summary.csv` makine ile
+yeniden üretildi: `checks_pass=4086`, `checks_fail=0`, `checks_skip=13`, `notrun=15`; SKIP:
+`pg_client_matrix`, `fixtures_openssl`, `selftest_openssl`, `tls_client`).
 
 **Kalıcı kapı:** `tests/close_path` (103. kapı): 17 kontrol, **zamanlama eşiği yok** — dosya
 boyu ve içerik tabanlı. Kapsam: K0 WAL gövdesi kapanış öncesi var, K1 kapanış sonrası
