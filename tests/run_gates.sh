@@ -159,6 +159,9 @@ build_gate multi_idx_cmp   "$ROOT/tests/multi_idx_cmp/multi_idx_cmp.lpr"
 # NOT: bu makinede `bulk_update_idx.exe` adi "Permission denied" verebildigi
 # icin cikti adi `bui` olarak sabitlenir.
 build_gate bulk_update_idx "$ROOT/tests/bulk_update_idx/bulk_update_idx.lpr" "-obui$EXE"
+# SKILL23 §1: B+Tree managed-string deterministik rastgele differential
+# (referans sirali liste; MaxKeys 4/8/96; DeleteEntry out E sozlesmesi).
+build_gate btree_diff    "$ROOT/tests/btree_diff/btree_diff.lpr"
 build_gate close_path      "$ROOT/tests/close_path/close_path.lpr"
 
 # SKILL22 (P4): cok satirli UPDATE yolu. BULK_MIN=512 uzerindeki kumeler
@@ -421,6 +424,7 @@ run_gate write_path      "$WORK/write_path"      write_path
 run_gate bulk_insert     "$WORK/bulk_insert"     bulk_insert
 run_gate multi_idx_cmp   "$WORK/multi_idx_cmp"   multi_idx_cmp "$(npath "$WORK/multi_idx_cmp")"
 run_gate bulk_update_idx "$WORK/bulk_update_idx" bui "$(npath "$WORK/bulk_update_idx/work")"
+run_gate btree_diff    "$WORK/btree_diff"    btree_diff
 run_gate close_path      "$WORK/close_path"      close_path
 run_gate update_path     "$WORK/update_path"     upd_path
 run_gate stale_idx       "$WORK/stale_idx"       stale_idx
