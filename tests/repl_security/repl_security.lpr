@@ -31,7 +31,8 @@ program repl_security;
 
 uses
   {$IFDEF UNIX}cthreads,{$ENDIF}
-  SysUtils, Classes, WinSock,
+  SysUtils, Classes,
+  {$IFDEF WINDOWS}WinSock,{$ENDIF}
   VDbBackendApi, VDbBackendV3, VDbFactory, VDbTable, VDbSql, VDbCore,
   VDbNet, VDbReplication, VDbCryptoCore;
 
@@ -112,6 +113,7 @@ end;
 { Makinenin loopback DISI ilk IPv4 adresi. Bulunamazsa bos doner.
   netdb uniti bu FPC kurulumunda yok; WinSock kullanilir. }
 function FirstNonLoopbackIP: string;
+{$IFDEF WINDOWS}
 var
   hn: array[0..255] of Char;
   he: PHostEnt;
@@ -131,6 +133,13 @@ begin
     Inc(pp);
   end;
 end;
+{$ELSE}
+begin
+  { WinSock bu platformda yok; sec5_dinleme_loopback NOT-RUN olarak
+    raporlanir (PASS sayilmaz). }
+  Result := '';
+end;
+{$ENDIF}
 
 var
   GDbDir, GArchDir, GDbFile: string;

@@ -203,19 +203,21 @@ var
   part: TSqlResult;
   st: TVdbCacheStats;
   fsize, pages, misses, hits, hitsBefore, missesBefore, touched: Int64;
-  h: THandle;
-  lo, hi: LongWord;
+  fs: TFileStream;
   ok: Boolean;
 begin
+  { Platformdan bagimsiz dosya boyutu (Windows API yerine TFileStream). }
   fsize := 0;
-  h := CreateFile(PChar(IncludeTrailingPathDelimiter(GDir) + 't.odb'),
-    GENERIC_READ, FILE_SHARE_READ or FILE_SHARE_WRITE or FILE_SHARE_DELETE,
-    nil, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
-  if h <> INVALID_HANDLE_VALUE then
-  begin
-    lo := GetFileSize(h, @hi);
-    fsize := Int64(lo) or (Int64(hi) shl 32);
-    CloseHandle(h);
+  try
+    fs := TFileStream.Create(IncludeTrailingPathDelimiter(GDir) + 't.odb',
+      fmOpenRead or fmShareDenyNone);
+    try
+      fsize := fs.Size;
+    finally
+      fs.Free;
+    end;
+  except
+    fsize := 0;
   end;
   pages := fsize div 4096;
   st := E.Be.GetCacheStats;

@@ -718,11 +718,16 @@ begin
     if FWal.HasContent then
     begin
       { MinLSN = HeaderLsn: o LSN'e kadar zaten veri dosyasinda.
-        AIncremental: baslik LSN'i degistiyse (Truncate) Recover zaten
-        bastan tarar.
+        SKILL23 (soak900d/e T10): TAM tazeleme onbellegi (diske
+        yazilmamis WAL cerceveleri dahil) tamamen dusurur; bu yuzden WAL
+        govdesi HER ZAMAN bastan taranmalidir. Eski `AIncremental=True`
+        onceki taramanin FScanPos'undan basliyor ve diskte olmayan eski
+        WAL cercevelerini atliyordu; sema katalogu (anahtar 0) dahil
+        sayfalar gorunumden kayboluyor, `sema katalogu okunamadi`
+        hatasi uretiliyordu (olculen: soak900d HATA=17, soak900e HATA=21).
         v3.31: yalnizca onbellege kur (paylasimli kilit altinda yazma
         EWriteError uretir); imaj WAL'de fsync'li. }
-      FWal.Recover(ApplyRecoveredView, st, FRecoverLimit, 0, True);
+      FWal.Recover(ApplyRecoveredView, st, FRecoverLimit, 0, False);
       SetWalStats(st);
       if st.Commits > 0 then
         FStore.SetLSN(FWal.WrittenLsn);
@@ -1894,7 +1899,9 @@ end;
 
 procedure TVdbPageEngine.InstallPending(AViewOnly: Boolean);
 var
-  i: Integer;
+  i, n, oldCount: Integer;
+  pages: array of LongWord;
+  datas: array of Pointer;
 begin
   { v3.29: Checkpoint'in "pending -> onbellek" adimi. Diske yazma, fsync ve
     WAL budama YAPILMAZ; bu yuzden veri kaybi riski yoktur (bkz
@@ -1904,11 +1911,52 @@ begin
     ("cerceve her zaman daha yeni" varsayimi). Bu varsayim yanlisti: icerigi
     daha eski ama LSN'i daha yuksek bir cerceve, daha yeni pending imajin
     sessizce atilmasina yol aciyordu. Artik her pending imaj kurulur;
-    monoton LSN kurali (Fix 9n) hangi imajin kalacagina karar verir. }
-  for i := 0 to FPendingCount - 1 do
-    FStore.InstallPage(FPending[i].PageNo, PVdbPage(FPending[i].Data),
-      AViewOnly);
-  ClearPending;
+    monoton LSN kurali (Fix 9n) hangi imajin kalacagina karar verir.
+
+    SKILL23: AViewOnly kurulum (LoadFrame) tahliye tetikleyebilir; tahliye
+    edilen kirli cerceve OnSpill -> AddPending ile YENI pending kaydi
+    ekler. Eski `for i := 0 to FPendingCount - 1` dongusu baslangictaki
+    siniri kullanip sonunda ClearPending cagirdigi icin bu YENI kayitlar
+    hic kurulmadan siliniyordu (concurrency soak'ta sema katalogu kaybi).
+    Baslangictaki kayitlari once ayirip (slotlarini bosaltip) tek tek
+    kurariz; bu sirada eklenen pending kayitlari listede kalir. }
+  n := FPendingCount;
+  if n <= 0 then Exit;
+  oldCount := n;
+  SetLength(pages, n);
+  SetLength(datas, n);
+  for i := 0 to n - 1 do
+  begin
+    pages[i] := FPending[i].PageNo;
+    datas[i] := FPending[i].Data;
+    FPending[i].Data := nil;
+    if FPendingIdx <> nil then
+      FPendingIdx.Remove(pages[i]);
+  end;
+  { Kalan (n..FPendingCount-1) kayitlar varsa basa al ve hash indekslerini
+    guncelle. AddPending bu sirada araya giremez; cagri tek threaddir. }
+  if FPendingCount > oldCount then
+  begin
+    for i := 0 to FPendingCount - oldCount - 1 do
+    begin
+      FPending[i] := FPending[i + oldCount];
+      FPending[i + oldCount].Data := nil;
+      if FPendingIdx <> nil then
+        FPendingIdx.AddOrSetValue(FPending[i].PageNo, i);
+    end;
+    FPendingCount := FPendingCount - oldCount;
+  end
+  else
+    FPendingCount := 0;
+  for i := 0 to n - 1 do
+  begin
+    try
+      FStore.InstallPage(pages[i], PVdbPage(datas[i]), AViewOnly);
+    finally
+      FreeMem(datas[i]);
+      datas[i] := nil;
+    end;
+  end;
 end;
 
 { SKILL9 (Fix 9d) - gerekce bildirimde; burada YALNIZ uygulama var.
@@ -2053,9 +2101,7 @@ begin
     InstallPage'in monoton LSN kurali (Fix 9n) karar verir. Pinli sayfada
     InstallPage gurultulu hata verir; sessiz veri kaybi yerine hata
     tercih edilir. }
-  for i := 0 to FPendingCount - 1 do
-    FStore.InstallPage(FPending[i].PageNo, PVdbPage(FPending[i].Data));
-  ClearPending;
+  InstallPending(False);
   { C-1: bu surecin HIC GORMEDIGI baska sureclerin onayli commit imajlari
     da Truncate'ten ONCE dosyaya inmeli. Artimsal WAL taramasi yalnizca
     onbellege kurar (ApplyRecoveredView); kurulan imajlar kirli isaretlenir
@@ -2091,9 +2137,7 @@ begin
      Int64(FWal.WrittenLsn), Int64(FStore.DurableLsn)]));
   if FRecoverLimit = 0 then
     repeat
-      for i := 0 to FPendingCount - 1 do
-        FStore.InstallPage(FPending[i].PageNo, PVdbPage(FPending[i].Data));
-      ClearPending;
+      InstallPending(False);
       st.Commits := 0;
       if FWal.HasContent then
       begin

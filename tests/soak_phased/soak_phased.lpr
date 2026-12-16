@@ -90,6 +90,9 @@ var
   GLastCpWin: Int64 = -1;
   GLastPathBytes: Int64;
   GLat: TInts;
+  { SKILL23 TESHIS: ana dongude hangi adimda beklenmeyen istisna kactigini
+    gorunur kilmak icin son adim etiketi (yalniz teshis). }
+  GMainTag: string = 'init';
 
 { ---------------------------------------------------------------- zaman --- }
 
@@ -501,8 +504,17 @@ begin
     LastCommitProblem'de saklanir. Bir INSERT "basarisiz" gorunurken satir
     durabil olmus olabilir; bu alan o zinciri gorunur kilar. }
   cp := '';
+  { SKILL23: teshis cagrisi asil hatayi MASKELEMEMELI. GetLastCommitProblem
+    kilit beklerken kendisi de 'yazar kilidi alinamadi' firlatabiliyordu;
+    bu, asil istisnanin nedenini log'dan siliyordu (soak900c: tag=conc_except
+    yalniz kilit mesaji gosterdi). Artik kendi hatasi ayri alanda yazilir. }
   if (Be <> nil) and (Be.Engine <> nil) then
+  try
     cp := Be.GetLastCommitProblem;
+  except
+    on E: Exception do
+      cp := 'GetLastCommitProblem HATA: ' + E.ClassName + ': ' + E.Message;
+  end;
   m := AMsg;
   if cp <> '' then
     m := m + ' [commitProblem=' + cp + ']';
@@ -1282,12 +1294,14 @@ begin
     GLastSampleMs := t0;
     while True do
     begin
+      GMainTag := 'loop_top';
       elapsed := (NowMs - t0) div 1000;
       if elapsed >= ATotal then Break;
       ph := PhaseOf(elapsed, ATotal);
 
       if ph <> lastPhase then
       begin
+        GMainTag := 'phase_change';
         WriteLn(Format('BILGI faz %s basladi (elapsed=%ds)', [PhaseName(ph), elapsed]));
         Flush(Output);
         lastPhase := ph;
@@ -1321,7 +1335,9 @@ begin
 
       if (elapsed - ((GLastSampleMs - t0) div 1000)) >= SAMPLE_EVERY then
       begin
+        GMainTag := 'sample';
         Sample(elapsed, PhaseName(ph));
+        GMainTag := 'sample_done';
         GLastSampleMs := NowMs;
       end;
 
@@ -1334,35 +1350,62 @@ begin
 
       if started then
       begin
+        GMainTag := 'conc_before_try';
         { Eszamanlilik fazinda ana is parcacigi okuma + eski satir silme. }
         try
+          GMainTag := 'conc_delete';
           if EnvInt('VDB_SOAK_NODELETE', 0) = 0 then
           begin
             Sq.Exec(Format('DELETE FROM t WHERE id = %d', [GDelBase]));
             Inc(GDelBase);
           end;
+          GMainTag := 'conc_select';
           IntQ('SELECT COUNT(*) FROM t');
+          GMainTag := 'conc_countop';
           CountOp(False, False);
+          GMainTag := 'conc_done';
         except
           on E: Exception do
-            if (Pos('mesgul', E.Message) > 0) or (Pos('busy', E.Message) > 0) or
-               (Pos('onbellek tazelenemez', E.Message) > 0) then
+          begin
+            { SKILL23: ana is parcacigi ayni gecici red kumesini TStressThread
+              ile paylasmali (TransientMsg: mesgul/busy/yazma cakismasi/
+              onbellek tazelenemez/bayat lsn). Eksik kopya 'yazma cakismasi'
+              retini kalici HATA sayiyordu (900s soak: 7 yanlis HATA, T10 FAIL).
+              Kalici hatalar yine HATA sayilir ve artik nedeni loglanir. }
+            GMainTag := 'conc_except';
+            if TransientMsg(E.Message) then
               CountOp(False, True)
             else
+            begin
+              LogErr('CONC', E.ClassName + ': ' + E.Message);
               CountOp(True, False);
+            end;
+          end;
         end;
+        GMainTag := 'conc_sleep';
         Sleep(10);
       end
       else if ph = 0 then
       begin
+        GMainTag := 'warm';
         IntQ(Format('SELECT v FROM t WHERE id = %d', [Random(WARM_ROWS) + 1]));
       end
       else if ph = 1 then
-        CrudCycle
+      begin
+        GMainTag := 'crud';
+        CrudCycle;
+      end
       else if ph = 3 then
-        WalCycle
+      begin
+        GMainTag := 'walc';
+        WalCycle;
+      end
       else
+      begin
+        GMainTag := 'mixed';
         MixedCycle;
+      end;
+      GMainTag := 'loop_end';
     end;
 
     { --- son dogrulama --- }
@@ -1794,8 +1837,8 @@ begin
   except
     on E: Exception do
     begin
-      WriteLn(Format('HATA beklenmeyen istisna (main): %s: %s',
-        [E.ClassName, E.Message]));
+      WriteLn(Format('HATA beklenmeyen istisna (main): [tag=%s] %s: %s',
+        [GMainTag, E.ClassName, E.Message]));
       LogErr('MAIN', E.ClassName + ': ' + E.Message);
       CountOp(True, False);
       Chk('W0 ana akis istisnasiz tamamlandi', False,

@@ -265,10 +265,20 @@ begin
       VDbDixMetaPeekCounters(sp, op);
       WriteLn('OLCUM meta kontrolu: akis=', sp, ' taze-acan=', op,
         ' (10 commit)');
+      {$IFDEF UNIX}
+      { SKILL23: UNIX'te acik dosya unlink edilebildigi icin meta kontrolu
+        (SKILL22 W-3) bilincli olarak taze-acan yoluyla yapilir; akis yolu
+        yalniz Windows'ta kullanilir. Bu platformda tasarim kontrolu edilir. }
+      Chk('W3 (UNIX) meta kontrolu taze-acan tasarim yolunu kullaniyor',
+        op >= 10, 'taze-acan=' + IntToStr(op));
+      Chk('W4 (UNIX) akis yolu kullanilmiyor (unlink guvenligi)', sp = 0,
+        'akis=' + IntToStr(sp));
+      {$ELSE}
       Chk('W3 commit basina TAZE DOSYA ACAN meta kontrolu yok', op = 0,
         'taze-acan=' + IntToStr(op));
       Chk('W4 meta kontrolu acik akis uzerinden yapiliyor', sp >= 10,
         'akis=' + IntToStr(sp));
+      {$ENDIF}
       Chk('F1 10 ardisik UPDATE dogru',
         Qi(E, 'SELECT g FROM w WHERE id = 3') = 13,
         'g=' + Q(E, 'SELECT g FROM w WHERE id = 3'));

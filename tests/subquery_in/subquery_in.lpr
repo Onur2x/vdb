@@ -45,7 +45,7 @@ program subquery_in;
 uses
   {$IFDEF UNIX}cthreads,{$ENDIF}
   SysUtils, Classes
-  {$IFDEF WINDOWS}, Windows{$ENDIF}
+  {$IFDEF WINDOWS}, Windows{$ELSE}, Unix{$ENDIF}
   , VDbFactory, VDbBackendApi, VDbBackendV3, VDbTable, VDbSql, VDbErr;
 
 const
@@ -57,6 +57,15 @@ var
   GDir, GDir2: string;
   GPass, GFail: Integer;
   GQpf: Int64 = 0;
+
+{$IFDEF UNIX}
+type
+  TPosixTimespec = record
+    tv_sec, tv_nsec: Int64;
+  end;
+function PosixClockGettime(clk: cint; tp: Pointer): cint; cdecl;
+  external 'c' name 'clock_gettime';
+{$ENDIF}
 
 procedure Chk(const AName: string; AOk: Boolean; const ADetail: string = '');
 begin
@@ -73,6 +82,7 @@ begin
 end;
 
 function NowUs: Int64;
+{$IFDEF WINDOWS}
 var
   c: Int64;
 begin
@@ -81,6 +91,15 @@ begin
   QueryPerformanceCounter(c);
   Result := (c * 1000000) div GQpf;
 end;
+{$ELSE}
+var
+  ts: TPosixTimespec;
+begin
+  { CLOCK_MONOTONIC = 1 (Linux). }
+  PosixClockGettime(1, @ts);
+  Result := ts.tv_sec * 1000000 + ts.tv_nsec div 1000;
+end;
+{$ENDIF}
 
 procedure Wipe(const D: string);
 var

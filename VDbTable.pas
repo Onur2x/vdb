@@ -6791,6 +6791,11 @@ var
   kr: TPair<string, TRoleDef>;
   kl: TPair<string, Boolean>;
   kt2: Integer;
+  { SKILL23 soak900f T10: deneme siniri asilinca son GECICI istisna
+    (mesgul / bayat / onbellek tazelenmeli) korunur ve AYNEN yukseltilir;
+    ecSchemaCorrupt ile maskelenmez. }
+  lastExcObj: TObject;
+  lastE: Exception;
 
 procedure ParseLines(Lines: TStrings);
      var
@@ -7242,6 +7247,7 @@ procedure ParseLines(Lines: TStrings);
   end;
 
 begin
+  lastExcObj := nil;
   sl := TStringList.Create; parts := TStringList.Create; cp := TStringList.Create;
   try
     parts.Delimiter := '|'; parts.StrictDelimiter := True;
@@ -7275,6 +7281,11 @@ begin
               ((Pos('bayat: disk LSN', E.Message) = 0) or
                (Pos('onbellek tazelenmeli', E.Message) = 0))) then
             raise;
+          { Son gecici hatayi sakla: deneme siniri asilirsa asagida
+            AYNEN yukseltilir (soak900f T10: yutulan 'mesgul' yerine yanlis
+            'sema katalogu okunamadi' firlatiliyordu). }
+          if lastExcObj <> nil then lastExcObj.Free;
+          lastExcObj := TObject(AcquireExceptionObject);
         end;
       end;
       Inc(tries);
@@ -7343,9 +7354,19 @@ begin
         "tablo yok" gibi yanlis durumlara yol acar; fail-closed hata
         verilir. Yeni/bos dosyada (bigFile False) sessiz donus korunur. }
       if bigFile then
+      begin
+        { Deneme siniri son gecici hata ile dolduysa ORIGINAL hatayi
+          yukselt; aksi halde gercek katalog yoklugu/bozuklugu. }
+        if lastExcObj <> nil then
+        begin
+          lastE := Exception(lastExcObj);
+          lastExcObj := nil;
+          raise lastE;
+        end;
         raise EVDbException.Create(ecSchemaCorrupt,
           'sema katalogu okunamadi: dosya dolu ama katalog kaydi yok ' +
           '(bozuk katalog veya tazeleme yarisi)');
+      end;
       { SKILL9 (Fix 9t): BOS katalog "kesin guncel" SAYILMAZ. Olculen:
         yazici oturum, ana oturumun DDL'i diske inmeden ONCE acildiysa bos
         katalogla aciliyor ve nesil degismedigi icin bir daha HIC
@@ -7367,6 +7388,7 @@ begin
     SaveSchema; // .odb icine yaz
     DeleteFile(SchemaPath); // tek dosya kalsin
   finally
+    if lastExcObj <> nil then FreeAndNil(lastExcObj);
     sl.Free; parts.Free; cp.Free;
   end;
 end;

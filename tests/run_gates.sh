@@ -248,6 +248,12 @@ build_gate checkpoint_view_consistency "$ROOT/tests/checkpoint_view_consistency/
 # dongu; yalniz COUNT degil anahtar kumeleri karsilastirilir.
 build_gate failed_delete_consistency "$ROOT/tests/failed_delete_consistency/failed_delete_consistency.lpr"
 
+# SKILL23 soak900f T10: LoadSchema 60 deneme (2 ms) sonunda GECICI 'mesgul'
+# hatasini yutup yanlis 'sema katalogu okunamadi' (ecSchemaCorrupt) firlatiyordu.
+# Ayri surec tam yazma kilidini >120 ms tutarken acik (busy=0) oturumun
+# sema okumasi ORIGINAL mesgul hatasini korumali; kilit birakilinca acilmali.
+build_gate schema_busy_retry "$ROOT/tests/schema_busy_retry/schema_busy_retry.lpr"
+
 # SKILL11 (2): yazar rezervasyonu canliligi. Iki yazilabilir oturum ayni
 # dosyaya yazarken `.gen` yarisinda kilitlenme/sinirsiz retry olmamali;
 # busy/lock reddi gercek tx/corruption/IO hatasindan AYRILIR. Beklemesiz
@@ -487,7 +493,7 @@ run_gate read_depth_restore "$WORK/read_depth_restore" read_depth_restore "$WORK
 run_gate prefetch_integrity "$WORK/prefetch_integrity" prefetch_integrity "$WORK/run_prefetch_integrity"
 # Yerel Windows ilkesi "install*" adli calistirilabilir dosyalari engelliyor
 # (MSYS: Permission denied). Ikili ayni; kopya guvenli adla kosulur.
-cp -f "$WORK/install_page_count/install_page_count.exe" "$WORK/install_page_count/pc_guard.exe"
+cp -f "$WORK/install_page_count/install_page_count$EXE" "$WORK/install_page_count/pc_guard$EXE"
 run_gate install_page_count "$WORK/install_page_count" pc_guard "$WORK/run_install_page_count"
 run_gate genref_init "$WORK/genref_init" genref_init
 run_gate meta_adopt "$WORK/meta_adopt" meta_adopt "$WORK/run_meta_adopt"
@@ -498,6 +504,7 @@ run_gate copy_read_lock "$WORK/copy_read_lock" copy_read_lock "$WORK/run_copy_re
 run_gate checkpoint_view_consistency "$WORK/checkpoint_view_consistency" checkpoint_view_consistency
 run_gate repl_security "$WORK/repl_security" repl_security
 run_gate failed_delete_consistency "$WORK/failed_delete_consistency" failed_delete_consistency
+run_gate schema_busy_retry "$WORK/schema_busy_retry" schema_busy_retry
 run_gate writer_reservation_liveness "$WORK/writer_reservation_liveness" writer_reservation_liveness
 
 # SKILL12: disk indeksi. Olcek kapisi CI'da 200k satir ile kosar; elle

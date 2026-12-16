@@ -67,6 +67,15 @@ function VDbLockBookText: string;
 // SKILL9 (Fix 9ai) TESHIS: dosyada OS duzeyinde GERCEKTEN tutulan kilit ne?
 // Defterden bagimsiz, ayri bir handle ile denenir ('EX+'/'EX- SH+'/'EX- SH-').
 function VDbLockProbeText(const APath: string): string;
+{ SKILL23: surecler arasi acik oturum isareti. POSIX'te acik handle'i olan
+  bir dosyayi unlink etmek diger oturumun handle'ini yetim birakir (WAL
+  kesme ENOENT, .gen koordinasyon kopmasi). Her acik depo gecici dizinde
+  ayni veritabani yolu icin paylasimli flock tutar; kapanis yan dosyalari
+  silmeden once baska oturum var mi diye bu isareti yoklar. Windows'ta
+  DeleteFile zaten acik handle'a takilir; burada no-op'tur. }
+function VDbSessionMarkerAcquire(const ADbPath: string): TFileStream;
+function VDbSessionMarkerOthers(const ADbPath: string;
+  AOwn: TFileStream = nil): Integer;
 // SKILL9 (Fix 9am) TESHIS: ACIK STREAM KAYIT DEFTERI.
 // Zaman asimi mesajinda kilit defteri yalniz handle NUMARASINI veriyor; OS
 // handle numaralarini geri donusturebildigi icin "kim acti" sorusu
@@ -385,6 +394,11 @@ var
   ov: TOverlapped;
   exOk, shOk: Boolean;
 {$ENDIF}
+{$IFDEF UNIX}
+var
+  S: THandleStream;
+  exOk, shOk: Boolean;
+{$ENDIF}
 begin
   Result := '';
   {$IFDEF WINDOWS}
@@ -415,6 +429,116 @@ begin
   if exOk then Result := 'EX+'
   else if shOk then Result := 'EX- SH+'
   else Result := 'EX- SH-';
+  {$ENDIF}
+  {$IFDEF UNIX}
+  { SKILL23: POSIX karsiligi. VDbLockStream UNIX'te FpFlock (flock(2))
+    kullanir; ayri bir open file description uzerinden ayni lock namespace
+    yoklanir. }
+  if not FileExists(APath) then Exit('yok');
+  S := nil;
+  exOk := False;
+  shOk := False;
+  try
+    try
+      S := TFileStream.Create(APath, fmOpenReadWrite or fmShareDenyNone);
+    except
+      Exit('acilamadi');
+    end;
+    exOk := FpFlock(S.Handle, VDB_LOCK_EX or VDB_LOCK_NB) = 0;
+    if exOk then FpFlock(S.Handle, VDB_LOCK_UN);
+    shOk := FpFlock(S.Handle, VDB_LOCK_SH or VDB_LOCK_NB) = 0;
+    if shOk then FpFlock(S.Handle, VDB_LOCK_UN);
+  finally
+    S.Free;
+  end;
+  if exOk then Result := 'EX+'
+  else if shOk then Result := 'EX- SH+'
+  else Result := 'EX- SH-';
+  {$ENDIF}
+end;
+
+{ SKILL23: oturum isareti yardimcilari. }
+function VDbSessionMarkerPath(const ADbPath: string): string;
+var
+  h: QWord;
+  s: RawByteString;
+  i: Integer;
+begin
+  h := QWord(14695981039346656037);
+  s := RawByteString(ExpandFileName(ADbPath));
+  for i := 1 to Length(s) do
+  begin
+    h := h xor QWord(Ord(s[i]));
+    h := h * QWord(1099511628211);
+  end;
+  Result := IncludeTrailingPathDelimiter(GetTempDir) + 'vdb-sess-' +
+    IntToHex(h, 16) + '.lock';
+end;
+
+function VDbSessionMarkerAcquire(const ADbPath: string): TFileStream;
+{$IFDEF UNIX}
+var
+  p: string;
+{$ENDIF}
+begin
+  Result := nil;
+  {$IFDEF UNIX}
+  p := VDbSessionMarkerPath(ADbPath);
+  try
+    if FileExists(p) then
+      Result := TFileStream.Create(p, fmOpenReadWrite or fmShareDenyNone)
+    else
+      Result := TFileStream.Create(p, fmCreate);
+    if FpFlock(Result.Handle, VDB_LOCK_SH or VDB_LOCK_NB) <> 0 then
+    begin
+      FreeAndNil(Result);
+      Exit;
+    end;
+  except
+    FreeAndNil(Result);
+  end;
+  {$ENDIF}
+end;
+
+function VDbSessionMarkerOthers(const ADbPath: string;
+  AOwn: TFileStream): Integer;
+{$IFDEF UNIX}
+var
+  p: string;
+  S: TFileStream;
+  ok, paused: Boolean;
+{$ENDIF}
+begin
+  Result := 0;
+  {$IFDEF UNIX}
+  p := VDbSessionMarkerPath(ADbPath);
+  if not FileExists(p) then Exit;
+  { Ayni surec kendi paylasimli kilidi de EX yoklamasini engeller. Kendi
+    isaretimizi gecici birak; surecte BASKA acik oturum varsa onun SH kilidi
+    EX'i yine engeller (dogru sonuc: baska oturum var). }
+  paused := False;
+  if AOwn <> nil then
+    paused := FpFlock(AOwn.Handle, VDB_LOCK_UN) = 0;
+  try
+    S := nil;
+    try
+      try
+        S := TFileStream.Create(p, fmOpenReadWrite or fmShareDenyNone);
+        ok := FpFlock(S.Handle, VDB_LOCK_EX or VDB_LOCK_NB) = 0;
+        if ok then
+          FpFlock(S.Handle, VDB_LOCK_UN)
+        else
+          Result := 1;
+      except
+        Result := 0;
+      end;
+    finally
+      S.Free;
+    end;
+  finally
+    if paused then
+      FpFlock(AOwn.Handle, VDB_LOCK_SH or VDB_LOCK_NB);
+  end;
   {$ENDIF}
 end;
 

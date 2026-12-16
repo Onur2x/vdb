@@ -411,6 +411,8 @@ type
         gordugunde onbellegini tazeler. }
       FSigGen: QWord;
       FGenStream: THandleStream;
+      { SKILL23: surecler arasi acik oturum isareti (POSIX flock). }
+      FSessionMarker: TFileStream;
       { v3.25: `.gen` sayaci icin BELLEK ESLEMESI. Okuma yolu eskiden her
         ifade basina `SetFilePointer` + `ReadFile` (olculen ~2,5 us) yapiyordu;
         eslenmis 8 baytlik goruntu bunu tek bellek okumasina indirir.
@@ -1466,6 +1468,7 @@ begin
   FStageAt := GetTickCount64;
   FAutoWrite := False;
   FDropGenOnClose := False;
+  FSessionMarker := nil;
   { v3.33: bu depo yasarken `.gen`in ayaklarimizin altindan silinmesini
     onlemek icin surec ici kayit. Destroy'da dusurulur. }
   GenRefAdd(FPath);
@@ -1492,6 +1495,7 @@ begin
     DoneCriticalSection(FWriteCs);
   { v3.33: Close calistiktan SONRA kayittan dusurulur; boylece kendi
     Close'u hala "son oturum" sayilir ve `.gen`i silebilir. }
+  FreeAndNil(FSessionMarker);
   GenRefDrop(FPath);
   StgDel(Self);
   inherited Destroy;
@@ -3422,6 +3426,9 @@ begin
         FLockedShared := False;
         FLocked := False;
       end;
+      { SKILL23: baska bir surec/surec ici oturum varken yan dosyalarin
+        silinmemesi icin acik oturum isareti. }
+      FSessionMarker := VDbSessionMarkerAcquire(FPath);
       Trace('open:done');
     except
       if FLockedShared or FLockedExcl then VDbUnlockStream(FStream);
@@ -3441,7 +3448,11 @@ end;
 
 function TVdbPageStore.OtherOpenSessions: Integer;
 begin
-  Result := GenRefOthers(FPath);
+  { SKILL23: POSIX'te surecler arasi oturum isareti ayni surecteki
+    oturumlari da kapsar; isaret alinamadiysa surec ici sayaca dus. }
+  Result := VDbSessionMarkerOthers(FPath, FSessionMarker);
+  if Result = 0 then
+    Result := GenRefOthers(FPath);
 end;
 
 function HasDiskIdxSidecar(const ADbPath: string): Boolean;
@@ -3483,7 +3494,7 @@ begin
     kimlik dosyasi ayaklarinin altindan cekilir; iki oturum farkli gen
     kimligi tasir, RefreshIfStaleForce hic ateslenmez ve yazarlar
     birbirinin onayli sayfalarini ezer (bkz. GenRefAdd ustundeki not). }
-  if keepExcl and (GenRefOthers(FPath) > 0) then
+  if keepExcl and (OtherOpenSessions > 0) then
     keepExcl := False;
   { SKILL12: DISK INDEKSI varsa `.gen` KORUNUR. `.gen` kapsam alani
     disk indekslerinin damgasini tasir; silinirse her yeni surec damgayi
@@ -3554,6 +3565,7 @@ begin
       if FLockedShared then VDbUnlockStream(FStream);
       if FLockedExcl then VDbUnlockStream(FStream);
       FreeAndNil(FStream);
+      FreeAndNil(FSessionMarker);
       FLocked := False;
       FLockedShared := False;
       FLockedExcl := False;
