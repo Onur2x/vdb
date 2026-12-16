@@ -167,12 +167,14 @@ type
     procedure EnsureWritable;
     procedure DecodeLeaf(const P: TDixPageBuf; out E: TVDbDixEntries);
     procedure DecodeInt(const P: TDixPageBuf; out S: TDixSepArray; out ALevel: Integer);
-    procedure EncodeLeaf(var P: TDixPageBuf; ALevel: Integer; const E: TVDbDixEntries);
-    procedure EncodeInt(var P: TDixPageBuf; ALevel: Integer; const S: TDixSepArray);
+    procedure EncodeLeaf(var P: TDixPageBuf; ALevel: Integer; const E: TVDbDixEntries;
+      ACount: Integer);
+    procedure EncodeInt(var P: TDixPageBuf; ALevel: Integer; const S: TDixSepArray;
+      ACount: Integer);
     procedure SetLeaf(ANo: LongWord; ALevel: Integer; const E: TVDbDixEntries);
     procedure SetInt(ANo: LongWord; ALevel: Integer; const S: TDixSepArray);
-    function LeafSize(const E: TVDbDixEntries): Integer;
-    function IntSize(const S: TDixSepArray): Integer;
+    function LeafSize(const E: TVDbDixEntries; ACount: Integer): Integer;
+    function IntSize(const S: TDixSepArray; ACount: Integer): Integer;
     function CursorFirst(out C: TDixCursor): Boolean;
     function CursorSeekKey(out C: TDixCursor; const ABound: string; AInclusive: Boolean): Boolean;
     function CursorSeekGT(out C: TDixCursor; const AKey, AVal: string): Boolean;
@@ -1203,33 +1205,33 @@ begin
   ALevel := Hd(P)^.Level;
 end;
 
-function TVDbDiskIdx.LeafSize(const E: TVDbDixEntries): Integer;
+function TVDbDiskIdx.LeafSize(const E: TVDbDixEntries; ACount: Integer): Integer;
 var
   i: Integer;
 begin
-  Result := DIX_HDR_SIZE + Length(E) * 4;
-  for i := 0 to High(E) do
+  Result := DIX_HDR_SIZE + ACount * 4;
+  for i := 0 to ACount - 1 do
     Inc(Result, DixCellSize(E[i].Key, E[i].Val, E[i].Cov));
 end;
 
-function TVDbDiskIdx.IntSize(const S: TDixSepArray): Integer;
+function TVDbDiskIdx.IntSize(const S: TDixSepArray; ACount: Integer): Integer;
 var
   i: Integer;
 begin
-  Result := DIX_HDR_SIZE + Length(S) * 4;
-  for i := 0 to High(S) do
+  Result := DIX_HDR_SIZE + ACount * 4;
+  for i := 0 to ACount - 1 do
     Inc(Result, 8 + Length(S[i].Key) + Length(S[i].Val));
 end;
 
 procedure TVDbDiskIdx.EncodeLeaf(var P: TDixPageBuf; ALevel: Integer;
-  const E: TVDbDixEntries);
+  const E: TVDbDixEntries; ACount: Integer);
 var
   i, n, dataEnd, clen: Integer;
 begin
-  if LeafSize(E) > DIX_PAGE_SIZE then
+  if LeafSize(E, ACount) > DIX_PAGE_SIZE then
     raise EDixError.Create('yaprak sayfa sigmiyor');
   InitPage(P, DIX_LEAF, ALevel);
-  n := Length(E);
+  n := ACount;
   Hd(P)^.NKeys := Word(n);
   dataEnd := DIX_PAGE_SIZE;
   for i := n - 1 downto 0 do
@@ -1243,14 +1245,14 @@ begin
 end;
 
 procedure TVDbDiskIdx.EncodeInt(var P: TDixPageBuf; ALevel: Integer;
-  const S: TDixSepArray);
+  const S: TDixSepArray; ACount: Integer);
 var
   i, n, dataEnd, clen: Integer;
 begin
-  if IntSize(S) > DIX_PAGE_SIZE then
+  if IntSize(S, ACount) > DIX_PAGE_SIZE then
     raise EDixError.Create('ic sayfa sigmiyor');
   InitPage(P, DIX_INTERNAL, ALevel);
-  n := Length(S);
+  n := ACount;
   Hd(P)^.NKeys := Word(n);
   dataEnd := DIX_PAGE_SIZE;
   for i := n - 1 downto 0 do
@@ -1269,7 +1271,7 @@ var
   P: TDixPageBuf;
 begin
   LoadBuf(ANo, P);
-  EncodeLeaf(P, ALevel, E);
+  EncodeLeaf(P, ALevel, E, Length(E));
   StoreBuf(ANo, P);
 end;
 
@@ -1279,7 +1281,7 @@ var
   P: TDixPageBuf;
 begin
   LoadBuf(ANo, P);
-  EncodeInt(P, ALevel, S);
+  EncodeInt(P, ALevel, S, Length(S));
   StoreBuf(ANo, P);
 end;
 
@@ -1430,6 +1432,7 @@ var
   firstKey, firstVal: string;
   cellLen, total: Integer;
   midDone: Boolean;
+  eCap, sCap, sN, curN, curCap, nxtN, nxtCap: Integer;
 
   function PutPage(var AP: TDixPageBuf): LongWord;
   begin
@@ -1478,11 +1481,13 @@ begin
 
   { 1. seviye: yapraklar }
   cur := nil;
+  curN := 0;
+  curCap := 0;
+  eCap := 0;
   i := 0;
   n := Length(AEntries);
   while i < n do
   begin
-    SetLength(E, 0);
     cnt := 0;
     total := DIX_HDR_SIZE;
     while i < n do
@@ -1496,7 +1501,11 @@ begin
           raise EDixCellTooLarge.CreateFmt('indeks hucresi sayfaya sigmiyor (%d bayt)', [cellLen]);
         Break;
       end;
-      SetLength(E, cnt + 1);
+      if cnt >= eCap then
+      begin
+        if eCap = 0 then eCap := 64 else eCap := eCap * 2;
+        SetLength(E, eCap);
+      end;
       E[cnt] := AEntries[i];
       Inc(cnt);
       Inc(total, 4 + cellLen);
@@ -1504,52 +1513,77 @@ begin
     end;
     firstKey := E[0].Key;
     firstVal := E[0].Val;
-    EncodeLeaf(P, 1, E);
-    j := Length(cur);
-    SetLength(cur, j + 1);
-    cur[j].No := PutPage(P);
-    cur[j].FirstKey := firstKey;
-    cur[j].FirstVal := firstVal;
+    EncodeLeaf(P, 1, E, cnt);
+    if curN >= curCap then
+    begin
+      if curCap = 0 then curCap := 64 else curCap := curCap * 2;
+      SetLength(cur, curCap);
+    end;
+    cur[curN].No := PutPage(P);
+    cur[curN].FirstKey := firstKey;
+    cur[curN].FirstVal := firstVal;
+    Inc(curN);
   end;
 
   { ust seviyeler }
   lvl := 1;
-  while Length(cur) > 1 do
+  sCap := 0;
+  while curN > 1 do
   begin
     Inc(lvl);
     nxt := nil;
+    nxtN := 0;
+    nxtCap := 0;
     i := 0;
-    while i < Length(cur) do
+    while i < curN do
     begin
-      SetLength(S, 1);
+      if sCap = 0 then
+      begin
+        sCap := 16;
+        SetLength(S, sCap);
+      end;
+      sN := 1;
       S[0].Key := '';
       S[0].Val := '';
       S[0].Child := cur[i].No;
       firstKey := cur[i].FirstKey;
       firstVal := cur[i].FirstVal;
       Inc(i);
-      total := IntSize(S);
-      while i < Length(cur) do
+      total := DIX_HDR_SIZE + 4 + 8;
+      while i < curN do
       begin
         cellLen := 8 + Length(cur[i].FirstKey) + Length(cur[i].FirstVal);
         if total + 4 + cellLen > DIX_PAGE_SIZE then
           Break;
-        j := Length(S);
-        SetLength(S, j + 1);
-        S[j].Key := cur[i].FirstKey;
-        S[j].Val := cur[i].FirstVal;
-        S[j].Child := cur[i].No;
+        if sN >= sCap then
+        begin
+          sCap := sCap * 2;
+          SetLength(S, sCap);
+        end;
+        S[sN].Key := cur[i].FirstKey;
+        S[sN].Val := cur[i].FirstVal;
+        S[sN].Child := cur[i].No;
         Inc(total, 4 + cellLen);
+        Inc(sN);
         Inc(i);
       end;
-      EncodeInt(P, lvl, S);
-      j := Length(nxt);
-      SetLength(nxt, j + 1);
-      nxt[j].No := PutPage(P);
-      nxt[j].FirstKey := firstKey;
-      nxt[j].FirstVal := firstVal;
+      EncodeInt(P, lvl, S, sN);
+      if nxtN >= nxtCap then
+      begin
+        if nxtCap = 0 then nxtCap := 16 else nxtCap := nxtCap * 2;
+        SetLength(nxt, nxtCap);
+      end;
+      nxt[nxtN].No := PutPage(P);
+      nxt[nxtN].FirstKey := firstKey;
+      nxt[nxtN].FirstVal := firstVal;
+      Inc(nxtN);
     end;
     cur := nxt;
+    curN := nxtN;
+    curCap := nxtCap;
+    nxt := nil;
+    nxtN := 0;
+    nxtCap := 0;
   end;
 
   FRoot := cur[0].No;
@@ -1668,7 +1702,7 @@ begin
       newMinKey := AKey;
       newMinVal := AVal;
     end;
-    if LeafSize(E) <= DIX_PAGE_SIZE then
+    if LeafSize(E, Length(E)) <= DIX_PAGE_SIZE then
     begin
       leftNo := MutPage(curNo, kindB, lvlB);
       SetLeaf(leftNo, lvlB, E);
@@ -1723,7 +1757,7 @@ begin
       S[pathIdx[i] + 1].Child := carryChild;
       splitPending := False;
     end;
-    if IntSize(S) <= DIX_PAGE_SIZE then
+    if IntSize(S, Length(S)) <= DIX_PAGE_SIZE then
     begin
       newNo := MutPage(pathNo[i], kindB, lvlB);
       SetInt(newNo, lvlB, S);
@@ -1966,19 +2000,111 @@ begin
   end;
 end;
 
+function IntChildAt(const P: TDixPageBuf; AIndex: Integer): LongWord; inline;
+begin
+  Result := PLongWord(@P[Slt(P, AIndex)^.Off + 4])^;
+end;
+
 function TVDbDiskIdx.All(out AEntries: TVDbDixEntries): Integer;
+// Agaci bastan sona gezer; yaprak hucreleri DOGRUDAN sonuca cozulur.
+// Eski yol CursorNext'in her yaprak gecisinde ic sayfayi tamamen
+// cozmesi (DecodeInt) ve yapraklari ara diziye kopyalamasi nedeniyle
+// gereksiz tahsis/kopya yapiyordu. Burada yalniz cocuk isaretcisi
+// okunur; sonuc dizisi sayfa sayisindan turetilen ust sinirla onceden
+// ayrilir.
+const
+  MAX_KEYS_PER_PAGE = DIX_PAGE_SIZE div 16;
 var
-  Cur: TDixCursor;
-  ok: Boolean;
-  cnt: Integer;
+  pathNo: array[0..63] of LongWord;
+  pathIdx: array[0..63] of Integer;
+  depth, cnt, cap, i, n: Integer;
+  ANo: LongWord;
+  lim: Int64;
+  P: TDixPageBuf;
+  idx: Integer;
+  haveLeaf: Boolean;
 begin
   AEntries := nil;
-  cnt := 0;
-  ok := CursorFirst(Cur);
-  while ok do
+  Result := 0;
+  if FRoot = 0 then Exit;
+  { Meta sayaci bozuk olabilir; ust sinir dosyadaki sayfa sayisidir. }
+  lim := FPageCount * MAX_KEYS_PER_PAGE;
+  if (FNKeys > 0) and (FNKeys <= lim) then
   begin
-    cnt := AppendEntry(AEntries, cnt, Cur.Leaf[Cur.Pos]);
-    ok := CursorNext(Cur);
+    cap := FNKeys;
+    SetLength(AEntries, cap);
+  end
+  else
+    cap := 0;
+  cnt := 0;
+  depth := 0;
+  ANo := FRoot;
+  { En soldaki yapraga in }
+  while True do
+  begin
+    ReadPageCached(ANo, P);
+    if Hd(P)^.Kind = DIX_LEAF then
+      Break;
+    if depth > 62 then
+      raise EDixError.Create('agac derinligi asiri');
+    if Hd(P)^.NKeys = 0 then
+    begin
+      SetLength(AEntries, 0);
+      Exit;
+    end;
+    pathNo[depth] := ANo;
+    pathIdx[depth] := 0;
+    Inc(depth);
+    ANo := IntChildAt(P, 0);
+  end;
+  haveLeaf := True;
+  while haveLeaf do
+  begin
+    n := Hd(P)^.NKeys;
+    if cnt + n > cap then
+    begin
+      if cap = 0 then cap := 256 else cap := cap * 2;
+      while cnt + n > cap do cap := cap * 2;
+      SetLength(AEntries, cap);
+    end;
+    for i := 0 to n - 1 do
+    begin
+      ReadLeafCell(P, Slt(P, i)^.Off, AEntries[cnt]);
+      Inc(cnt);
+    end;
+    { Sonraki yapraga gec: ic sayfada yalniz siradaki cocuk okunur. }
+    haveLeaf := False;
+    while depth > 0 do
+    begin
+      idx := pathIdx[depth - 1] + 1;
+      ReadPageCached(pathNo[depth - 1], P);
+      if idx < Hd(P)^.NKeys then
+      begin
+        pathIdx[depth - 1] := idx;
+        ANo := IntChildAt(P, idx);
+        while True do
+        begin
+          ReadPageCached(ANo, P);
+          if Hd(P)^.Kind = DIX_LEAF then
+            Break;
+          if depth > 62 then
+            raise EDixError.Create('agac derinligi asiri');
+          if Hd(P)^.NKeys = 0 then
+          begin
+            SetLength(AEntries, cnt);
+            Result := cnt;
+            Exit;
+          end;
+          pathNo[depth] := ANo;
+          pathIdx[depth] := 0;
+          Inc(depth);
+          ANo := IntChildAt(P, 0);
+        end;
+        haveLeaf := True;
+        Break;
+      end;
+      Dec(depth);
+    end;
   end;
   SetLength(AEntries, cnt);
   Result := cnt;

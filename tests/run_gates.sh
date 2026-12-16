@@ -152,6 +152,7 @@ build_gate pk_index_agg   "$ROOT/tests/pk_index_agg/pk_index_agg.lpr"
 build_gate subquery_in     "$ROOT/tests/subquery_in/subquery_in.lpr"
 build_gate write_path      "$ROOT/tests/write_path/write_path.lpr"
 build_gate bulk_insert     "$ROOT/tests/bulk_insert/bulk_insert.lpr"
+build_gate multi_idx_cmp   "$ROOT/tests/multi_idx_cmp/multi_idx_cmp.lpr"
 build_gate close_path      "$ROOT/tests/close_path/close_path.lpr"
 
 # SKILL22 (P4): cok satirli UPDATE yolu. BULK_MIN=512 uzerindeki kumeler
@@ -409,6 +410,7 @@ run_gate pk_index_agg   "$WORK/pk_index_agg"   pk_index_agg
 run_gate subquery_in     "$WORK/subquery_in"     subquery_in
 run_gate write_path      "$WORK/write_path"      write_path
 run_gate bulk_insert     "$WORK/bulk_insert"     bulk_insert
+run_gate multi_idx_cmp   "$WORK/multi_idx_cmp"   multi_idx_cmp "$(npath "$WORK/multi_idx_cmp")"
 run_gate close_path      "$WORK/close_path"      close_path
 run_gate update_path     "$WORK/update_path"     upd_path
 run_gate stale_idx       "$WORK/stale_idx"       stale_idx

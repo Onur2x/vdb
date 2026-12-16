@@ -1490,3 +1490,57 @@ Hedefli kapılar: `close_path` 17/0, `bulk_insert` 47/0, `gate_idle_lock` 14/0, 
 4 SKIP, 0 FAIL** (`gate_summary.csv` makine ile yeniden üretildi: `checks_pass=4086`,
 `checks_fail=0`, `checks_skip=13`, `notrun=15`; SKIP: `pg_client_matrix`, `fixtures_openssl`,
 `selftest_openssl`, `tls_client`). Geçici `VDB_P3TRACE` sayaçları koddan temizlendi.
+
+---
+
+## 24. P6 — `Tree.All`, `BuildSorted`, toplu disk indeksi ve çok kolonlu karşılaştırma (2026-12-16)
+
+P6'nın yapısal kalan kalemleri kapatıldı (Düzeltme 2; `OPEN_ISSUES.md` §P6). Kaynak değişiklikleri:
+`VDbDiskIdx.BuildSorted` aday dizileri artık geometrik kapasiteyle büyür (`EncodeLeaf`/
+`EncodeInt`/`LeafSize`/`IntSize` `ACount` dilim parametresi alır); `TVDbDiskIdx.All` yol yığınıyla
+yaprak hücrelerini doğrudan sonuca yazar (`DecodeInt`/geçici kopya yok), sonuç `FNKeys` ile ön
+ayrılır; `TVTableDb.RebuildDiskIdxBulk` silme eşleşmesini geçici `len:key+pk` string'i yerine
+`BulkOld.TryGetValue(pk, oldKey) and (oldKey = Key)` ile yapar; çok kolonlu indeks
+karşılaştırmasında `VDbIdxPartBounds`/`VDbIdxParseIntSlice`/`VDbIdxCmpSlice` parça kopyası ve
+`StrToIntDef(Copy(..))` tahsisi olmadan `VDbIdxCmp` ile birebir aynı sonucu üretir
+(`VDbIdxPartCmp`, `VDbIdxPartOf` aynı sınır kurallarını paylaşır). Geçici `VDB_P6TRACE` izleri
+koddan tamamen silindi.
+
+### 24.1 Ölçüm
+
+Probe (`build/s9/p6_probe/p6_probe.lpr`, 100k girdi, 903 sayfa; baz `p6_probe_run.out`, son
+`p6_probe_run3.out`):
+
+| Ölçüm (100k) | Önce | Sonra |
+|---|---:|---:|
+| `BuildSorted` | 17,5-20,7 ms | **13,3-15,6 ms** |
+| `Tree.All` | 35,4-37,2 ms | **18,8-21,5 ms** |
+| `All` + `BuildSorted` | 19,2 ms | **13,8 ms** |
+
+`bench_scale` profil B 100k (`build/s9/bench_B`, trace'li koşular `p6_trace4.out`):
+
+| Metrik (µs) | Taban | P6 sonrası |
+|---|---:|---:|
+| `update` | 599.940 | **365.375** (-%39) |
+| `delete` | 253.020 | **219.763** (-%13) |
+| `bulk_insert` | 488.243 | 474.988 |
+| `tx_commit` | 28.254 | 28.972 |
+| `tx_rollback` | 10.388 | 10.293 |
+
+Trace: update rebuild `all` 32,4 → 14,7 ms, `prep` 58,9 → 24,3 ms, `merge` 74,3 → 36,4 ms,
+`build` 24,4 → 14,3 ms, commit 206,6 → 101,1 ms; delete `all` 30,4 → 13,9 ms, `merge` 26,2 →
+19,7 ms, `build` 18,7 → 11,9 ms, commit 82,2 → 52,3 ms. Not: update'teki `skip` (~107 ms, P4'ten
+kalan kanonik skiplist uygulaması) P6 kapsamı dışıdır; önceki toplu skiplist tasarımı regresyon
+nedeniyle geri alınmıştı.
+
+### 24.2 Doğrulama
+
+Yeni kalıcı kapı `tests/multi_idx_cmp/multi_idx_cmp.lpr` (**117 PASS, 0 FAIL**): parça sınırı/
+`PartOf` yeni+legacy+bozuk, `VDbIdxPartCmp`/`VDbIdxMultiCmp` diferansiyel testleri, çok kolonlu
+indeksli tabloda 1200 satır toplu INSERT → 512+ satırlık toplu UPDATE/DELETE → `.dix`
+`TryOpen`/`Count`/`All` (sıralı)/`Verify` ve kapat/aç sonrası sorgu doğrulaması. Hedefli kapılar
+(`build/s9/p6_target.out`): `bulk_insert` 47/0, `update_path` 55/0, `index_rollback` 53/0,
+`stale_idx` 22/0, `disk_index_integration` 50/0, `disk_index_scale` 17/0. Tam suite
+(`build/s9/gates_full24.log`): **108 kapı → 104 PASS, 4 SKIP, 0 FAIL**
+(`checks_pass=4203`, `checks_fail=0`, `checks_skip=13`, `notrun=15`; SKIP'ler yalnız
+`pg_client_matrix`, `fixtures_openssl`, `selftest_openssl`, `tls_client`).

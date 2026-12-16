@@ -2740,6 +2740,73 @@ end;
 
 { ================= COK KOLONLU INDEKS YARDIMCILARI ================= }
 
+procedure VDbIdxPartBounds(const A: string; Part: Integer;
+  out AStart, ALen: Integer);
+// VDbIdxPartOf ile BIREBIR ayni kurallari uygular, ancak parca metnini
+// KOPYALAMAZ: yalnizca 1-tabanli baslangic ve uzunluk dondurur. Bos /
+// eksik / bozuk parca (0, 0) olur. Karsilastirma sicak yolu bunu kullanir;
+// boylece her parca icin uzunluk metnini ayristirmak ve Copy tahsis etmek
+// gerekmez.
+var
+  i, p, st, ln, n, d: Integer;
+begin
+  AStart := 0;
+  ALen := 0;
+  n := Length(A);
+  if n = 0 then Exit;
+  if (A[1] >= '0') and (A[1] <= '9') then
+  begin
+    i := 1; p := 0;
+    while i <= n do
+    begin
+      st := i;
+      ln := 0;
+      while (i <= n) and (A[i] >= '0') and (A[i] <= '9') do
+      begin
+        d := Ord(A[i]) - Ord('0');
+        if ln > (MaxInt - d) div 10 then Exit;  // StrToIntDef tasmasinin karsiligi
+        ln := ln * 10 + d;
+        Inc(i);
+      end;
+      if i = st then Exit;                      // rakam yok -> bozuk
+      if (i > n) or (A[i] <> ':') then Exit;
+      Inc(i);
+      if ln > n - i + 1 then Exit;              // tasma
+      if p = Part then
+      begin
+        AStart := i;
+        ALen := ln;
+        Exit;
+      end;
+      Inc(p);
+      Inc(i, ln);
+    end;
+    Exit;
+  end;
+  // eski #1 bicimi
+  p := 0; i := 1; st := 1;
+  while i <= n do
+  begin
+    if A[i] = VDB_IDX_SEP then
+    begin
+      if p = Part then
+      begin
+        AStart := st;
+        ALen := i - st;
+        Exit;
+      end;
+      Inc(p);
+      st := i + 1;
+    end;
+    Inc(i);
+  end;
+  if p = Part then
+  begin
+    AStart := st;
+    ALen := n + 1 - st;
+  end;
+end;
+
 function VDbIdxPartOf(const A: string; Part: Integer): string;
 // F2-15: Birlestirilmis anahtar artik "<uzunluk>:<deger><uzunluk>:<deger>..."
 // bicimindedir. Once #1 ayirici kullaniliyordu; degerin ICINDE #1 varsa
@@ -2750,41 +2817,111 @@ function VDbIdxPartOf(const A: string; Part: Integer): string;
 // varsayilir (indices yalnizca bellekte tutuldugu icin bu yalniz
 // savunma ama yine de guvenli).
 var
-  i, p, st, ln: Integer;
+  st, ln: Integer;
 begin
-  Result := '';
-  if A = '' then Exit;
-  if (A[1] >= '0') and (A[1] <= '9') then
+  VDbIdxPartBounds(A, Part, st, ln);
+  if ln <= 0 then
+    Result := ''
+  else
+    Result := Copy(A, st, ln);
+end;
+
+function VDbIdxParseIntSlice(const S: string; AStart, ALen: Integer;
+  out V: Int64): Boolean;
+// VDbParseInt'in dilim (kopyasiz) karsiligi; ayni bosluk/isaret/tasma
+// kurallarini birebir uygular.
+var
+  i, e, sign, d, ndig: Integer;
+  uq, lim: QWord;
+begin
+  V := 0;
+  if ALen <= 0 then Exit(False);
+  i := AStart;
+  e := AStart + ALen - 1;
+  while (i <= e) and (S[i] = ' ') do Inc(i);
+  if i > e then Exit(False);
+  sign := 1;
+  if S[i] = '-' then
   begin
-    i := 1; p := 0;
-    while i <= Length(A) do
-    begin
-      st := i;
-      while (i <= Length(A)) and (A[i] >= '0') and (A[i] <= '9') do Inc(i);
-      if i = st then Exit('');                 // rakam yok -> bozuk
-      ln := StrToIntDef(Copy(A, st, i - st), -1);
-      if ln < 0 then Exit('');
-      if (i > Length(A)) or (A[i] <> ':') then Exit('');
-      Inc(i);
-      if ln > Length(A) - i + 1 then Exit('');  // tasma
-      if p = Part then Exit(Copy(A, i, ln));
-      Inc(p);
-      Inc(i, ln);
-    end;
-    Exit;
-  end;
-  // eski #1 bicimi
-  p := 0; i := 1; st := 1;
-  while i <= Length(A) do
+    sign := -1;
+    Inc(i);
+  end
+  else if S[i] = '+' then
+    Inc(i);
+  if (i > e) or not (S[i] in ['0'..'9']) then Exit(False);
+  lim := QWord(High(Int64));
+  if sign < 0 then Inc(lim);
+  uq := 0;
+  ndig := 0;
+  while (i <= e) and (S[i] in ['0'..'9']) do
   begin
-    if A[i] = VDB_IDX_SEP then
+    d := Ord(S[i]) - Ord('0');
+    Inc(ndig);
+    if ndig <= 18 then
+      uq := uq * 10 + QWord(d)
+    else
     begin
-      if p = Part then Exit(Copy(A, st, i - st));
-      Inc(p); st := i + 1;
+      if uq > (lim - QWord(d)) div 10 then Exit(False);
+      uq := uq * 10 + QWord(d);
     end;
     Inc(i);
   end;
-  if p = Part then Result := Copy(A, st, Length(A) + 1 - st);
+  while (i <= e) and (S[i] = ' ') do Inc(i);
+  if i <= e then Exit(False);
+  if sign < 0 then
+  begin
+    if uq = QWord(High(Int64)) + 1 then V := Low(Int64)
+    else V := -Int64(uq);
+  end
+  else
+    V := Int64(uq);
+  Result := True;
+end;
+
+function VDbIdxCmpSlice(const A: string; AStart, ALen: Integer;
+  const B: string; BStart, BLen: Integer; Ctype: Byte): Integer;
+// VDbIdxCmp(VDbIdxPartOf(A,..), VDbIdxPartOf(B,..), Ctype) ile ayni sonuc;
+// metin ve tamsayi tiplerinde parca kopyasi uretmez.
+var
+  ia, ib: Int64;
+  i, m, d: Integer;
+begin
+  if ALen <= 0 then
+  begin
+    if BLen <= 0 then Exit(0);
+    Exit(-1);
+  end;
+  if BLen <= 0 then Exit(1);
+  if (Ctype = VCT_INT) or (Ctype = VCT_BOOL) then
+  begin
+    if VDbIdxParseIntSlice(A, AStart, ALen, ia) and
+       VDbIdxParseIntSlice(B, BStart, BLen, ib) then
+    begin
+      if ia < ib then Exit(-1);
+      if ia > ib then Exit(1);
+      Exit(0);
+    end;
+  end
+  else if (Ctype = VCT_FLOAT) or (Ctype = VCT_DECIMAL) then
+    // Nadir tipler: kopya ile mevcut ayristirmayi kullan (davranis ayni).
+    Exit(VDbIdxCmp(Copy(A, AStart, ALen), Copy(B, BStart, BLen), Ctype));
+  // CompareStr karsiligi (bayt sirasi; kisa onek daha kucuk).
+  m := ALen;
+  if BLen < m then m := BLen;
+  i := 0;
+  while i < m do
+  begin
+    d := Ord(A[AStart + i]) - Ord(B[BStart + i]);
+    if d <> 0 then
+    begin
+      if d < 0 then Exit(-1);
+      Exit(1);
+    end;
+    Inc(i);
+  end;
+  if ALen < BLen then Exit(-1);
+  if ALen > BLen then Exit(1);
+  Result := 0;
 end;
 
 { F-17: PARTIAL INDEX kosul denetleyici.
@@ -3567,8 +3704,12 @@ begin
 end;
 
 function VDbIdxPartCmp(const A, B: string; Part: Integer; Ctype: Byte): Integer;
+var
+  as_, al, bs, bl: Integer;
 begin
-  Result := VDbIdxCmp(VDbIdxPartOf(A, Part), VDbIdxPartOf(B, Part), Ctype);
+  VDbIdxPartBounds(A, Part, as_, al);
+  VDbIdxPartBounds(B, Part, bs, bl);
+  Result := VDbIdxCmpSlice(A, as_, al, B, bs, bl, Ctype);
 end;
 
 function VDbIdxMultiCmp(const A, B: string; const Ctypes: TByteArray): Integer;
@@ -12915,20 +13056,15 @@ procedure TVTableDb.RebuildDiskIdxBulk(const k: Int64; Holder: TDixHolder;
 // siralama kurali (Holder.Cmp), ayni damga/imza.
 var
   old, ins, de: TVDbDixEntries;
-  del: TDictionary<string, Boolean>;
   p: TPair<string, TIdxOp>;
-  q: TPair<string, string>;
   nOld, nIns, i, ii, n: Integer;
-  sk: string;
+  oldKey: string;
 begin
   nOld := Holder.Tree.All(old);
   if nOld < 0 then nOld := 0;
-  del := TDictionary<string, Boolean>.Create;
   nIns := 0;
   SetLength(ins, Holder.BulkOps.Count);
   try
-    for q in Holder.BulkOld do
-      del.AddOrSetValue(IntToStr(Length(q.Value)) + ':' + q.Value + q.Key, True);
     for p in Holder.BulkOps do
     begin
       if p.Value.IsDel then Continue;
@@ -12944,8 +13080,10 @@ begin
     ii := 0;
     for i := 0 to nOld - 1 do
     begin
-      sk := IntToStr(Length(old[i].Key)) + ':' + old[i].Key + old[i].Val;
-      if del.ContainsKey(sk) then Continue;
+      // Eski girdi, BulkOld'da ayni pk icin kayitli eski anahtarla AYNI ise
+      // silinecek; anahtar string'i uretmeye gerek yok (pk tekil).
+      if Holder.BulkOld.TryGetValue(old[i].Val, oldKey) and
+         (oldKey = old[i].Key) then Continue;
       while (ii < nIns) and
             (Holder.Cmp.CompareEntries(ins[ii].Key, ins[ii].Val,
               old[i].Key, old[i].Val) < 0) do
@@ -12966,7 +13104,6 @@ begin
     SetLength(de, n);
     Holder.Tree.BuildSorted(de, AStamp, Holder.Tree.Signature);
   finally
-    del.Free;
     Holder.BulkOps.Free;
     Holder.BulkOps := nil;
     Holder.BulkOld.Free;

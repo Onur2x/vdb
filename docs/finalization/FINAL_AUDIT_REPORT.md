@@ -112,6 +112,44 @@ extension 1.0, SHM 1
 > kanıt `build/s9/p4_diag` senaryo 6) → P5 adayı, kapatılmadı. P3'ten devam eden
 > tablo yıkımı ~21-23 ms (`FMemIdx` ~12-15 + `FreeIdxSkips` ~7-8) açık.
 >
+> ### REVİZYON 15 (2026-12-16, P6 yapısal maliyet düzeltmeleri sonrası son koşu)
+>
+> P6'nın yapısal kalan kalemleri kapatıldı (`VDbDiskIdx.pas`, `VDbTable.pas`):
+> (1) `BuildSorted` aday dizileri geometrik kapasiteyle büyür; `EncodeLeaf`/`EncodeInt`/
+> `LeafSize`/`IntSize` `ACount` dilim parametresi alır (sayfa küçülen kopyasız kodlama).
+> (2) `TVDbDiskIdx.All` yol yığınıyla yaprak hücrelerini doğrudan sonuca yazar (iç sayfa
+> `DecodeInt` + geçici dizi kopyası yok), `FNKeys` ile ön ayırma yapar.
+> (3) `RebuildDiskIdxBulk` silme eşleşmesini `BulkOld.TryGetValue(pk, oldKey) and
+> (oldKey = Key)` ile yapar (geçici `len:key+pk` string'i ve hash sözlüğü kaldırıldı).
+> (4) Çok kolonlu indeks karşılaştırmasında `VDbIdxPartBounds`/`VDbIdxParseIntSlice`/
+> `VDbIdxCmpSlice` parça kopyası ve `StrToIntDef(Copy(..))` olmadan `VDbIdxCmp` ile birebir
+> aynı sonuç (INT/BOOL kopyasız; FLOAT/DECIMAL mevcut ayrıştırma; NULL/legacy/bozuk kurallar
+> korunur). Geçici `VDB_P6TRACE` izleri tamamen silindi.
+>
+> Ölçüm (100k): probe `BuildSorted` 17,5-20,7 → **13,3-15,6 ms**, `All` 35,4-37,2 →
+> **18,8-21,5 ms**, `All+BuildSorted` 19,2 → 13,8 ms; `bench_scale` B: `update` 599.940 →
+> **365.375 µs** (-%39), `delete` 253.020 → **219.763 µs** (-%13), `bulk_insert` 488.243 →
+> 474.988, `tx_commit` 28.254 → 28.972, `tx_rollback` 10.388 → 10.293 µs. Trace: update
+> rebuild `all` 32,4→14,7, `prep` 58,9→24,3, `merge` 74,3→36,4, `build` 24,4→14,3, commit
+> 206,6→101,1 ms; delete `all` 30,4→13,9, `merge` 26,2→19,7, `build` 18,7→11,9, commit
+> 82,2→52,3 ms.
+>
+> Yeni kalıcı kapı `tests/multi_idx_cmp/multi_idx_cmp.lpr`: **117 PASS, 0 FAIL** (diferansiyel
+> karşılaştırma + çok kolonlu indeksli toplu INSERT/UPDATE/DELETE, `.dix` `TryOpen`/`Count`/
+> `All`/`Verify`, kapat/aç). Hedefli kapılar (`build/s9/p6_target.out`): `multi_idx_cmp` 117/0,
+> `bulk_insert` 47/0, `update_path` 55/0, `index_rollback` 53/0, `stale_idx` 22/0,
+> `disk_index_integration` 50/0, `disk_index_scale` 17/0. Tam suite
+> (`build/s9/gates_full24.log`): **108 kapı → 104 PASS, 4 SKIP, 0 FAIL**
+> (`checks_pass=4203`, `checks_fail=0`, `checks_skip=13`, `notrun=15`; SKIP'ler yalnız
+> `pg_client_matrix`, `fixtures_openssl`, `selftest_openssl`, `tls_client`);
+> `gate_summary.csv` makine ile yeniden üretildi; SKIP: `pg_client_matrix`,
+> `fixtures_openssl`, `selftest_openssl`, `tls_client`.
+>
+> **Açık kalan:** `TVTableDb.Destroy` ~21-33 ms (`FMemIdx` ~12-15 + `FreeIdxSkips` ~7-8 ms;
+> arena/toplu serbest bırakma riskli tasarım işi), update'te kanonik skiplist uygulaması
+> (~107 ms; önceki toplu tasarım regresyondan geri alınmıştı), P3 `recover` kalan ~14,3 ms
+> ve checkpoint G/Ç'si, `range_scan` 1M düşük öncelikli açık not.
+>
 > ### REVİZYON 14 (2026-12-16, P3 recover iyileştirmesi sonrası son koşu)
 >
 > P3'te kalan en büyük kalem checkpoint `recover` (~23,7 ms) düşürüldü. `VDbPageWal.pas`:

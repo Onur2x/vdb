@@ -50,6 +50,7 @@ lock_upgrade_fail,PASS,12,0,0,0
 maint_lock,PASS,19,0,0,0
 merge_hash,PASS,30,0,0,0
 meta_adopt,PASS,12,0,0,0
+multi_idx_cmp,PASS,117,0,0,0
 multi_writer,PASS,12,0,0,0
 multiproc,PASS,17,0,0,0
 net_fuzz,PASS,39,0,0,0

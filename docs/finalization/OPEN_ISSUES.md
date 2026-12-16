@@ -972,12 +972,12 @@ yok (damga eşitse kopya kullanılır).
 
 ---
 
-## P6 — Kalan maliyet kalemleri (P3/P4 artıkları) — **KISMEN DÜZELTİLDİ (1 kalem), kalanlar ölçümle belgelendi**
+## P6 — Kalan maliyet kalemleri (P3/P4 artıkları) — **DÜZELTİLDİ (yapısal 3 kalem + ParseInt)/kalan Destroy ölçümle belgelendi (Düzeltme 1)**
 
 **Kapsam:** P3'te kalan `TVTableDb.Destroy` ~21-23 ms; P4'te kalan skiplist uygulaması ~250 ms,
 `Tree.All` ~150 ms, `BuildSorted` 20-35 ms ve `delete`/`tx_rollback` %10-16 farkı.
 
-### Düzeltme (KALICI) — `VDbParseInt` hızlı yolu (tüm INT anahtarlı karşılaştırmalar)
+### Düzeltme 1 (KALICI) — `VDbParseInt` hızlı yolu (tüm INT anahtarlı karşılaştırmalar)
 
 `VDbTable.pas` `VDbParseInt` (satır 1927): taşma denetimi her rakamda
 `if uq > (lim - QWord(d)) div 10 then Exit(False);` biçiminde bir **QWord bölmesi** yapıyordu.
@@ -1015,21 +1015,69 @@ testleriyle (`CAST('9999999999999999999999' ...)` reddi) korunur.
    Derlendi; ölçüm 752-1272k update / 346-535k delete ile gürültü içinde kaldı ve geri alındı
    (davranış aynı, kazanç doğrulanamadı; doğrulanmayan tasarım değişikliği bırakılmadı).
 
-### Kalan kalemler (kapatılmadı — yapısal, dürüst sınır)
+### Düzeltme 2 (KALICI) — `TVDbDiskIdx.All` ve `BuildSorted` yapısal maliyetleri
 
-1. **`Tree.All` ~150 ms:** `TVDbDiskIdx.All` → `CursorFirst`/`CursorNext` → `DecodeLeaf` →
-   `ReadLeafCell` her giriş için 3 managed string (`Key/Val/Cov`) ayırır (100k×3 = 300k tahsis).
-   Azaltmak için ya sayfa ikilisini çözmeyen/decode etmeyen ikili (binary) kopyalama yolu ya da
-   farklı depolama düzeni gerekir — tasarım değişikliği.
-2. **`BuildSorted` 20-35 ms:** zaten O(N) tek geçiş + sayfa kodlama + yazma; kalan maliyet
-   `EncodeLeaf`/`EncodeInt` + `SetLength` büyümeleri. Sayfa yazımı G/Ç'siyle birlikte taban çizgi.
-3. **`TVTableDb.Destroy` ~21-23 ms:** `FMemIdx.Free` (~11,5-14,9 ms: 100k giriş × 3 string
+**Kırmızı kanıt (`build/s9/p6_probe_run.out`, 100k girdi, 903 sayfa):** `BuildSorted`
+17,5-20,7 ms; `All` 35,4-37,2 ms; `bench_scale` B 100k (`p6_trace`): `update` 599.940 µs,
+`delete` 253.020 µs; trace: `All` 32,4 ms / 30,4 ms, `BuildSorted` 24,4 / 18,7 ms,
+`merge` 74,3 / 26,2 ms.
+
+- `VDbDiskIdx.BuildSorted` (1416): yaprak/iç sayfa aday dizileri `SetLength(E, cnt+1)`,
+  `SetLength(S, j+1)`, `SetLength(cur, j+1)`, `SetLength(nxt, j+1)` ile her girişte büyüyordu
+  (FPC'de her büyüme tüm kayıt dizisini kopyalar; refcount işlemleri). Artık geometrik
+  kapasite (`eCap` 64→×2, `curCap` 64→×2, `sCap` 16→×2, `nxtCap` 16→×2); `EncodeLeaf`,
+  `EncodeInt`, `LeafSize`, `IntSize` özel metotları `ACount` parametresiyle dilimin yalnız ilk
+  `ACount` girdisini kodlar/boyutlar (tüm çağrılar güncel). Sayfa bölme sınırı, `CrashPoint`
+  (`PRE_PAGE`/`MID_PAGES`/`POST_PAGE`), `WriteMeta`, `DropCache` ve imza aynen korunur.
+- `VDbDiskIdx.All` (2008): `CursorFirst`/`CursorNext` her yaprak geçişinde iç sayfayı
+  `DecodeInt` ile tümüyle çözüp geçici `TVDbDixEntries`'e kopyalıyordu; sonuç dizisi de
+  `AppendEntry` ile 64'ten ikiye katlanıyordu. Artık kendi yol yığınıyla (`pathNo`/`pathIdx`)
+  yaprak hücreleri doğrudan `ReadLeafCell` ile sonuca yazılır, üst seviyede yalnız sıradaki
+  çocuk işaretçisi `IntChildAt` ile okunur; sonuç boyutu `FNKeys` (makul üst sınır
+  `FPageCount * (DIX_PAGE_SIZE div 16)` içindeyse) ile önceden ayrılır, gerekirse ×2 büyür.
+  Derinlik/boş sayfa hata davranışı ve sıralı çıktı korunur.
+- `VDbTable.RebuildDiskIdxBulk` (12943): silinecek eski girdiler için
+  `IntToStr(Length(Key)) + ':' + Key + Val` geçici string'i ve `TDictionary<string,Boolean>`
+  yerine `Holder.BulkOld.TryGetValue(old[i].Val, oldKey) and (oldKey = old[i].Key)` eşleşmesi
+  (pk tekil; semantik aynı, tahsis/hash yok).
+- `VDbTable` çok kolonlu indeks karşılaştırması: `VDbIdxPartBounds` (parça sınırlarını
+  kopyalamadan bulur; yeni `<uzunluk>:<deger>` ve eski `#1` biçimi), `VDbIdxParseIntSlice`
+  (`VDbParseInt` ile birebir boşluk/işaret/18 hane hızlı yol/taşma kuralı), `VDbIdxCmpSlice`
+  (INT/BOOL'da kopyasız, FLOAT/DECIMAL'da mevcut ayrıştırma, diğerlerinde bayt karşılaştırma)
+  eklendi; `VDbIdxPartCmp` artık iki `VDbIdxPartBounds` + `VDbIdxCmpSlice` çağırır;
+  `VDbIdxPartOf` aynı kuralları `VDbIdxPartBounds` üzerinden uygular. Böylece
+  `SortDixEntries`/`RebuildDiskIdxBulk` birleştirmesi ve disk ağacı karşılaştırmaları her
+  parça için `StrToIntDef(Copy(...))` + `Copy` tahsisi yapmaz.
+
+**Yeşil ölçüm:** Probe 100k girdi (`p6_probe_run3.out`): `BuildSorted` **13,3-15,6 ms**,
+`All` **18,8-21,5 ms**, `All+BuildSorted` 19,2 → 13,8 ms. `bench_scale` B 100k
+(`build/s9/p6_trace4.out`): `update` 599.940 → **365.375 µs** (-%39), `delete` 253.020 →
+**219.763 µs** (-%13), `bulk_insert` 488.243 → 474.988, `tx_commit` 28.254 → 28.972,
+`tx_rollback` 10.388 → 10.293 µs. Trace: update rebuild `all` 32,4 → 14,7 ms, `prep` 58,9 →
+24,3 ms, `merge` 74,3 → 36,4 ms, `build` 24,4 → 14,3 ms, commit 206,6 → 101,1 ms; delete
+`all` 30,4 → 13,9, `merge` 26,2 → 19,7, `build` 18,7 → 11,9, commit 82,2 → 52,3 ms.
+Geçici `VDB_P6TRACE` izleri koddan tamamen silindi (kalıcı `VDbParseInt` yorumu dışında iz yok).
+
+**Kalıcı kapı `tests/multi_idx_cmp/multi_idx_cmp.lpr`** (run_gates'e eklendi, 108. kapı):
+A1-A4 `VDbIdxPartOf` yeni/eski/bozuk/taşma; B1 `VDbIdxPartCmp` ile
+`VDbIdxCmp(VDbIdxPartOf(..))` diferansiyel testi (24 anahtar × Part 0..2 × VCT_INT/BOOL/STR/
+FLOAT/DECIMAL; NULL, negatif, boşluk, `+`, `007`, 18/19 hane, Int64 sınırları, FLOAT/DECIMAL,
+bozuk/legacy dahil); B2 `VDbIdxMultiCmp` parça parça diferansiyel; C1-C9 uçtan uca SQL:
+çok kolonlu `ix_ab(a,b)`, 1200 satır toplu INSERT, indeksli sayımlar, kapat/aç; 512+ satırlık
+toplu UPDATE (`RebuildDiskIdxBulk`→`BuildSorted`) ve toplu DELETE, her aşamada `.dix` `TryOpen`,
+`Count`, `All` (sıralı), `Verify` ve kapat/aç sonrası korunma → **117 PASS, 0 FAIL**.
+
+### Kalan kalem (kapatılmadı — yapısal, dürüst sınır)
+
+1. **`TVTableDb.Destroy` ~21-33 ms:** `FMemIdx.Free` (~11,5-14,9 ms: 100k giriş × 3 string
    refcount serbest bırakma) + `FreeIdxSkips` (~7-8 ms: skiplist düğümleri). Arena/toplu serbest
    bırakma ayrı ve riskli tasarım işi; P3'teki değerlendirme geçerliliğini koruyor.
-4. **`delete`/`tx_rollback` %10-16 farkı:** ölçüldü — `VDbParseInt` hızlı yolu delete'i
-   iki tarafta da iyileştirdi (taban 317.824 → 281-307k µs); tx_rollback farkı ~12k µs'de
-   koşu gürültüsü (P4: 9,8-10,7k; P6 tabanı 12,9k) içindedir, ayrı bir regresyon kaynağı
-   ölçülmedi.
+2. **Toplu skiplist uygulaması ~107-250 ms (update'te):** P4'te kalan `skip` maliyeti; P6
+   kapsamındaki önceki toplu skiplist tasarımı regresyondan dolayı geri alınmıştı (yukarıda).
+   Artımsal `Insert`/`Remove` yolu korunur; kanonik bellek indeksi tasarım kararıdır.
+3. **`delete`/`tx_rollback` %10-16 farkı:** ölçüldü — `VDbParseInt` hızlı yolu delete'i
+   iki tarafta da iyileştirdi; tx_rollback farkı ~10k µs'de koşu gürültüsü içindedir, ayrı bir
+   regresyon kaynağı ölçülmedi.
 
 ### Regresyon ve tam suite (P6 sonrası)
 
