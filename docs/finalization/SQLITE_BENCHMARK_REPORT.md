@@ -1304,6 +1304,90 @@ temizlendi (`git diff --numstat` boş).
 ### 20.4 Açık kalan
 
 1M JOIN maliyeti (sayım ~43,1 s; GROUP BY'lı JOIN ~6,36 s; WHERE'siz GROUP BY ~0,34 s)
-kapatılmadı — join materyalizasyonu/hızlı yol incelemesi sıradaki iş. `range_scan` 1M'de
+P1-D/4'te kapatıldı (§21). `range_scan` 1M'de
 CSV'deki 595-653 ms `bench_fix2` DB'sinde tekrarlanmadı (p50 ~34 ms); fark açıklanmadı,
 düşük öncelikli açık not.
+
+---
+
+## 21. P1-D/4 — 1M JOIN maliyeti: akışlı JOIN aggregate + plan seçimi (2026-12-16)
+
+Kapsam: 1M satır `bench` tablosu JOIN `dim` (100 satır) üzerinde COUNT ve GROUP BY'lı
+JOIN sorguları; ek olarak çoklu JOIN'de iptal gözlenmesi.
+
+### 21.1 Kırmızı kanıt (düzeltme öncesi güncel HEAD)
+
+`build/s9/join_old_red.log` (1M `bench`, 100 `dim`, gerçek SQL):
+
+| Sorgu | Eski süre | Satır |
+|---|---:|---:|
+| `SELECT COUNT(*) FROM bench b JOIN dim d ON b.grp = d.id` | **39.295.642 µs (39,3 s)** | 1 |
+| `SELECT b.grp, COUNT(*) FROM bench b JOIN dim d ON b.grp = d.id WHERE d.id < 50 GROUP BY b.grp` | **6.446.475 µs (6,45 s)** | 10 |
+| Tek tablo `SELECT grp, COUNT(*) FROM bench GROUP BY grp` (taban) | 337.000 µs (0,337 s) | 10 |
+
+CSV'deki 43,1 s / 6,36 s ölçümleri bu koşuda 39,3 s / 6,45 s olarak tekrarlandı.
+
+### 21.2 Kök neden ve düzeltme
+
+1. **Plan seçimi (`TryJoinAgg`, `Sk10Hash`):** `DriveRight` dalında indeks probe'un matris
+   katsayısı yalnız boyut oranına bağlıydı; 1M COUNT JOIN'de indeks probe seçiliyordu
+   (39,3 s) oysa sağ taraf 100 satır ve hash'e sığıyor. Düzeltme: `Sk10Mat := Sk10In div
+   Sk10Out` (en az 1); lookup tarafı PK ise katsayı 1; `Sk10Out <= VDB_JOIN_HASH_MAX_ROWS`
+   ve hash maliyeti indeks maliyetinden küçükse `Sk10Hash := True`. Diğer dal
+   `VdbJoinPrefersHash` ile aynı maliyet karşılaştırmasını kullanır.
+2. **Akışlı aggregate (`TryStreamJoin` AggMode):** JOIN sonucu 1M satırlık string matrisine
+   materyalize ediliyor, `ExecGroupBy` WHERE'i tekrar değerlendirip lineer `GroupKeys`
+   araması yapıyordu (~3 s). Düzeltme: `ExecGroupBy` grup araması
+   `GroupMap: TDictionary<string,Integer>` (tek kolon: ham hücre değeri, `#0` NULL; çok
+   kolon: `Length(part)+':'+part`; ilk görülme sırası korunur). `TryStreamJoin` içinde
+   AggMode: eşleşen her satır için `EmitMatch` → gerekirse `EvalBool(WhereClause)` →
+   `AggAdd`; birleşik satır matrise yazılmaz, grup durumu `AggGroups`/`AggMap` üzerinde
+   COUNT/SUM/AVG/MIN/MAX sayaçlarıyla güncellenir (INT `VDbParseInt`, FLOAT
+   `VDbParseFloat` + NaN/inf koruması; hata → `ctx.Failed`). 2M sonuç sınırı `ecLimit`
+   (`JOIN sonucu cok buyuk (2M sinir)`) korunur. LEFT JOIN'de eşleşmeyen satır `AggAdd`'a
+   gider, `MatchCnt` artmaz. WHERE'in tüm AND yaprakları `lp`/`rp`'ye pushdown edildiyse
+   (`wherePushed`) satır düzeyinde yeniden değerlendirilmez (`FilterWhere`), değilse
+   değerlendirilir. HAVING / DISTINCT / pencere / QUALIFY / FOR UPDATE veya desteklenmeyen
+   SELECT şekli (yalnız COUNT/SUM/AVG/MIN/MAX, DISTINCT/FILTER yok, argüman kolon ref,
+   SUM/AVG INT/FLOAT/BOOL, MIN/MAX INT/FLOAT) → eski genel yol (`ExecJoinScan` +
+   `ExecGroupBy`) aynen çalışır. Hash sağ taraf yüklemesinde tek taraflı sağ predicate
+   filtresi (`rp`) uygulanır. `AggRes` çıktı tipleri: grup kolonu `ctM`, COUNT INT,
+   SUM/AVG FLOAT, MIN/MAX argüman `ctM`; `SetPlanTag('stream_join_agg')`.
+3. **Yan bulgu — çoklu JOIN'de iptal:** `ExecJoinScan`/`MergeStep` iç döngülerinde
+   `TickAbort` yoktu; `pg_client_matrix` `wire.cancel_request` 25^4 satırlık 4 tablo
+   JOIN'de iptal sonrası `sqlstate=None, baglanti_hala_calisiyor=False` veriyordu (HEAD'de
+   de vardı, P7 ile ilgisiz). 5 dış JOIN döngüsüne `TickAbort` eklendi; yeni derlemede
+   `wire.cancel_request OK - sqlstate=57014 baglanti_hala_calisiyor=True`,
+   wire bacağı 15 OK / 0 FAIL / 1 SKIP.
+
+### 21.3 Yeşil kanıt ve kalıcı kapı
+
+`build/s9/p7_one1m/run.log` (güncel kod, 1M `bench` × 100 `dim`):
+
+| Sorgu | Eski | Yeni | Hızlanma |
+|---|---:|---:|---:|
+| COUNT JOIN | 39,3 s | **3.259.034 µs (3,26 s)** | ~12x |
+| WHERE `d.id < 50` GROUP BY JOIN | 6,45 s | **2.909.855 µs (2,91 s)** | ~2,2x |
+| Tek tablo GROUP BY (regresyon) | 0,337 s | 0,329 s | aynı |
+
+Kalıcı kapı: `tests/join_stream_agg/join_stream_agg.lpr` (**107. kapı, 14 kontrol,
+zamanlama eşiği yok**; S1 INNER+sag WHERE pushdown COUNT/SUM/AVG/MIN/MAX, S2 LEFT NULL,
+S3 iki taraflı WHERE, S4 GROUP BY'siz, S5 çok kolonlu, S6 HAVING, S7 ORDER BY DESC+LIMIT,
+S8 boş sonuç, S9 NULL anahtar INNER/LEFT). Yerel koşu **14 PASS, 0 FAIL**.
+
+Regresyon / tam suite (`build/s9/gates_full20.log`): **107 kapı → 103 PASS, 4 SKIP,
+0 FAIL** — `checks_pass=4051`, `checks_fail=0`, `checks_skip=13`, `notrun=15`
+(SKIP: `pg_client_matrix`, `fixtures_openssl`, `selftest_openssl`, `tls_client`).
+`gate_idle_lock` önceki koşuda 3. turda aralıklı `EReadError 359/360` veriyordu; taze
+derlemede ve bu tam suite'te **14 PASS, 0 FAIL** (test zayıflatılmadı, HEAD'de de aynı
+aralıklı hata gözlendi).
+
+Geçici `VDB_JTRACE` izleri ve süre değişkenleri `VDbExecutor.pas`'tan tamamen temizlendi;
+`git diff` yalnız `VDbExecutor.pas`, yeni kapı ve `tests/run_gates.sh` kaydını içerir.
+
+### 21.4 Açık kalan
+
+`range_scan` 1M'de 595-653 ms'nin tekrarlanmaması (p50 ~34 ms) düşük öncelikli açık not.
+P2 kök neden 2 (ikincil indekse toplu yazım ~85 µs/satır), P3 `recover` (~23,7 ms) ve P6
+yapısal kalemler (`Tree.All` ~150 ms, `BuildSorted` 20-35 ms, `TVTableDb.Destroy` ~21-23 ms)
+hâlâ açık.

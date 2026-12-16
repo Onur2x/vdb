@@ -42,6 +42,7 @@ install_page_count,PASS,7,0,0,0
 integrity_check,PASS,32,0,0,0
 interop_external,PASS,36,0,0,0
 interop_format,PASS,27,0,0,0
+join_stream_agg,PASS,14,0,0,0
 kv_wal,PASS,109,0,0,0
 limits,PASS,18,0,0,0
 lock_release_fail,PASS,30,0,0,0

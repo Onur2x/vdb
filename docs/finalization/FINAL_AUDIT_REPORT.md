@@ -112,6 +112,46 @@ extension 1.0, SHM 1
 > kanıt `build/s9/p4_diag` senaryo 6) → P5 adayı, kapatılmadı. P3'ten devam eden
 > tablo yıkımı ~21-23 ms (`FMemIdx` ~12-15 + `FreeIdxSkips` ~7-8) açık.
 >
+> ### REVİZYON 12 (2026-12-16, P1-D/4 1M JOIN maliyeti düzeltmesi sonrası son koşu)
+>
+> P1-D/4 (1M JOIN maliyeti) kapandı. Kırmızı kanıt (güncel HEAD, 1M `bench` × 100 `dim`):
+> COUNT JOIN **39,3 s** (39.295.642 µs), WHERE `d.id < 50` + GROUP BY'lı JOIN **6,45 s**
+> (6.446.475 µs); tek tablo GROUP BY 0,337 s. Kök nedenler: (1) `TryJoinAgg` `Sk10Hash`
+> `DriveRight` dalında indeks probe'un matris katsayısı yalnız boyut oranına bağlıydı —
+> 100 satırlık sağ taraf hash'e sığdığı halde 1M x indeks probe seçiliyordu; `Sk10Mat :=
+> max(1, Sk10In div Sk10Out)`, lookup PK ise 1, `Sk10Out <= VDB_JOIN_HASH_MAX_ROWS` ve
+> hash maliyeti küçükse hash seçilir. (2) `TryStreamJoin` birleşik satırları matrise
+> materyalize ediyor, `ExecGroupBy` WHERE'i tekrar değerlendirip lineer `GroupKeys`
+> arıyordu; `ExecGroupBy` grup araması `GroupMap: TDictionary` oldu, `TryStreamJoin` içinde
+> **AggMode** akışlı aggregate eklendi (`EmitMatch`/`AggAdd`: COUNT/SUM/AVG/MIN/MAX
+> sayaçları satır başına; WHERE pushdown edildiyse `FilterWhere=False`, değilse
+> `EvalBool`; HAVING/DISTINCT/pencere/QUALIFY/FOR UPDATE/desteklenmeyen şekil → eski
+> genel yol; LEFT eşleşmeyen satır `AggAdd`'a gider `MatchCnt` artmaz; 2M `ecLimit`
+> korunur; hash yüklemesinde tek taraflı sağ predicate `rp` filtresi). (3) Yan bulgu:
+> `ExecJoinScan`/`MergeStep` JOIN döngülerinde `TickAbort` yoktu → `pg_client_matrix`
+> `wire.cancel_request` `sqlstate=None` veriyordu; 5 döngüye `TickAbort` eklendi, yeni
+> derlemede `sqlstate=57014`, bağlantı canlı.
+>
+> Yeşil: COUNT JOIN **3,26 s** (3.259.034 µs, ~12x), WHERE+GROUP BY JOIN **2,91 s**
+> (2.909.855 µs, ~2,2x), tek tablo GROUP BY 0,329 s (regresyon yok). Kalıcı kapı:
+> `tests/join_stream_agg/join_stream_agg.lpr` (**107. kapı, 14 kontrol, eşiksiz**; S1-S9:
+> INNER+pushdown WHERE, LEFT NULL, iki taraflı WHERE, GROUP BY'siz, çok kolonlu, HAVING,
+> ORDER BY+LIMIT, boş sonuç, NULL anahtar) → **14 PASS, 0 FAIL**.
+>
+> Regresyon / tam suite (`build/s9/gates_full20.log`): **107 kapı → 103 PASS, 4 SKIP,
+> 0 FAIL**; `gate_summary15.py` çıktısı `gates=107 gate_pass=103 gate_skip=4 gate_fail=0
+> checks_pass=4051 checks_fail=0 checks_skip=13 notrun=15`. SKIP listesi aynı dördü
+> (`pg_client_matrix`, `fixtures_openssl`, `selftest_openssl`, `tls_client`).
+> `gate_idle_lock` taze derlemede ve tam suite'te 14/0 (önceki koşuda 3. turda aralıklı
+> `EReadError 359/360`; test zayıflatılmadı, HEAD'de de aynı aralıklı hata). Geçici
+> `VDB_JTRACE` izleri ve süre değişkenleri `VDbExecutor.pas`'tan tamamen temizlendi.
+>
+> **Açık kalan:** `range_scan` 1M'de CSV'deki 595-653 ms `bench_fix2` DB'sinde tekrarlanmadı
+> (p50 ~34 ms), düşük öncelikli açık not. P2 kök neden 2 (ikincil indekse toplu yazım
+> ~85 µs/satır; `TVDbDiskIdx.Insert` ~68 µs/girdi), P3 `recover` (~23,7 ms) ve P6 yapısal
+> kalemler (`Tree.All` ~150 ms, `BuildSorted` 20-35 ms, `TVTableDb.Destroy` ~21-23 ms)
+> hâlâ açık.
+>
 > ### REVİZYON 11 (2026-12-16, P7 result_stream erken duruş düzeltmesi sonrası son koşu)
 >
 > P1-D/3 (`result_stream`, akışlı SELECT imleci) kapandı. Ölçülen hata: 1M satır,

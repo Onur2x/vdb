@@ -178,6 +178,14 @@ build_gate stale_idx      "$ROOT/tests/stale_idx/stale_idx.lpr"
 # sayisina gore sinirlar; eski kodda ~2x dosya sayfasi, yeni kodda <1/3.
 build_gate result_stream "$ROOT/tests/result_stream/result_stream.lpr"
 
+# SKILL22 (P1-D/4): akisli JOIN + GROUP BY/aggregate (TryStreamJoin AggMode).
+# Eski genel yol 1M birlesik satiri matrise yazip ExecGroupBy'da tekrar WHERE
+# degerlendiriyordu; duzeltmede sayaclar satir basina guncellenir. Kapi
+# dogruluk odakli (zamanlama esigi yok): INNER/LEFT, WHERE pushdown ve
+# pushdown edilemeyen, cok kolonlu GROUP BY, NULL anahtar, HAVING fallback,
+# ORDER BY/LIMIT, bos sonuc, GROUP BY'siz aggregate.
+build_gate join_stream_agg "$ROOT/tests/join_stream_agg/join_stream_agg.lpr"
+
 build_gate perf_baseline  "$ROOT/tests/perf_baseline/perf_baseline.lpr"
 build_gate single_file    "$ROOT/tests/single_file/single_file.lpr"
 build_gate region_stream  "$ROOT/tests/region_stream/region_stream.lpr"
@@ -405,6 +413,7 @@ run_gate close_path      "$WORK/close_path"      close_path
 run_gate update_path     "$WORK/update_path"     upd_path
 run_gate stale_idx       "$WORK/stale_idx"       stale_idx
 run_gate result_stream  "$WORK/result_stream"  result_stream
+run_gate join_stream_agg "$WORK/join_stream_agg" join_stream_agg
 run_gate perf_baseline  "$WORK/perf_baseline"  perf_baseline
 run_gate single_file    "$WORK/single_file"    single_file
 run_gate region_stream  "$WORK/region_stream"  region_stream

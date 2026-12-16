@@ -1,9 +1,9 @@
 # Açık Sorunlar — VDB V3
 
-**Tarih:** 2026-12-16 (revizyon: P7 result_stream erken duruş)
-**Kod tabanı:** `daa990a34168410d379599a9b272ac349e332644` (teşhis tabanı; düzeltmeler sonrası P4 `c40fcd6`, P5 `d5ac6d4`, P6 `9d8bf65` + P7 çalışma ağacı)
-**Kaynak:** `docs/finalization/SQLITE_BENCHMARK_REPORT.md` (§4 AŞAMA 2, §14 yazma yolu, §15 toplu yazma, §16 kapanış, §17 UPDATE yolu, §18 bellek indeksi damgası, §19 P6, §20 P7) ve tam kapı koşusu
-(**106 kapı → 102 PASS, 4 SKIP, 0 FAIL** — `build/s9/gates_full19.log`, bkz.
+**Tarih:** 2026-12-16 (revizyon: P1-D/4 1M JOIN maliyeti)
+**Kod tabanı:** `daa990a34168410d379599a9b272ac349e332644` (teşhis tabanı; düzeltmeler sonrası P4 `c40fcd6`, P5 `d5ac6d4`, P6 `9d8bf65`, P7 `6dca6f0` + P1-D/4 çalışma ağacı)
+**Kaynak:** `docs/finalization/SQLITE_BENCHMARK_REPORT.md` (§4 AŞAMA 2, §14 yazma yolu, §15 toplu yazma, §16 kapanış, §17 UPDATE yolu, §18 bellek indeksi damgası, §19 P6, §20 P7, §21 P1-D/4) ve tam kapı koşusu
+(**107 kapı → 103 PASS, 4 SKIP, 0 FAIL** — `build/s9/gates_full20.log`, bkz.
 `docs/finalization/FINAL_AUDIT_REPORT.md` revizyon bloğu ve `gate_summary.csv`).
 SKIP listesi: `pg_client_matrix`, `fixtures_openssl`, `selftest_openssl`, `tls_client`.
 
@@ -305,8 +305,9 @@ BAŞKA kanalların olaylarını da sayıyordu (ör. 1,3,5 teslim → 3 yerine 5)
 
 ## P1-D — JOIN / aralık taraması / imleç akışı 1M'de süperlineer (kanıtlanmadı)
 
-**Durum (2026-12-16):** P1-D/1 ve P1-D/2 düzeltildi; **result_stream (P1-D/3) §P7'de kapatıldı**.
-JOIN 1M maliyeti hâlâ açık (1M JOIN sayımı ~43 s, GROUP BY'lı JOIN ~6,36 s); sıradaki iş.
+**Durum (2026-12-16):** P1-D/1 ve P1-D/2 düzeltildi; **result_stream (P1-D/3) §P7'de kapatıldı**;
+**1M JOIN maliyeti (P1-D/4) §P1-D/4'te kapatıldı** (1M JOIN sayımı 39,3 s → 3,26 s,
+GROUP BY'lı JOIN 6,45 s → 2,91 s; akışlı JOIN aggregate + `Sk10Hash` + `GroupMap`).
 `range_scan` 1M için mevcut `bench_fix2` DB'sinde p50 ~34 ms ölçüldü; CSV'deki 595-653 ms
 tekrarlanmadı (fark henüz açıklanmadı, düşük öncelik).
 
@@ -1015,8 +1016,71 @@ kaldırıldı (`grep -n "P7TRACE\|p7t\|p7m" VDbExecutor.pas` → eşleşme yok, 
 değişti). P7 commit'i yalnız bu iki kaynak dosya + yeni kapı + `run_gates.sh` + dokümanları içerir.
 
 **Açık kalan (bu turda kapatılmadı):** 1M JOIN maliyeti (sayım ~43,1 s; GROUP BY'lı JOIN
-~6,36 s; WHERE'siz GROUP BY ~0,34 s) — join materyalizasyonu/hızlı yol incelemesi sıradaki iş.
+~6,36 s; WHERE'siz GROUP BY ~0,34 s) — P1-D/4'te kapatıldı (aşağıya bakınız).
 `range_scan` 1M'de 595-653 ms'nin tekrarlanmaması düşük öncelikli açık not.
+
+**Ayrıca (P1-D/4):** `pg_client_matrix` `wire.cancel_request` hatası (çoklu JOIN'de iptal
+gözlenmiyordu) JOIN döngülerine eklenen `TickAbort` ile düzeltildi; aynı turda `gate_idle_lock`
+taze derlemede ve tam suite'te **14 PASS, 0 FAIL** verdi (önceden aralıklı EReadError;
+test zayıflatılmadı).
+
+---
+
+## P1-D/4 — 1M JOIN maliyeti (akışlı aggregate + plan seçimi) DÜZELTİLDİ
+
+**Kırmızı kanıt (eski kod, 1M satır `bench` × 100 satır `dim`, `build/s9/join_old_red.log`):**
+`SELECT COUNT(*) FROM bench b JOIN dim d ON b.grp = d.id` → **39.295.642 µs = 39,3 s**
+(CSV'deki 43,1 s'nin tekrarlanması); `SELECT b.grp, COUNT(*) FROM bench b JOIN dim d
+ON b.grp = d.id WHERE d.id < 50 GROUP BY b.grp` → **6.446.475 µs = 6,45 s**.
+Tek tablo `GROUP BY grp` 0,337 s (regresyon tabanı).
+
+**Kök nedenler:**
+1. `TryJoinAgg` plan seçimi (`Sk10Hash`): `DriveRight` dalında indeks probe'un matris
+   katsayısı yalnız boyut oranına bağlı hesaplanıyordu; 1M COUNT JOIN'de indeks probe
+   seçildi (39,3 s) oysa sağ taraf 100 satır ve hash'e sığıyor. `Sk10Mat := max(1, Sk10In
+   div Sk10Out)`; lookup tarafı PK ise katsayı 1; `Sk10Out <= VDB_JOIN_HASH_MAX_ROWS` ve
+   hash maliyeti indeks maliyetinden küçükse `Sk10Hash := True`.
+2. `TryStreamJoin` birleşik satırları string matrisine materyalize ediyor, ardından
+   `ExecGroupBy` WHERE'i tekrar değerlendirip lineer `GroupKeys` aramasıyla grupluyordu
+   (~3 s). Çözüm: `ExecGroupBy`'da grup araması `GroupMap: TDictionary<string,Integer>`
+   (tek kolonda hücre değeri, `#0` NULL; çok kolonda `uzunluk:değer` birleşik anahtar;
+   ilk-görülme sırası korunur), `TryStreamJoin` içinde **AggMode** akışlı aggregate
+   (`AggAdd` + `EmitMatch`): birleşik satır matrise yazılmadan grup anahtarı sozlukte
+   aranır, COUNT/SUM/AVG/MIN/MAX sayaçları satır başına güncellenir. WHERE tüm yaprakları
+   `lp`/`rp`'ye pushdown edildiyse yeniden değerlendirilmez (`FilterWhere`), değilse
+   `EvalBool(WhereClause, ...)` ile satır düzeyinde uygulanır. HAVING / DISTINCT / pencere /
+   QUALIFY / FOR UPDATE veya desteklenmeyen SELECT şekli → eski genel yol (`ExecJoinScan` +
+   `ExecGroupBy`) aynen çalışır; LEFT JOIN'de eşleşmeyen satırlar `AggAdd`'a gider,
+   `MatchCnt` sayılmaz. Hash sağ taraf yüklemesinde tek taraflı sağ predicate filtresi (`rp`)
+   uygulanır.
+3. `ExecJoinScan`/`MergeStep` iç döngülerinde `TickAbort` yoktu; çoklu JOIN sırasında gelen
+   iptal isteği ilk `SELECT 1`'e kadar görülmüyordu (pg_client_matrix `wire.cancel_request`
+   `sqlstate=None`, bağlantı hâlâ çalışıyor=False). 5 JOIN döngüsüne `TickAbort` eklendi.
+
+**Yeşil kanıt (`build/s9/p7_one1m/run.log`, güncel kod):**
+| Sorgu | Eski | Yeni |
+|---|---|---|
+| `SELECT COUNT(*) FROM bench b JOIN dim d ON b.grp = d.id` | 39,3 s | **3.259.034 µs = 3,26 s** |
+| `... JOIN ... WHERE d.id < 50 GROUP BY b.grp` | 6,45 s | **2.909.855 µs = 2,91 s** |
+| Tek tablo `SELECT grp, COUNT(*) FROM bench GROUP BY grp` | 0,337 s | 0,329 s (regresyon yok) |
+
+**Kalıcı kapı:** `tests/join_stream_agg/join_stream_agg.lpr` (S1-S9: INNER+pushdown WHERE,
+LEFT NULL, pushdown edilemeyen WHERE, GROUP BY'siz, çok kolonlu, HAVING, ORDER BY+LIMIT, boş
+sonuç, NULL anahtar; **14 PASS, 0 FAIL**; zamanlama eşiği yok).
+
+**Geçici iz temizliği:** tüm `VDB_JTRACE` izleri ve geçici süre değişkenleri kaldırıldı
+(`grep -n "VDB_JTRACE" VDbExecutor.pas` → eşleşme yok).
+
+**Regresyon / tam suite (`build/s9/gates_full20.log`):** **107 kapı → 103 PASS, 4 SKIP,
+0 FAIL** — `checks_pass=4051`, `checks_fail=0`, `checks_skip=13`, `notrun=15`
+(`gate_summary.csv` 107 satır). SKIP: `pg_client_matrix`, `fixtures_openssl`,
+`selftest_openssl`, `tls_client` (ortamda istemci/OpenSSL yok). `join_stream_agg`
+14/0, `gate_idle_lock` 14/0, `pg_client_matrix` wire bacağı 15 OK / 1 SKIP
+(`wire.cancel_request OK - sqlstate=57014`).
+
+**Kapsam dışı kalan (bilgi):** `git diff` yalnız `VDbExecutor.pas`, yeni kapı ve
+`tests/run_gates.sh` kaydı; `pg_client_matrix` gerçek istemci bacakları ortamda istemci
+olmadığı için SKIP.
 
 ---
 

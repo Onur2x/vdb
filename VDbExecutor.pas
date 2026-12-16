@@ -676,7 +676,9 @@ type
       JOIN, ifade SELECT, ORDER BY, LIMIT, GROUP BY gibi sekillerde de
       calisir. Sekil uymazsa False -> genel ExecJoinScan yolu AYNEN. }
     function TryStreamJoin(Stmt: TSqlSelectStmt; out MergedRows: TStrMatrix;
-      out MergedColNames: TStrArray; out MergedColTypes: TByteArray): Boolean;
+      out MergedColNames: TStrArray; out MergedColTypes: TByteArray;
+      out AggDone: Boolean; out AggRes: TSqlResult;
+      out AggOutTypes: TByteArray): Boolean;
     { H13 (2026-10-21): GROUP BY + basit aggregate'leri ham akistan tek
       passede hesaplar. Tum satirlar string matrisine cevrilmez; her grup
       icin yalniz anahtar + sayaclar tutulur. Sekil uymazsa False -> genel
@@ -9981,6 +9983,7 @@ var
       SetLength(mr, 0);
       for i := 0 to High(LR) do
       begin
+        TickAbort;   // P-176: iptal nested-loop join'de de gozlenir
         if latSel <> nil then
         begin
           latR := SubResult(latSel, LR[i], LN);
@@ -10346,6 +10349,7 @@ var
     begin
       for i := 0 to High(LR) do
       begin
+        TickAbort;   // P-176: indeksli join iptali
         jv := '';
         try
           jv := VDbNormValue(rDef.Cols[JoinIdxCol2 - n1].Ctype, LR[i][JoinIdxCol1]);
@@ -10427,6 +10431,7 @@ var
           SetLength(merged, n1 + n2);
           for i := 0 to High(LR) do
           begin
+            TickAbort;   // P-176: hash join iptali
             matchFound := False;
             if LR[i][HashL] <> '' then
             begin
@@ -10476,6 +10481,7 @@ var
         SetLength(merged, n1 + n2);   // H1: tek tampon
         for j := 0 to High(rRows) do
         begin
+          TickAbort;   // P-176: sag-suruculu join iptali
           matchFound := False;
           for i := 0 to High(LR) do
           begin
@@ -10514,6 +10520,7 @@ var
         SetLength(merged, n1 + n2);
         for i := 0 to High(LR) do
         begin
+          TickAbort;   // P-176: LEFT/FULL nested-loop join iptali
           matchFound := False;
           for j := 0 to High(rRows) do
           begin
@@ -11272,8 +11279,11 @@ procedure TVSqlExecutor.ExecGroupBy(Stmt: TSqlSelectStmt;
 var
   GroupKeys: TList<TStrArray>;
   GroupRowSets: TIntListList;
+  GroupMap: TDictionary<string, Integer>;
   i, j, gi: Integer;
   key: TStrArray;
+  gci: TIntArray;
+  parts: TStrArray;
   rowIdx: TIntList;
   outCols: TStrArray;
   outRows: TStrMatrix;
@@ -11294,9 +11304,27 @@ var
 begin
   GroupKeys := TList<TStrArray>.Create;
   GroupRowSets := TIntListList.Create;
+  GroupMap := TDictionary<string, Integer>.Create;
   savedFN := FAggNulls;
   FAggNulls := AllNulls;
   try
+    // 4.2: GROUP BY kolon cozumlemesi satir basina DEGIL, dongu oncesi bir
+    // kez (nitelikli 'b.id' ve sade 'id' kurali, FindColIdx).
+    SetLength(gci, Stmt.GroupByCols.Count);
+    for j := 0 to High(gci) do
+    begin
+      gb := Stmt.GroupByCols[j];
+      dp := Pos('.', gb);
+      if dp > 0 then
+        ci := FindColIdx(Copy(gb, dp + 1, MaxInt), Copy(gb, 1, dp - 1), ColNames)
+      else
+        ci := FindColIdx(gb, '', ColNames);
+      if ci < 0 then
+        raise EVDbException.Create(ecColumnNotFound,
+          'GROUP BY kolonu bulunamadi: ' + gb);
+      gci[j] := ci;
+    end;
+    SetLength(parts, Length(gci));
     // 1. Grupla
     for i := 0 to High(AllRows) do
     begin
@@ -11305,45 +11333,55 @@ begin
       else FCurNulls := nil;
       // Indeks dilimi WHERE'in tamamini temsil ediyorsa satirlar zaten
       // filtrelenmistir; ayni AST'yi ikinci kez degerlendirmeyiz.
-      if (not AlreadyFiltered) and
+      if (not AlreadyFiltered) and (Stmt.WhereClause <> nil) and
          (not RowMatches(Stmt.WhereClause, AllRows[i], ColNames, ColTypes)) then
         Continue;
-      SetLength(key, Stmt.GroupByCols.Count);
-      for j := 0 to Stmt.GroupByCols.Count - 1 do
+      if Length(gci) = 0 then
+        gb := ''
+      else if Length(gci) = 1 then
       begin
-        // 4.2: cozumleme EvalExpr ile AYNI kural (FindColIdx):
-        // nitelikli ('b.id') ve sade ('id') yazim. Onceki birebir metin
-        // aramasinda JOIN'de sade yazim hic eslesmiyor ve TUM satirlar
-        // tek gruba dusuyordu (SESSIZ YANLIS); tek tabloda ise
-        // 'x.ad' yazimi eslesmiyordu. Eslesmezse hata verilir.
-        gb := Stmt.GroupByCols[j];
-        dp := Pos('.', gb);
-        if dp > 0 then
-          ci := FindColIdx(Copy(gb, dp + 1, MaxInt), Copy(gb, 1, dp - 1), ColNames)
-        else
-          ci := FindColIdx(gb, '', ColNames);
-        if ci < 0 then
-          raise EVDbException.Create(ecColumnNotFound,
-            'GROUP BY kolonu bulunamadi: ' + gb);
+        // Tek kolon: anahtar dogrudan hucre degeri (kopya/yeni string yok);
+        // NULL ayri bir anahtar (#0, gercek degerlerde bulunmaz).
+        ci := gci[0];
         if ci < Length(AllRows[i]) then
         begin
-          // F-49 (2b): NULL ve '' AYRI gruplardir. Anahtara ayirici on ek
-          // konur; #0 = NULL, #1+deger = gercek deger.
           if (FCurNulls <> nil) and (ci < Length(FCurNulls)) and FCurNulls[ci] then
-            key[j] := #0
+            gb := #0
           else
-            key[j] := #1 + AllRows[i][ci];
+            gb := AllRows[i][ci];
         end
-        else key[j] := #1;
-      end;
-      gi := -1;
-      for j := 0 to GroupKeys.Count - 1 do
-        if SameStrArr(GroupKeys[j], key) then begin gi := j; Break; end;
-      if gi < 0 then
+        else gb := #0;
+      end
+      else
       begin
+        for j := 0 to High(gci) do
+        begin
+          ci := gci[j];
+          if ci < Length(AllRows[i]) then
+          begin
+            // F-49 (2b): NULL ve '' AYRI gruplardir. Anahtara ayirici on ek
+            // konur; #0 = NULL, #1+deger = gercek deger.
+            if (FCurNulls <> nil) and (ci < Length(FCurNulls)) and FCurNulls[ci] then
+              parts[j] := #0
+            else
+              parts[j] := #1 + AllRows[i][ci];
+          end
+          else parts[j] := #1;
+        end;
+        gb := '';
+        for j := 0 to High(parts) do
+          gb := gb + IntToStr(Length(parts[j])) + ':' + parts[j];
+      end;
+      // O(N*G) lineer grup aramasi (1M satir / 1000 grup ~30+ s) yerine
+      // sozluk aramasi O(1). Sirayi korumak icin yeni gruplar GroupKeys'e
+      // eklenmeye devam eder (iceriği cikti icin kullanilmaz).
+      if not GroupMap.TryGetValue(gb, gi) then
+      begin
+        SetLength(key, 0);
         GroupKeys.Add(key);
         GroupRowSets.Add(TIntList.Create);
         gi := GroupKeys.Count - 1;
+        GroupMap.Add(gb, gi);
       end;
       GroupRowSets[gi].Add(i);
     end;
@@ -11498,6 +11536,7 @@ begin
     FAggNulls := savedFN;
     for i := 0 to GroupRowSets.Count - 1 do GroupRowSets[i].Free;
     GroupRowSets.Free;
+    GroupMap.Free;
     GroupKeys.Free;
   end;
 end;
@@ -12385,7 +12424,7 @@ var
   lkMatchIdx: array of Integer;
   // SK15-10: lookup tarafi indeks probe mu hash mi? (olculmus maliyet)
   Sk10Hash: Boolean;
-  Sk10In, Sk10Out: Int64;
+  Sk10In, Sk10Out, Sk10Mat: Int64;
 
   function OnEqNode(N: TSqlExprNode): TSqlBinaryOpNode;
   var
@@ -12864,13 +12903,25 @@ begin
     end;
     if (Sk10In > 0) and (Sk10Out > 0) then
     begin
+      // SKILL22 P1-D/4: eslesme tahmini 1 degil inner/outer orani. 100 x 1M
+      // grup joininde her dis satir ~10.000 eslesme bulur; her eslesme
+      // ReadRow ile rastgele okunur (39 s). Hash alternatifi (TryStreamJoin)
+      // Join.Table(=tdR) tarafini kovalar; bellek emniyeti o tarafta aranir.
+      Sk10Mat := Sk10In div Sk10Out;
+      if Sk10Mat < 1 then Sk10Mat := 1;
       if DriveRight then
-        Sk10Hash := VdbJoinPrefersHash(Sk10Out, Sk10In, 1,
-          (tdL.PkIndex = jColL))
+      begin
+        if tdL.PkIndex = jColL then Sk10Mat := 1;
+        if (Sk10Out <= VDB_JOIN_HASH_MAX_ROWS) and
+           (VdbJoinHashCost(Sk10Out, Sk10In) <
+            VdbJoinIndexCost(Sk10Out, Sk10In, Sk10Mat)) then
+          Sk10Hash := True;
+      end
       else
-        Sk10Hash := VdbJoinPrefersHash(Sk10Out, Sk10In, 1,
+        Sk10Hash := VdbJoinPrefersHash(Sk10Out, Sk10In, Sk10Mat,
           (tdR.PkIndex = jColR));
-      if Sk10Hash then Exit;
+      if Sk10Hash then
+        Exit;
     end;
   end;
 
@@ -13062,6 +13113,11 @@ begin
 end;
 
 type
+  TStreamGroupState = record
+    Key: TStrArray;
+    Plans: array of TAggPlan;
+  end;
+
   { P-89: akisli JOIN baglami. Sol taraf ham akistan okunur, sag taraf
     hash tablosu (veya indeks/PK) ile probe edilir. Cikti matrisi
     ExecJoinScan ile birebir ayni bicimde kurulur. }
@@ -13099,8 +13155,21 @@ type
     OutN: Integer;
     MatchCnt: Integer;
     Failed: Boolean;
+    // SKILL22 P1-D/4: akisli join + GROUP BY/aggregate (OutRows yerine
+    // grup sayaclari; birlesik satirlar matrise yazilmaz).
+    AggMode: Boolean;
+    AggGroupCols: TIntArray;
+    AggSelKey: TIntArray;
+    AggPlans: array of TAggPlan;
+    AggGroups: array of TStreamGroupState;
+    AggMap: TDictionary<string, Integer>;
+    WhereCond: TSqlExprNode;
+    FilterWhere: Boolean;
   end;
   PStreamJoinCtx = ^TStreamJoinCtx;
+
+procedure VdbGroupStateInit(var S: TStreamGroupState;
+  const Plans: array of TAggPlan); forward;
 
 { ------------------------------------------------------------
   P-89 (2026-11-03) - TryStreamJoin
@@ -13124,6 +13193,154 @@ var
   i, k, x: Integer;
   range: TIdxEntries;
   onOk: Boolean;
+
+  // SKILL22 P1-D/4: akisli join aggregate. Birlesik satir matrise
+  // yazilmaz; grup anahtari sozlukte aranir ve COUNT/SUM/AVG/MIN/MAX
+  // sayaclari satir basina guncellenir.
+  procedure AggAdd(const row: TStrArray);
+  var
+    j, gi, ci, gro: Integer;
+    gkey, gpart: string;
+    st: ^TStreamGroupState;
+    iv: Int64;
+    fv: Double;
+  begin
+    if Length(C^.AggGroupCols) = 0 then
+      gkey := ''
+    else if Length(C^.AggGroupCols) = 1 then
+      gkey := row[C^.AggGroupCols[0]]
+    else
+    begin
+      gkey := '';
+      for gro := 0 to High(C^.AggGroupCols) do
+      begin
+        gpart := row[C^.AggGroupCols[gro]];
+        gkey := gkey + IntToStr(Length(gpart)) + ':' + gpart;
+      end;
+    end;
+    if not C^.AggMap.TryGetValue(gkey, gi) then
+    begin
+      SetLength(C^.AggGroups, Length(C^.AggGroups) + 1);
+      gi := High(C^.AggGroups);
+      st := @C^.AggGroups[gi];
+      SetLength(st^.Key, Length(C^.AggGroupCols));
+      for gro := 0 to High(C^.AggGroupCols) do
+        st^.Key[gro] := row[C^.AggGroupCols[gro]];
+      VdbGroupStateInit(st^, C^.AggPlans);
+      C^.AggMap.Add(gkey, gi);
+    end;
+    st := @C^.AggGroups[gi];
+    for j := 0 to High(st^.Plans) do
+    begin
+      if st^.Plans[j].Fn = nil then Continue;
+      if st^.Plans[j].Col < 0 then
+      begin
+        Inc(st^.Plans[j].Cnt);
+        Continue;
+      end;
+      ci := st^.Plans[j].Col;
+      if row[ci] = '' then Continue;
+      if st^.Plans[j].Fn.FuncName = 'COUNT' then
+      begin
+        Inc(st^.Plans[j].Cnt);
+        Continue;
+      end;
+      if C^.MergedTypes[ci] = VCT_BOOL then
+      begin
+        Inc(st^.Plans[j].Cnt);
+        Continue;
+      end;
+      case C^.MergedTypes[ci] of
+        VCT_INT:
+          begin
+            if not VDbParseInt(row[ci], iv) then
+            begin
+              C^.Failed := True; Exit;
+            end;
+          end;
+        VCT_FLOAT:
+          begin
+            if not VDbParseFloat(row[ci], fv) then
+            begin
+              C^.Failed := True; Exit;
+            end;
+            if not ((fv = fv) and (fv < 1e308) and (fv > -1e308)) then
+            begin
+              C^.Failed := True; Exit;
+            end;
+          end;
+      else
+        begin
+          C^.Failed := True; Exit;
+        end;
+      end;
+      Inc(st^.Plans[j].Cnt);
+      Inc(st^.Plans[j].AvgCnt);
+      if C^.MergedTypes[ci] = VCT_INT then
+        VDbAggAccInt(st^.Plans[j].SumI, st^.Plans[j].Ovf,
+          st^.Plans[j].SumF, iv)
+      else
+        VDbAggAccFloat(st^.Plans[j].SumF, st^.Plans[j].SumC, fv);
+      if st^.Plans[j].Fn.FuncName = 'MIN' then
+      begin
+        if not st^.Plans[j].HasMin then
+        begin
+          st^.Plans[j].HasMin := True;
+          if C^.MergedTypes[ci] = VCT_INT then st^.Plans[j].MinI := iv
+          else st^.Plans[j].MinF := fv;
+        end
+        else if C^.MergedTypes[ci] = VCT_INT then
+        begin
+          if iv < st^.Plans[j].MinI then st^.Plans[j].MinI := iv;
+        end
+        else if fv < st^.Plans[j].MinF then st^.Plans[j].MinF := fv;
+      end
+      else if st^.Plans[j].Fn.FuncName = 'MAX' then
+      begin
+        if not st^.Plans[j].HasMax then
+        begin
+          st^.Plans[j].HasMax := True;
+          if C^.MergedTypes[ci] = VCT_INT then st^.Plans[j].MaxI := iv
+          else st^.Plans[j].MaxF := fv;
+        end
+        else if C^.MergedTypes[ci] = VCT_INT then
+        begin
+          if iv > st^.Plans[j].MaxI then st^.Plans[j].MaxI := iv;
+        end
+        else if fv > st^.Plans[j].MaxF then st^.Plans[j].MaxF := fv;
+      end;
+    end;
+  end;
+
+  function EmitMatch(const row: TStrArray): Boolean;
+  var
+    k: Integer;
+  begin
+    Result := True;
+    if C^.MatchCnt >= 2000000 then
+      raise EVDbException.Create(ecLimit, 'JOIN sonucu cok buyuk (2M sinir)');
+    Inc(C^.MatchCnt);
+    if C^.AggMode then
+    begin
+      if C^.FilterWhere then
+        if not C^.Exec.EvalBool(C^.WhereCond, row, C^.MergedNames, C^.MergedTypes) then
+          Exit;
+      AggAdd(row);
+      if C^.Failed then Exit(False);
+      Exit;
+    end;
+    if C^.OutN >= C^.OutCap then
+    begin
+      if C^.OutCap = 0 then C^.OutCap := 256
+      else C^.OutCap := C^.OutCap * 2;
+      SetLength(C^.OutRows, C^.OutCap);
+    end;
+    SetLength(C^.OutRows[C^.OutN], C^.nL + C^.nR);
+    for k := 0 to C^.nL + C^.nR - 1 do
+      C^.OutRows[C^.OutN][k] := row[k];
+    Inc(C^.OutN);
+  end;
+
 begin
   C := User;
   Result := True;
@@ -13171,19 +13388,11 @@ begin
                   C^.Exec.EvalBool(C^.OnCond, merged, C^.MergedNames, C^.MergedTypes);
           if onOk then
           begin
-            if C^.MatchCnt >= 2000000 then
-              raise EVDbException.Create(ecLimit, 'JOIN sonucu cok buyuk (2M sinir)');
-            Inc(C^.MatchCnt);
-            if C^.OutN >= C^.OutCap then
+            if not EmitMatch(merged) then
             begin
-              if C^.OutCap = 0 then C^.OutCap := 256
-              else C^.OutCap := C^.OutCap * 2;
-              SetLength(C^.OutRows, C^.OutCap);
+              Result := False;
+              Exit;
             end;
-            SetLength(C^.OutRows[C^.OutN], C^.nL + C^.nR);
-            for k := 0 to C^.nL + C^.nR - 1 do
-              C^.OutRows[C^.OutN][k] := merged[k];
-            Inc(C^.OutN);
             matchFound := True;
           end;
         end;
@@ -13211,19 +13420,11 @@ begin
                     C^.Exec.EvalBool(C^.OnCond, merged, C^.MergedNames, C^.MergedTypes);
             if onOk then
             begin
-              if C^.MatchCnt >= 2000000 then
-                raise EVDbException.Create(ecLimit, 'JOIN sonucu cok buyuk (2M sinir)');
-              Inc(C^.MatchCnt);
-              if C^.OutN >= C^.OutCap then
+              if not EmitMatch(merged) then
               begin
-                if C^.OutCap = 0 then C^.OutCap := 256
-                else C^.OutCap := C^.OutCap * 2;
-                SetLength(C^.OutRows, C^.OutCap);
+                Result := False;
+                Exit;
               end;
-              SetLength(C^.OutRows[C^.OutN], C^.nL + C^.nR);
-              for k := 0 to C^.nL + C^.nR - 1 do
-                C^.OutRows[C^.OutN][k] := merged[k];
-              Inc(C^.OutN);
               matchFound := True;
             end;
           end;
@@ -13239,19 +13440,11 @@ begin
                   C^.Exec.EvalBool(C^.OnCond, merged, C^.MergedNames, C^.MergedTypes);
           if onOk then
           begin
-            if C^.MatchCnt >= 2000000 then
-              raise EVDbException.Create(ecLimit, 'JOIN sonucu cok buyuk (2M sinir)');
-            Inc(C^.MatchCnt);
-            if C^.OutN >= C^.OutCap then
+            if not EmitMatch(merged) then
             begin
-              if C^.OutCap = 0 then C^.OutCap := 256
-              else C^.OutCap := C^.OutCap * 2;
-              SetLength(C^.OutRows, C^.OutCap);
+              Result := False;
+              Exit;
             end;
-            SetLength(C^.OutRows[C^.OutN], C^.nL + C^.nR);
-            for k := 0 to C^.nL + C^.nR - 1 do
-              C^.OutRows[C^.OutN][k] := merged[k];
-            Inc(C^.OutN);
             matchFound := True;
           end;
         end;
@@ -13263,22 +13456,39 @@ begin
   begin
     for k := 0 to C^.nL - 1 do merged[k] := lrow[k];
     for k := 0 to C^.nR - 1 do merged[C^.nL + k] := '';
-    if C^.OutN >= C^.OutCap then
+    if C^.AggMode then
     begin
-      if C^.OutCap = 0 then C^.OutCap := 256
-      else C^.OutCap := C^.OutCap * 2;
-      SetLength(C^.OutRows, C^.OutCap);
+      if C^.FilterWhere then
+        if not C^.Exec.EvalBool(C^.WhereCond, merged, C^.MergedNames, C^.MergedTypes) then
+          Exit;
+      AggAdd(merged);
+      if C^.Failed then
+      begin
+        Result := False;
+        Exit;
+      end;
+    end
+    else
+    begin
+      if C^.OutN >= C^.OutCap then
+      begin
+        if C^.OutCap = 0 then C^.OutCap := 256
+        else C^.OutCap := C^.OutCap * 2;
+        SetLength(C^.OutRows, C^.OutCap);
+      end;
+      SetLength(C^.OutRows[C^.OutN], C^.nL + C^.nR);
+      for k := 0 to C^.nL + C^.nR - 1 do
+        C^.OutRows[C^.OutN][k] := merged[k];
+      Inc(C^.OutN);
     end;
-    SetLength(C^.OutRows[C^.OutN], C^.nL + C^.nR);
-    for k := 0 to C^.nL + C^.nR - 1 do
-      C^.OutRows[C^.OutN][k] := merged[k];
-    Inc(C^.OutN);
   end;
 end;
 
 function TVSqlExecutor.TryStreamJoin(Stmt: TSqlSelectStmt;
   out MergedRows: TStrMatrix; out MergedColNames: TStrArray;
-  out MergedColTypes: TByteArray): Boolean;
+  out MergedColTypes: TByteArray;
+  out AggDone: Boolean; out AggRes: TSqlResult;
+  out AggOutTypes: TByteArray): Boolean;
 var
   tdL, tdR: TTableDef;
   cnL, cnR, cnM: TStrArray;
@@ -13303,6 +13513,16 @@ var
   // SK15-10: yol secimi maliyete baksin (indeks probe mu hash mi?)
   Sk10Hash, Sk10Uniq: Boolean;
   Sk10In, Sk10Out: Int64;
+  chk: TStrArray;
+  // SKILL22 P1-D/4: akisli join aggregate
+  wantAgg, aggOK, wherePushed: Boolean;
+  whereLeaves, lc0, rc0, gi, c, dp: Integer;
+  st: ^TStreamGroupState;
+  E: TSqlExprNode;
+  fn: TSqlFuncCallNode;
+  crn: TSqlColumnRefNode;
+  aggPlans: array of TAggPlan;
+  aggSelGroup: TIntArray;
 
   function OnEqNode(N: TSqlExprNode): TSqlBinaryOpNode;
   var
@@ -13456,9 +13676,65 @@ var
     else if (s = 2) and (RPreds <> nil) then RPreds.Add(N);
   end;
 
+  function CountAndLeaves(N: TSqlExprNode): Integer;
+  begin
+    if N = nil then Exit(0);
+    if (N is TSqlBinaryOpNode) and (TSqlBinaryOpNode(N).Op = sboAnd) then
+      Exit(CountAndLeaves(TSqlBinaryOpNode(N).Left) +
+           CountAndLeaves(TSqlBinaryOpNode(N).Right));
+    Result := 1;
+  end;
+
+  function AggPlanValue(const P: TAggPlan; const Ct: TByteArray): string;
+  begin
+    if P.Fn = nil then Exit('');
+    if P.Fn.FuncName = 'COUNT' then Exit(IntToStr(P.Cnt));
+    if P.Fn.FuncName = 'SUM' then
+    begin
+      if P.Cnt > 0 then
+      begin
+        if (P.Col >= 0) and (P.Col <= High(Ct)) and (Ct[P.Col] = VCT_INT) then
+          Exit(VDbAggIntToStr(P.SumI, P.Ovf, P.SumF))
+        else
+          Exit(VDbFloatToStr(P.SumF));
+      end
+      else Exit('');
+    end;
+    if P.Fn.FuncName = 'AVG' then
+    begin
+      if P.AvgCnt > 0 then
+      begin
+        if (P.Col >= 0) and (P.Col <= High(Ct)) and (Ct[P.Col] = VCT_INT) then
+          Exit(VDbAggAvgToStr(P.SumI, P.AvgCnt, P.Ovf, P.SumF))
+        else
+          Exit(VDbFloatToStr(P.SumF / P.AvgCnt));
+      end
+      else Exit('');
+    end;
+    if P.Fn.FuncName = 'MIN' then
+    begin
+      if not P.HasMin then Exit('')
+      else if Ct[P.Col] = VCT_INT then Exit(IntToStr(P.MinI))
+      else Exit(VDbFloatToStr(P.MinF));
+    end;
+    if not P.HasMax then Exit('')
+    else if Ct[P.Col] = VCT_INT then Exit(IntToStr(P.MaxI))
+    else Exit(VDbFloatToStr(P.MaxF));
+  end;
+
 begin
   Result := False;
+  AggDone := False;
+  AggOutTypes := nil;
   ctx.bk := nil;   { P-89 duzeltme: NarrowRows Exit'inde finally bk'yi okur }
+  ctx.AggMap := nil;
+  ctx.AggMode := False;
+  ctx.AggGroups := nil;
+  ctx.AggPlans := nil;
+  ctx.AggGroupCols := nil;
+  ctx.AggSelKey := nil;
+  ctx.WhereCond := Stmt.WhereClause;
+  ctx.FilterWhere := False;
   { --- 1) Sorgu sekli korumasi --- }
   if not Stmt.HasJoin then Exit;
   if (Stmt.MoreJoins <> nil) and (Stmt.MoreJoins.Count > 0) then Exit;
@@ -13524,10 +13800,15 @@ begin
       CollectOneSided(Stmt.Join.OnCondition, nil, rp);
     // WHERE-sol: INNER ve LEFT (tek join -> ARestPreservesLeft=True)
     // WHERE-sag: yalniz INNER
+    lc0 := lp.Count;
+    rc0 := rp.Count;
     if Stmt.Join.JoinType = jtInner then
       CollectOneSided(Stmt.WhereClause, lp, rp)
     else
       CollectOneSided(Stmt.WhereClause, lp, nil);
+    whereLeaves := CountAndLeaves(Stmt.WhereClause);
+    wherePushed := (whereLeaves = 0) or
+      ((lp.Count - lc0) + (rp.Count - rc0) >= whereLeaves);
 
     { --- 7) NarrowRows: sol predikatlar varsa dene. Basariliysa genel
         yol (satirlar zaten materyalize, indeks taramasi tamamlandi).
@@ -13645,6 +13926,24 @@ begin
       ctx.bk := TDictionary<string, TList<Integer>>.Create;
       for j := 0 to High(ctx.RRows) do
       begin
+        // SKILL22 P1-D/4: tek tarafli sag predikatlar (INNER WHERE-sag,
+        // INNER/LEFT ON-sag) sag satira girmeden elenir; aksi halde ayni
+        // kosul her eslesen birlesik satirda yeniden degerlendirilir
+        // (1M x genel EvalBool). Predikat yalniz sag kolonlara bakar.
+        if rp.Count > 0 then
+        begin
+          SetLength(chk, nL + nR);
+          for k := 0 to nL - 1 do chk[k] := '';
+          for k := 0 to nR - 1 do chk[nL + k] := ctx.RRows[j][k];
+          i2 := 0;
+          for k := 0 to rp.Count - 1 do
+            if not EvalBool(rp[k], chk, cnM, ctM) then
+            begin
+              i2 := 1;
+              Break;
+            end;
+          if i2 <> 0 then Continue;
+        end;
         if ctx.RRows[j][jColR] = '' then Continue;
         kj := VDbNormValue(tdR.Cols[jColR].Ctype, ctx.RRows[j][jColR]);
         if not ctx.bk.TryGetValue(kj, lst) then
@@ -13656,10 +13955,172 @@ begin
       end;
     end;
 
+    // SKILL22 P1-D/4: akisli join aggregate. GROUP BY/aggregate sekli
+    // destekleniyorsa birlesik satirlar matrise yazilmaz; sayaclar dogrudan
+    // guncellenir. Sekil uymazsa eski yol (merged + ExecGroupBy) korunur.
+    wantAgg := (Stmt.GroupByCols.Count > 0) or HasAggregate(Stmt);
+    aggOK := wantAgg and (not Stmt.IsDistinct) and (Stmt.HavingClause = nil) and
+      (not HasWindow(Stmt)) and (Stmt.QualifyClause = nil) and
+      (not Stmt.ForUpdate) and (Stmt.Columns.Count > 0);
+    if aggOK then
+    begin
+      SetLength(ctx.AggGroupCols, Stmt.GroupByCols.Count);
+      for j := 0 to Stmt.GroupByCols.Count - 1 do
+      begin
+        dp := Pos('.', Stmt.GroupByCols[j]);
+        if dp > 0 then
+          c := FindColIdx(Copy(Stmt.GroupByCols[j], dp + 1, MaxInt),
+            Copy(Stmt.GroupByCols[j], 1, dp - 1), cnM)
+        else
+          c := FindColIdx(Stmt.GroupByCols[j], '', cnM);
+        if c < 0 then begin aggOK := False; Break; end;
+        if c < nL then
+        begin
+          if tdL.Cols[c].Encrypted then begin aggOK := False; Break; end;
+        end
+        else if tdR.Cols[c - nL].Encrypted then begin aggOK := False; Break; end;
+        ctx.AggGroupCols[j] := c;
+      end;
+    end;
+    if aggOK then
+    begin
+      SetLength(ctx.AggPlans, Stmt.Columns.Count);
+      SetLength(ctx.AggSelKey, Stmt.Columns.Count);
+      for j := 0 to Stmt.Columns.Count - 1 do
+      begin
+        ctx.AggSelKey[j] := -1;
+        FillChar(ctx.AggPlans[j], SizeOf(TAggPlan), 0);
+        E := Stmt.Columns[j].Expr;
+        if E is TSqlColumnRefNode then
+        begin
+          crn := TSqlColumnRefNode(E);
+          c := FindColIdx(crn.ColumnName, crn.TableQualifier, cnM);
+          if c < 0 then begin aggOK := False; Break; end;
+          gi := -1;
+          for dp := 0 to High(ctx.AggGroupCols) do
+            if ctx.AggGroupCols[dp] = c then begin gi := dp; Break; end;
+          if gi < 0 then begin aggOK := False; Break; end;
+          ctx.AggSelKey[j] := gi;
+          Continue;
+        end;
+        if not (E is TSqlFuncCallNode) then begin aggOK := False; Break; end;
+        fn := TSqlFuncCallNode(E);
+        if not ((fn.FuncName = 'COUNT') or (fn.FuncName = 'SUM') or
+                (fn.FuncName = 'AVG') or (fn.FuncName = 'MIN') or
+                (fn.FuncName = 'MAX')) then begin aggOK := False; Break; end;
+        if fn.IsDistinct or (fn.Filter <> nil) then
+        begin aggOK := False; Break; end;
+        ctx.AggPlans[j].Fn := fn;
+        if fn.IsStar then
+        begin
+          if fn.FuncName <> 'COUNT' then begin aggOK := False; Break; end;
+          ctx.AggPlans[j].Col := -1;
+        end
+        else
+        begin
+          if not (fn.Arg is TSqlColumnRefNode) then
+          begin aggOK := False; Break; end;
+          crn := TSqlColumnRefNode(fn.Arg);
+          c := FindColIdx(crn.ColumnName, crn.TableQualifier, cnM);
+          if (c < 0) or (c > High(ctM)) then begin aggOK := False; Break; end;
+          if c < nL then
+          begin
+            if tdL.Cols[c].Encrypted then begin aggOK := False; Break; end;
+          end
+          else if tdR.Cols[c - nL].Encrypted then
+          begin aggOK := False; Break; end;
+          if ((fn.FuncName = 'SUM') or (fn.FuncName = 'AVG')) and
+             not ((ctM[c] = VCT_INT) or (ctM[c] = VCT_FLOAT) or
+                  (ctM[c] = VCT_BOOL)) then begin aggOK := False; Break; end;
+          if ((fn.FuncName = 'MIN') or (fn.FuncName = 'MAX')) and
+             not ((ctM[c] = VCT_INT) or (ctM[c] = VCT_FLOAT)) then
+          begin aggOK := False; Break; end;
+          ctx.AggPlans[j].Col := c;
+        end;
+      end;
+    end;
+    if aggOK then
+    begin
+      ctx.AggMode := True;
+      ctx.AggMap := TDictionary<string, Integer>.Create;
+      ctx.FilterWhere := (Stmt.WhereClause <> nil) and
+        not (ctx.HashOn and wherePushed);
+    end
+    else
+    begin
+      ctx.AggGroupCols := nil;
+      ctx.AggSelKey := nil;
+      ctx.AggPlans := nil;
+    end;
+
     { --- 9) Sol taraf akislandir --- }
     scanOk := FT.Backend.ScanRawIterAll(tdL.TableId, VdbStreamJoinCb, @ctx);
 
     if ctx.Failed then Exit;
+
+    if ctx.AggMode then
+    begin
+      if (Length(ctx.AggGroupCols) = 0) and (Length(ctx.AggGroups) = 0) then
+      begin
+        SetLength(ctx.AggGroups, 1);
+        SetLength(ctx.AggGroups[0].Key, 0);
+        VdbGroupStateInit(ctx.AggGroups[0], ctx.AggPlans);
+      end;
+      SetLength(AggRes.Fields, Stmt.Columns.Count);
+      SetLength(AggOutTypes, Stmt.Columns.Count);
+      for k := 0 to Stmt.Columns.Count - 1 do
+      begin
+        if Stmt.Columns[k].Alias <> '' then
+          AggRes.Fields[k] := Stmt.Columns[k].Alias
+        else if Stmt.Columns[k].Expr is TSqlFuncCallNode then
+          AggRes.Fields[k] := TSqlFuncCallNode(Stmt.Columns[k].Expr).FuncName
+        else if Stmt.Columns[k].Expr is TSqlColumnRefNode then
+          AggRes.Fields[k] := TSqlColumnRefNode(Stmt.Columns[k].Expr).ColumnName
+        else
+          AggRes.Fields[k] := 'col' + IntToStr(k + 1);
+        AggOutTypes[k] := VCT_STR;
+        if ctx.AggSelKey[k] >= 0 then
+        begin
+          c := ctx.AggGroupCols[ctx.AggSelKey[k]];
+          if (c >= 0) and (c <= High(ctM)) then AggOutTypes[k] := ctM[c];
+        end
+        else if Stmt.Columns[k].Expr is TSqlFuncCallNode then
+        begin
+          fn := TSqlFuncCallNode(Stmt.Columns[k].Expr);
+          if fn.FuncName = 'COUNT' then AggOutTypes[k] := VCT_INT
+          else if (fn.FuncName = 'SUM') or (fn.FuncName = 'AVG') then
+            AggOutTypes[k] := VCT_FLOAT
+          else if ctx.AggPlans[k].Col >= 0 then
+            AggOutTypes[k] := ctM[ctx.AggPlans[k].Col];
+        end;
+      end;
+      SetLength(AggRes.Rows, Length(ctx.AggGroups));
+      for gi := 0 to High(ctx.AggGroups) do
+      begin
+        st := @ctx.AggGroups[gi];
+        SetLength(AggRes.Rows[gi], Stmt.Columns.Count);
+        for k := 0 to Stmt.Columns.Count - 1 do
+        begin
+          if ctx.AggSelKey[k] >= 0 then
+          begin
+            if ctx.AggSelKey[k] <= High(st^.Key) then
+              AggRes.Rows[gi][k] := st^.Key[ctx.AggSelKey[k]]
+            else
+              AggRes.Rows[gi][k] := '';
+          end
+          else
+            AggRes.Rows[gi][k] := AggPlanValue(st^.Plans[k], ctM);
+        end;
+      end;
+      AggRes.Affected := Length(AggRes.Rows);
+      AggRes.Msg := 'OK';
+      AggDone := True;
+      SetLength(MergedRows, 0);
+      MergedColNames := cnM;
+      MergedColTypes := ctM;
+      Result := True;
+      Exit;
+    end;
 
     { --- 10) Sonuc --- }
     SetLength(MergedRows, ctx.OutN);
@@ -13674,6 +14135,8 @@ begin
       for lst in ctx.bk.Values do lst.Free;
       ctx.bk.Free;
     end;
+    ctx.AggMap.Free;
+    ctx.AggGroups := nil;
     lp.Free;
     rp.Free;
   end;
@@ -13695,11 +14158,6 @@ end;
   ile dogrulanir. ORDER BY/OFFSET/LIMIT cagiran tarafta FinishGroup'ta
   uygulanir. Sekil uymazsa False -> ExecGroupBy AYNEN calisir. }
 type
-  TStreamGroupState = record
-    Key: TStrArray;
-    Plans: array of TAggPlan;
-  end;
-
   TStreamGroupCtx = record
     Exec: TVSqlExecutor;
     TableId: Word;
@@ -18273,6 +18731,9 @@ var
   // davranis: NULL bilgisi tasinmaz, deger metni degismez).
   allNulls, filteredNulls, rlNulls, outNull, distinctNulls: TNullMatrix;
   maskOk, hasAny: Boolean;
+  aggDone: Boolean;
+  aggRes: TSqlResult;
+  aggOutTypes: TByteArray;
 
   procedure MaskUnknown;
   begin
@@ -18469,8 +18930,19 @@ begin
     end;
     // P-89: tek INNER/LEFT equi-join icin sol taraf LRows materyalizasyonu
     // atlaniyor (akislanir). Uymazsa False ve asagidaki genel yol AYNEN.
-    if TryStreamJoin(Stmt, allRows, colNames, colTypes) then
-      SetPlanTag('stream_join')
+    if TryStreamJoin(Stmt, allRows, colNames, colTypes,
+                     aggDone, aggRes, aggOutTypes) then
+    begin
+      if aggDone then
+      begin
+        Res := aggRes;
+        outTypes := aggOutTypes;
+        SetPlanTag('stream_join_agg');
+        FinishGroup;
+        Exit;
+      end;
+      SetPlanTag('stream_join');
+    end
     else
       ExecJoinScan(Stmt, allRows, colNames, colTypes);
     if (Stmt.GroupByCols.Count > 0) or HasAggregate(Stmt) then
