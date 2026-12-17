@@ -1,3 +1,8 @@
+> **Reviewed HEAD:** `9b731aab852ae2dac3e314cbe1ff91d4e448e9aa` (2026-12-17)
+> **Güncel tam süit (SKILL23 turu, HEAD `9b731aa`):** 112 kapı → Windows FPC 3.2.4 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_full28.log`), Windows FPC 3.2.2 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win322b.log`), Win64 FPC 3.2.2 `x86_64-win64` `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win64b.log`), WSL FPC 3.2.2 `linux-x86_64` `108 PASS / 4 SKIP / 0 FAIL` (`build/s9/gates_wsl4.log`); 4318 PASS / 0 FAIL / 11 SKIP alt kontrol; tek SKIP nedeni `pg_client_matrix` (gerçek PostgreSQL istemcisi yok); WSL SKIP'leri `pg_client_matrix`, `interop_external` (pyarrow yok), `fixtures_openssl`, `selftest_openssl` (OpenSSL DLL yolu verilmedi). Makine okunur: `docs/finalization/gate_summary.csv` (112 satır) + `notrun_register.csv` (9 satır).
+> **SKILL23 turu ek kanıtlar:** 15 dk soak `build/s9/soak900g` (HEAD `3834f5a`) 12 PASS/0 FAIL; 1 saat soak `build/s9/soak3600a` (HEAD `471bc06`, sonrasında yalnız `VDbPageEngine.Close` `closeOk := False` düzeltmesi `9b731aa`) 12 PASS/0 FAIL; WSL Valgrind Memcheck 11 hedef rc=0, 0 hata, 0 definitely lost (`9b731aa` düzeltmesi sonrası; `build/s9/valgrind2/`); heaptrc 12 hedef (`build/s9/heaptrc/`); benchmark/SQLite A/B `bench_new`, `bench_extra_out`, `bench_workloads` (HEAD `471bc06`); 6h/24h soak, 2M/5M/10M büyük veri, gerçek PostgreSQL, ARM/macOS/BSD, 32-bit Linux/big-endian NOT-RUN (`notrun_register.csv`).
+> **STALE:** Bu belgenin aşağıdaki eski tarihli/SHA'lı bölümleri tarihsel kayıttır; güncel durum bu blokta ve sona eklenen SKILL23 bölümlerindedir.
+
 # Platform Doğrulama Raporu — VDB V3
 
 **Tarih:** 2026-12-13
@@ -175,3 +180,90 @@ bench_report,35,0,0,0,build/gates_full7/bench_report.run.log
 bench_scale,19,0,0,0,build/gates_full7/bench_scale.run.log
 bench_sqlite,24,0,0,0,build/gates_full7/bench_sqlite.run.log
 ```
+
+---
+
+## SKILL23 §5 — Platform ve 32/64-bit Sertleştirme Turu (2026-12-17, HEAD `471bc068d3dff42ec4700bb74bd884c05956150b`)
+
+> Bu bölüm güncel turun sonucudur. Yukarıdaki 95 kapılı tek-derleyici bölümleri
+> tarihsel kayıttır ve bu turda yeniden ölçülmemiştir.
+
+### 5.1 Dört platformda tam 112 kapılı süit (sırayla, birbirinden bağımsız)
+
+Her süit `tests/run_gates.sh` üzerinden 112 kapının tamamını derleyip koşturdu.
+Windows ve WSL süitleri aynı anda KOŞTURULMADI (`tests/crypto_fixtures/lib`
+dizinini paylaşırlar). Loglar `build/s9/` altındadır (commit dışı).
+
+| Platform | Derleyici | Log | 112 kapı sonucu | Kontroller |
+|---|---|---|---|---|
+| Windows 11 (10.0.26300) | FPC 3.2.4 `i386-win32` | `build/s9/gates_full27.log` | **111 PASS, 1 SKIP, 0 FAIL** | 4318 PASS, 0 FAIL, 11 SKIP |
+| Windows 11 | FPC 3.2.2 `i386-win32` | `build/s9/gates_win322.log` | **111 PASS, 1 SKIP, 0 FAIL** | — |
+| Windows 11 | FPC 3.2.2 `ppcx64` (`x86_64-win64`, Git x64 OpenSSL DLL) | `build/s9/gates_win64.log` | **111 PASS, 1 SKIP, 0 FAIL** | — |
+| WSL Ubuntu 22.04 `x86_64` | FPC 3.2.2 `linux-x86_64` | `build/s9/gates_wsl3.log` | **108 PASS, 4 SKIP, 0 FAIL** | — |
+
+Tek SKIP (Windows/Win64): `pg_client_matrix` — gerçek PostgreSQL istemcisi
+(`psql`/`libpq`) yok. WSL'de ek olarak `interop_external` (python3 var, `pyarrow`
+yok), `fixtures_openssl` ve `selftest_openssl` (`VDB_CRYPTO_DLL` yok) SKIP.
+SKIP'ler PASS sayılmadı. Her süit sonunda `SONUC: PASS` ve `FULL_SUITE_RC=0`.
+
+Aynı HEAD'de `gate_summary.csv` Windows 3.2.4 logundan yeniden üretildi:
+112 satır → 111 PASS, 1 SKIP, 0 FAIL (`checks_pass=4318`, `checks_fail=0`,
+`checks_skip=11`, `notrun=0`). Süit kapı sayısı ile CSV satır sayısı eşittir (112).
+
+### 5.2 32/64-bit fark denetimi (`build/s9/audit_32_64.md`)
+
+Salt okuma kod taraması (explore alt-agent). Bulgular:
+
+- **Disk/WAL/indeks kayıtları 32/64 uyumlu:** tümü `packed` sabit genişlikte
+  (LongWord/QWord/Int64/Word/Byte), pointer veya `Integer` alanı yok, disk
+  formatında platform dalı yok. `CPU64`/`CPU32` dalları yalnız `VDbCore.pas:3031`
+  (Overlapped), `VDbMetricsHttp.pas:213` (timeval), `VDbCryptoOpenSSL.pas:112`
+  (DLL adı); format dalı yok. İki magic: VODB `$42444F56` v4, VDB3 `$33424456` v5.
+- **Latent (açık) taşma şüphelileri — kaynak düzeltmesi YAPILMADI:**
+  1. `VDbPageWal.pas:1032/1040/1041/1247` `AppendBuffer`/`Commit` içinde
+     `off/total/ncap: Integer` — tek işlemde ~521k+ kirli sayfa (>2 GB, x86_64)
+     32-bit taşma; `VDB_MAX_TXN_PAGES=1048576`.
+  2. `VDbUndo.pas:322/336` `Pointer(PtrUInt(pos))` — i386'da 4 GB üstü offset kırpma.
+  3. `VDbPageStore.pas:6262-6268` `NextLSN` LongWord `$FFFFFFFF→1` sarma
+     (`TVDbWalHead.LSN` QWord).
+  4. `VDB_MAX_PAGES=$00FFFFFF` (16.777.215 × 4096 ≈ **64 GiB**); yorumdaki
+     "16 TiB" ve `VDB_MAX_DB_BYTES=1 TiB` ile çelişki. `limits` kapısı tavanı
+     doğrulamıyor; `InstallPage` (`VDbPageStore.pas:6108-6122`) tavan kontrolü
+     yapmıyor.
+  5. `VDbIdxFile.pas:269/279-281/390` LongWord çarpım / Int64→ReadBuffer 32-bit sayım.
+  6. `VDbArrow.pas:1401-1403`, `VDbEvents.pas:1508-1509`, `VDbReplication.pas:1279-1280/1300`
+     `fs.Size` → `SetLength`/`ReadBuffer`; `VDbChangeLog.pas:2200/2554/2600`
+     `Integer(S.Size)`; `VDbBTree.pas:803-808` `SetLength(Arr,FCount)`; satır
+     sayaçları `Integer` (`VDbBackendV3.pas:2511/3843`, `VDbTable.pas:1108`).
+- **Mevcut çapraz testler:** `portability` (Windows i386 ↔ Linux x86_64 dosya
+  aktarımı; Win64'te de PASS), `interop_format`/`interop_external`,
+  `btree_scale`/`btree_disk`, `format_compat`, `install_page_count`, `limits`,
+  `wal_limit`.
+- **32-bit maksimum veri boyutu (belge):** motor tavanı ≈ 64 GiB sayfa alanı;
+  32-bit süreç adres alanı ve RSS nedeniyle pratik sınır bunun altındadır.
+  `bench_scale` 1M satırda 397 MB RSS / 678 MB tepe RSS ile tamamlandı.
+  CI'da 10M `CREATE INDEX` i386'da `EOutOfMemory` kaydı vardır. 10M benchmark
+  32-bit adres alanı nedeniyle **NOT-RUN** (SKILL23 §7).
+
+### 5.3 Büyük veri kademeleri
+
+| Boyut | Durum | Kanıt |
+|---|---|---|
+| 5k / 100k | PASS (5+5 tekrar A/B) | `build/s9/bench_new/` |
+| 1M | PASS (3+3 tekrar A/B; tüm 11 kontrol PASS) | `build/s9/bench_new/runs/*_1M_r*` |
+| 2M | **NOT-RUN** (bu turda koşulmadı) | — |
+| 5M | **NOT-RUN** (bu turda koşulmadı) | — |
+| 10M | **NOT-RUN** (32-bit adres alanı; 64-bit'te ayrı ortam gerekir) | — |
+
+32-bit süreçte 1M satır doğrulandı; 2M/5M/10M ölçülmedi, dolayısıyla bu
+boyutlar için performans veya stabilite iddiası YOKTUR.
+
+### 5.4 Yeni regresyon testi ve gerçek hata
+
+`tests/wal_open_race/wal_open_race.lpr` (commit `471bc06`): ana oturum kapanınca
+boş `.wal` silinir; hemen ardından 12 thread × 150 tur eşzamanlı
+`VdbOpenWithBusyTimeout(..., 5000, False)` açılışı yapar. Eski kodda nadiren
+`WAL dosyasi cok kucuk (0 bayt)` hatası görülüyordu (bench_scale 1M S8'de
+8 koşudan 1'inde 25 başarılı / 0 ret olmuştu). Düzeltme sonrası
+`build/s9/wal_open_race/run.log`: WOR0 PASS, WOR1 PASS (`tur=150/150 tamam=150
+walCokKucuk=0 diger=0`), WOR2 PASS → **3 PASS, 0 FAIL**.

@@ -1,3 +1,8 @@
+> **Reviewed HEAD:** `9b731aab852ae2dac3e314cbe1ff91d4e448e9aa` (2026-12-17)
+> **Güncel tam süit (SKILL23 turu, HEAD `9b731aa`):** 112 kapı → Windows FPC 3.2.4 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_full28.log`), Windows FPC 3.2.2 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win322b.log`), Win64 FPC 3.2.2 `x86_64-win64` `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win64b.log`), WSL FPC 3.2.2 `linux-x86_64` `108 PASS / 4 SKIP / 0 FAIL` (`build/s9/gates_wsl4.log`); 4318 PASS / 0 FAIL / 11 SKIP alt kontrol; tek SKIP nedeni `pg_client_matrix` (gerçek PostgreSQL istemcisi yok); WSL SKIP'leri `pg_client_matrix`, `interop_external` (pyarrow yok), `fixtures_openssl`, `selftest_openssl` (OpenSSL DLL yolu verilmedi). Makine okunur: `docs/finalization/gate_summary.csv` (112 satır) + `notrun_register.csv` (9 satır).
+> **SKILL23 turu ek kanıtlar:** 15 dk soak `build/s9/soak900g` (HEAD `3834f5a`) 12 PASS/0 FAIL; 1 saat soak `build/s9/soak3600a` (HEAD `471bc06`, sonrasında yalnız `VDbPageEngine.Close` `closeOk := False` düzeltmesi `9b731aa`) 12 PASS/0 FAIL; WSL Valgrind Memcheck 11 hedef rc=0, 0 hata, 0 definitely lost (`9b731aa` düzeltmesi sonrası; `build/s9/valgrind2/`); heaptrc 12 hedef (`build/s9/heaptrc/`); benchmark/SQLite A/B `bench_new`, `bench_extra_out`, `bench_workloads` (HEAD `471bc06`); 6h/24h soak, 2M/5M/10M büyük veri, gerçek PostgreSQL, ARM/macOS/BSD, 32-bit Linux/big-endian NOT-RUN (`notrun_register.csv`).
+> **STALE:** Bu belgenin aşağıdaki eski tarihli/SHA'lı bölümleri tarihsel kayıttır; güncel durum bu blokta ve sona eklenen SKILL23 bölümlerindedir.
+
 # Soak Testi Raporu — VDB V3
 
 | Alan | Değer |
@@ -83,3 +88,84 @@ okunuyor (SO15a-d). Yeniden açılış bu fazda **yok**.
 
 `docs/finalization/gate_summary.csv` içinde `soak` satırı: `pass=20, fail=0, skip=0,
 notrun=3 (1h,6h,24h)`, `log=build/gates_full7/soak.run.log`.
+
+---
+
+## SKILL23 §4 — Uzun Soak Turu: 15 dk + 1 saat (2026-12-17, HEAD `471bc068d3dff42ec4700bb74bd884c05956150b`)
+
+> Yukarıdaki 25 saniyelik kısa soak bölümü tarihsel kayıttır. Bu bölüm 15 dakikalık
+> (900 s) ve 1 saatlik (3600 s) fazlı soak koşularının sonucudur. 6 saat ve 24 saat
+> soak **koşulmadı (NOT-RUN)**; "24 saat stabil" ifadesi kullanılmaz.
+
+### 4.1 Koşulan soak'lar
+
+| Koşu | Süre | HEAD | Komut / mod | Sonuç | Kanıt |
+|---|---|---|---|---|---|
+| `soak900g` | 900 s (15 dk) | `3834f5a` | `soak_phased.exe phased`, `VDB_PHASED_SECONDS=900` | **12 PASS, 0 FAIL** | `build/s9/soak900g/run.log`, `db/metrics.csv` (90 örnek) |
+| `soak3600a` | 3600 s (1 saat) | `471bc06` | `run_soak3600a.sh` → `soak_phased.exe phased`, `VDB_PHASED_SECONDS=3600`, `DurableOnFlush=1` | **12 PASS, 0 FAIL** | `build/s9/soak3600a/run.log`, `db/metrics.csv` (360 örnek) |
+| 6h | 21600 s | — | — | **NOT-RUN** | — |
+| 24h | 86400 s | — | — | **NOT-RUN** | — |
+
+Not: 900 s koşu `3834f5a` HEAD'inde yapıldı; sonrasında `471bc06` (WAL açılış yarışı
+düzeltmesi) geldi ve 3600 s koşu bu son HEAD'de yapıldı. 900 s koşu bu nedenle
+STALE/önceki HEAD kanıtıdır; 3600 s koşu son HEAD'deki asıl kanıttır.
+
+### 4.2 1 saatlik soak (`soak3600a`, HEAD `471bc06`) ayrıntısı
+
+Fazlar: warmup 0 s → crud 450 s → concurrency 1350 s → wal_checkpoint 2250 s →
+mixed 3000 s → final_verify 3450 s. `DurableOnFlush=1`.
+
+| Test | Sonuç | Kanıt satırı |
+|---|---|---|
+| T1 ısınma | PASS | 2000 satır |
+| T2 eşzamanlı 3 iş parçacığı | PASS | t0: ok=24852, ret=1, hata=0; t1: ok=26660, ret=4, hata=0; t2: ok=360827, ret=0, hata=0 |
+| T3 kesintisiz tamamlanma | PASS | planlanan=3600 s, geçen=3600 s, örnek=360 |
+| T4 üç sayım yolu | PASS | hızlı=786702, tarama=786702, distinct=786702 |
+| T5 yeniden açılış | PASS | dosya yeniden açılabiliyor |
+| T6 yeniden açılışta satır sayısı | PASS | önce=786702, sonra=786702 |
+| T7 yeniden açılışta kontrol toplamı | PASS | önce=392787719, sonra=392787719 |
+| T8 yeniden açılış sonrası yazılabilirlik | PASS | — |
+| T9 VERIFY | PASS | temiz: sayfa=7416, serbest=0, heap=7415, taşma=0, trunk=0, anahtar=786704, lsn=3230825 |
+| T10 toplam işlem hatası | PASS | HATA=0, RET=33769 |
+
+`TOPLAM_OPS=664249`, `HATA=0`, `RET=33769`. RET'ler kilit/busy zaman aşımı
+retry'leridir (hata değil); thread 0/1'de birer kez "yazar rezervasyonu 30000 ms
+içinde alınamadı" döndü ve test bunu hata saymadı (beklenen davranış).
+
+### 4.3 Kaynak zaman serisi (`soak_stats.py build/s9/soak3600a/db/metrics.csv`)
+
+| Metrik | 900 s (`soak900g`) | 3600 s (`soak3600a`) |
+|---|---|---|
+| Örnek satır | 90 | 360 (warmup 44, crud 90, concurrency 90, wal_checkpoint 75, mixed 45, final_verify 16) |
+| RSS ilk → son | 13,88 MB → 33,42 MB | 13,98 MB → 89,35 MB |
+| RSS tepe / peak | 33,92 MB / 34,42 MB | 89,38 MB / 89,88 MB |
+| Tutamaç (handle) min..max | 139..166 | 139..167 |
+| İş parçacığı (thread) min..max | 1..6 | 1..4 (sonda 1) |
+| DB boyu tepe | 18,78 MB | 38,47 MB |
+| WAL boyu tepe | 8,34 MB | 8,34 MB (tavan 64 MiB'in ~%12,4'ü) |
+| HATA / RET | 0 / 8198 | 0 / 33769 |
+| Toplam işlem | 262291 | 664249 |
+| Final `heap_bytes` | — | 43,88 MB |
+| Final VERIFY | sayfa=2678 heap=2676 trunk=1 anahtar=292069 lsn=886995 | sayfa=7416 heap=7415 trunk=0 anahtar=786704 lsn=3230825 |
+
+Dürüst değerlendirme:
+
+- **Olumlu:** 1 saat kesintisiz koşuda 0 işlem hatası; VERIFY temiz; yeniden açılışta
+  satır sayısı ve kontrol toplamı birebir korundu; tutamaç bandı dar ve sabit
+  (139..167; aynı 900 s koşusundaki bantla aynı); thread sayısı fazlara göre
+  değişip sonda 1'e dönüyor; WAL tepe değeri 8,34 MB'de kalıyor (fazlara göre
+  budanıyor, sınırsız büyümüyor).
+- **Dikkat — RSS/db büyümesi:** RSS 14 MB'den 89 MB'ye, DB 38 MB'ye çıktı çünkü
+  soak boyunca canlı satır sayısı 2000'den **786.702'ye** büyüdü (sabit yük soak'ı
+  değil, büyüyen veri seti soak'ı). Bu nedenle RSS artışı tek başına sızıntı kanıtı
+  değildir; tersine "sabit yükte sızıntı yok" iddiası bu koşuyla kurulamaz.
+  sabit canlı satırlı kısa soak (25 s, 2000 satır) ve 900 s koşusu sınırlı kanıttır.
+  Uzun süreli sabit yük sızıntı testi 6h/24h ile doğrulanmalıdır (NOT-RUN).
+- **Sınır:** 1 saat, 6 saat ve 24 saatlik sızıntı/doygunluk iddiası için yeterli
+  değildir. "24 saat stabil" DENMEZ. 6h ve 24h soak NOT-RUN'dur (SKILL23 §4).
+
+### 4.4 Makine-okunur özet
+
+- `soak3600a`: 12 PASS / 0 FAIL, `TOPLAM_OPS=664249`, `HATA=0`.
+- `soak900g`: 12 PASS / 0 FAIL, `TOPLAM_OPS=262291`, `HATA=0`.
+- `notrun_register.csv`: `soak_long_6h_24h` NOT-RUN (15 dk + 1 saat koşuldu).

@@ -4,6 +4,7 @@ backup_restore,PASS,31,0,0,0
 bench_report,PASS,35,0,0,0
 bench_scale,PASS,19,0,0,0
 bench_sqlite,PASS,24,0,0,0
+btree_diff,PASS,7,0,0,0
 btree_disk,PASS,78,0,0,0
 btree_integrity,PASS,152,0,0,0
 btree_scale,PASS,15,0,0,0
@@ -33,6 +34,7 @@ events_delivery_migration,PASS,238,0,0,0
 events_jobs_concurrency,PASS,154,0,0,0
 failed_delete_consistency,PASS,56,0,0,0
 fixtures_builtin,PASS,22,0,0,0
+fixtures_openssl,PASS,22,0,0,0
 format_compat,PASS,28,0,0,0
 freelist,PASS,32,0,0,0
 gate_idle_lock,PASS,14,0,0,0
@@ -55,7 +57,7 @@ multi_idx_cmp,PASS,117,0,0,0
 multi_writer,PASS,12,0,0,0
 multiproc,PASS,17,0,0,0
 net_fuzz,PASS,39,0,0,0
-network_limits,PASS,97,0,4,0
+network_limits,PASS,111,0,0,0
 null_empty,PASS,126,0,0,0
 oom,PASS,9,0,0,0
 page_corrupt,PASS,8,0,0,0
@@ -72,10 +74,13 @@ read_hold_owner,PASS,11,0,0,0
 read_scope_upgrade,PASS,38,0,0,0
 region_stream,PASS,13,0,0,0
 repl_security,PASS,18,0,0,0
+repl_tls,PASS,12,0,0,0
 repl_v3,PASS,268,0,0,0
 repl_v3_stress,PASS,1,0,0,0
 result_stream,PASS,11,0,0,0
+schema_busy_retry,PASS,0,0,0,0
 selftest_builtin,PASS,14,0,1,0
+selftest_openssl,PASS,13,0,2,0
 serializable_tx,PASS,28,0,0,0
 server_failure,PASS,30,0,0,0
 server_harden,PASS,36,0,0,0
@@ -96,6 +101,7 @@ stale_idx,PASS,22,0,0,0
 stale_image_guard,PASS,8,0,0,0
 stream_spill,PASS,31,0,0,0
 subquery_in,PASS,15,0,0,0
+tls_client,PASS,10,0,0,0
 txn_limit,PASS,18,0,0,0
 update_path,PASS,55,0,0,0
 wal_crash,PASS,41,0,0,0
@@ -104,7 +110,4 @@ wal_limit,PASS,19,0,0,0
 wal_recovery,PASS,27,0,0,0
 write_path,PASS,20,0,0,0
 writer_reservation_liveness,PASS,62,0,0,0
-fixtures_openssl,SKIP,0,0,0,0
 pg_client_matrix,SKIP,1,0,6,0
-selftest_openssl,SKIP,0,0,0,0
-tls_client,SKIP,0,0,0,0

@@ -1,3 +1,8 @@
+> **Reviewed HEAD:** `9b731aab852ae2dac3e314cbe1ff91d4e448e9aa` (2026-12-17)
+> **Güncel tam süit (SKILL23 turu, HEAD `9b731aa`):** 112 kapı → Windows FPC 3.2.4 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_full28.log`), Windows FPC 3.2.2 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win322b.log`), Win64 FPC 3.2.2 `x86_64-win64` `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win64b.log`), WSL FPC 3.2.2 `linux-x86_64` `108 PASS / 4 SKIP / 0 FAIL` (`build/s9/gates_wsl4.log`); 4318 PASS / 0 FAIL / 11 SKIP alt kontrol; tek SKIP nedeni `pg_client_matrix` (gerçek PostgreSQL istemcisi yok); WSL SKIP'leri `pg_client_matrix`, `interop_external` (pyarrow yok), `fixtures_openssl`, `selftest_openssl` (OpenSSL DLL yolu verilmedi). Makine okunur: `docs/finalization/gate_summary.csv` (112 satır) + `notrun_register.csv` (9 satır).
+> **SKILL23 turu ek kanıtlar:** 15 dk soak `build/s9/soak900g` (HEAD `3834f5a`) 12 PASS/0 FAIL; 1 saat soak `build/s9/soak3600a` (HEAD `471bc06`, sonrasında yalnız `VDbPageEngine.Close` `closeOk := False` düzeltmesi `9b731aa`) 12 PASS/0 FAIL; WSL Valgrind Memcheck 11 hedef rc=0, 0 hata, 0 definitely lost (`9b731aa` düzeltmesi sonrası; `build/s9/valgrind2/`); heaptrc 12 hedef (`build/s9/heaptrc/`); benchmark/SQLite A/B `bench_new`, `bench_extra_out`, `bench_workloads` (HEAD `471bc06`); 6h/24h soak, 2M/5M/10M büyük veri, gerçek PostgreSQL, ARM/macOS/BSD, 32-bit Linux/big-endian NOT-RUN (`notrun_register.csv`).
+> **STALE:** Bu belgenin aşağıdaki eski tarihli/SHA'lı bölümleri tarihsel kayıttır; güncel durum bu blokta ve sona eklenen SKILL23 bölümlerindedir.
+
 # Açık Sorunlar — VDB V3
 
 **Tarih:** 2026-12-16 (revizyon: P2 kök neden 2 + `RebuildDiskIdxBulk` SetLength + `gate_idle_lock` WAL yarış düzeltmesi)
@@ -1303,3 +1308,98 @@ olmadığı için SKIP.
 - 1M için **tek koşum**; 5 tekrar yalnız 5k/100k'da.
 - `#24 checkpoint` süresi ayrı ölçülmedi.
 - CPU süresi iki motor arasında karşılaştırılamadı (VDB'de birikimli sayaç).
+
+---
+
+## SKILL23 §8 / §10 — Açık Konular ve Riskler (2026-12-17, HEAD `471bc068d3dff42ec4700bb74bd884c05956150b`)
+
+> Yukarıdaki bölümler tarihsel kayıttır. Bu bölüm bu turda doğrulanan/ölçülen ve
+> açık kalan kalemlerin güncel listesidir. Ölçülmeyen hiçbir kalem "optimize edildi"
+> veya "kapandı" sayılmadı.
+
+### 1. Bu turda kapatılan gerçek hatalar
+
+| Kalem | Kök neden | Kanıt |
+|---|---|---|
+| Eşzamanlı ilk açılışta `WAL dosyasi cok kucuk (0 bayt)` (nadir; bench 1M S8'de 8 koşuda 1) | `.wal` `fmCreate` ile yaratılıp başlık yazılmadan diğer açıcının `Open` etmesi | `VDbPageWal.Open` retry; `tests/wal_open_race` 3 PASS / 0 FAIL |
+| `LoadSchema` geçici meşgul hatasını şema bozulması olarak maskeleme | hata sınıflaması | `schema_busy_retry` SB0–SB3 PASS (commit `3834f5a`) |
+| `perf_baseline` yanlış FAIL | `GetTickCount64` ~15,6 ms kuantizasyon | QPC/`clock_gettime` mikrosaniye; eşik 3,50 değişmedi (commit `bd22e6e`, `37148fb`) |
+
+### 2. 32/64-bit latent taşma şüphelileri (kaynak düzeltmesi YAPILMADI)
+
+Salt okuma denetim: `build/s9/audit_32_64.md`. Disk/WAL/indeks kayıt formatları
+`packed` sabit genişlikte ve 32/64 uyumlu; ancak aşağıdaki bellek içi/geçici
+sayaçlar 64-bit'te 2 GB üstü tek işlem/veri ile taşma riski taşır:
+
+1. `VDbPageWal.pas` `AppendBuffer`/`Commit`: `off/total/ncap: Integer` — tek
+   işlemde ~521k+ kirli sayfa (>2 GB, x86_64) 32-bit taşma.
+2. `VDbUndo.pas`: `Pointer(PtrUInt(pos))` — i386'da 4 GB üstü offset kırpma.
+3. `VDbPageStore.pas` `NextLSN`: LongWord `$FFFFFFFF→1` sarma (`TVDbWalHead.LSN` QWord).
+4. `VDB_MAX_PAGES=$00FFFFFF` (≈ 64 GiB) — yorumdaki "16 TiB" ve
+   `VDB_MAX_DB_BYTES=1 TiB` ile çelişki; `limits` kapısı tavanı doğrulamıyor,
+   `InstallPage` tavan kontrolü yapmıyor.
+5. `VDbIdxFile.pas` LongWord çarpım / Int64→ReadBuffer 32-bit sayım.
+6. `fs.Size` → `SetLength`/`ReadBuffer` (`VDbArrow`, `VDbEvents`, `VDbReplication`),
+   `VDbChangeLog` `Integer(S.Size)`, `VDbBTree` `SetLength(Arr,FCount)`, satır
+   sayaçları `Integer` (`VDbBackendV3`, `VDbTable`).
+
+**Etki:** 1M satırlık benchmark ve 112 kapılı süit dört platformda bu sınırlara
+değmeden geçti. Büyük veri/uzun süreli 64-bit kullanım için bu kalemler
+düzeltilmeden "64-bit'te sınırsız ölçek" iddiası verilemez.
+
+### 3. Kapsam dışı kalan / NOT-RUN kalan doğrulamalar
+
+- **Gerçek PostgreSQL:** `psql`/`libpq`/`psycopg2`/`pip` yok → `pg_client_matrix` SKIP
+  (77 SKIP), `sql_differential` `pg=not-run`. 4 SQL farkı sınıflandırıldı
+  (`SQL_CORRECTNESS_REPORT.md`): `null_order_asc` P2 gerçek uyumluluk farkı;
+  `groupby_alias` bilinçli daha katı; `SUBSTR` uygulanmamış (açık `ecUnsupported`);
+  `div_by_zero` SQLSTATE eşlemesi yok.
+- **Uzun soak:** 15 dk (`soak900g`) + 1 saat (`soak3600a`; sonuç `SOAK_TEST_REPORT.md`).
+  6 saat ve 24 saat **NOT-RUN**; "24 saat stabil" DENMEZ.
+- **Büyük veri:** 5k/100k/1M koşuldu; 2M/5M/10M **NOT-RUN** (10M 32-bit adres alanı;
+  64-bit'te ayrı ortam gerekir).
+- **Diğer platformlar:** ARM / macOS / BSD, 32-bit Linux, büyük-endian ortamı yok.
+- **1M `subquery`/`upsert` (bench_extra):** 100k'da gözlenen OOM/maliyet kanıtı
+  nedeniyle 1M'de `BENCH_EXTRA_SKIP=subquery,upsert` ile atlandı; VDB değeri NOT-RUN,
+  SQLite değeri raporda ayrı verilmiştir (kıyas oranı hesaplanmadı).
+- **§8 yapısal kalemler:** `TVTableDb.Destroy` bileşen ayrıştırması (`FMemIdx.Free`
+  ~12–15 ms + `FreeIdxSkips` ~7–8 ms, toplam ~21–33 ms), arena/toplu serbest
+  bırakma tasarımı, toplu UPDATE skiplist maliyeti, hash join bellek sınırı/fallback
+  ve JOIN 2M/kardinalite plan testi bu turda YENİDEN ÖLÇÜLMEDİ; önceki turlardaki
+  ölçümler yukarıdaki tarihsel bölümlerdedir ve bu turda doğrulanmamıştır.
+  `merge_hash`, `join_stream_agg`, `stream_spill`, `sql_memory`, `pg_cancel`
+  kapıları süitte PASS'tır (JOIN/aggregate iptal döngüleri `TickAbort`).
+
+### 4. Ölçülen performans açıkları (kapatılmadı — dürüst kayıt)
+
+Tümü aynı HEAD, aynı makine, aynı profil eşleşmesiyle ölçüldü
+(`SQLITE_BENCHMARK_REPORT.md`, `build/s9/bench_new/`, `build/s9/bench_extra_out/`,
+`build/s9/bench_workloads/runs/`).
+
+| İş yükü | VDB / SQLite (medyan) | Not |
+|---|---:|---|
+| `range_scan` 1M (Profil B) | 630,55 ms / 1,03 ms ≈ **609x** | Aynı DB/exe/sorgu 20 tekrarda ~600–630 ms; SQLite indeks aralığı; VDB tarafı tam tarama yapıyor olabilir, kök neden bu turda izole EDİLMEDİ. Eski not: `bench_fix2` DB'sinde p50 ~34 ms ölçülmüş, tekrarlanmamış. |
+| `range_scan` 100k (A) | 1,10 s / 1,01 ms ≈ **1084x** | — |
+| `delete` 1M (B) | 1,76 s / 1,50 ms ≈ **1174x** | Audit/temizlik maliyeti; kök neden bu turda incelenmedi |
+| `upsert` 100k (B) | 18,77 s / 14,66 ms ≈ **1281x** (A: 260,68x) | Autocommit tek satır upsert; 1M'de VDB NOT-RUN |
+| `subquery` (`IN (SELECT ...)`) 100k (A) | 3,18 s / 68,77 ms ≈ **46,2x** | 1M'de VDB NOT-RUN |
+| `join` 1M (A) | 2,32 s / 60,45 ms ≈ **38,3x** | GROUP BY'lı JOIN kıyası eski raporda 3,26 s / 2,91 s |
+| `update` 1M (A) | 4,62 s / 248,34 ms ≈ **18,6x** | — |
+| `point_lookup` 1M (A) | 19,42 ms / 1,57 ms ≈ **12,3x** | — |
+| `recovery_open` 1M (A) | 586,11 ms / 8,78 ms ≈ **66,8x** | — |
+| `close` 1M (A) | 319,07 ms / 3,62 ms ≈ **88,2x** | `TVTableDb.Destroy`/kapanış maliyeti |
+| `correlated_subquery` | 5k: 2,83 s → 100k: 1745 s (**superlinear**) | 100k/1M'de `SKIPPED`; PASS sayılmadı |
+| `index_lookup` 100k/1M | VDB 0,08x / 0,01x (VDB **hızlı**) | SQLite'da `IN` alt sorgusu taranıyor; VDB lehine fark |
+
+VDB'nin SQLite'tan hızlı olduğu kalemler de vardır (`schema` 1,0x, `group_by` ~1,17x,
+`index_lookup` 100k/1M, `single_insert` A 1,37x). Bu tablo optimize edilmiş bir
+sonuç değil, ölçüm fotoğrafıdır.
+
+### 5. Dürüst sınırlar
+
+- 112 kapılı süit dört platformda 0 FAIL ile geçti; SKIP'ler (gerçek PG, `pyarrow`,
+  OpenSSL DLL) PASS sayılmadı.
+- Benchmark yalnız Windows FPC 3.2.4 i386 ile ölçüldü; WSL/Win64 için performans
+  ölçümü YAPILMADI.
+- Bu belge bir üretim onayı değildir; karar `PRODUCTION_READINESS.md` §"SKILL23 §10
+  Karar Matrisi"ndedir.

@@ -1,3 +1,8 @@
+> **Reviewed HEAD:** `9b731aab852ae2dac3e314cbe1ff91d4e448e9aa` (2026-12-17)
+> **Güncel tam süit (SKILL23 turu, HEAD `9b731aa`):** 112 kapı → Windows FPC 3.2.4 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_full28.log`), Windows FPC 3.2.2 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win322b.log`), Win64 FPC 3.2.2 `x86_64-win64` `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win64b.log`), WSL FPC 3.2.2 `linux-x86_64` `108 PASS / 4 SKIP / 0 FAIL` (`build/s9/gates_wsl4.log`); 4318 PASS / 0 FAIL / 11 SKIP alt kontrol; tek SKIP nedeni `pg_client_matrix` (gerçek PostgreSQL istemcisi yok); WSL SKIP'leri `pg_client_matrix`, `interop_external` (pyarrow yok), `fixtures_openssl`, `selftest_openssl` (OpenSSL DLL yolu verilmedi). Makine okunur: `docs/finalization/gate_summary.csv` (112 satır) + `notrun_register.csv` (9 satır).
+> **SKILL23 turu ek kanıtlar:** 15 dk soak `build/s9/soak900g` (HEAD `3834f5a`) 12 PASS/0 FAIL; 1 saat soak `build/s9/soak3600a` (HEAD `471bc06`, sonrasında yalnız `VDbPageEngine.Close` `closeOk := False` düzeltmesi `9b731aa`) 12 PASS/0 FAIL; WSL Valgrind Memcheck 11 hedef rc=0, 0 hata, 0 definitely lost (`9b731aa` düzeltmesi sonrası; `build/s9/valgrind2/`); heaptrc 12 hedef (`build/s9/heaptrc/`); benchmark/SQLite A/B `bench_new`, `bench_extra_out`, `bench_workloads` (HEAD `471bc06`); 6h/24h soak, 2M/5M/10M büyük veri, gerçek PostgreSQL, ARM/macOS/BSD, 32-bit Linux/big-endian NOT-RUN (`notrun_register.csv`).
+> **STALE:** Bu belgenin aşağıdaki eski tarihli/SHA'lı bölümleri tarihsel kayıttır; güncel durum bu blokta ve sona eklenen SKILL23 bölümlerindedir.
+
 # VDB V3 - Hizlandirilmis Dayaniklilik Raporu (SKILL8)
 
 Tarih: 2026-11-25
@@ -196,3 +201,48 @@ C:\PROGRA~1\Git\bin\bash.exe build\sg15.sh   (tam kapi seti)
 
 Sayilarin ham kaynagi `build/` altindaki loglardir; bu dizin surum
 kontrolune DAHIL EDILMEZ.
+
+---
+
+## SKILL23 §4 — Hızlandırılmış/Fazlı Dayanıklılık Turu (2026-12-17, HEAD `471bc068d3dff42ec4700bb74bd884c05956150b`)
+
+> Yukarıdaki SKILL8 dönemi (HEAD `ea535ce`) raporu tarihsel kayıttır; o dönemde
+> fazlı soak KIRMIZI'ydı. Bu bölüm, sonraki sertleştirmelerden sonra aynı
+> `tests/soak_phased` aracıyla koşulan güncel sonuçları özetler.
+
+### 4.1 Fazlı soak geçmişi → güncel durum
+
+| Dönem | HEAD | Süre | Sonuç | Kanıt |
+|---|---|---|---|---|
+| SKILL8 | `ea535ce` | 900 s | FAIL (T2/T4/T6/T7, freelist) | `build/soakS.log`, `build/soakH900.log` |
+| SKILL8 | `ea535ce` | 7200 s | FAIL (concurrency) | `build/soak2h.log` |
+| SKILL23 ara | `3834f5a` | 900 s (15 dk) | **12 PASS, 0 FAIL** | `build/s9/soak900g/run.log` |
+| SKILL23 son | `471bc06` | 3600 s (1 saat) | **12 PASS, 0 FAIL** | `build/s9/soak3600a/run.log` |
+| SKILL23 | — | 6h / 24h | **NOT-RUN** | — |
+
+SKILL8'de görülen çoklu yazıcı freelist tutarsızlığı ve fazlı soak hataları, aradaki
+düzeltme turlarından (freelist kök neden, çoklu yazıcı regresyonu, WAL açılış
+yarışı `471bc06` vb.) sonra güncel kodda tekrarlanmadı: 900 s ve 3600 s koşuların
+ikisinde de T2 eşzamanlı iş parçacıkları `hata=0` ile tamamlandı ve T9 VERIFY temiz
+çıktı. Bu, "freelist sınıfı hatalar bu iki koşuda görülmedi" demektir; 6h/24h
+koşulmadan daha uzun süreli iddia kurulamaz.
+
+### 4.2 1 saat koşusunun özeti (ayrıntı: `SOAK_TEST_REPORT.md` §4)
+
+- `soak_phased.exe phased`, `VDB_PHASED_SECONDS=3600`, `DurableOnFlush=1`,
+  FPC 3.2.4 i386, Windows 11, HEAD `471bc06`.
+- 12 PASS / 0 FAIL; 360 örnek; `TOPLAM_OPS=664249`, `HATA=0`, `RET=33769`.
+- Son VERIFY: sayfa=7416, serbest=0, heap=7415, taşma=0, trunk=0, anahtar=786704,
+  lsn=3230825.
+- Kaynak eğilimi: handle 139..167 (sabit bant), thread 1..4 (sonda 1), WAL tepe
+  8,34 MB (tavan 64 MiB), RSS 14 MB → 89 MB (canlı satır 2000 → 786.702 büyüdüğü
+  için; sabit yük sızıntı kanıtı değil).
+
+### 4.3 Dürüst sınırlar
+
+- 6 saat ve 24 saat soak NOT-RUN; "24 saat stabil" denmez.
+- 1 saatlik koşu yavaş sızan kaynakları (heap, handle, sayfa önbelleği parçalanması)
+  kesin olarak dışlamaz.
+- SKILL8 raporundaki diğer açık notlar (tam tazelemede kirli çerçeve yolu, sema
+  tazeleme boşluğu) bu turda yeniden sınanmadı; `OPEN_ISSUES.md` güncel bölümüne
+  bakılır.

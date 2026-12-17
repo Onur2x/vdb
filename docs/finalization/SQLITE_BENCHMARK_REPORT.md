@@ -1,3 +1,8 @@
+> **Reviewed HEAD:** `9b731aab852ae2dac3e314cbe1ff91d4e448e9aa` (2026-12-17)
+> **Güncel tam süit (SKILL23 turu, HEAD `9b731aa`):** 112 kapı → Windows FPC 3.2.4 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_full28.log`), Windows FPC 3.2.2 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win322b.log`), Win64 FPC 3.2.2 `x86_64-win64` `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win64b.log`), WSL FPC 3.2.2 `linux-x86_64` `108 PASS / 4 SKIP / 0 FAIL` (`build/s9/gates_wsl4.log`); 4318 PASS / 0 FAIL / 11 SKIP alt kontrol; tek SKIP nedeni `pg_client_matrix` (gerçek PostgreSQL istemcisi yok); WSL SKIP'leri `pg_client_matrix`, `interop_external` (pyarrow yok), `fixtures_openssl`, `selftest_openssl` (OpenSSL DLL yolu verilmedi). Makine okunur: `docs/finalization/gate_summary.csv` (112 satır) + `notrun_register.csv` (9 satır).
+> **SKILL23 turu ek kanıtlar:** 15 dk soak `build/s9/soak900g` (HEAD `3834f5a`) 12 PASS/0 FAIL; 1 saat soak `build/s9/soak3600a` (HEAD `471bc06`, sonrasında yalnız `VDbPageEngine.Close` `closeOk := False` düzeltmesi `9b731aa`) 12 PASS/0 FAIL; WSL Valgrind Memcheck 11 hedef rc=0, 0 hata, 0 definitely lost (`9b731aa` düzeltmesi sonrası; `build/s9/valgrind2/`); heaptrc 12 hedef (`build/s9/heaptrc/`); benchmark/SQLite A/B `bench_new`, `bench_extra_out`, `bench_workloads` (HEAD `471bc06`); 6h/24h soak, 2M/5M/10M büyük veri, gerçek PostgreSQL, ARM/macOS/BSD, 32-bit Linux/big-endian NOT-RUN (`notrun_register.csv`).
+> **STALE:** Bu belgenin aşağıdaki eski tarihli/SHA'lı bölümleri tarihsel kayıttır; güncel durum bu blokta ve sona eklenen SKILL23 bölümlerindedir.
+
 # SQLite ile Adil Benchmark — VDB V3
 
 **Tarih:** 2026-12-13 (ilk ölçüm) / 2026-12-13 (P1-A sonrası tazeleme)
@@ -1586,3 +1591,270 @@ disk indeksi kalıcılığı. Hedefli kapılar (`build/s9/p7_run.out`): `multi_i
 `checks_fail=0`, `checks_skip=13`, `notrun=15`; SKIP'ler `pg_client_matrix`, `fixtures_openssl`,
 `selftest_openssl`, `tls_client`). İlk tam koşuda `copy_read_lock` bir kez geçici `sharing
 violation` verdi (aynı exe 5/5 bireysel koşuda `26 PASS, 0 FAIL`); tekrar koşu temizdir.
+
+---
+
+## SKILL23 §7 — Güncel Benchmark Turu (2026-12-17, HEAD `471bc068d3dff42ec4700bb74bd884c05956150b`)
+
+> Yukarıdaki bölümler eski SHA'lı tarihsel kayıttır (gates_full7, bench_fix2 vb.).
+> Bu bölüm aynı HEAD ile yeniden derlenmiş exe'lerin ölçümleridir; eski değerler
+> güncel gibi sunulmaz.
+
+### 7.0 Tazelik ve ortam
+
+- Exe'ler `build/s9/bench_new/bench_scale.exe` ve `build/s9/bench_extra/bench_extra.exe`
+  HEAD `471bc06` ile derlendi; `run_bench_all.sh` başında `HEAD=471bc068...`,
+  `SOURCE_SHA256=78eb8403...`, `EXE_SHA256=3fbcbab6...` yazdı. Derleme sonrası
+  kaynak değişmedi (değişseydi süit yeniden koşulurdu; kaynak bu turda sabit kaldı).
+- Windows 11, FPC 3.2.4 i386; SQLite tarafı Python 3.14 `sqlite3` (WAL).
+- **Profil A:** VDB `DurableOnFlush=1` (her commit fsync) ↔ SQLite `synchronous=FULL`.
+  **Profil B:** VDB `DurableOnFlush=0` (fsync checkpoint'e ertelenir) ↔ SQLite
+  `synchronous=NORMAL`. Ortamda VDB/sqlite eşleşmesi `PROFILE_MATCH=yes`.
+- Tekrarlar: 5k ve 100k → 5 tekrar (r1..r5); 1M → 3 tekrar (r1..r3); A ve B.
+  13/13 koşu `RC=0` (ilk turda `A_1M_r2` `acilis: WAL dosyasi cok kucuk (0 bayt)`
+  veriyordu; `471bc06` WAL açılış retry düzeltmesiyle yeniden koşuda PASS).
+- Ham veri: `build/s9/bench_new/runs/<label>/`, birleştirilmiş
+  `build/s9/bench_new/bench_new_stats.csv` (252 satır), `bench_new_metrics.csv`
+  (1534 metric), `agg_report.txt` (medyan oranlar).
+
+### 7.1 Doğruluk kontrolleri (iki motor birebir aynı)
+
+1M'de (A ve B, VDB ve SQLite) 13 kontrol aynı: `COUNT_INSERT=1000000`,
+`COUNT_AFTER_UPDATE=1000200`, `COUNT_AFTER_DELETE=999500`,
+`SUM_AFTER_UPDATE=500199619970`, `SUM_AFTER_DELETE=499499725250`,
+`DISTINCT_ROWS=10`, `GROUP_ROWS=10`, `GROUP_SUM=500199519900`,
+`JOIN_ROWS=1000200`, `ORDER_ROWS=1000200`, `ORDER_FIRST=1000199`,
+`ORDER_LAST=0`, `RANGE_COUNT=1000`, `RANGE_SUM=200499500`,
+`RECOVER_ROWS=999500`, `STREAM_ROWS=1000200`, `SINGLE_INSERTED=200`,
+`POINT=500000`. 100k ve 5k için aynı eşitlik geçerlidir.
+
+### 7.2 Veri boyutu, RSS, CPU (1M, medyan)
+
+| Ölçüm | VDB A/B | SQLite A/B | Açıklama |
+|---|---:|---:|---|
+| DB_BYTES | 48.640.000 | 48.508.928 | dosya boyu ~eşit (~46,4 MiB) |
+| BACKUP_BYTES | 48.640.000 | 48.508.928 | yedek boyu = DB |
+| WAL_BYTES (son) | 0 | 0 | kapanışta checkpoint/temizlik |
+| RSS_BYTES | 397.733.888 (A) / 397.778.944 (B) | — (raporlamıyor) | VDB ölçüm sonu |
+| PEAK_RSS_BYTES | 677.740.544 (A) / 677.687.296 (B) | 123.998.208 (A) / 123.990.016 (B) | VDB tepe ~5,5x SQLite |
+| HEAP_BYTES | 99.104 | — | |
+| CPU_USER_MS | 28.531 (A) / 27.781 (B) | — | VDB birikimli |
+| CPU_SYS_MS | 4.312 (A) / 3.750 (B) | — | |
+| CONC_WRITE_OK / REFUSED | 50 / 0 | — | eşzamanlı yazıcı davranışı |
+
+100k: VDB RSS 50,75 MB, peak 95,63 MB (SQLite peak 28,53 MB). 5k: VDB RSS
+14,27 MB, peak 24,22 MB (SQLite peak 19,85 MB). SQLite RSS/CPU raporlamıyor;
+karşılaştırma yalnız ölçülen alanlarda yapılır.
+
+Not: `DurableOnFlush=0` (B) iken fsync checkpoint'e ertelenir; checkpoint öncesi
+anlık süreç çökmesinde son commit'ler kaybolabilir — bu, `synchronous=NORMAL`
+ile aynı sözleşmedir; dosya bozulması değildir. `write_path` kapısı W1 bu
+davranışı doğrular. A-B farkı yazma ağırlıklı fazlarda fsync maliyetini gösterir
+(ör. 1M `single_insert` 87,28 ms → 22,71 ms; `tx_commit` 121,03 ms → 66,61 ms;
+`bulk_insert` 8,79 s → 5,18 s).
+
+### 7.3 Ana iş yükleri — medyan (VDB / SQLite, oran)
+
+**Profil A, 1M (3 tekrar):**
+
+| Faz | VDB | SQLite | Oran |
+|---|---:|---:|---:|
+| backup | 188,96 ms | 21,94 ms | 8,61x |
+| bulk_insert | 8,79 s | 696,74 ms | 12,62x |
+| delete | 1,75 s | 1,80 ms | **972,84x** |
+| distinct | 529,05 ms | 65,30 ms | 8,10x |
+| group_by | 407,23 ms | 348,29 ms | 1,17x |
+| index_composite | 1,99 s | 287,88 ms | 6,91x |
+| index_secondary | 1,97 s | 269,47 ms | 7,30x |
+| join | 2,32 s | 60,45 ms | **38,32x** |
+| order_by | 1,05 s | 273,18 ms | 3,84x |
+| point_lookup | 19,42 ms | 1,57 ms | 12,34x |
+| range_scan | 629,58 ms | 1,01 ms | **623,97x** |
+| recovery_open | 586,11 ms | 8,78 ms | 66,78x |
+| restore | 542,79 ms | 23,17 ms | 23,42x |
+| result_stream | 840,93 ms | 321,50 ms | 2,62x |
+| scan | 402,97 ms | 41,07 ms | 9,81x |
+| schema | 2,41 ms | 2,42 ms | 0,99x |
+| single_insert | 87,28 ms | 63,70 ms | 1,37x |
+| tx_commit | 121,03 ms | 18,21 ms | 6,65x |
+| tx_rollback | 10,54 ms | 614 µs | 17,16x |
+| update | 4,62 s | 248,34 ms | 18,61x |
+| concurrent_readers | 461,19 ms | — | — |
+| concurrent_writers | 1,04 s | — | — |
+
+**Profil B, 1M (3 tekrar):**
+
+| Faz | VDB | SQLite | Oran |
+|---|---:|---:|---:|
+| backup | 194,39 ms | 22,04 ms | 8,82x |
+| bulk_insert | 5,18 s | 708,95 ms | 7,31x |
+| delete | 1,76 s | 1,50 ms | **1174,36x** |
+| distinct | 536,10 ms | 64,80 ms | 8,27x |
+| group_by | 415,77 ms | 350,94 ms | 1,18x |
+| index_composite | 2,03 s | 292,56 ms | 6,95x |
+| index_secondary | 1,96 s | 272,59 ms | 7,19x |
+| join | 2,36 s | 59,74 ms | **39,44x** |
+| order_by | 1,05 s | 280,88 ms | 3,74x |
+| point_lookup | 19,66 ms | 1,38 ms | 14,21x |
+| range_scan | 630,55 ms | 1,03 ms | **609,23x** |
+| recovery_open | 576,31 ms | 8,96 ms | 64,31x |
+| restore | 548,94 ms | 23,94 ms | 22,93x |
+| result_stream | 850,96 ms | 325,64 ms | 2,61x |
+| scan | 403,97 ms | 41,33 ms | 9,78x |
+| schema | 1,38 ms | 1,70 ms | 0,81x |
+| single_insert | 22,71 ms | 3,14 ms | 7,24x |
+| tx_commit | 66,61 ms | 3,16 ms | 21,08x |
+| tx_rollback | 10,54 ms | 604 µs | 17,45x |
+| update | 4,60 s | 247,05 ms | 18,64x |
+| concurrent_readers | 465,97 ms | — | — |
+| concurrent_writers | 1,00 s | — | — |
+
+**Profil A, 100k (5 tekrar, seçili):** bulk_insert 858,72 ms / 59,71 ms (14,38x);
+delete 215,96 ms / 1,28 ms (168,19x); range_scan 1,10 s / 1,01 ms (1083,58x);
+join 230,84 ms / 5,53 ms (41,72x); recovery_open 57,98 ms / 2,71 ms; restore
+55,44 ms / 3,71 ms; group_by 40,45 ms / 31,25 ms (1,29x); update 316,30 ms /
+23,50 ms (13,46x); scan 22,87 ms / 3,75 ms; point_lookup 19,94 ms / 1,57 ms;
+order_by 99,94 ms / 25,47 ms; distinct 51,06 ms / 5,99 ms; result_stream 76,55 ms
+/ 31,04 ms; tx_commit 81,18 ms / 16,74 ms; tx_rollback 10,37 ms / 572 µs;
+single_insert 90,93 ms / 67,40 ms; backup 21,17 ms / 3,73 ms; schema 2,55 ms /
+2,33 ms; index_secondary 185,27 ms / 30,63 ms; index_composite 215,23 ms / 25,27 ms.
+
+**Profil A, 5k (5 tekrar, seçili):** range_scan 46,35 ms / 953 µs (48,64x); join
+9,91 ms / 280 µs (35,39x); delete 28,44 ms / 930 µs (30,58x); bulk_insert 40,35 ms /
+3,17 ms (12,71x); update 13,46 ms / 1,03 ms; tx_rollback 10,47 ms / 557 µs;
+recovery_open 10,68 ms / 1,52 ms; restore 13,99 ms / 1,22 ms.
+
+**Profil B, 100k (5 tekrar, seçili):** bulk_insert 493,26 ms / 58,21 ms (8,47x);
+delete 220,19 ms / 909 µs (242,23x); range_scan 1,09 s / 1,00 ms (1082,67x);
+join 240,07 ms / 5,57 ms (43,13x); recovery_open 59,21 ms / 2,73 ms; restore
+58,33 ms / 3,41 ms; group_by 40,12 ms / 30,91 ms; update 318,07 ms / 24,16 ms;
+single_insert 22,79 ms / 3,30 ms; tx_commit 25,49 ms / 1,12 ms.
+
+**Profil B, 5k (5 tekrar, seçili):** delete 27,53 ms / 507 µs (54,30x);
+range_scan 46,74 ms / 963 µs (48,54x); join 10,09 ms / 275 µs (36,67x);
+bulk_insert 22,35 ms / 2,82 ms (7,92x); update 12,94 ms / 632 µs.
+
+### 7.4 En büyük farkların dürüst analizi
+
+- **`range_scan` (610-1084x):** sorgu `SELECT COUNT(*), SUM(val) FROM bench
+  WHERE id BETWEEN rangeLo AND rangeHi` (`rangeLo=n/5`, 1000 satır; 20 tekrar).
+  Aynı DB, aynı exe, aynı sorgu ile 1M'de p50 ~600-630 ms ölçüldü; SQLite'ın PK
+  indeksli aralık taraması ~1,0 ms. VDB tarafı 20 tekrarda istikrarlı biçimde
+  ~630 ms verdi (tekrarlanamayan bir ölçüm değil). **Kök neden bu turda izole
+  edilmedi** — plan/EXPLAIN izi veya aralık taramasının PK aralığı yerine tam
+  tablo taramasına düşüp düşmediği kanıtlanmadı; eski not `bench_fix2` DB'sinde
+  ~34 ms p50 ölçmüştü. Bu bir **açık performans sorunu** olarak kayıtlıdır.
+- **`delete` (168-1174x):** 100k/1M'de VDB 1,75-1,76 s, SQLite 1,5-1,8 ms.
+  Silme yolunun indeks/skiplist güncelleme ve WAL maliyeti; kabul edilebilir bir
+  yavaşlık değildir, açık kalem.
+- **`join` (38-43x):** 1M'de 2,32-2,36 s vs ~60 ms. Eski SKILL23 notundaki 1M
+  JOIN kıyası 3,26 s / 2,91 s idi; bu turda `bench_scale` join fazı 2,32 s
+  (A) / 2,36 s (B) verdi. `bench_workloads.join_group_by` (GROUP BY'lı) 1M'de
+  7,96 s (A) / 8,25 s (B) sürdü — plan seçimi ve hash join eşiği açık kalemdir.
+- **`upsert` (bench_extra, 260-1280x):** 100k'da VDB 20,92 s (A) / 18,77 s (B),
+  SQLite 80 ms / 15 ms; 200 adet autocommit `INSERT ... ON CONFLICT(id) DO
+  UPDATE SET val=val+1` çalıştırılır. O(logn) indeks + WAL maliyetiyle
+  açıklanamayacak kadar yavaş; açık kalem. 1M'de VDB bu fazı koşmadı
+  (`BENCH_EXTRA_SKIP=subquery,upsert`, 100k OOM kanıtı nedeniyle).
+- **`subquery` (bench_extra, 45-55x):** `SELECT COUNT(*) FROM bench WHERE val IN
+  (SELECT id FROM dim)` 10 tekrar; 100k'da VDB ~3,1-3,2 s, SQLite ~68 ms. 1M'de
+  VDB koşmadı (skip).
+- **`index_lookup` (bench_extra):** 100k/1M'de VDB 9,4-11,0 ms, SQLite 116-1447 ms
+  → VDB **0,01-0,08x daha hızlı** (SQLite alt sorgu planını kullanmıyor).
+- **`correlated_subquery` (bench_workloads):** 5k'da 2,83 s; 100k'da 1745 s
+  (~616x artış) → süperlineer; 100k üstünde ölçüm yapılamadı, dürüstçe
+  `SKIPPED`. 100k/1M için performans iddiası yoktur.
+- **`group_by` (1,17-1,30x) ve `schema` (~1x):** rakip düzeyine en yakın fazlar.
+- **`recovery_open`/`restore` (21-67x):** VDB 1M'de yeniden açılış 576-586 ms,
+  SQLite 8,8-9,0 ms; yedekleme 189-194 ms vs ~22 ms; geri yükleme 543-549 ms vs
+  ~23-24 ms.
+
+### 7.5 §7 tamamlayıcı iş yükleri — `bench_extra` (3 tekrar medyan)
+
+`build/s9/bench_extra_out/<A|B>/<size>/r1..r3/{bench_extra_vdb.csv,
+bench_extra_sqlite.csv}`; 21/21 koşu `VDB_RC=0`, `SQLITE_RC=0`; özet
+`build/s9/bench_extra_out/bench_extra_stats.csv`.
+
+| Profil/Boyut | Faz | VDB | SQLite | Oran |
+|---|---|---:|---:|---:|
+| A 5k | bulk_1tx | 19,71 ms | 3,40 ms | 5,79x |
+| A 5k | close | 10,53 ms | 1,74 ms | 6,06x |
+| A 5k | index_lookup | 8,96 ms | 6,73 ms | 1,33x |
+| A 5k | subquery | 145,77 ms | 2,66 ms | 54,88x |
+| A 5k | upsert | 1230,20 ms | 78,11 ms | 15,75x |
+| A 100k | bulk_1tx | 401,58 ms | 64,57 ms | 6,22x |
+| A 100k | close | 32,71 ms | 1,66 ms | 19,66x |
+| A 100k | index_lookup | 9,77 ms | 116,07 ms | 0,08x |
+| A 100k | subquery | 3176,95 ms | 68,77 ms | 46,19x |
+| A 100k | upsert | 20918,93 ms | 80,25 ms | 260,68x |
+| A 1M | bulk_1tx | 4398,12 ms | 704,95 ms | 6,24x |
+| A 1M | close | 319,07 ms | 3,62 ms | 88,19x |
+| A 1M | index_lookup | 10,00 ms | 1446,61 ms | 0,01x |
+| A 1M | subquery | **NOT-RUN** (VDB skip) | 715,40 ms | — |
+| A 1M | upsert | **NOT-RUN** (VDB skip) | 68,47 ms | — |
+| B 5k | bulk_1tx | 17,53 ms | 2,89 ms | 6,07x |
+| B 5k | close | 12,14 ms | 2,40 ms | 5,07x |
+| B 5k | index_lookup | 8,81 ms | 6,69 ms | 1,32x |
+| B 5k | subquery | 143,46 ms | 2,69 ms | 53,27x |
+| B 5k | upsert | 916,40 ms | 3,80 ms | 241,10x |
+| B 100k | bulk_1tx | 377,15 ms | 62,32 ms | 6,05x |
+| B 100k | close | 37,71 ms | 1,71 ms | 22,09x |
+| B 100k | index_lookup | 9,44 ms | 116,36 ms | 0,08x |
+| B 100k | subquery | 3079,11 ms | 68,02 ms | 45,27x |
+| B 100k | upsert | 18769,77 ms | 14,66 ms | 1280,60x |
+| B 1M | bulk_1tx | 4401,42 ms | 723,08 ms | 6,09x |
+| B 1M | close | 332,39 ms | 3,77 ms | 88,05x |
+| B 1M | index_lookup | 11,04 ms | 1442,61 ms | 0,01x |
+| B 1M | subquery | **NOT-RUN** (VDB skip) | 709,50 ms | — |
+| B 1M | upsert | **NOT-RUN** (VDB skip) | 4,23 ms | — |
+
+Not: İlk `run_bench_extra_all.sh` turunda her `(profil,boyut)` için 1 tekrarda
+`SQLITE_RC=1` oluştu; kök neden aynı çıktı dizininde kalan eski `sqlite_<n>.db`
+dosyasıydı (`table bench already exists`). Test aracındaki bu kalıntı temizlendi
+ve 21 koşunun tamamı temiz koşuldu; önceki `RC=1` sonuçları kullanılmadı.
+
+### 7.6 §7 tamamlayıcı iş yükleri — `bench_workloads` (HEAD 471bc06)
+
+`build/s9/bench_workloads/runs/<A|B>_{5k,100k,1M_r1}/`; 6/6 koşu `RC=0`,
+`WORKLOAD_OK=1`. Değerler toplam µs (parantezde işlem sayısı); A = DurableOnFlush=1,
+B = 0.
+
+| Faz | 5k A | 5k B | 100k A | 100k B | 1M A | 1M B |
+|---|---:|---:|---:|---:|---:|---:|
+| sec_idx_insert (200) | 275.548 | 53.876 | 307.194 | 86.088 | 370.870 | 156.508 |
+| sec_idx_update (200) | 313.557 | 76.613 | 349.505 | 127.728 | 413.370 | 124.195 |
+| sec_idx_lookup_after_update (200) | 3.489 | 3.468 | 3.852 | 4.120 | 4.332 | 4.191 |
+| sec_idx_delete (200) | 260.177 | 55.268 | 308.362 | 74.328 | 284.397 | 68.273 |
+| join_group_by (3) | 30.827 | 31.495 | 737.203 | 747.522 | 7.957.314 | 8.245.878 |
+| in_subquery (5) | 79.782 | 78.916 | 2.489.609 | 2.538.895 | 18.327.425 | 18.818.601 |
+| not_in_subquery (5) | 79.235 | 88.481 | 2.289.148 | 2.388.422 | 20.173.201 | 20.658.651 |
+| correlated_subquery (1) | 2.833.970 | 2.843.361 | **SKIPPED** | **SKIPPED** | **SKIPPED** | **SKIPPED** |
+| early_cursor_stop (20) | 3.932 | 3.346 | 4.782 | 5.417 | 5.140 | 4.127 |
+
+- Tüm boyutlarda doğruluk: `BASE_COUNT=n`, `SEC_INSERTED=200`,
+  `SEC_LOOKUP_GRP3=520/10020/100020` (beklenenle eşit), `SEC_DELETED_LEFT=n`,
+  `JOINGROUP_ROWS=10 CNT=n SUM=n(n-1)/2`, `IN_SUBQ=n/2`, `NOT_IN=n/2`,
+  `EARLY_STOP_ROWS=50`.
+- `correlated_subquery`: `SELECT COUNT(*) FROM bench WHERE grp IN (SELECT id
+  FROM dim WHERE dim.id = bench.grp)`; 5k'da 2,83 s, 100k'da 1745 s ölçüldü
+  (ilk koşu, `build/s9/bench_workloads/runs/A_100k` öncesi); süperlineer olduğu
+  için 100k/1M'de 1 saatlik koşu bütçesini aşmamak adına `SKIPPED` yazıldı, PASS
+  sayılmadı.
+- Secondary index yazma fazları A'da B'ye göre ~2,5-5x yavaş (fsync); okuma/plan
+  fazları A≈B (fsync etkisiz).
+
+### 7.7 §8 notları (bu turda yeni optimizasyon/ölçüm YAPILMADI)
+
+- `TVTableDb.Destroy` bileşen ayrıştırması, arena/toplu serbest bırakma ve toplu
+  UPDATE skiplist maliyeti: tarihsel ölçümler (önceki bölümler: Destroy ~21-33 ms,
+  `FMemIdx.Free` ~12-15 ms + `FreeIdxSkips` ~7-8 ms) korunur; bu turda yeni
+  ölçüm yapılmadı ve kaynak değiştirilmedi. Açık kalemdir.
+- `range_scan` aynı DB/exe/cache/sorgu ile 20 tekrarda ~600-630 ms yeniden
+  üretildi (yukarıda §7.4); kök neden açık.
+- JOIN 1M/2M/kardinalite plan testi, hash join bellek sınırı/fallback: mevcut
+  `merge_hash`, `join_stream_agg`, `stream_spill`, `sql_memory` kapıları PASS;
+  bu turda 2M/kardinalite varyantı koşulmadı → **NOT-RUN** (açık kalem).
+- JOIN/aggregate iptal: `pg_cancel` 31 PASS; bu turda ek iptal ölçümü yapılmadı.
+- DurableOnFlush=0 checkpoint öncesi crash farkı: tarihsel `write_path` W1 ve
+  benchmark sözleşmesi (yukarıda §7.2 notu) geçerlidir; bu turda yeni crash
+  enjeksiyonu koşulmadı.

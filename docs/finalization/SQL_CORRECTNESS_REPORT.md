@@ -1,3 +1,8 @@
+> **Reviewed HEAD:** `9b731aab852ae2dac3e314cbe1ff91d4e448e9aa` (2026-12-17)
+> **Güncel tam süit (SKILL23 turu, HEAD `9b731aa`):** 112 kapı → Windows FPC 3.2.4 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_full28.log`), Windows FPC 3.2.2 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win322b.log`), Win64 FPC 3.2.2 `x86_64-win64` `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win64b.log`), WSL FPC 3.2.2 `linux-x86_64` `108 PASS / 4 SKIP / 0 FAIL` (`build/s9/gates_wsl4.log`); 4318 PASS / 0 FAIL / 11 SKIP alt kontrol; tek SKIP nedeni `pg_client_matrix` (gerçek PostgreSQL istemcisi yok); WSL SKIP'leri `pg_client_matrix`, `interop_external` (pyarrow yok), `fixtures_openssl`, `selftest_openssl` (OpenSSL DLL yolu verilmedi). Makine okunur: `docs/finalization/gate_summary.csv` (112 satır) + `notrun_register.csv` (9 satır).
+> **SKILL23 turu ek kanıtlar:** 15 dk soak `build/s9/soak900g` (HEAD `3834f5a`) 12 PASS/0 FAIL; 1 saat soak `build/s9/soak3600a` (HEAD `471bc06`, sonrasında yalnız `VDbPageEngine.Close` `closeOk := False` düzeltmesi `9b731aa`) 12 PASS/0 FAIL; WSL Valgrind Memcheck 11 hedef rc=0, 0 hata, 0 definitely lost (`9b731aa` düzeltmesi sonrası; `build/s9/valgrind2/`); heaptrc 12 hedef (`build/s9/heaptrc/`); benchmark/SQLite A/B `bench_new`, `bench_extra_out`, `bench_workloads` (HEAD `471bc06`); 6h/24h soak, 2M/5M/10M büyük veri, gerçek PostgreSQL, ARM/macOS/BSD, 32-bit Linux/big-endian NOT-RUN (`notrun_register.csv`).
+> **STALE:** Bu belgenin aşağıdaki eski tarihli/SHA'lı bölümleri tarihsel kayıttır; güncel durum bu blokta ve sona eklenen SKILL23 bölümlerindedir.
+
 # SQL Doğruluk Raporu — VDB V3
 
 **Tarih:** 2026-12-13
@@ -158,3 +163,56 @@ sql_index_scale,45,0,0,0,build/gates_full7/sql_index_scale.run.log
 limits,18,0,0,0,build/gates_full7/limits.run.log
 txn_limit,18,0,0,0,build/gates_full7/txn_limit.run.log
 ```
+
+---
+
+## SKILL23 §9 — SQL/PostgreSQL Uyumluluğu Turu (2026-12-17, HEAD `471bc068d3dff42ec4700bb74bd884c05956150b`)
+
+> Yukarıdaki bölümler tarihseldir (gates_full7, 95 kapı). Bu bölüm güncel turdaki
+> 112 kapılı süitin SQL kapılarına ve `sql_differential` sınıflandırmasına aittir.
+
+### 9.1 Gerçek PostgreSQL istemcisi: dürüst durum
+
+- WSL Ubuntu 22.04 ve Windows ortamında `psql`, `pg_config`, `libpq`, `psycopg2`,
+  `pg8000` ve `pip` YOKTUR (`sudo -n` parola istiyor). Gerçek bir PostgreSQL
+  sunucusuna bağlanıp sorgu koşturmak bu turda mümkün olmadı.
+- Bu nedenle:
+  - `pg_client_matrix`: 77 SKIP — "hiçbir gerçek istemci bulunamadı"; telemetri
+    tarafı 15 OK / 0 FAIL / 1 SKIP; toplam `1 PASS, 0 FAIL, 6 SKIP`. **PASS sayılmadı.**
+  - `sql_differential`: 33 PASS, 0 FAIL, `pg=not-run`. Canlı PG bacağı **NOT-RUN**.
+  - PG protokolü (CancelRequest, portal streaming, prepared statements, connection
+    reuse) tarafı: `pg_cancel` 31 PASS, `pg_portal_stream` 35 PASS, `pg_msg_nul`
+    10 PASS — bunlar kendi harness'larıyla doğrulanan protokol testleridir,
+    gerçek bir PostgreSQL sunucusuna karşı doğrulama DEĞİLDİR.
+- Bu yüzden bu raporda "PostgreSQL uyumlu" ifadesi kullanılmaz.
+
+### 9.2 `sql_differential` 4 farkının sınıflandırması
+
+| Vaka | VDB davranışı | PostgreSQL (referans) | Sınıf | Öncelik |
+|---|---|---|---|---|
+| `null_order_asc` | ASC'de NULL'lar sonda (`1\|2\|`) | ASC'de NULL'lar başta (`\|1\|2`) | **Uyumluluk farkı (bilinçli? değil — belgelenmiş sıralama farkı)** | **P2** — `NULLS FIRST/LAST` yazmayan taşınabilir uygulamalar için |
+| `groupby_alias` | `SELECT a... GROUP BY alias` → `ecColumnNotFound` | Kabul eder | **Bilinçli daha katı tasarım / uyumluluk eksiği** (sessiz yanlış sonuç yok, açık hata) | P3 |
+| `substr_unsupported` | `SUBSTR` → `ecUnsupported 'bilinmeyen fonksiyon: SUBSTR'` | Destekli | **Uygulanmamış özellik** (sessiz boş sonuç değil, açık hata — `sql_stubs` 25 PASS bu tasarımı doğruluyor) | P2 (özellik) |
+| `div_by_zero` | `ecMathError 'Sifira bolme hatasi'` | SQLSTATE `22012` | **Hata kodu/SQLSTATE uyumsuzluğu** (hata sınıfı doğru, SQLSTATE eşlemesi yok) | P3 |
+
+Sınıflandırma özeti: 1 gerçek uyumluluk farkı (P2, `null_order_asc`), 1 bilinçli
+daha katı tasarım (`groupby_alias`), 1 uygulanmamış özellik (`SUBSTR`), 1 hata
+kodu/SQLSTATE farkı (`div_by_zero`). Hiçbiri veri bozulması veya sessiz yanlış
+sonuç üretmez; üçü açık hata verir, biri (NULL sıralaması) sonuç kümesinin
+sırasını etkiler.
+
+### 9.3 112 kapılı süitte SQL kapıları (Windows 3.2.4 i386, HEAD `471bc06`)
+
+`sql_matrix`, `sql_features`, `sql_stubs`, `sql_fuzz`, `sql_differential`,
+`null_empty`, `sql_authorization`, `sql_atomicity`, `decimal_core`,
+`decimal_numeric`, `spill_core`, `stream_spill`, `merge_hash`, `pg_portal_stream`,
+`pg_msg_nul`, `pg_cancel`, `sql_memory`, `sql_scale`, `sql_index_scale`, `limits`,
+`txn_limit` — tamamı **PASS** (0 FAIL). Ayrıntı `gate_summary.csv`.
+WSL'de `pg_client_matrix` SKIP; SQL kapıları PASS.
+
+### 9.4 Dürüst sınır
+
+- Canlı PostgreSQL'e karşı hiçbir karşılaştırma yapılmadı; collation, numeric/decimal
+  yuvarlama, date/time, isolation seviyeleri, `LIMIT/OFFSET` ve SQLSTATE eşlemesi
+  gerçek PG ile karşılaştırılmadı.
+- `sql_differential` korpusu 14 vakadır; geniş bir uyumluluk taraması değildir.

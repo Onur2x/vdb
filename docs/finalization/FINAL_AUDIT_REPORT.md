@@ -1,3 +1,8 @@
+> **Reviewed HEAD:** `9b731aab852ae2dac3e314cbe1ff91d4e448e9aa` (2026-12-17)
+> **Güncel tam süit (SKILL23 turu, HEAD `9b731aa`):** 112 kapı → Windows FPC 3.2.4 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_full28.log`), Windows FPC 3.2.2 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win322b.log`), Win64 FPC 3.2.2 `x86_64-win64` `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win64b.log`), WSL FPC 3.2.2 `linux-x86_64` `108 PASS / 4 SKIP / 0 FAIL` (`build/s9/gates_wsl4.log`); 4318 PASS / 0 FAIL / 11 SKIP alt kontrol; tek SKIP nedeni `pg_client_matrix` (gerçek PostgreSQL istemcisi yok); WSL SKIP'leri `pg_client_matrix`, `interop_external` (pyarrow yok), `fixtures_openssl`, `selftest_openssl` (OpenSSL DLL yolu verilmedi). Makine okunur: `docs/finalization/gate_summary.csv` (112 satır) + `notrun_register.csv` (9 satır).
+> **SKILL23 turu ek kanıtlar:** 15 dk soak `build/s9/soak900g` (HEAD `3834f5a`) 12 PASS/0 FAIL; 1 saat soak `build/s9/soak3600a` (HEAD `471bc06`, sonrasında yalnız `VDbPageEngine.Close` `closeOk := False` düzeltmesi `9b731aa`) 12 PASS/0 FAIL; WSL Valgrind Memcheck 11 hedef rc=0, 0 hata, 0 definitely lost (`9b731aa` düzeltmesi sonrası; `build/s9/valgrind2/`); heaptrc 12 hedef (`build/s9/heaptrc/`); benchmark/SQLite A/B `bench_new`, `bench_extra_out`, `bench_workloads` (HEAD `471bc06`); 6h/24h soak, 2M/5M/10M büyük veri, gerçek PostgreSQL, ARM/macOS/BSD, 32-bit Linux/big-endian NOT-RUN (`notrun_register.csv`).
+> **STALE:** Bu belgenin aşağıdaki eski tarihli/SHA'lı bölümleri tarihsel kayıttır; güncel durum bu blokta ve sona eklenen SKILL23 bölümlerindedir.
+
 # Final Audit Raporu — VDB V3
 
 **Tarih:** 2026-12-13
@@ -731,3 +736,102 @@ yedek/geri yükleme, eşzamanlılık ve SQL doğruluğu geniş biçimde kanıtla
 **Ancak "üretime hazır" denemez.** Gerekçeler `PRODUCTION_READINESS.md` §2'de:
 TLS doğrulanmadı, 4 kapı koşmadı, P1-A…P1-D açık, uzun soak yok, 10M yok,
 tam süit tek derleyicide koştu. Bu rapor bir **"durum tespiti"**dir, bir onay değildir.
+
+---
+
+## SKILL23 §0–§11 — Üretim Sertleştirme Turu Özeti (2026-12-17, HEAD `471bc068d3dff42ec4700bb74bd884c05956150b`)
+
+> Yukarıdaki bölümler tarihsel kayıttır (eski HEAD/SHA, 95 kapılı süit, eski
+> kararlar). Bu bölüm güncel turun durum tespitidir; eski içerik silinmemiştir.
+
+### Turda değişen kaynak/testler (`1f5f671..471bc06`)
+
+| Commit | Kapsam | Dosyalar | Kırmızı → yeşil kanıt |
+|---|---|---|---|
+| `3834f5a` | LoadSchema meşgul hatasını `ecSchemaCorrupt` ile maskeleme düzeltmesi | `VDbBackendV3.pas` (şema yükleme) | `schema_busy_retry` SB0–SB3 PASS |
+| `bd22e6e` | `perf_baseline` mikrosaniye ölçüm (QPC / clock_gettime), `run_gates.sh` FPC_FLAGS + `crypto_fixtures/lib` temizliği | `tests/perf_baseline/perf_baseline.lpr`, `tests/run_gates.sh` | `perf_baseline` FAIL (GetTickCount64 ~15,6 ms kuantizasyon) → PASS; eşik 3,50 DEĞİŞMEDİ |
+| `37148fb` | UNIX `clock_gettime` imzası `LongInt` | `tests/perf_baseline/perf_baseline.lpr` | Linux x86_64 derleme düzeltmesi; WSL süiti PASS |
+| `471bc06` | Eşzamanlı ilk açılışta WAL 0-bayt yarışını retry ile kapatma + regresyon testi | `VDbPageWal.pas`, `tests/wal_open_race/wal_open_race.lpr` | Eski kod: A_1M_r2 S8 `WAL dosyasi cok kucuk (0 bayt)` (nadir, 8 koşuda 1); `wal_open_race` 12 thread×150 tur: 3 PASS, 0 FAIL |
+
+`IVdbBackend` arayüzüne metot eklenmedi. Test eşikleri gevşetilmedi; SKIP/NOT-RUN
+PASS sayılmadı.
+
+### Gerçek hatalar ve kök nedenleri
+
+1. **`perf_baseline` yanlış FAIL'i:** `GetTickCount64` Windows'ta ~15,6 ms
+   çözünürlüklü; mikrosaniye ölçüm QPC/`clock_gettime`'a taşındı. Eşik değişmedi.
+2. **`LoadSchema` meşgul hatası:** geçici kilit/meşgul hatası şema bozulması
+   olarak maskeleniyordu; `ecSchemaBusy`/retry sınıflaması düzeltildi.
+3. **WAL açılış yarışı:** iki süreç/thread aynı anda açılırken biri `.wal`
+   dosyasını `fmCreate` ile oluşturup başlığı yazmadan diğeri `Open` edince
+   `WAL dosyasi cok kucuk (0 bayt)` alıyordu. İlk denenen "Açık kilidini
+   `AcquireWriteOpen` altına taşıma" yaklaşımı **DEADLOCK** üretti (WAL kimlik
+   doğrulaması `.odb` meta sayfasını okur, Windows tam kilidi kendi okumasını
+   engeller; 3 thread×3 tur 30 s, `yazar kilidi alinamadi`). Geri alındı.
+   Gerçek düzeltme `TVdbPageWal.Open` içinde `FIdWaitMs` süresine kadar
+   `Sleep(1)` + retry; dosya kısa/0 baytsa yeniden dene, süre dolunca başlığı
+   yaz; boyut <4096 ise retry/raise.
+4. **`bench_workloads` test hatası (test kodu):** FPC'de `for` sayacı `Int64`
+   olunca `Ordinal expression expected`; sayaçlar `Integer` yapıldı.
+5. **Benchmark script hatası (test kodu):** `bench_extra_run.sh` aynı dizinde
+   kalan SQLite DB'si nedeniyle `table bench already exists` veriyordu; her
+   tekrar öncesi dizin temizliği eklendi.
+
+### Süit ve platform kanıtı (HEAD `471bc06`)
+
+| Platform | Log | Sonuç |
+|---|---|---|
+| Windows FPC 3.2.4 i386 | `build/s9/gates_full27.log` | 112 kapı: 111 PASS, 1 SKIP (`pg_client_matrix`), 0 FAIL; 4318 kontrol PASS, 0 FAIL, 11 SKIP; `FULL_SUITE_RC=0` |
+| Windows FPC 3.2.2 i386 | `build/s9/gates_win322.log` | 111 PASS, 1 SKIP, 0 FAIL; `FULL_SUITE_RC=0` |
+| Win64 FPC 3.2.2 ppcx64 | `build/s9/gates_win64.log` | 111 PASS, 1 SKIP, 0 FAIL; `FULL_SUITE_RC=0` |
+| WSL FPC 3.2.2 linux-x86_64 | `build/s9/gates_wsl3.log` | 108 PASS, 4 SKIP (`pg_client_matrix`, `interop_external`, `fixtures_openssl`, `selftest_openssl`), 0 FAIL; `FULL_SUITE_RC=0` |
+
+Dört süit sırayla koşuldu (Windows ve WSL eşzamanlı değil — `tests/crypto_fixtures/lib`
+paylaşımı). `gate_summary.csv` Windows 3.2.4 logundan yeniden üretildi: 112 satır
+= `run_gates.sh` 112 kapısı; PASS+SKIP+FAIL = 112, NOT-RUN ayrı kayıtta.
+Ayrıntı: `PLATFORM_VALIDATION_REPORT.md`, `gate_summary.csv`, `notrun_register.csv`.
+
+### SKILL23 kapsam özeti
+
+- **§2 Kanıt:** CSV'ler `gate_summary18.py` ile loglardan yeniden üretildi;
+  `verify_csv.py` 112 satır / 111 PASS / 1 SKIP / 0 FAIL doğruladı.
+- **§4 Soak:** 15 dk (`soak900g`, HEAD `3834f5a`) PASS; 1 saat soak bu turda
+  koşuldu → `SOAK_TEST_REPORT.md` / `ACCELERATED_STABILITY_REPORT.md`. 6 saat ve
+  24 saat **NOT-RUN**; "24 saat stabil" DENMEZ.
+- **§5 Platform:** 4 platform + 32/64-bit denetimi (`build/s9/audit_32_64.md`);
+  5k/100k/1M koşuldu; 2M/5M/10M **NOT-RUN**. 32-bit maksimum veri boyutu 64 GiB
+  sayfa tavanı / pratikte adres alanı sınırı; 1M 397 MB RSS / 678 MB tepe.
+- **§6 Bellek:** WSL Valgrind/heaptrc hedefleri → `SECURITY_REPORT.md`.
+- **§7 Benchmark:** `bench_new` (5k/100k×5 tekrar, 1M×3 tekrar, A/B),
+  `bench_extra`, `bench_workloads` → `SQLITE_BENCHMARK_REPORT.md` ve
+  `PERFORMANCE_REGRESSION_RESULTS.md`. 10M **NOT-RUN**.
+- **§8 Yapısal/perf:** `TVTableDb.Destroy`, arena, toplu UPDATE skiplist,
+  range_scan kök nedeni, JOIN 1M/2M/kardinalite, hash join bellek sınırı, iptal
+  → `OPEN_ISSUES.md` ve `PERFORMANCE_REGRESSION_RESULTS.md` (ölçülen/ölçülmeyen
+  açıkça ayrıldı; optimizasyon iddiası yok).
+- **§9 SQL/PG:** Gerçek PostgreSQL istemcisi yok → `pg_client_matrix` SKIP,
+  `sql_differential` `pg=not-run`; 4 fark sınıflandırıldı →
+  `SQL_CORRECTNESS_REPORT.md`.
+- **§10–§11:** Karar matrisi ve nihai karar `PRODUCTION_READINESS.md`; 12
+  teslimat aşağıda doğrulandı.
+
+### §11 Teslimat doğrulaması
+
+| # | Teslimat | Durum / dosya |
+|---|---|---|
+| 1 | Kaynak değişiklikleri listesi | Bu bölüm tablosu + `git log 1f5f671..471bc06` |
+| 2 | Bulunan gerçek hatalar + kök nedenler | Bu bölüm §"Gerçek hatalar"; `FAILED_DELETE...` vb. tarihsel |
+| 3 | Kırmızı/yeşil test kanıtları | `wal_open_race/run.log`, `run_gates.sh` logları, `bench_*` çıktıları |
+| 4 | Güncel `gate_summary.csv` | 112 satır, 111 PASS / 1 SKIP / 0 FAIL |
+| 5 | Güncel `notrun_register.csv` | Platform/Dil ortamı + 6h/24h + 10M + PG + 1M subquery/upsert |
+| 6 | `PRODUCTION_READINESS.md` | Karar matrisi + tek karar (bu tur bölümü) |
+| 7 | `FINAL_AUDIT_REPORT.md` | Bu bölüm |
+| 8 | `SECURITY_REPORT.md` | TLS/ağ + bellek denetimi bölümü |
+| 9 | `SOAK_TEST_REPORT.md` | 15 dk + 1 saat soak bölümü |
+| 10 | `PLATFORM_VALIDATION_REPORT.md` | 4 platform + 32/64 bölümü |
+| 11 | `SQLITE_BENCHMARK_REPORT.md` | Güncel benchmark bölümü |
+| 12 | Son release karar matrisi | `PRODUCTION_READINESS.md` §"Karar Matrisi" |
+
+**Bu rapor bir onay değildir.** Eksikler (gerçek PostgreSQL, 6h/24h soak, 2M/5M/10M,
+32/64 latent taşmalar, performans farkları) `OPEN_ISSUES.md` ve
+`PRODUCTION_READINESS.md`'de açıktır.

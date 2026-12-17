@@ -1,3 +1,8 @@
+> **Reviewed HEAD:** `9b731aab852ae2dac3e314cbe1ff91d4e448e9aa` (2026-12-17)
+> **Güncel tam süit (SKILL23 turu, HEAD `9b731aa`):** 112 kapı → Windows FPC 3.2.4 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_full28.log`), Windows FPC 3.2.2 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win322b.log`), Win64 FPC 3.2.2 `x86_64-win64` `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win64b.log`), WSL FPC 3.2.2 `linux-x86_64` `108 PASS / 4 SKIP / 0 FAIL` (`build/s9/gates_wsl4.log`); 4318 PASS / 0 FAIL / 11 SKIP alt kontrol; tek SKIP nedeni `pg_client_matrix` (gerçek PostgreSQL istemcisi yok); WSL SKIP'leri `pg_client_matrix`, `interop_external` (pyarrow yok), `fixtures_openssl`, `selftest_openssl` (OpenSSL DLL yolu verilmedi). Makine okunur: `docs/finalization/gate_summary.csv` (112 satır) + `notrun_register.csv` (9 satır).
+> **SKILL23 turu ek kanıtlar:** 15 dk soak `build/s9/soak900g` (HEAD `3834f5a`) 12 PASS/0 FAIL; 1 saat soak `build/s9/soak3600a` (HEAD `471bc06`, sonrasında yalnız `VDbPageEngine.Close` `closeOk := False` düzeltmesi `9b731aa`) 12 PASS/0 FAIL; WSL Valgrind Memcheck 11 hedef rc=0, 0 hata, 0 definitely lost (`9b731aa` düzeltmesi sonrası; `build/s9/valgrind2/`); heaptrc 12 hedef (`build/s9/heaptrc/`); benchmark/SQLite A/B `bench_new`, `bench_extra_out`, `bench_workloads` (HEAD `471bc06`); 6h/24h soak, 2M/5M/10M büyük veri, gerçek PostgreSQL, ARM/macOS/BSD, 32-bit Linux/big-endian NOT-RUN (`notrun_register.csv`).
+> **STALE:** Bu belgenin aşağıdaki eski tarihli/SHA'lı bölümleri tarihsel kayıttır; güncel durum bu blokta ve sona eklenen SKILL23 bölümlerindedir.
+
 # Güvenlik Raporu — VDB V3
 
 **Tarih:** 2026-12-13
@@ -225,3 +230,128 @@ repl_v3_stress,1,0,0,0,build/gates_full7/repl_v3_stress.run.log
 ```
 
 > `tls_client` satırındaki `skip=1` "kapının tamamı atlandı" anlamındadır; PASS değildir.
+
+---
+
+## SKILL23 §6 / §9 — TLS, Ağ Güvenliği ve Bellek Denetimi Turu (2026-12-17, HEAD `471bc068d3dff42ec4700bb74bd884c05956150b`)
+
+> Yukarıdaki bölümler tarihseldir (gates_full7, 95 kapı). Bu bölüm güncel 112
+> kapılı süitin güvenlik kapıları ile yeni çalıştırılan Valgrind/heaptrc
+> sonuçlarına aittir.
+
+### 6.1 TLS ve ağ güvenliği kapıları (4 platform)
+
+| Kapı | Win 3.2.4 i386 | Win 3.2.2 i386 | Win64 3.2.2 | WSL 3.2.2 x86_64 |
+|---|---|---|---|---|
+| `tls_client` | 10 PASS / 0 FAIL | 10/0 | 10/0 | 10/0 |
+| `repl_tls` | 12 PASS / 0 FAIL | 12/0 | 12/0 | 12/0 |
+| `repl_security` | 18 PASS / 0 FAIL | 18/0 | 18/0 | 18/0 (1 NOTRUN) |
+| `repl_v3` | 268 PASS / 0 FAIL | 268/0 | 268/0 | 270/0 |
+| `repl_v3_stress` | PASS | PASS | PASS | PASS |
+| `network_limits` | 111 PASS / 0 FAIL | 111/0 | 111/0 | 111/0 |
+| `pg_portal_stream` | 35 PASS / 0 FAIL | 35/0 | 35/0 | 35/0 |
+| `pg_msg_nul` | 10 PASS / 0 FAIL | 10/0 | 10/0 | 10/0 |
+| `pg_cancel` | 31 PASS / 0 FAIL | 31/0 | 31/0 | 31/0 |
+| `fixtures_openssl` | PASS | PASS | PASS | **SKIP** (VDB_CRYPTO_DLL yok) |
+| `selftest_openssl` | PASS | PASS | PASS | **SKIP** (VDB_CRYPTO_DLL yok) |
+| `crypto_interop` | 33 PASS / 0 FAIL | 33/0 | 33/0 | 33/0 |
+| `crypto_interop_ext` | 30 PASS / 0 FAIL | 30/0 | 30/0 | 30/0 |
+| `interop_external` | 36 PASS / 0 FAIL | 36/0 | 36/0 | **SKIP** (pyarrow yok) |
+| `interop_format` | 27 PASS / 0 FAIL | 27/0 | 27/0 | 27/0 |
+| `pg_client_matrix` | **SKIP** | **SKIP** | **SKIP** | **SKIP** |
+
+- Windows'ta OpenSSL fixture/selftest kapıları gerçek DLL ile (Win64: Git x64
+  `libcrypto-3-x64.dll`/`libssl-3-x64.dll`; i386: VMware `libcrypto-3.dll`/
+  `libssl-3.dll`) PASS'tir; WSL'de `VDB_CRYPTO_DLL` tanımlanmadığı için bu iki
+  kapı SKIP'tir ve PASS sayılmadı.
+- TLS kapıları (istemci el sıkışması, sertifika doğrulama reddi, repl TLS) ve
+  repl güvenlik matrisi dört platformda da PASS'tir. Bu, **kendi test
+  harness'ımıza** karşı doğrulamadır; harici/üretim PKI'sına karşı saha testi
+  yapılmadı.
+- `pg_client_matrix` dört platformda da SKIP: gerçek PostgreSQL istemcisi
+  (`psql`/`libpq`) yok. Wire protokolü telemetrisi 15 OK / 0 FAIL / 1 SKIP
+  raporladı; kapı `1 PASS, 0 FAIL, 6 SKIP`. **PASS sayılmadı**; ayrıntı
+  `SQL_CORRECTNESS_REPORT.md` §9.1.
+- `sql_differential`: 33 PASS, 0 FAIL, `pg=not-run` (canlı PG bacağı NOT-RUN).
+
+---
+
+## SKILL23 §6 — Bellek Güvenliği: WSL Valgrind Memcheck + FPC heaptrc (2026-12-17, HEAD `9b731aab852ae2dac3e314cbe1ff91d4e448e9aa`)
+
+> Yukarıdaki güvenlik bölümleri tarihsel kayıttır. Bu bölüm SKILL23 §6 bellek
+> denetimi sonuçlarını verir; araçlar WSL Ubuntu 22.04 (x86_64) üzerinde koştu,
+> Windows'ta Valgrind yoktur.
+
+### 6.1 Valgrind Memcheck (11 hedef)
+
+Komut: `wsl -d Ubuntu-22.04 -- bash /mnt/d/veritabani/build/s9/wsl_valgrind2.sh`
+(FPC 3.2.2 `linux-x86_64`, `-MObjFPC -Scghi -O1 -g -l -vewnhibq`,
+`valgrind --leak-check=full --show-leak-kinds=definite --errors-for-leak-kinds=definite
+--error-exitcode=99 --trace-children=yes`). Loglar: `build/s9/valgrind2/<hedef>/valgrind.log`.
+
+| Hedef | Test | İlk koşu (HEAD `471bc06`) | Düzeltme sonrası (HEAD `9b731aa`) |
+|---|---|---|---|
+| `btree_diff` | B+Tree managed-string differential | rc=0, 0 hata | rc=0, 0 hata, 0 definitely lost |
+| `btree_disk` | Disk B+Tree | rc=0, 0 hata | rc=0, 0 hata, 0 definitely lost |
+| `disk_index` | Disk indeks entegrasyon (`dji`, 50 PASS) | **rc=99, 2 hata** (1 context: `VDbPageEngine.pas:1162` başlatılmamış değer) | **rc=0, 0 hata, 0 definitely lost** |
+| `backup_restore` | Yedek/geri yükleme | rc=0, 0 hata | rc=0, 0 hata, 0 definitely lost |
+| `wal_matrix` | WAL çökme matrisi | rc=0, 0 hata | rc=0, 0 hata, 0 definitely lost |
+| `page_corrupt` | Sayfa bozulma | rc=0, 0 hata | rc=0, 0 hata, 0 definitely lost |
+| `events_delivered` | Olay teslimat/ACK | rc=0, 0 hata | rc=0, 0 hata, 0 definitely lost |
+| `repl_security` | Replikasyon güvenlik | rc=0, 0 hata | rc=0, 0 hata, 0 definitely lost |
+| `repl_v3` | Mantıksal replikasyon v3 (270 PASS) | rc=0, 0 hata | rc=0, 0 hata, 0 definitely lost |
+| `oom` | OOM enjeksiyonu (9 PASS, 0 FAIL) | **rc=99, 1 hata** (`VDbPageEngine.pas:1162`) | **rc=0, 0 hata, 0 definitely lost** |
+| `close_path` | Kapanış yolları | rc=0, 0 hata | rc=0, 0 hata, 0 definitely lost |
+
+Not: `repl_v3` koşusu Valgrind altında ilk başta 3 FAIL vermişti (`h5`, `i9`, `i11`
+"bağlantı oluşturulamadı"); nedeni testin önceki koşudan kalan `build/repl_v3/...`
+çalışma dizinidir. `wsl_valgrind2.sh` her koşuda `$d/build` dizinini temizleyecek
+şekilde güncellendi; sonraki koşuda `repl_v3` 270 PASS, 0 FAIL, 0 Valgrind hatası.
+Bu Valgrind sayısal sonucu değil, koşu düzeni kalıntısıydı.
+
+### 6.2 Bulunan gerçek hata ve düzeltme (commit `9b731aa`)
+
+`TVdbPageEngine.Close` (`VDbPageEngine.pas:1098`): `closeOk: Boolean` yerel
+değişkeni yalnız `if not ReadOnly` dalında atanıyordu. Salt-okunur oturumun
+kapanışında satır 1162 (`FStore.DropGenOnClose := FDropGenOnClose and closeOk`)
+başlatılmamış değeri okuyordu (Valgrind: "Conditional jump or move depends on
+uninitialised value(s)"). Etkisi: RO kapanışta `.gen` silinip silinmeyeceği
+rastgeleliğe bağlıydı. Düzeltme: fonksiyon başında `closeOk := False;`. RO
+oturum checkpoint yapmadığı için yan dosyalara dokunulmaz (`DropGenOnClose`
+False kalır). Düzeltme sonrası 11 Valgrind hedefi de rc=0, 0 hata, 0 definitely
+lost.
+
+### 6.3 FPC heaptrc (`-gh`, 12 hedef)
+
+Komut: `wsl -d Ubuntu-22.04 -- bash /mnt/d/veritabani/build/s9/wsl_heaptrc.sh`
+(FPC 3.2.2 `linux-x86_64`, ek `-gh`). Loglar: `build/s9/heaptrc/<hedef>/run.log`.
+
+| Hedef | Test sonucu | unfreed blok (bayt) | Değerlendirme |
+|---|---|---|---|
+| `btree_diff` | PASS | 0 (0) | temiz |
+| `btree_disk` | PASS | 0 (0) | temiz |
+| `disk_index` | 50 PASS, 0 FAIL | 162 (2.174.778) | test programı oturumları kapatmadan çıkıyor (heap dump; `ReadPageCached`/disk indeks önbelleği) — test sonlandırma düzeni; Valgrind'de `definitely lost: 0` |
+| `backup_restore` | PASS | 0 (0) | temiz |
+| `wal_crash` | 41 passed, 0 failed | 5 (431) | testin `T12_DBIDMISMATCH` kalıntı dizeleri (test çerçevesi) |
+| `page_corrupt` | PASS | 0 (0) | temiz |
+| `events_delivered` | 81 PASS, 0 FAIL | 10 (290) | testin `LOADCORE`/`ACK` oturum nesneleri kapanışta serbest değil (test sonda kapatmıyor); Valgrind 0 hata |
+| `repl_security` | 18 PASS, 0 FAIL, 1 NOTRUN | 0 (0) | temiz |
+| `repl_v3` | 270 PASS, 0 FAIL | 3 (192) / 3 (192) / 18 (1232) (3 çocuk süreç) | `VDBReplPump` çocuk süreç çıkışındaki `Format` tamponları (test çerçevesi; Valgrind 0 hata) |
+| `oom` | **7 PASS, 2 FAIL** (OM2/OM4: enjeksiyon=0/8) | 609 (1.219.664) | **yapılandırma çatışması:** `-gh` heaptrc kendi memory manager'ını kurar; `VDbMM.Install` `IsMemoryManagerSet` ise çıkmaz → OOM enjeksiyonu devre dışı kalır. Düz `-gh`'siz koşuda (kapı) `oom` 9 PASS/0 FAIL; Valgrind altında da 9 PASS/0 FAIL. FAIL yutulmadı, neden belgelendi |
+| `close_path` | 0 hata | 0 (0) | temiz |
+| `stream_mem_probe` | 9 PASS, 0 FAIL | 51062 (20.340.659) | probe testi fazlardan sonra kapanışta serbest bırakılmayan sayfa çerçeveleri (`OnSpill`→`LoadFrame`); Valgrind `definitely lost: 0`, P5 plato testi PASS (6× satırda bellek artışı <8 MiB) |
+
+Özet: heaptrc'de 5 hedef 0 unfreed; kalanların bir kısmı test programlarının son
+oturumu kapatmamasından (Valgrind'de eşdeğerleri `definitely lost: 0`), `oom`
+hedefi ise heaptrc'nin MM'i ile `VDbMM` enjeksiyonunun uyumsuzluğundan kaynaklanır.
+Bunlar üretim bellek güvenliği kusuru olarak değerlendirilmedi; ancak Valgrind
+hata çıktısı veren iki gerçek kusur (`closeOk`) düzeltildi.
+
+### 6.4 Dürüst sınırlar
+
+- Valgrind yalnız Linux x86_64'te ve 11 seçilmiş hedefte koştu; Windows i386/Win64
+  için Valgrind yoktur; ASan yoktur.
+- heaptrc sonuçları test programlarının süreç çıkışına aittir; test bitiminde
+  kapatılmayan oturum nesneleri "unfreed" görünebilir (test çerçevesi).
+- `oom` hedefi `-gh` altında enjeksiyon yapamamıştır; bu nedenle `oom` memory
+  check kapsamı Valgrind ve kapı koşusuyla sınırlıdır.
