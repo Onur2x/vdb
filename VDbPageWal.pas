@@ -845,58 +845,111 @@ end;
 procedure TVdbPageWal.Open(AReadOnly: Boolean);
 var
   hasFile: Boolean;
+  deadline: QWord;
+  retry: Boolean;
 begin
   if FStream <> nil then Exit;
   FReadOnlyMode := AReadOnly;
   { R2-C-3: yeni gorunumde onceki nesnenin isaretli bolgesi devralinmaz. }
   FUnsyncedBaseValid := False;
   FUnsyncedStartPos := 0;
-  hasFile := False;
-  if FileExists(FPath) then
-  begin
-    { Sadece boyut kesfi; dosya ACILMAZ (Unix'te flock cakismasin). }
-    hasFile := VDbFileBytes(FPath) >= VDB_PAGE_SIZE;
-  end;
-  if hasFile then
-  begin
-    if AReadOnly then
-      FStream := TFileStream.Create(FPath, fmOpenRead or fmShareDenyNone)
-    else
-      FStream := TFileStream.Create(FPath, fmOpenReadWrite or fmShareDenyNone);
-    try
-      ReadHeader;
-      FHasContent := FStream.Size > VDB_PAGE_SIZE;
-      FWrittenBytes := FStream.Size;
-      { R2-C-YENI-1: yeni bir gorunum. Baslik LSN'i alt sinirdir; Recover
-        govdedeki son commit'e yukseltir. Onceki oturumdan kalan deger
-        TASINMAZ (dosya/DB degismis olabilir). }
-      FWrittenLsn := FLSN;
-    except
-      FreeAndNil(FStream);
-      raise;
+  { SKILL23: es zamanli ilk acilis yarisi. Ana oturum kapaninca bos `.wal`
+    silinir; hemen ardindan acilan iki yazici ayni anda WAL olustururken
+    biri digerinin yeni yazdigi dosyayi fmCreate ile 0 bayta kirpar ve
+    okunan taraf `WAL dosyasi cok kucuk (0 bayt)` alir (olculdu: bench_scale
+    1M S8). Acilis kilidi WAL'i kapsayamaz (WAL kimlik dogrulamasi `.odb`
+    meta sayfasini okur; kendi tam kilidi okumayi engeller), bu yuzden
+    gecici kisa/0 bayt ve acilis hatalari FIdWaitMs butcesi dolana kadar
+    yeniden denenir. Kalici hatalar (sihirli sayi vb.) hemen yukselir. }
+  deadline := GetTickCount64 + QWord(FIdWaitMs);
+  repeat
+    retry := False;
+    hasFile := False;
+    if FileExists(FPath) then
+    begin
+      { Sadece boyut kesfi; dosya ACILMAZ (Unix'te flock cakismasin). }
+      hasFile := VDbFileBytes(FPath) >= VDB_PAGE_SIZE;
     end;
-  end
-  else if AReadOnly then
-  begin
-    { Salt-okunur: WAL yok -> icerik yok. Dosya OLUSTURULMAZ. }
-    FLSN := 0;
-    FHasContent := False;
-    FWrittenBytes := 0;
-    FWrittenLsn := 0;
-  end
-  else
-  begin
-    { v3.16: WAL dosyasi da PAYLASIMA ACIK olmali; ayni veritabanina ikinci
-      bir surec/oturum acabilmeli. Yazma yine veritabani kilidiyle siralanir. }
-    FStream := TFileStream.Create(FPath, fmCreate or fmShareDenyNone);
-    FLSN := 0;
-    FWrittenLsn := 0;
-    WriteHeader;
-    VDbFlushStream(FStream);
-    FWalEncrypted := FEncryptedMode;
-    FHasContent := False;
-    FWrittenBytes := FStream.Size;
-  end;
+    if hasFile then
+    begin
+      try
+        if AReadOnly then
+          FStream := TFileStream.Create(FPath, fmOpenRead or fmShareDenyNone)
+        else
+          FStream := TFileStream.Create(FPath, fmOpenReadWrite or fmShareDenyNone);
+        try
+          ReadHeader;
+          FHasContent := FStream.Size > VDB_PAGE_SIZE;
+          FWrittenBytes := FStream.Size;
+          { R2-C-YENI-1: yeni bir gorunum. Baslik LSN'i alt sinirdir; Recover
+            govdedeki son commit'e yukseltir. Onceki oturumdan kalan deger
+            TASINMAZ (dosya/DB degismis olabilir). }
+          FWrittenLsn := FLSN;
+        except
+          FreeAndNil(FStream);
+          raise;
+        end;
+      except
+        on E: Exception do
+        begin
+          if (GetTickCount64 < deadline) and
+             ((E is EFOpenError) or (E is EReadError) or
+              ((E is EVdbWal) and (Pos('cok kucuk', E.Message) > 0))) then
+          begin
+            Sleep(1);
+            retry := True;
+          end
+          else
+            raise;
+        end;
+      end;
+    end
+    else if AReadOnly then
+    begin
+      { Salt-okunur: WAL yok -> icerik yok. Dosya OLUSTURULMAZ. }
+      FLSN := 0;
+      FHasContent := False;
+      FWrittenBytes := 0;
+      FWrittenLsn := 0;
+    end
+    else
+    begin
+      { Kisa dosya varsa baska bir yazicinin olusturma ortasinda olabilir;
+        once onun basligi yazmasi beklenir. Gercekten bozuk (kisa) WAL
+        kalicisa butce sonunda yeniden olusturulur. }
+      if FileExists(FPath) and (GetTickCount64 < deadline) then
+      begin
+        Sleep(1);
+        retry := True;
+      end
+      else
+      begin
+        { v3.16: WAL dosyasi da PAYLASIMA ACIK olmali; ayni veritabanina ikinci
+          bir surec/oturum acabilmeli. Yazma yine veritabani kilidiyle siralanir. }
+        FStream := TFileStream.Create(FPath, fmCreate or fmShareDenyNone);
+        FLSN := 0;
+        FWrittenLsn := 0;
+        WriteHeader;
+        VDbFlushStream(FStream);
+        FWalEncrypted := FEncryptedMode;
+        FHasContent := False;
+        FWrittenBytes := FStream.Size;
+        if FStream.Size < VDB_PAGE_SIZE then
+        begin
+          { Baska yazici hemen ardindan kirpmis olabilir: basligi taze tut. }
+          FreeAndNil(FStream);
+          if GetTickCount64 < deadline then
+          begin
+            Sleep(1);
+            retry := True;
+          end
+          else
+            raise EVdbWal.Create(Format('WAL dosyasi cok kucuk (%d bayt)',
+              [VDbFileBytes(FPath)]));
+        end;
+      end;
+    end;
+  until not retry;
   { v3.19: fsync icin ikinci handle (yalniz yazilabilir modda). }
   if (not AReadOnly) and (FStream <> nil) and (FSyncStream = nil) then
     FSyncStream := TFileStream.Create(FPath, fmOpenReadWrite or fmShareDenyNone);
