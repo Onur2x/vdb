@@ -1,6 +1,7 @@
-> **Reviewed HEAD:** `9b731aab852ae2dac3e314cbe1ff91d4e448e9aa` (2026-12-17)
-> **Güncel tam süit (SKILL23 turu, HEAD `9b731aa`):** 112 kapı → Windows FPC 3.2.4 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_full28.log`), Windows FPC 3.2.2 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win322b.log`), Win64 FPC 3.2.2 `x86_64-win64` `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win64b.log`), WSL FPC 3.2.2 `linux-x86_64` `108 PASS / 4 SKIP / 0 FAIL` (`build/s9/gates_wsl4.log`); 4318 PASS / 0 FAIL / 11 SKIP alt kontrol; tek SKIP nedeni `pg_client_matrix` (gerçek PostgreSQL istemcisi yok); WSL SKIP'leri `pg_client_matrix`, `interop_external` (pyarrow yok), `fixtures_openssl`, `selftest_openssl` (OpenSSL DLL yolu verilmedi). Makine okunur: `docs/finalization/gate_summary.csv` (112 satır) + `notrun_register.csv` (9 satır).
-> **SKILL23 turu ek kanıtlar:** 15 dk soak `build/s9/soak900g` (HEAD `3834f5a`) 12 PASS/0 FAIL; 1 saat soak `build/s9/soak3600a` (HEAD `471bc06`, sonrasında yalnız `VDbPageEngine.Close` `closeOk := False` düzeltmesi `9b731aa`) 12 PASS/0 FAIL; WSL Valgrind Memcheck 11 hedef rc=0, 0 hata, 0 definitely lost (`9b731aa` düzeltmesi sonrası; `build/s9/valgrind2/`); heaptrc 12 hedef (`build/s9/heaptrc/`); benchmark/SQLite A/B `bench_new`, `bench_extra_out`, `bench_workloads` (HEAD `471bc06`); 6h/24h soak, 2M/5M/10M büyük veri, gerçek PostgreSQL, ARM/macOS/BSD, 32-bit Linux/big-endian NOT-RUN (`notrun_register.csv`).
+> **Reviewed HEAD:** `0b7aed3ff10b125e32a83d2d156274c5684de707` (2026-12-17)
+> **Güncel tam süit (32/64-bit denetimi tur 2, HEAD `0b7aed3`):** 112 kapı → Windows FPC 3.2.4 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_full29.log`), Windows FPC 3.2.2 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win322c.log`), Win64 FPC 3.2.2 `x86_64-win64` `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win64c.log`), WSL FPC 3.2.2 `linux-x86_64` `108 PASS / 4 SKIP / 0 FAIL` (`build/s9/gates_wsl5.log`); 4335 PASS / 0 FAIL / 11 SKIP alt kontrol; tek SKIP nedeni `pg_client_matrix` (gerçek PostgreSQL istemcisi yok); WSL SKIP'leri `pg_client_matrix`, `interop_external` (pyarrow yok), `fixtures_openssl`, `selftest_openssl` (OpenSSL DLL yolu verilmedi). Makine okunur: `docs/finalization/gate_summary.csv` (112 satır) + `notrun_register.csv` (9 satır).
+> **32/64-bit denetimi tur 2 (`0b7aed3`):** 7 latent taşma şüphesi kırmızı/yeşil test ile kapatıldı: `VDbPageWal` WAL commit tampon sert tavanı (`VDB_WAL_BUF_MAX` 256 MB, Int64 ofset) — kırmızı `build/s9/wl_red` 20 PASS/5 FAIL, yeşil `wl_green` 25 PASS/0 FAIL; `VDbPageStore.InstallPage` `VDB_MAX_PAGES` tavanı — kırmızı `ipc_red` (C2/C3 FAIL), yeşil `ipc_green` 11 PASS/0 FAIL; `VDbPageStore.NextLSN` LSN sarma yerine kontrollü `ecLimit`, `VDbIdxFile` 2 GB sınırı, `VDbUndo` Int64 offset, `VDbArrow/VDbEvents/VDbReplication/VDbChangeLog` 2 GB / 256 MB kontrolleri — kırmızı `lim_red` 21 PASS/4 FAIL, yeşil `lim_green` 25 PASS/0 FAIL. WSL Valgrind Memcheck 11 hedef yeni HEAD'de rc=0, 0 hata, 0 definitely lost (`build/s9/valgrind3/`).
+> **SKILL23 turları ek kanıtlar:** 15 dk soak `build/s9/soak900g` (HEAD `3834f5a`) 12 PASS/0 FAIL; 1 saat soak `build/s9/soak3600a` (HEAD `471bc06`, sonrasında yalnız `VDbPageEngine.Close` `closeOk := False` düzeltmesi `9b731aa`) 12 PASS/0 FAIL; WSL Valgrind Memcheck 11 hedef `9b731aa`'da 0 hata, 0 definitely lost (`build/s9/valgrind2/`); heaptrc 12 hedef (`build/s9/heaptrc/`); benchmark/SQLite A/B `bench_new`, `bench_extra_out`, `bench_workloads` (HEAD `471bc06`); 6h/24h soak, 2M/5M/10M büyük veri, gerçek PostgreSQL, ARM/macOS/BSD, 32-bit Linux/big-endian NOT-RUN (`notrun_register.csv`).
 > **STALE:** Bu belgenin aşağıdaki eski tarihli/SHA'lı bölümleri tarihsel kayıttır; güncel durum bu blokta ve sona eklenen SKILL23 bölümlerindedir.
 
 # Üretim Hazırlığı (Production Readiness) — VDB V3
@@ -148,6 +149,90 @@ mümkündür; ağ/TLS/çok kullanıcı/10M senaryoları için §5'teki sıra izl
 Bu belge bir onay değil, **hazırlık durumunun dürüst fotoğrafıdır**.
 
 ---
+
+## SKILL23 §10 — Son Release Karar Matrisi ve Karar (2026-12-17, HEAD `9b731aab852ae2dac3e314cbe1ff91d4e448e9aa`)
+
+> Yukarıdaki 2026-12-13 tarihli "Üretime Hazır Değil" değerlendirmesi tarihsel
+> kayıttır (o tarihte TLS doğrulanmamış, P1-A/B/C açıktı, soak 25 sn'ydi). Bu bölüm
+> SKILL23 turunun son kanıtlarına dayanan güncel karar matrisidir.
+
+### 10.1 Karar matrisi
+
+| Alan | Release kanıtı (HEAD `9b731aa`, 2026-12-17) | Durum |
+|---|---|---|
+| P1-A/B/C ve Event ACK | `sql_scale`/`sql_index_scale`/`merge_hash`/`stream_spill`/`events_delivered` PASS; P1-B 100k OOM ve P1-A ROLLBACK maliyeti performans işi olarak açık; `bench_extra` 1M'de subquery/upsert **NOT-RUN** (100k OOM kanıtı) | Kısmi |
+| B+Tree sahipliği | `btree_diff` managed-string differential PASS; Valgrind `btree_diff`/`btree_disk` 0 hata, 0 definitely lost; heaptrc 0 unfreed | Doğrulandı |
+| Crash recovery | `wal_crash` 41 PASS, `crash_stress`, `backup_restore`, `page_corrupt` PASS; Valgrind `wal_matrix`/`backup_restore`/`page_corrupt` 0 hata | Doğrulandı |
+| TLS | `tls_client` 10/0, `repl_tls` 12/0, `fixtures_openssl`/`selftest_openssl` PASS (Win/Win64 OpenSSL DLL), `crypto_interop` 33/0, `crypto_interop_ext` 30/0 | Doğrulandı |
+| TLS replication | `repl_tls` 12/0, `repl_v3` 268-270/0, `repl_security` 18/0 | Doğrulandı |
+| Çok süreçli yazıcı | `multi_writer`, `lock_*`, `schema_busy_retry` PASS; `wal_open_race` 3 PASS (12 thread × 150 tur 0 hata); Valgrind `repl_security`/`repl_v3` 0 hata; 3600 s soak concurrency fazı `hata=0` | Doğrulandı |
+| 64-bit | Win64 FPC 3.2.2 `x86_64-win64` 111 PASS/1 SKIP; WSL FPC 3.2.2 `linux-x86_64` 108 PASS/4 SKIP; `portability` PASS; 32/64 disk formatı aynı | Doğrulandı (latent notlar var) |
+| Büyük veri | 5k/100k/1M PASS; 2M/5M/10M **NOT-RUN**; 32-bit 10M `EOutOfMemory`; 32/64 audit'te 6 latent taşma şüphelisi düzeltilmedi | **Eksik** |
+| Uzun çalışma | 15 dk soak (`3834f5a`) 12 PASS/0 FAIL; 1 saat soak (`471bc06`) 12 PASS/0 FAIL (`9b731aa` farkı tek satır `closeOk := False`, soak/benchmark kanıtı `471bc06`'da toplandı); 6h/24h **NOT-RUN** | Kısmi |
+| Bellek güvenliği | WSL Valgrind 11 hedef: düzeltme sonrası 0 hata, 0 definitely lost (bkz. `SECURITY_REPORT.md`); `TVdbPageEngine.Close` `closeOk` başlatılmamış değeri düzeltildi; heaptrc 12 hedef (unfreed bloklar test çıkışında kapatılmayan oturumlar; `oom` -gh MM çatışması) | Doğrulandı (sınırlı hedef) |
+| SQL uyumluluğu | `sql_differential` 33 PASS, `pg=not-run`; `pg_client_matrix` SKIP (gerçek PostgreSQL istemcisi yok); 4 fark sınıflandırıldı (`null_order_asc` P2, `groupby_alias` P3, `SUBSTR` P2, `div_by_zero` P3) | **Eksik (PG yok)** |
+| Performans | Güncel ve adil SQLite A/B (5k/100k×5, 1M×3; Profil A `DurableOnFlush=1`/`FULL`, B `0`/`NORMAL`); büyük açıklar: range_scan ~609x, delete ~1174x, upsert 260-1280x, close ~88x, recovery_open ~64x, join ~38x | Ölçüldü, açıklar açık |
+| Raporlar | Tek HEAD SHA (`9b731aa`), makineyle üretilmiş `gate_summary.csv` (112 satır: 111 PASS, 1 SKIP) ve `notrun_register.csv`; 24 md güncel blok + tarihsel bölümler | Doğrulandı |
+
+### 10.2 Karar
+
+**KARAR: KOŞULLU KULLANIMA HAZIR**
+
+Gerekçe (dürüst):
+
+- **Desteklenen kullanım:** Tek kullanıcılı / kontrollü yerel dosya kullanımı;
+  düzenli, `VerifyBackup` ile doğrulanmış yedek alınması koşuluyla; ≤1M satır
+  veri hacminde; performans açıkları (özellikle `range_scan`, `delete`, `upsert`,
+  `close`, `recovery_open`, `join`) kabul edilebilir iş yüklerinde; 32-bit veya
+  64-bit Windows/Linux istemci kullanımında.
+- **Desteklenmeyen / önerilmeyen kullanım:**
+  - Gerçek PostgreSQL'e karşı doğrulanmamış SQL uyumluluğu (canlı PG testi yok;
+    `null_order_asc` gibi taşınabilirlik farkları var).
+  - >1M satır / 2M-10M ölçek (NOT-RUN; 32-bit'te 10M OOM; 6 latent taşma
+    şüphelisi açık).
+  - 6 saat ve üzeri kesintisiz üretim yükü (6h/24h soak NOT-RUN; "24 saat stabil"
+    denmez).
+  - 1M ölçekte alt sorgu/upsert iş yükleri (100k'da OOM kanıtı, 1M NOT-RUN).
+  - Ağ üzerinden çok kullanıcılı üretim onayı: TLS ve replikasyon kapıları
+    doğrulandı, ancak gerçek PG istemcisi/uzun soak/10M doğrulanmadan bu kapsam
+    için koşulsuz onay verilmez.
+- **"ÜRETİME HAZIR" seçilmedi** çünkü gerçek PostgreSQL karşılaştırması, 6h/24h
+  soak ve 2M/5M/10M büyük veri doğrulaması yoktur; 32/64 latent taşma şüphelileri
+  açıktır.
+- **"ÜRETİME HAZIR DEĞİL" seçilmedi** çünkü 4 platformda 112 kapılı süit
+  (`9b731aa`) 0 FAIL verdi, TLS/replikasyon/crash recovery/bellek denetimi
+  (Valgrind: 11 hedef, 0 hata, 0 definitely lost) doğrulandı ve 1 saatlik soak
+  12 PASS/0 FAIL tamamlandı; çekirdek veri güvenliği açısından yerel kullanım
+  için yeterli kanıt vardır.
+
+### 10.3 Kalan işler (koşulsuz onaydan önce)
+
+1. Gerçek PostgreSQL istemcisi/sunucusu ile `pg_client_matrix` + `sql_differential`
+   canlı bacağı.
+2. 2M / 5M / 10M kademeleri (64-bit ortamda) ve 32/64 audit bulgularının
+   kapatılması.
+3. 6 saat ve 24 saat soak.
+4. `range_scan`/`delete`/`upsert`/`close`/`recovery_open`/`join` performans
+   açıklarının kapatılması (her biri için kırmızı/yeşil test).
+5. 1M alt sorgu/upsert OOM'unun kök nedeninin giderilmesi.
+
+---
+
+## SKILL23 §10 (güncelleme) — 32/64-bit Denetimi Tur 2 Sonrası (2026-12-17, HEAD `0b7aed3ff10b125e32a83d2d156274c5684de707`)
+
+> 32/64-bit audit tur 2: 7 latent şüphe kırmızı/yeşil test ile kapatıldı
+> (`VDbPageWal` WAL tampon tavanı + Int64 ofset, `InstallPage` `VDB_MAX_PAGES`
+> tavanı, `NextLSN` LSN sarma yerine kontrollü `ecLimit`, `VDbIdxFile` 2 GB
+> sınırı, `VDbUndo` Int64 offset, `VDbArrow/VDbEvents/VDbReplication/VDbChangeLog`
+> 2 GB / 256 MB kontrolleri). Kırmızı kanıtlar: `build/s9/wl_red` (20 PASS/5 FAIL),
+> `build/s9/ipc_red` (C2/C3 FAIL), `build/s9/lim_red` (21 PASS/4 FAIL); yeşil:
+> `wl_green` 25/0, `ipc_green` 11/0, `lim_green` 25/0. 4 platform 112 kapı
+> yeni HEAD'de yeniden koşuldu: Win 3.2.4 111/1/0, Win 3.2.2 111/1/0,
+> Win64 111/1/0, WSL 108/4/0 (SKIP'ler aynı). Aşağıdaki bölüm bir önceki
+> turun (`9b731aa`) karar matrisini tarihsel kayıt olarak korur; bu turda
+> 32/64 latent şüpheliler kapandı, ancak büyük veri (2M/5M/10M), 6h/24h
+> soak, gerçek PostgreSQL ve performans açıkları açık olduğu için karar
+> değişmedi: **KOŞULLU KULLANIMA HAZIR**.
 
 ## SKILL23 §10 — Son Release Karar Matrisi ve Karar (2026-12-17, HEAD `9b731aab852ae2dac3e314cbe1ff91d4e448e9aa`)
 

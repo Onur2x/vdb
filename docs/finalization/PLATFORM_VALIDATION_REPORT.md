@@ -1,6 +1,7 @@
-> **Reviewed HEAD:** `9b731aab852ae2dac3e314cbe1ff91d4e448e9aa` (2026-12-17)
-> **Güncel tam süit (SKILL23 turu, HEAD `9b731aa`):** 112 kapı → Windows FPC 3.2.4 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_full28.log`), Windows FPC 3.2.2 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win322b.log`), Win64 FPC 3.2.2 `x86_64-win64` `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win64b.log`), WSL FPC 3.2.2 `linux-x86_64` `108 PASS / 4 SKIP / 0 FAIL` (`build/s9/gates_wsl4.log`); 4318 PASS / 0 FAIL / 11 SKIP alt kontrol; tek SKIP nedeni `pg_client_matrix` (gerçek PostgreSQL istemcisi yok); WSL SKIP'leri `pg_client_matrix`, `interop_external` (pyarrow yok), `fixtures_openssl`, `selftest_openssl` (OpenSSL DLL yolu verilmedi). Makine okunur: `docs/finalization/gate_summary.csv` (112 satır) + `notrun_register.csv` (9 satır).
-> **SKILL23 turu ek kanıtlar:** 15 dk soak `build/s9/soak900g` (HEAD `3834f5a`) 12 PASS/0 FAIL; 1 saat soak `build/s9/soak3600a` (HEAD `471bc06`, sonrasında yalnız `VDbPageEngine.Close` `closeOk := False` düzeltmesi `9b731aa`) 12 PASS/0 FAIL; WSL Valgrind Memcheck 11 hedef rc=0, 0 hata, 0 definitely lost (`9b731aa` düzeltmesi sonrası; `build/s9/valgrind2/`); heaptrc 12 hedef (`build/s9/heaptrc/`); benchmark/SQLite A/B `bench_new`, `bench_extra_out`, `bench_workloads` (HEAD `471bc06`); 6h/24h soak, 2M/5M/10M büyük veri, gerçek PostgreSQL, ARM/macOS/BSD, 32-bit Linux/big-endian NOT-RUN (`notrun_register.csv`).
+> **Reviewed HEAD:** `0b7aed3ff10b125e32a83d2d156274c5684de707` (2026-12-17)
+> **Güncel tam süit (32/64-bit denetimi tur 2, HEAD `0b7aed3`):** 112 kapı → Windows FPC 3.2.4 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_full29.log`), Windows FPC 3.2.2 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win322c.log`), Win64 FPC 3.2.2 `x86_64-win64` `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win64c.log`), WSL FPC 3.2.2 `linux-x86_64` `108 PASS / 4 SKIP / 0 FAIL` (`build/s9/gates_wsl5.log`); 4335 PASS / 0 FAIL / 11 SKIP alt kontrol; tek SKIP nedeni `pg_client_matrix` (gerçek PostgreSQL istemcisi yok); WSL SKIP'leri `pg_client_matrix`, `interop_external` (pyarrow yok), `fixtures_openssl`, `selftest_openssl` (OpenSSL DLL yolu verilmedi). Makine okunur: `docs/finalization/gate_summary.csv` (112 satır) + `notrun_register.csv` (9 satır).
+> **32/64-bit denetimi tur 2 (`0b7aed3`):** 7 latent taşma şüphesi kırmızı/yeşil test ile kapatıldı: `VDbPageWal` WAL commit tampon sert tavanı (`VDB_WAL_BUF_MAX` 256 MB, Int64 ofset) — kırmızı `build/s9/wl_red` 20 PASS/5 FAIL, yeşil `wl_green` 25 PASS/0 FAIL; `VDbPageStore.InstallPage` `VDB_MAX_PAGES` tavanı — kırmızı `ipc_red` (C2/C3 FAIL), yeşil `ipc_green` 11 PASS/0 FAIL; `VDbPageStore.NextLSN` LSN sarma yerine kontrollü `ecLimit`, `VDbIdxFile` 2 GB sınırı, `VDbUndo` Int64 offset, `VDbArrow/VDbEvents/VDbReplication/VDbChangeLog` 2 GB / 256 MB kontrolleri — kırmızı `lim_red` 21 PASS/4 FAIL, yeşil `lim_green` 25 PASS/0 FAIL. WSL Valgrind Memcheck 11 hedef yeni HEAD'de rc=0, 0 hata, 0 definitely lost (`build/s9/valgrind3/`).
+> **SKILL23 turları ek kanıtlar:** 15 dk soak `build/s9/soak900g` (HEAD `3834f5a`) 12 PASS/0 FAIL; 1 saat soak `build/s9/soak3600a` (HEAD `471bc06`, sonrasında yalnız `VDbPageEngine.Close` `closeOk := False` düzeltmesi `9b731aa`) 12 PASS/0 FAIL; WSL Valgrind Memcheck 11 hedef `9b731aa`'da 0 hata, 0 definitely lost (`build/s9/valgrind2/`); heaptrc 12 hedef (`build/s9/heaptrc/`); benchmark/SQLite A/B `bench_new`, `bench_extra_out`, `bench_workloads` (HEAD `471bc06`); 6h/24h soak, 2M/5M/10M büyük veri, gerçek PostgreSQL, ARM/macOS/BSD, 32-bit Linux/big-endian NOT-RUN (`notrun_register.csv`).
 > **STALE:** Bu belgenin aşağıdaki eski tarihli/SHA'lı bölümleri tarihsel kayıttır; güncel durum bu blokta ve sona eklenen SKILL23 bölümlerindedir.
 
 # Platform Doğrulama Raporu — VDB V3
@@ -267,3 +268,47 @@ boş `.wal` silinir; hemen ardından 12 thread × 150 tur eşzamanlı
 8 koşudan 1'inde 25 başarılı / 0 ret olmuştu). Düzeltme sonrası
 `build/s9/wal_open_race/run.log`: WOR0 PASS, WOR1 PASS (`tur=150/150 tamam=150
 walCokKucuk=0 diger=0`), WOR2 PASS → **3 PASS, 0 FAIL**.
+
+---
+
+## SKILL23 §5 (tur 2) — 32/64-bit Denetimi Düzeltmeleri ve Yeni HEAD Doğrulaması (2026-12-17, HEAD `0b7aed3ff10b125e32a83d2d156274c5684de707`)
+
+> Yukarıdaki §5 bölümü (`471bc06`/`9b731aa` turları) tarihsel kayıttır. Bu bölüm,
+> 32/64-bit denetiminin açık bıraktığı 7 latent taşma şüphesinin kırmızı/yeşil
+> test ile kapatıldığı turun kanıtıdır (`build/s9/audit_32_64_round2.md`).
+
+### Kapatılan şüpheler ve kanıt
+
+| # | Şüphe | Düzeltme | Kırmızı (eski kod) | Yeşil (yeni kod) |
+|---|---|---|---|---|
+| 1 | `VDbPageWal` `off/total/ncap: Integer` taşması (~521k çerçeve) | `VDB_WAL_BUF_MAX = 256 MB` sert tavan, `off/ncap/need/total` Int64, `FillChar` PtrUInt çarpımı; aşımda commit'e tek bayt yazılmadan `ecLimit` | `build/s9/wl_red`: 20 PASS, 5 FAIL (WL10 tavansız commit, 455 satır) | `build/s9/wl_green`: 25 PASS, 0 FAIL (WL10 `WAL tampon siniri asildi (201704 bayt > 200000 bayt)`) |
+| 2 | `VDbUndo` `Pointer(PtrUInt(pos))` 4 GB kırpma (i386) | `positions: array of Int64` | — (4 GB sentetik log pratik değil; yapısal düzeltme) | mevcut undo/rollback kapıları PASS |
+| 3 | `VDbIdxFile` `Count*16` / `tagCount*12` taşması | Yüklemede Int64 2 GB kontrolleri (`sinir` mesajlı ret), SaveEx çarpım kontrolü, okuma/yazma Integer cast güvenli | `build/s9/lim_red`: 21 PASS, 4 FAIL (L7 LSN 1'e sardı; L8 `idx kayit bolumu cok kisa (-6442450944 bayt, 0 kayit)`) | `build/s9/lim_green`: 25 PASS, 0 FAIL |
+| 4 | `VDB_MAX_PAGES` tavanı `InstallPage`'de yok | `if PageNo >= VDB_MAX_PAGES then raise EVDbException.CreateFmt(ecLimit, ...)` | `build/s9/ipc_red`: C2/C3 FAIL, PageCount=16777216 | `build/s9/ipc_green`: 11 PASS, 0 FAIL (C3 PageCount=1 korundu, C4 temiz kapanış) |
+| 5 | `NextLSN` `$FFFFFFFF→1` sarma | Sarma yerine kontrollü `ecLimit` (`LSN siniri asildi (4294967295); yeni islem baslatilamaz`) | `lim_red` L7 FAIL | `lim_green` L7 PASS |
+| 6 | `VDB_MAX_PAGES` yorum/sabit çelişkisi | Yorum: uygulanan tavan `$00FFFFFF` = 16 777 215 sayfa (~64 GiB); `VDB_MAX_DB_BYTES` 1 TiB üst tavan | — | `lim_green` L5 tutarlılık PASS (`Int64(VDB_MAX_PAGES)*4096 = 64 GiB - 4096`) |
+| 7 | Arrow/Events/Replication/ChangeLog `fs.Size` → 32-bit kırpma | `fs.Size > High(Integer)` kontrollü hata; ChangeLog 256 MB kontrolü Int64 `S.Size` üzerinden cast öncesi (3 yer) | — (dev dosya gerekir; kod düzeltmesi) | tüm süitler PASS |
+
+### Yeni HEAD'de 4 platform 112 kapılı süit (sırayla koşuldu)
+
+| Platform | Derleyici | Log | 112 kapı | Kontroller |
+|---|---|---|---|---|
+| Windows 11 | FPC 3.2.4 `i386-win32` | `build/s9/gates_full29.log` | **111 PASS, 1 SKIP, 0 FAIL** | 4335 PASS, 0 FAIL, 11 SKIP |
+| Windows 11 | FPC 3.2.2 `i386-win32` | `build/s9/gates_win322c.log` | **111 PASS, 1 SKIP, 0 FAIL** | — |
+| Windows 11 | FPC 3.2.2 `ppcx64` `x86_64-win64` | `build/s9/gates_win64c.log` | **111 PASS, 1 SKIP, 0 FAIL** | — |
+| WSL Ubuntu 22.04 `x86_64` | FPC 3.2.2 `linux-x86_64` | `build/s9/gates_wsl5.log` | **108 PASS, 4 SKIP, 0 FAIL** | — |
+
+SKIP'ler önceki turla aynıdır (`pg_client_matrix`; WSL'de ek `interop_external`,
+`fixtures_openssl`, `selftest_openssl`). Hiçbiri PASS sayılmadı.
+
+### Bellek denetimi
+
+`build/s9/wsl_valgrind3.sh` ile yeni HEAD'de 11 hedef Valgrind Memcheck:
+tümü `rc=0`, `ERROR SUMMARY: 0 errors from 0 contexts`, `definitely lost: 0 bytes
+in 0 blocks` (`build/s9/valgrind3/`).
+
+### Karar
+
+Karar değişmedi: **KOŞULLU KULLANIMA HAZIR**. 32/64 latent şüpheliler kapandı;
+ancak 2M/5M/10M büyük veri, 6h/24h soak, gerçek PostgreSQL canlı karşılaştırması
+ve performans açıkları hâlâ açıktır.
