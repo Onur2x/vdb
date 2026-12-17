@@ -2197,9 +2197,12 @@ begin
     if not FileExists(SegPath(FSegs[i])) then Continue;
     S := TFileStream.Create(SegPath(FSegs[i]), fmOpenRead or fmShareDenyNone);
     try
-      segSize := Integer(S.Size);
-      if (segSize < VDBLOG_SEG_HDR) or (segSize > 256 * 1024 * 1024) then
+      { SKILL23 §5 (32/64 denetimi): 256 MB kontrolu Integer'a cast'ten
+        ONCE Int64 uzerinden yapilmali; aksi halde 4 GB+ dosya kucuk pozitif
+        degere kirpilip segment gibi okunabilir. }
+      if (S.Size < VDBLOG_SEG_HDR) or (S.Size > 256 * 1024 * 1024) then
         Continue;
+      segSize := Integer(S.Size);
       { v3.5: segment TEK okumada bellege alinir ve kayitlar bellekte
         atlanir. Eskiden her kayit icin ayri Read/Seek (3 sistem cagrisi)
         yapiliyordu: 600k kayitli 57 MB gunlukte acilis ~6 s. }
@@ -2551,9 +2554,10 @@ begin
     if not FileExists(SegPath(FSegs[i])) then Continue;
     S := TFileStream.Create(SegPath(FSegs[i]), fmOpenRead or fmShareDenyNone);
     try
-      segSize := Integer(S.Size);
-      if (segSize < VDBLOG_SEG_HDR) or (segSize > 256 * 1024 * 1024) then
+      { SKILL23 §5 (32/64 denetimi): boyut kontrolu Int64 uzerinden. }
+      if (S.Size < VDBLOG_SEG_HDR) or (S.Size > 256 * 1024 * 1024) then
         Continue;
+      segSize := Integer(S.Size);
       SetLength(buf, segSize);
       S.Position := 0;
       if S.Read(buf[0], segSize) <> segSize then Continue;
@@ -2597,8 +2601,9 @@ begin
   if not FileExists(APath) then Exit;
   S := TFileStream.Create(APath, fmOpenRead or fmShareDenyNone);
   try
+    { SKILL23 §5 (32/64 denetimi): boyut kontrolu Int64 uzerinden. }
+    if (S.Size < VDBLOG_SEG_HDR) or (S.Size > 256 * 1024 * 1024) then Exit;
     segSize := Integer(S.Size);
-    if (segSize < VDBLOG_SEG_HDR) or (segSize > 256 * 1024 * 1024) then Exit;
     ABytes := segSize;
     SetLength(buf, segSize);
     S.Position := 0;

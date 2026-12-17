@@ -1398,9 +1398,14 @@ var
 begin
   fs := TFileStream.Create(FN, fmOpenRead or fmShareDenyWrite);
   try
-    SetLength(Result, fs.Size);
+    { SKILL23 §5 (32/64 denetimi): SetLength/ReadBuffer sayaci Integer/SizeInt;
+      2 GB ustunde sessiz kirpilma yerine kontrollu hata. }
+    if (fs.Size < 0) or (fs.Size > High(Integer)) then
+      raise Exception.CreateFmt('Arrow: dosya 2 GB sinirini asiyor (%d bayt)',
+        [fs.Size]);
+    SetLength(Result, Integer(fs.Size));
     if fs.Size > 0 then
-      fs.ReadBuffer(Result[0], fs.Size);
+      fs.ReadBuffer(Result[0], Integer(fs.Size));
   finally
     fs.Free;
   end;

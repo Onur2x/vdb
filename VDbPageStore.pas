@@ -52,12 +52,16 @@ const
   { v3.37 / SKILL2 §25.1, SKILL3 §12: BELGELENMIS ust sinirlar.
     Amac "sinirsiz" iddiasini kaldirmak: asildiginda motor kontrollu
     `ecLimit` hatasi dondurur, yarim sayfa/dosya birakmaz.
-    - Sayfa sayisi: LongWord tasmasini onler (2^32 * 4 KB = 16 TiB).
-    - Veritabani boyu: 1 TiB pratik tavan; bundan buyuk dosya zaten
-      platform/FS sinirlarina takilir, burada erken ve net hata verilir.
+    - Sayfa sayisi: LongWord tasmasini onler; uygulanan tavan
+      `$00FFFFFF` = 16 777 215 sayfa (~64 GiB, sifreli sayfa 4124 B ile
+      ~66 GiB). Eski yorumdaki "2^32 * 4 KB = 16 TiB" bu sabitle CELISIR;
+      gercek ulasilabilir veritabani tavani 64 GiB'tir.
+    - Veritabani boyu: 1 TiB ust guvenlik tavanidir; mevcut sayfa tavaninin
+      altinda kaldigi icin pratikte once sayfa tavanina takilir. Yine de
+      dosya boyutu ileride sayfa tavani yukseltilirse erken ve net hata verir.
     - Islem boyu: tek islemde degisen sayfa sayisi icin tavan; butce
       disi dev bir islem WAL'i ve bellegi sinirsiz buyutemez. }
-  VDB_MAX_PAGES    = $00FFFFFF;                 // 16 777 215 sayfa
+  VDB_MAX_PAGES    = $00FFFFFF;                 // 16 777 215 sayfa (~64 GiB)
   VDB_MAX_DB_BYTES = Int64(1024) * 1024 * 1024 * 1024;   // 1 TiB
   VDB_MAX_TXN_PAGES = 1048576;                  // tek islemde 1M sayfa
 
@@ -6108,6 +6112,14 @@ begin
   isNew := PageNo >= FPageCount;
   if isNew then
   begin
+    { SKILL23 §5 32/64 denetimi: `InstallPage` yeni sayfa yolunda `ExtendFile`
+      tavanini (`FPageCount >= VDB_MAX_PAGES`) atliyordu. AViewOnly dalinda
+      dosya hic buyumedigi icin tavan asimi tek adimda goruluyor ve
+      FPageCount LongWord tavanina dayanip tasabiliyordu. Kontrollu red. }
+    if PageNo >= VDB_MAX_PAGES then
+      raise EVDbException.CreateFmt(ecLimit,
+        'sayfa siniri asildi (%d >= %d)',
+        [Int64(PageNo), Int64(VDB_MAX_PAGES)]);
     { R-48: sayfa sayisi ANCAK dosya buyudukten sonra yayinlanir (bkz.
       ExtendFile v3.42). Eskiden FPageCount once artiriliyor, sonra GrowTo
       cagriliyordu; GrowTo basarisiz olursa (disk dolu / boyut siniri)
@@ -6261,6 +6273,13 @@ end;
 
 function TVDbPageStore.NextLSN: LongWord;
 begin
+  { SKILL23 §5 (32/64 denetimi): LSN LongWord'dir; eski kod $FFFFFFFF'ten
+    sonra 1'e SARIYORDU ve monoton LSN karsilastirmalari (WAL kurtarma,
+    sayfa tazeligi) bozuluyordu. Sessiz sarma yerine kontrollu ecLimit:
+    LSN alani buyutulene kadar bu noktadan sonra yeni islem reddedilir. }
+  if FLSN = High(LongWord) then
+    raise EVDbException.CreateFmt(ecLimit,
+      'LSN siniri asildi (%u); yeni islem baslatilamaz', [Int64(FLSN)]);
   Inc(FLSN);
   if FLSN = 0 then FLSN := 1;
   FMetaDirty := True;

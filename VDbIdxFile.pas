@@ -240,6 +240,23 @@ begin
     Move(Hdr.Reserved[8], tagCount, 4);
     Move(Hdr.Reserved[12], tagCrc_, 4);
 
+    { SKILL23 §5 (32/64 denetimi): kayit/etiket bolumu tamponu ve dongu
+      indeksleri Integer'dir. 2 GB ustu bolum `ReadBuffer` sayacinda ve
+      LongWord carpimlarinda sessizce kirpilmasin; kontrollu ret. `.idx`
+      istege bagli bir onbellektir, tam tarama yapilir (veri kaybi yok). }
+    if Int64(Hdr.Count) * VDB_IDX_ENT_SIZE > High(Integer) - VDB_IDX_HDR_SIZE then
+    begin
+      Err := Format('idx kayit blogu 2 GB sinirini asiyor (%d kayit)',
+        [Hdr.Count]);
+      Exit;
+    end;
+    if Int64(tagCount) * VDB_IDX_TAG_SIZE > High(Integer) - VDB_IDX_HDR_SIZE then
+    begin
+      Err := Format('idx etiket blogu 2 GB sinirini asiyor (%d etiket)',
+        [tagCount]);
+      Exit;
+    end;
+
     legacy := Hdr.Ver = VDB_IDX_VER_LEGACY;
     if legacy then
       payloadLen := Int64(Hdr.Count) * VDB_IDX_ENT_SIZE
@@ -266,7 +283,8 @@ begin
     begin
       SetLength(Entries, Hdr.Count);
       if Hdr.Count > 0 then
-        f.ReadBuffer(Entries[0], Hdr.Count * VDB_IDX_ENT_SIZE);
+        f.ReadBuffer(Entries[0],
+          Integer(Int64(Hdr.Count) * VDB_IDX_ENT_SIZE));
       if EntryCrc(Entries) <> Hdr.EntriesCrc then
       begin
         Err := 'idx kayitlari bozuk (CRC)';
@@ -276,9 +294,9 @@ begin
     end
     else
     begin
-      SetLength(buf, payloadLen);
+      SetLength(buf, Integer(payloadLen));
       if payloadLen > 0 then
-        f.ReadBuffer(buf[0], payloadLen);
+        f.ReadBuffer(buf[0], Integer(payloadLen));
       if CrcBuf(buf) <> Hdr.EntriesCrc then
       begin
         Err := 'idx kayitlari bozuk (CRC)';
@@ -330,7 +348,7 @@ begin
     if tagCount > 0 then
     begin
       SetLength(Tags, tagCount);
-      f.ReadBuffer(Tags[0], tagCount * VDB_IDX_TAG_SIZE);
+      f.ReadBuffer(Tags[0], Integer(Int64(tagCount) * VDB_IDX_TAG_SIZE));
       if TagCrc(Tags) <> tagCrc_ then
       begin
         { Dizin gecerli; yalnizca sayac ozeti guvenilmez. Cagiran tam
@@ -385,9 +403,18 @@ begin
   tagCrc_ := TagCrc(Tags);
   Move(tagCrc_, h.Reserved[12], 4);
 
+  { SKILL23 §5 (32/64 denetimi): `p` ve tampon kapasitesi Integer; 2^27+
+    kayitta `Length(Entries) * 16 + 16` LongWord/Integer tasmasi sessiz
+    bozulma uretmesin. 2 GB siniri asilirsa kontrollu istisna. }
+  if Int64(Length(Entries)) * 16 + 16 > High(Integer) then
+    raise EVdbIdxFile.CreateFmt(
+      'idx kayit blogu 2 GB sinirini asiyor (%d kayit)', [Length(Entries)]);
+  if Int64(tagCount) * VDB_IDX_TAG_SIZE > High(Integer) - VDB_IDX_HDR_SIZE then
+    raise EVdbIdxFile.CreateFmt(
+      'idx etiket blogu 2 GB sinirini asiyor (%d etiket)', [tagCount]);
   { VER 2: kayitlar varint akisina kodlanir. En kotu durum kayit basina
     8 + 5 + 3 = 16 bayttir; tampon basta bir kez ayrilir. }
-  SetLength(buf, Length(Entries) * 16 + 16);
+  SetLength(buf, Integer(Int64(Length(Entries)) * 16 + 16));
   p := 0;
   for i := 0 to High(Entries) do
   begin
@@ -405,9 +432,9 @@ begin
   try
     f.WriteBuffer(h, VDB_IDX_HDR_SIZE);
     if Length(buf) > 0 then
-      f.WriteBuffer(buf[0], Length(buf));
+      f.WriteBuffer(buf[0], Integer(Length(buf)));
     if tagCount > 0 then
-      f.WriteBuffer(Tags[0], tagCount * VDB_IDX_TAG_SIZE);
+      f.WriteBuffer(Tags[0], Integer(Int64(tagCount) * VDB_IDX_TAG_SIZE));
   finally
     f.Free;
   end;

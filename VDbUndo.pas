@@ -279,7 +279,10 @@ function VDbUndoRollback(Db: TFileStream; const UndoPath: string;
 var
   s: TFileStream;
   h: TVDbUndoHead;
-  positions: TList;
+  { SKILL23 §5 (32/64 denetimi): offset'ler `Pointer(PtrUInt(pos))` ile
+    TList'e konuyordu; i386'da 4 GB ustu offset kirpilir. Int64 dizi. }
+  positions: array of Int64;
+  npos: Integer;
   undoSize, pos: Int64;
   i: Integer;
   data: TBytes;
@@ -293,7 +296,8 @@ begin
   { Onbellekteki yazma handle'i acikken okuma/temizlik yapilamaz. }
   VDbUndoCacheClose;
   s := OpenUndoRetry(UndoPath, fmOpenRead);
-  positions := TList.Create;
+  SetLength(positions, 0);
+  npos := 0;
   try
     undoSize := s.Size;
     pos := 0;
@@ -319,7 +323,10 @@ begin
       if h.Magic <> VDB_UNDO_MAGIC then Break;
       if h.Size > VDB_UNDO_MAX_SPAN then Break;
       if pos + Int64(SizeOf(h)) + Int64(h.Size) > undoSize then Break;
-      positions.Add(Pointer(PtrUInt(pos)));
+      if npos >= Length(positions) then
+        SetLength(positions, npos * 2 + 16);
+      positions[npos] := pos;
+      Inc(npos);
       pos := pos + Int64(SizeOf(h)) + Int64(h.Size);
     end;
 
@@ -331,9 +338,9 @@ begin
     else
     begin
       // Ters sira: ayni offset birden fazla kez degistiyse en eski haline don.
-      for i := positions.Count - 1 downto 0 do
+      for i := npos - 1 downto 0 do
       begin
-        pos := Int64(PtrUInt(positions[i]));
+        pos := positions[i];
         s.Position := pos;
         if s.Read(h, SizeOf(h)) <> SizeOf(h) then
         begin
@@ -385,7 +392,7 @@ begin
     end;
   finally
     s.Free;
-    positions.Free;
+    SetLength(positions, 0);
   end;
 
   // Geri yukleme basarili veya commit isareti var: gunlugu temizle.

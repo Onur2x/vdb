@@ -1276,7 +1276,12 @@ begin
       try
         fs := TFileStream.Create(files[i], fmOpenRead or fmShareDenyNone);
         try
-          SetLength(data, fs.Size);
+          { SKILL23 §5 (32/64 denetimi): tel protokolu U32 uzunluk tasir;
+            2 GB ustu segment sessizce kirpilmadan once reddedilir. }
+          if (fs.Size < 0) or (fs.Size > High(Integer)) then
+            raise Exception.CreateFmt('segment 2 GB sinirini asiyor (%d bayt)',
+              [fs.Size]);
+          SetLength(data, Integer(fs.Size));
           if fs.Size > 0 then fs.ReadBuffer(Pointer(data)^, Integer(fs.Size));
         finally
           fs.Free;

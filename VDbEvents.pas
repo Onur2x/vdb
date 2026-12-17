@@ -1505,8 +1505,13 @@ begin
   if not FileExists(APath) then Exit;
   fs := TFileStream.Create(APath, fmOpenRead or fmShareDenyNone);
   try
-    SetLength(Result, fs.Size);
-    if fs.Size > 0 then fs.ReadBuffer(Result[1], fs.Size);
+    { SKILL23 §5 (32/64 denetimi): 2 GB ustu dosyada SizeInt/ReadBuffer
+      sayaci sessizce kirpilmasin. }
+    if (fs.Size < 0) or (fs.Size > High(Integer)) then
+      raise Exception.CreateFmt('Events: dosya 2 GB sinirini asiyor (%d bayt)',
+        [fs.Size]);
+    SetLength(Result, Integer(fs.Size));
+    if fs.Size > 0 then fs.ReadBuffer(Result[1], Integer(fs.Size));
   finally
     fs.Free;
   end;

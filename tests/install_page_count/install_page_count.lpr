@@ -146,6 +146,65 @@ begin
   end;
 end;
 
+{ C: SKILL23 §5 32/64 denetimi - VDB_MAX_PAGES tavan kontrolu.
+  `InstallPage` yeni sayfa yolunda `ExtendFile`'daki `FPageCount >=
+  VDB_MAX_PAGES` sinirini kontrol etmiyordu. AViewOnly yolunda dosya hic
+  buyumedigi icin tavan asimi tek adimda gorulur: gelen sayfa numarasi
+  VDB_MAX_PAGES olan istek KONTROLLU reddedilmeli, sayfa sayisi degismemeli. }
+procedure RunPageLimit(const ADb, AP: string);
+var
+  B: TVDbPageStore;
+  img: array[0..VDB_PAGE_SIZE - 1] of Byte;
+  oldCount: LongWord;
+  raised, closed: Boolean;
+  msg: string;
+begin
+  if FileExists(ADb) then SysUtils.DeleteFile(ADb);
+  B := TVDbPageStore.Create(ADb);
+  try
+    B.OpenEx(True, False, BUSY_MS);
+    oldCount := B.PageCount;
+    Chk(AP + '1 depo acildi', oldCount >= 1,
+      'PageCount=' + IntToStr(oldCount));
+
+    FillChar(img, SizeOf(img), 0);
+    PageInit(PVdbPage(@img), VDB_MAX_PAGES, VDB_PAGE_HEAP);
+
+    raised := False;
+    msg := '';
+    try
+      B.InstallPage(VDB_MAX_PAGES, PVdbPage(@img), True);
+    except
+      on E: Exception do
+      begin
+        raised := True;
+        msg := E.ClassName + ': ' + E.Message;
+      end;
+    end;
+    Chk(AP + '2 VDB_MAX_PAGES tavan asiminda istisna atti', raised, msg);
+    Chk(AP + '3 tavan asimindan sonra PageCount DEGISMEDI',
+      B.PageCount = oldCount,
+      'beklenen=' + IntToStr(oldCount) + ' gercek=' + IntToStr(B.PageCount));
+
+    closed := False;
+    msg := '';
+    try
+      B.Close;
+      closed := True;
+    except
+      on E: Exception do
+        msg := E.ClassName + ': ' + E.Message;
+    end;
+    Chk(AP + '4 tavan asimi sonrasi depo temiz kapatilabildi', closed, msg);
+  finally
+    try
+      B.Free;
+    except
+      on E: Exception do ;
+    end;
+  end;
+end;
+
 { B: yanlis pozitif kontrolu - gecerli yeni sayfa normal calismali. }
 procedure RunPositive(const ADb, AP: string);
 var
@@ -203,6 +262,7 @@ begin
   try
     RunFailLeak(GDir + 'install_page_count_fail.odb', 'A');
     RunPositive(GDir + 'install_page_count_ok.odb', 'B');
+    RunPageLimit(GDir + 'install_page_count_maxpages.odb', 'C');
   except
     on E: Exception do
     begin

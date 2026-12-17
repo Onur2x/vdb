@@ -28,7 +28,7 @@ program wal_limit;
 uses
   {$IFDEF UNIX}cthreads,{$ENDIF}
   SysUtils, Classes, VDbBackendApi, VDbBackendV3,
-  VDbPageEngine, VDbTable, VDbSql, VDbErr;
+  VDbPageEngine, VDbPageWal, VDbTable, VDbSql, VDbErr;
 
 const
   { Tavanin ALTINDA kalan siradan yazimlar. }
@@ -374,6 +374,51 @@ begin
         oncesi veri tutarli. }
       Chk('WL8 tum onayli satirlar saglam',
         LiveScan(Sq, Integer(expected), detail), detail);
+
+      { --- WL10: SKILL23 §5 32/64 denetimi — WAL commit tamponunun SERT
+        ust siniri. Tampon tavanini testte 200 KB'a dusurup (uretim 256 MB)
+        WalMaxBytes=0 (kullanici tavani kapali) iken tavani asan tek islem
+        dene. Commit'e tek bayt yazilmadan KONTROLLU `ecLimit` gelmeli,
+        hayalet satir kalmamali, tampon temizlenmeli ve kucuk yazim
+        calismaya devam etmelidir. }
+      BeC.WalMaxBytes := 0;
+      VdbWalDebugCommitBufMax := 200000;
+      try
+        Sq.Exec('BEGIN');
+        for i := 1 to 100 do
+          Ins(Sq, 10000 + i);
+        code := TryExecCode(Sq, 'COMMIT', msg);
+        WriteLn('BILGI WL10 ret: code=', code, ' msg=', msg);
+        Chk('WL10 WAL tampon tavani ecLimit ile reddedildi',
+          code = 'ecLimit', 'code=' + code + ' msg=' + msg);
+        Chk('WL10b ret mesaji WAL tampon sinirini adlandiriyor',
+          Pos('WAL tampon', msg) > 0, 'msg=' + msg);
+        try
+          Sq.Exec('ROLLBACK');
+        except
+          on E: Exception do ;
+        end;
+        expected := QInt(Sq, 'SELECT COUNT(*) FROM t');
+        Chk('WL10c reddedilen commit hayalet satir birakmadi',
+          expected = BASE_ROWS + TXN_ROWS + AFTER_ROWS,
+          'satir=' + IntToStr(expected) + ' beklenen=' +
+          IntToStr(BASE_ROWS + TXN_ROWS + AFTER_ROWS));
+        Chk('WL10d ret sonrasi WAL tamponu temizlendi',
+          BeC.Engine.Wal.BufferedCount = 0,
+          'buffered=' + IntToStr(BeC.Engine.Wal.BufferedCount));
+        Ins(Sq, 7100);
+        expected := QInt(Sq, 'SELECT COUNT(*) FROM t');
+        Chk('WL10e tampon tavanindan sonra kucuk yazim basarili',
+          expected = BASE_ROWS + TXN_ROWS + AFTER_ROWS + 1,
+          'satir=' + IntToStr(expected));
+        Sq.Exec('DELETE FROM t WHERE id = 7100');
+        expected := QInt(Sq, 'SELECT COUNT(*) FROM t');
+        Chk('WL10f silme sonrasi sayi geri dondu',
+          expected = BASE_ROWS + TXN_ROWS + AFTER_ROWS,
+          'satir=' + IntToStr(expected));
+      finally
+        VdbWalDebugCommitBufMax := 0;
+      end;
     finally
       FreeAndNil(Sq);
     end;

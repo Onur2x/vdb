@@ -49,6 +49,15 @@ const
   VDB_WAL_REC_COMMIT  = $31435746;   // 'FWC1'
   VDB_WAL_REC_HDR     = 20;          // bayt
 
+  { SKILL23 §5 (32/64 denetimi): WAL commit tamponunun SERT ust siniri.
+    Tampon birikmis cercevelerin tamamini tutar; 32-bit Integer ofset/uzunluk
+    hesabi ~521k cercevede (2^31 bayt) tasiyordu. Bu tavan tasmayi onler ve
+    bellek buyumesini sinirlar. Asilirsa commit'e tek bayt yazilmadan
+    kontrollu `ecLimit` verilir; onceki commit'ler durabil kalir. Varsayilan
+    WAL tavaninin (64 MB) 4 kati; `WalMaxBytes = 0` (tavan kapali) halinde
+    de bu mutlak sinir gecerlidir. }
+  VDB_WAL_BUF_MAX     = 256 * 1024 * 1024;
+
   { Sprint 3.4: sifreli WAL basligi alanlari (meta sayfa yerlesimiyle ayni). }
   VDB_WAL_FLAGS       = 16;   // LongWord
   VDB_WAL_KEYCHECK    = 20;   // 16 bayt
@@ -368,6 +377,9 @@ var
   { True iken dedup indeksinin buyume adimi EOutOfMemory verir; kurtarmanin
     hicbir sayfa uygulamadan durdugunu kanitlamak icin. }
   VdbWalDebugIndexFault: Boolean = False;
+  { SKILL23 §5 (32/64 audit): commit tamponu ust siniri test kancasi.
+    0 = uretim tavani (VDB_WAL_BUF_MAX); >0 = testte kucuk tavan. }
+  VdbWalDebugCommitBufMax: Int64 = 0;
 
 implementation
 
@@ -1038,7 +1050,7 @@ begin
     girisler ikiye katlanir, tablo dolar ve sondalama sonsuz donguye girer. }
   SetLength(FBufHash, ncap);
   SetLength(FBufHashIdx, ncap);
-  FillChar(FBufHash[0], ncap * 4, 0);
+  FillChar(FBufHash[0], PtrUInt(ncap) * SizeOf(LongWord), 0);
   FBufHashCap := ncap;
   { Yeniden yerlestirme: en yeni cerceve (FFramePages[FBufferCount-1])
     AppendBuffer'da RawPut ile eklenecegi icin burada atlanir — yoksa
@@ -1052,12 +1064,21 @@ begin
   { Cagiran FBufferCount'i sifirlarken cagirir; sira bagimliligi olmasin
     diye kosulsuz temizlenir (32K yuvali tabloda ~128 KB FillChar). }
   if FBufHashCap > 0 then
-    FillChar(FBufHash[0], FBufHashCap * 4, 0);
+    FillChar(FBufHash[0], PtrUInt(FBufHashCap) * SizeOf(LongWord), 0);
+end;
+
+function WalBufHardLimit: Int64;
+begin
+  if VdbWalDebugCommitBufMax > 0 then
+    Result := VdbWalDebugCommitBufMax
+  else
+    Result := VDB_WAL_BUF_MAX;
 end;
 
 procedure TVdbPageWal.AppendBuffer(PageNo: LongWord; P: PVdbPage);
 var
-  i, off, payLen, ncap: Integer;
+  i, payLen: Integer;
+  off, ncap, need, limit: Int64;
   plain, env: TBytes;
 begin
   { v4: yuk dogrudan FOutBuf'a yazilir; ara TPending kopyasi yok.
@@ -1070,6 +1091,15 @@ begin
   i := BufferedPageIndex(PageNo);
   if i < 0 then
   begin
+    { SKILL23 §5: yeni cerceve icin gereken tampon boyu Int64 hesaplanir;
+      sert tavan asilirsa FBufferCount/FFramePages/hash DEGISTIRILMEDEN
+      kontrollu `ecLimit` verilir. Boylece yarim kalan tampon durumu olmaz. }
+    need := Int64(FBufferCount + 1) * (VDB_WAL_REC_HDR + payLen) +
+      VDB_WAL_REC_HDR;
+    limit := WalBufHardLimit;
+    if need > limit then
+      raise EVDbException.CreateFmt(ecLimit,
+        'WAL tampon siniri asildi (%d bayt > %d bayt)', [need, limit]);
     i := FBufferCount;
     Inc(FBufferCount);
     { P-70: geometrik buyume — onceden her cercevede +64 giris; 12K
@@ -1082,16 +1112,19 @@ begin
       BufHashGrow;
     BufHashRawPut(PageNo, i);
   end;
-  off := i * (VDB_WAL_REC_HDR + payLen) + VDB_WAL_REC_HDR;
+  off := Int64(i) * (VDB_WAL_REC_HDR + payLen) + VDB_WAL_REC_HDR;
   { P-70: GEOMETRIK buyume — onceden her cercevede tampon yalnizca BIR
     cerceve kadar buyutuluyordu; yerinde genisleme basarisiz olursa her
     SetLength tum tamponu bastan kopyalar (12K cerceve = kuadratik; 1M
     satirlik committe olculen 1,6 s). Kapasite artik ikiye katlanir. }
-  if Length(FOutBuf) < off + payLen + VDB_WAL_REC_HDR then
+  if Int64(Length(FOutBuf)) < off + payLen then
   begin
-    ncap := Length(FOutBuf) * 2;
-    if ncap < off + payLen + VDB_WAL_REC_HDR then
-      ncap := off + payLen + VDB_WAL_REC_HDR;
+    ncap := Int64(Length(FOutBuf)) * 2;
+    if ncap < off + payLen then
+      ncap := off + payLen;
+    limit := WalBufHardLimit;
+    if ncap > limit then
+      ncap := limit;
     Inc(ncap, 8192);
     SetLength(FOutBuf, ncap);
   end;
@@ -1282,7 +1315,8 @@ end;
 
 function TVdbPageWal.Commit(DoSync: Boolean; LSN: LongWord): Boolean;
 var
-  i, total, off, payLen: Integer;
+  i, payLen: Integer;
+  total, off: Int64;
   magic, zero, crc: LongWord;
   startPos, writeEnd: Int64;
   baseSet: Boolean;
@@ -1297,8 +1331,9 @@ begin
   else
     payLen := VDB_PAGE_SIZE;
   { v4: yuk zaten AppendBuffer'da FOutBuf'a yazildi; yalniz baslik + CRC. }
-  total := FBufferCount * (VDB_WAL_REC_HDR + payLen) + VDB_WAL_REC_HDR;
-  if Length(FOutBuf) < total then
+  total := Int64(FBufferCount) * (VDB_WAL_REC_HDR + payLen) +
+    VDB_WAL_REC_HDR;
+  if Int64(Length(FOutBuf)) < total then
     SetLength(FOutBuf, total + 8192);
   off := 0;
   magic := VDB_WAL_REC_FRAME;
@@ -1352,7 +1387,13 @@ begin
     try
       { v3.41: kisa yazma / disk dolu kontrollu `ecIOError`'a cevrilir;
         asagidaki except kesik kuyrugu geri kirpip tamponu korur. }
-      WriteChecked(startPos, FOutBuf[0], off);
+      { SKILL23 §5: tampon tavani 256 MB oldugundan off Int64 olsa da
+        Integer'a guvenle sigar; yine de tasma sessiz olmasin. }
+      if off > High(Integer) then
+        raise EVDbException.CreateFmt(ecLimit,
+          'WAL tampon siniri asildi (%d bayt > %d bayt)',
+          [off, Int64(High(Integer))]);
+      WriteChecked(startPos, FOutBuf[0], Integer(off));
     except
       { R2-C-3 artigi: yazim yarida kaldiysa dosyada kesik/bayat bir kuyruk
         kalir. Sonraki commit onun ARDINA eklenir; kurtarma kesik kayitta
