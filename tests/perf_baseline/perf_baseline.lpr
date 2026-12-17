@@ -78,7 +78,7 @@ type
     tv_sec: Int64;
     tv_nsec: Int64;
   end;
-function PosixClockGettime(clk: cint; tp: Pointer): cint; cdecl;
+function PosixClockGettime(clk: LongInt; tp: Pointer): LongInt; cdecl;
   external 'c' name 'clock_gettime';
 function NowUs: QWord;
 var
