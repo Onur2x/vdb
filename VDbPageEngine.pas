@@ -1098,6 +1098,12 @@ procedure TVdbPageEngine.Close;
 var
   closeOk: Boolean;
 begin
+  { SKILL23 §6 (Valgrind): salt-okunur kapanista asagidaki `if not ReadOnly`
+    dalina girilmedigi icin closeOk baslatilmamis kaliyordu ve satir 1162'de
+    okunuyordu (dji/oom Valgrind: Conditional jump depends on uninitialised
+    value). Varsayilan False: RO oturumda checkpoint kosmaz, closeOk=True
+    yalniz basarili checkpoint dalinda atanir. }
+  closeOk := False;
   if FHeap = nil then Exit;
   if FInTxn then
     Commit(True);
