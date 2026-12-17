@@ -22,6 +22,7 @@ program perf_baseline;
 
 uses
   {$IFDEF UNIX}cthreads,{$ENDIF}
+  {$IFDEF MSWINDOWS}Windows,{$ENDIF}
   SysUtils, Classes, VDbSkipList, VDbBTree, VDbFactory, VDbBackendApi,
   VDbTable, VDbSql, VDbErr, VDbCore;
 
@@ -68,14 +69,47 @@ begin
   Result := Format('k%.7d', [I]);
 end;
 
+{ Yuksek cozunurluklu saat (mikrosaniye). GetTickCount64 Windows'ta ~15.6 ms
+  adimli oldugu icin 25k/50k ekleme (~20-45 ms) olcumunde oran 2x/4x
+  kuantizasyonuna takiliyordu; esik degismez, yalnizca olcum duzeltilir. }
+{$IFDEF UNIX}
+type
+  TPosixTimespec = record
+    tv_sec: Int64;
+    tv_nsec: Int64;
+  end;
+function PosixClockGettime(clk: cint; tp: Pointer): cint; cdecl;
+  external 'c' name 'clock_gettime';
+function NowUs: QWord;
+var
+  ts: TPosixTimespec;
+begin
+  PosixClockGettime(1, @ts);
+  Result := QWord(ts.tv_sec) * 1000000 + QWord(ts.tv_nsec) div 1000;
+end;
+{$ENDIF}
+{$IFDEF MSWINDOWS}
+var
+  GQpcFreq: Int64 = 0;
+function NowUs: QWord;
+var
+  c: Int64;
+begin
+  if GQpcFreq = 0 then QueryPerformanceFrequency(GQpcFreq);
+  QueryPerformanceCounter(c);
+  Result := (QWord(c) div QWord(GQpcFreq)) * 1000000 +
+    ((QWord(c) mod QWord(GQpcFreq)) * 1000000) div QWord(GQpcFreq);
+end;
+{$ENDIF}
+
 function Ms: QWord;
 begin
-  Result := GetTickCount64;
+  Result := NowUs div 1000;
 end;
 
 { ------------------------------------------------------------- B+Tree ---- }
 
-{ N anahtari tohumlu karisik sirada ekler; sure doner. }
+{ N anahtari tohumlu karisik sirada ekler; sure (mikrosaniye) doner. }
 function BtInsertShuffled(N: Integer; out T: TVDbBTree): QWord;
 var
   i, j, tmp: Integer;
@@ -93,10 +127,10 @@ begin
     order[i] := order[j];
     order[j] := tmp;
   end;
-  t0 := Ms;
+  t0 := NowUs;
   for i := 0 to N - 1 do
     T.Insert(KeyOf(order[i]), 'v' + IntToStr(order[i]));
-  Result := Ms - t0;
+  Result := NowUs - t0;
 end;
 
 procedure BenchBTree;
@@ -110,7 +144,7 @@ var
   ratio: Double;
 begin
   GSeed := 20250101;
-  tIns := BtInsertShuffled(BT_N, T);
+  tIns := BtInsertShuffled(BT_N, T) div 1000;
   try
     WriteLn('OLCUM btree.insert n=', BT_N, ' ms=', tIns,
       ' h=', T.Height, ' leaf=', T.LeafCount);
@@ -181,7 +215,8 @@ begin
   if tBig2 < tBig then tBig := tBig2;
   if tSmall > 0 then ratio := tBig / tSmall else ratio := 1;
   WriteLn('OLCUM btree.scale n1=', BT_SMALL, ' n2=', BT_SMALL * 2,
-    ' ms1=', tSmall, ' ms2=', tBig, Format(' oran=%.2f', [ratio]));
+    Format(' ms1=%.2f ms2=%.2f', [tSmall / 1000, tBig / 1000]),
+    Format(' oran=%.2f', [ratio]));
   Chk('btree/scale-linear', ratio <= 3.5,
     Format('oran=%.2f (esik 3.50)', [ratio]));
 end;

@@ -28,6 +28,9 @@ case "$WORK" in
   *) WORK="$ROOT/$WORK" ;;
 esac
 FPC=${FPC:-fpc}
+# SKILL23 §5: hedef platform (orn. Win64 ppcx64 / Windows FPC 3.2.2) icin
+# ek derleyici bayraklari. Bos birakilirsa davranis degismez.
+FPC_FLAGS=${FPC_FLAGS:-}
 # SKILL13 §8: kullanicinin OpenSSL DLL'i, betik onu temizlemeden ONCE
 # saklanir. Asagida `unset VDB_CRYPTO_DLL` yapiliyor (yerlesik kripto
 # kapilari kullanici ortamindan etkilenmesin); OpenSSL asamasi bu saklanan
@@ -70,7 +73,7 @@ build_gate() {
   out="$WORK/$name"
   mkdir -p "$out/lib"
   log="$WORK/$name.build.log"
-  if "$FPC" -MObjFPC -Scghi -O1 -g -l -vewnhibq $extra \
+  if "$FPC" -MObjFPC -Scghi -O1 -g -l -vewnhibq $FPC_FLAGS $extra \
       "-Fu$(npath "$ROOT")" "-FU$(npath "$out/lib")" "-FE$(npath "$out")" \
       "$(npath "$src")" >"$log" 2>&1; then
     echo "BUILD OK   $name"
@@ -119,11 +122,15 @@ skip_gate() {
 # kaynak dizinine derlenir, digerleri $WORK altina.
 FI=$ROOT/tests/crypto_fixtures
 # Eski ikili kalmis olabilir; bayat exe "PASS" yanilsamasi uretir.
-rm -f "$FI/gen_fixtures$EXE"
+rm -f "$FI/gen_fixtures$EXE" "$FI/gen_fixtures"
+# Farkli bir derleyici/platform (Win i386 / WSL / Win64) ayni lib dizinine
+# unit birakirsa "Illegal COFF Magic" / "Can't open object file" alinir.
+# Unit'ler her kosuda bu derleyici icin bastan uretilir.
+rm -rf "$FI/lib"
 # Temiz checkout'ta lib dizini YOKTUR; fpc -FU hedefini kendisi yaratmaz.
 # (CI'da tam bu yuzden "BUILD FAIL crypto_fixtures" alindi.)
 mkdir -p "$FI/lib"
-if "$FPC" -MObjFPC -Scghi -O1 -g -l -vewnhibq \
+if "$FPC" -MObjFPC -Scghi -O1 -g -l -vewnhibq $FPC_FLAGS \
     "-Fu$(npath "$ROOT")" "-FU$(npath "$FI/lib")" "-FE$(npath "$FI")" \
     "$(npath "$FI/gen_fixtures.lpr")" \
     >"$WORK/gen_fixtures.build.log" 2>&1; then
