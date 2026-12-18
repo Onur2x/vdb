@@ -3028,11 +3028,12 @@ begin
     end
     else
     begin
-      { Silmeden ONCE eski deger: etiket sayaci ve degisim gunlugu icin. }
+      { Silmeden ONCE eski deger: etiket sayaci ve degisim gunlugu icin.
+        Tek dizin aramasi + tek sayfa erisimi (DeleteWithOld); yoksa
+        gunluge yazilmaz. }
       oldVal := nil;
-      if FEng.TryGet(key, oldVal) then
+      if FEng.DeleteWithOld(key, oldVal) then
       begin
-        FEng.Delete(key);
         if Length(oldVal) > 0 then
         begin
           oldTag := TagOf(@oldVal[0], Length(oldVal));
@@ -3050,9 +3051,7 @@ begin
         if uUseHeap then uOldHeap[uN] := oldVal else uOldIn[uN] := oldVal;
         Inc(uN);
         LogDel(key, oldVal);
-      end
-      else
-        FEng.Delete(key);    // yoksa da zararsiz (gunluge YAZILMAZ)
+      end;
     end;
   end;
   { P1-1: TABLO KAPSAMLI NESIL. Basarili uygulamadan sonra, once GLOBAL
@@ -3749,7 +3748,6 @@ begin
   begin
     NoteBefore(s, Key);
     JournalKey(s, Key);
-    had := FEng.Contains(Key);
     rec.Present := False;
     rec.Value := nil;
     rec.ValOff := -1;
@@ -3763,6 +3761,7 @@ begin
     end
     else
     begin
+      had := FEng.Contains(Key);
       rec.Idx := s.Order.Count;
       s.Order.Add(Key);
       s.Recs.Add(rec);

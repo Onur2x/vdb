@@ -318,6 +318,7 @@ type
     function Update(Key: QWord; const Value: TBytes): Boolean; overload;
     function Update(Key: QWord; Data: PByte; DataLen: Integer): Boolean; overload;
     function Delete(Key: QWord): Boolean;
+    function DeleteWithOld(Key: QWord; out Value: TBytes): Boolean;
     function TryGet(Key: QWord; out Value: TBytes): Boolean;
     function Contains(Key: QWord): Boolean;
     procedure ScanAll(Cb: TVdbHeap.TScanProc);
@@ -1517,6 +1518,13 @@ function TVdbPageEngine.Delete(Key: QWord): Boolean;
 begin
   RequireWritable;
   Result := FHeap.Delete(Key);
+  if Result then SetInTxn(True);
+end;
+
+function TVdbPageEngine.DeleteWithOld(Key: QWord; out Value: TBytes): Boolean;
+begin
+  RequireWritable;
+  Result := FHeap.DeleteWithOld(Key, Value);
   if Result then SetInTxn(True);
 end;
 

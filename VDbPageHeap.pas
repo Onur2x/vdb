@@ -140,6 +140,7 @@ type
     procedure DirGrow;
     procedure DirAdd(K: QWord; const L: TLoc);
     function DirDel(K: QWord): Boolean;
+    procedure DirDelAt(Idx: LongWord);
     procedure DirReset;
     procedure PageMapAdd(PageNo: LongWord; K: QWord);
     procedure PageMapRemove(PageNo: LongWord; K: QWord);
@@ -157,6 +158,8 @@ type
     procedure RestoreOld(Key: QWord; const oldVal: TBytes);
     function ReadCellAt(const L: TLoc; out Key: QWord; out Value: TBytes): Boolean;
     function DeleteAt(const L: TLoc; out FreedPage: Boolean): Boolean;
+    procedure AfterDeleteCell(PageNo: LongWord; empty: Boolean;
+      var FreedPage: Boolean);
     function InsertRaw(Key: QWord; Data: PByte; DataLen: Integer; out L: TLoc): Boolean;
     procedure SpaceHintAdd(PageNo: LongWord);
     procedure SpaceHintScan(MinFree: Integer);
@@ -201,6 +204,8 @@ type
     function Update(Key: QWord; const Value: TBytes): Boolean; overload;
     function Update(Key: QWord; Data: PByte; DataLen: Integer): Boolean; overload;
     function Delete(Key: QWord): Boolean;
+    { Tek dizin aramasi + tek sayfa erisimiyle eski degeri okur ve siler. }
+    function DeleteWithOld(Key: QWord; out Value: TBytes): Boolean;
     function TryGet(Key: QWord; out Value: TBytes): Boolean;
     function Contains(Key: QWord): Boolean;
 
@@ -398,11 +403,17 @@ var
 begin
   Result := False;
   if not DirFind(K, h) then Exit;
-  { Tombstone: silme sirasinda zinciri koparmamak icin 2 = olu. }
-  PageMapRemove(FDir[h].Loc.PageNo, K);
-  FDir[h].Used := 2;
-  Dec(FCount);
+  DirDelAt(h);
   Result := True;
+end;
+
+procedure TVdbHeap.DirDelAt(Idx: LongWord);
+begin
+  if (Idx >= FCap) or (FDir[Idx].Used <> 1) then Exit;
+  { Tombstone: silme sirasinda zinciri koparmamak icin 2 = olu. }
+  PageMapRemove(FDir[Idx].Loc.PageNo, FDir[Idx].Key);
+  FDir[Idx].Used := 2;
+  Dec(FCount);
 end;
 
 procedure TVdbHeap.DirReset;
@@ -1025,29 +1036,34 @@ begin
   end;
   empty := PageLiveCount(P) = 0;
   FStore.Release(L.PageNo, True);
-  if empty and (L.PageNo <> FWritePage) then
+  AfterDeleteCell(L.PageNo, empty, FreedPage);
+  Result := True;
+end;
+
+procedure TVdbHeap.AfterDeleteCell(PageNo: LongWord; empty: Boolean;
+  var FreedPage: Boolean);
+begin
+  if empty and (PageNo <> FWritePage) then
   begin
     { SKILL9 (Fix 9aa): "bos" karari bu oturumun onbellek gorunumunden
       verilir; gorunum WAL ucunun gerisindeyse depo serbest birakmayi
       ERTELER (False). O zaman sayfa heap sayfasi olarak kalir: satirlar
       korunur, yalniz yer sizar. Sayaci/tipi YALNIZ gercek serbest
       birakmada guncelle. }
-    if not FStore.FreePage(L.PageNo) then
-      Exit(True);
+    if not FStore.FreePage(PageNo) then Exit;
     if FHeapPages > 0 then Dec(FHeapPages);
     { P-75: sayfa artik heap degil. ONCEDEN FPageType guncellenmiyordu;
       sayfa freelist'e (trunk'a) dustukten sonra FSpaceHints'teki BAYAT
       ipucu yoluyla GetPage (dogrulamali) okunuyor ve "sihirli sayi bozuk:
       $4656" (trunk imzasi 'VF') hatasi veriyordu (DROP TABLE + buyuk
       batch yeniden uretilebiliyordu: dropbug mod 1). }
-    if L.PageNo < LongWord(Length(FPageType)) then
-      FPageType[L.PageNo] := 0;
+    if PageNo < LongWord(Length(FPageType)) then
+      FPageType[PageNo] := 0;
     FreedPage := True;
   end
   else if not empty then
     { Delik acildi: sonraki yerlesim bu sayfayi doldursun. }
-    SpaceHintAdd(L.PageNo);
-  Result := True;
+    SpaceHintAdd(PageNo);
 end;
 
 function TVdbHeap.InsertRaw(Key: QWord; Data: PByte; DataLen: Integer;
@@ -1642,7 +1658,74 @@ begin
   if not DirFind(Key, idx) then Exit;
   L := FDir[idx].Loc;
   if not DeleteAt(L, freed) then Exit;
-  DirDel(Key);
+  DirDelAt(idx);
+  Result := True;
+end;
+
+function TVdbHeap.DeleteWithOld(Key: QWord; out Value: TBytes): Boolean;
+var
+  idx: LongWord;
+  L: TLoc;
+  P: PVdbPage;
+  d: PByte;
+  dl: Integer;
+  len: LongWord;
+  k: QWord;
+  empty: Boolean;
+  freed: Boolean;
+begin
+  Result := False;
+  SetLength(Value, 0);
+  if not DirFind(Key, idx) then Exit;
+  L := FDir[idx].Loc;
+  if not FStore.GetPage(L.PageNo, P) then Exit;
+  if not PageGetCell(P, L.Slot, d, dl) then
+  begin
+    FStore.Release(L.PageNo, False);
+    Exit;
+  end;
+  if dl < VDB_CELL_HDR then
+  begin
+    FStore.Release(L.PageNo, False);
+    Exit;
+  end;
+  Move(d^, k, 8);
+  if k <> Key then
+  begin
+    FStore.Release(L.PageNo, False);
+    Exit;
+  end;
+  Move((d + 8)^, len, 4);
+  if (len and VDB_OVF_FLAG) <> 0 then
+  begin
+    { Tasma deger: okuma ve silme ayri sayfa erisimleri gerektirir. }
+    FStore.Release(L.PageNo, False);
+    if not TryGet(Key, Value) then Exit;
+    if not Delete(Key) then
+    begin
+      SetLength(Value, 0);
+      Exit;
+    end;
+    Exit(True);
+  end;
+  if len > LongWord(dl - VDB_CELL_HDR) then
+  begin
+    FStore.Release(L.PageNo, False);
+    Exit;
+  end;
+  SetLength(Value, len);
+  if len > 0 then
+    Move((d + VDB_CELL_HDR)^, Value[0], len);
+  if not PageDeleteCell(P, L.Slot) then
+  begin
+    FStore.Release(L.PageNo, False);
+    SetLength(Value, 0);
+    Exit;
+  end;
+  empty := PageLiveCount(P) = 0;
+  FStore.Release(L.PageNo, True);
+  DirDelAt(idx);
+  AfterDeleteCell(L.PageNo, empty, freed);
   Result := True;
 end;
 
