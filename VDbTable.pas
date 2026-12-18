@@ -10693,6 +10693,7 @@ type
   TPkBuildCtx = record
     TableName: string;
     TableId: Word;
+    HashPrefix: QWord;
     ColCnt: Integer;
     FType: TByteArray;      // peek yazi tamponlari — BIR KEZ ayrilir
     FOff, FLen: TIntArray;  // (TryStreamAgg deseniyle ayni)
@@ -10723,9 +10724,22 @@ begin
     Exit(False);
   end;
   if tid <> ctx.TableId then Exit;           // diger tablo / etiketsiz
-  if VDbHashKey(ctx.TableName, pk) <> Key then
+  if (Length(pk) > 0) and VDbIsPureAscii(pk) then
   begin
-    ctx.Bail := True;                        // carpisma: eski yol raise eder
+    if VDbHashKeyBytes(ctx.HashPrefix, PByte(@pk[1]), Length(pk)) <> Key then
+    begin
+      ctx.Bail := True;                      // carpisma: eski yol raise eder
+      Exit(False);
+    end;
+  end
+  else if (Length(pk) = 0) and
+    (VDbHashKeyBytes(ctx.HashPrefix, nil, 0) = Key) then
+  begin
+    { bos pk: hash esit }
+  end
+  else if VDbHashKey(ctx.TableName, pk) <> Key then
+  begin
+    ctx.Bail := True;
     Exit(False);
   end;
   if ctx.N >= ctx.Cap then
@@ -10759,6 +10773,7 @@ var
 begin
   ctx.TableName := T.Name;
   ctx.TableId := T.TableId;
+  ctx.HashPrefix := VDbHashKeyPrefix(T.Name);
   ctx.ColCnt := Length(T.Cols);
   SetLength(ctx.FType, ctx.ColCnt);
   SetLength(ctx.FOff, ctx.ColCnt);

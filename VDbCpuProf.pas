@@ -26,11 +26,11 @@ uses
 
 function CpuProfNow: Int64;
 var
-  c, e, k, u: TFileTime;
+  c, f: Int64;
 begin
-  GetProcessTimes(GetCurrentProcess, c, e, k, u);
-  Result := (Int64(k.dwHighDateTime) shl 32 + k.dwLowDateTime +
-             Int64(u.dwHighDateTime) shl 32 + u.dwLowDateTime) div 10;
+  QueryPerformanceCounter(c);
+  QueryPerformanceFrequency(f);
+  Result := (c div f) * 1000000 + ((c mod f) * 1000000) div f;
 end;
 
 procedure CpuProfDump;
