@@ -450,6 +450,10 @@ type
       FBusyMs: Integer;
       FOnSpill: TVdbPageSpillProc;
       FOnMiss: TVdbPageMissProc;
+      { OnMiss'in getirdigi pending imajin islem isareti (engine OnMiss
+        doldurur). LoadFrame yalniz guncel isleme ait imaji commit setine
+        ekler; onceki commit'lerden gelen imaj zaten WAL'dedir. }
+      FOnMissMark: LongWord;
       { SKILL9 (Fix 9aa): serbest birakma guvenlik kancasi (bkz. tip). }
       FOnFreeSafe: TVdbFreeSafeFunc;
       { SKILL9 (Fix 9aa): gorunum WAL ucunun gerisindeyken ertelenen
@@ -940,6 +944,9 @@ type
 
     { Onbellekte bulunmayan sayfa icin alternatif kaynak (WAL tamponu). }
     property OnMiss: TVdbPageMissProc read FOnMiss write FOnMiss;
+
+    { OnMiss'in kaynagi olan pending imajin TxnMark degeri. }
+    property OnMissMark: LongWord read FOnMissMark write FOnMissMark;
 
     { SKILL9 (Fix 9aa): serbest birakma oncesi guvenlik denetimi. }
     property OnFreeSafe: TVdbFreeSafeFunc read FOnFreeSafe write FOnFreeSafe;
@@ -4071,6 +4078,7 @@ function TVDbPageStore.LoadFrame(PageNo: LongWord; AImage: PVdbPage): Integer;
 var
   idx: Integer;
   fromPending: Boolean;
+  curTxnImage: Boolean;
   roP: PVdbPage;
 begin
   idx := PickVictim;
@@ -4114,6 +4122,7 @@ begin
     Exit(idx);
   end;
   fromPending := False;
+  curTxnImage := False;
   if (FRoPages <> nil) and FRoPages.TryGetValue(PageNo, roP) then
   begin
     { v3.2 salt-okunur: imaj WAL'den geldi, diskte olmayabilir. }
@@ -4126,6 +4135,7 @@ begin
       veri dosyasinda HENUZ yok: cerceve kirli isaretlenmezse checkpoint
       onu atlar ve WAL budanir -> sayfa kaybolur. }
     fromPending := True;
+    curTxnImage := (FOnMissMark = FTxnId);
   end
   else
   begin
@@ -4157,11 +4167,16 @@ begin
   { v3.1: pending'den gelen imaj WAL'de olmayabilir (tahliye commit'ten
     ONCE olduysa). Mark'i guncel islem yap ki bir sonraki Commit onu yazsin;
     gereksiz yazim zararsiz, atlanan yazim VERI KAYBI olurdu. }
+  { Onceki commit'lerden gelen pending/FRoPages imaji WAL'de zaten vardir;
+    TxnMark=0 ile commit setine katilmaz (yalniz checkpoint Flush'i
+    dosyaya yazar). Yalniz guncel islemde tahliye edilmis imaj (Mark=FTxnId)
+    guncel commit'e girer. Aksi halde tam tarama/okuma tum sayfalari
+    kirletip her commit'te WAL'e yeniden yaziyordu. }
   if FReadOnly then FFrames[idx].TxnMark := 0
-  else if fromPending then
+  else if curTxnImage then
   begin
     FFrames[idx].TxnMark := FTxnId;
-    { P-54: pending'den gelen imaj da kirli listeye girer. }
+    { P-54: guncel islemden gelen pending imaji kirli listeye girer. }
     if FTxnDirtyCount >= Length(FTxnDirty) then
       SetLength(FTxnDirty, FTxnDirtyCount * 2 + 8);
     FTxnDirty[FTxnDirtyCount] := idx;

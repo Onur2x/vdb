@@ -1434,6 +1434,7 @@ var
 begin
   i := PendingIndex(PageNo);
   if i < 0 then Exit(False);
+  FStore.OnMissMark := FPending[i].Mark;
   Move(FPending[i].Data^, P^, VDB_PAGE_SIZE);
   { DIKKAT: imaj artik cercevede; pending'deki kopya BAYAT. Kalirsa
     Checkpoint onu daha yeni cerceve imajinin uzerine yazar (veri kaybi).
