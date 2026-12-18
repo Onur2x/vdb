@@ -12529,6 +12529,7 @@ var
   took: Boolean;        // SKILL22 P4: toplu insa kumesi tutucuya gecti mi
 
 begin
+  took := False;  // SO5: FDiskIdx yoksa ApplyOpsToDisk hic cagrilmaz; ilk deger sart
   FIdxCs.Enter;   // B-02
   try
   if not FIdxOps.TryGetValue(k, ops) then Exit;
