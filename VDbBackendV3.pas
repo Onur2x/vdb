@@ -4565,7 +4565,13 @@ var
   sid: Cardinal;
   gotSer: Boolean;
   gotReserve: Boolean;
+{$IFDEF CPUPROF}
+  pb0: Int64;
+{$ENDIF}
 begin
+{$IFDEF CPUPROF}
+  pb0 := CpuProfNow;
+{$ENDIF}
   RequireWritable;
   sid := VdbBackendSessionId;
   FEng.Store.NoteEv(Format('bb:giris sid=%d kume=%d', [Int64(sid), FSets.Count]));
@@ -4646,6 +4652,9 @@ begin
     if gotReserve then FEng.Store.ReleaseWriteHold;
     raise;
   end;
+{$IFDEF CPUPROF}
+  CP[17] := CP[17] + (CpuProfNow - pb0);
+{$ENDIF}
 end;
 
 procedure TVdbBackendV3.CommitBatch;
@@ -4696,6 +4705,7 @@ var
   cleanupErr: string;
 {$IFDEF CPUPROF}
   p0, p1, p2, p3, p4, p5, p6, p7, p8, p9: Int64;
+  pA, pB: Int64;
 {$ENDIF}
 begin
 {$IFDEF CPUPROF}
@@ -4748,9 +4758,15 @@ begin
     s.Reserved := True;
     holdHeld := True;
   end;
+{$IFDEF CPUPROF}
+  pA := CpuProfNow; CP[10] := CP[10] + (pA - p0);
+{$ENDIF}
   VDbSyncProbe('cm:engcs-bekliyor');
   FEngCs.Enter;
   engcsHeld := True;
+{$IFDEF CPUPROF}
+  pB := CpuProfNow; CP[11] := CP[11] + (pB - pA); pA := pB;
+{$ENDIF}
   VDbSyncProbe('cm:engcs-alindi');
   FEng.Store.NoteEv('cm:enter');
   { R2-C-2: yeni commit denemesi onceki teshis metnini temizler. FEngCs
@@ -4761,6 +4777,9 @@ begin
     uzun bir islem okuyuculari bloklamaz (olculdu: 2 sn'lik islem
     sirasinda 20 okuma, en yuksek gecikme tek haneli ms). }
   FEng.Store.AcquireDataWrite;
+{$IFDEF CPUPROF}
+  pB := CpuProfNow; CP[12] := CP[12] + (pB - pA); pA := pB;
+{$ENDIF}
   FEng.Store.NoteEv('cm:dw');
   FEng.Store.Trace('commit:body');
   try
@@ -4829,6 +4848,9 @@ begin
       SnapCapture(s);
     end;
     FInApply := True;
+{$IFDEF CPUPROF}
+    pB := CpuProfNow; CP[13] := CP[13] + (pB - pA); pA := pB;
+{$ENDIF}
     try
       ApplyBatch;
     finally
@@ -4837,6 +4859,9 @@ begin
         yazilan satirlar icin sayac tutarli kalsin. }
       FlushTagRun;
     end;
+{$IFDEF CPUPROF}
+    pB := CpuProfNow; CP[14] := CP[14] + (pB - pA); pA := pB;
+{$ENDIF}
     applied := True;
     FEng.Store.NoteEv('cm:applied');
     { v3.41 / SKILL3 12.1 (olculdu: disk_full DF8c): parti ici etiket
@@ -4867,7 +4892,8 @@ begin
     ReleaseSet(s);
     s := nil;
 {$IFDEF CPUPROF}
-    p1 := CpuProfNow; CP[0] := CP[0] + (p1 - p0);   // hazirlik+kilit+uygulama
+    pB := CpuProfNow; CP[15] := CP[15] + (pB - pA);
+    p1 := pB; CP[0] := CP[0] + (p1 - p0);   // hazirlik+kilit+uygulama
 {$ENDIF}
     if FDirty then
     begin
@@ -4953,11 +4979,17 @@ begin
       end;
     end;
   finally
+{$IFDEF CPUPROF}
+    pB := CpuProfNow;
+{$ENDIF}
     FEng.Store.Trace('commit:rel');
     FEng.Store.ReleaseDataWrite;
     FEng.Store.Trace('commit:reldone');
     FEngCs.Leave;
     engcsHeld := False;
+{$IFDEF CPUPROF}
+    CP[16] := CP[16] + (CpuProfNow - pB);
+{$ENDIF}
   end;
 {$IFDEF CPUPROF}
   p1 := CpuProfNow;
@@ -5250,6 +5282,7 @@ begin
   end;
 {$IFDEF CPUPROF}
   CP[5] := CP[5] + (CpuProfNow - p2);
+  CP[18] := CP[18] + (CpuProfNow - p0);
 {$ENDIF}
 end;
 

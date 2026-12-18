@@ -12,7 +12,7 @@ interface
 {$IFDEF CPUPROF}
 function CpuProfNow: Int64;
 var
-  CP: array[0..9] of Int64;
+  CP: array[0..31] of Int64;
   CPN: Int64 = 0;
 
 procedure CpuProfDump;
@@ -37,14 +37,19 @@ procedure CpuProfDump;
 var
   i: Integer;
 const
-  NM: array[0..9] of string = ('hazirlik+kilit+uygulama', 'wal', 'gunluk',
+  NM: array[0..32] of string = ('hazirlik+kilit+uygulama', 'wal', 'gunluk',
     'checkpoint', 'fsync', 'birakis', 'motor:frame', 'motor:wal',
-    'motor:end', 'motor:atla');
+    'motor:end', 'motor:atla',
+    'cm:hold', 'cm:engcs', 'cm:datawrite', 'cm:pre-apply', 'cm:apply',
+    'cm:post-apply', 'cm:release', 'bb:toplam', 'cm:toplam', 'cm:diger',
+    'adw:unlock', 'adw:lockex', 'adw:identity', 'adw:refresh', 'adw:cs',
+    'bb:hold', 'bb:refreshforeign', 'bb:engcs', 'bb:set', 'bb:gen',
+    'd29', 'd30', 'd31');
 begin
   WriteLn('--- CPUPROF (us/commit, N=', CPN, ') ---');
   if CPN = 0 then Exit;
-  for i := 0 to 9 do
-    if CP[i] <> 0 then
+  for i := 0 to 32 do
+    if (i <= High(CP)) and (CP[i] <> 0) then
       WriteLn(Format('%-26s: %8.2f', [NM[i], CP[i] / CPN]));
 end;
 {$ENDIF}

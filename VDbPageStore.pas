@@ -32,7 +32,8 @@ interface
 
 uses
   SysUtils, Classes, DateUtils, Generics.Collections, VDbCrc32, VDbPage, VDbSync,
-  {$IFDEF WINDOWS}Windows,{$ENDIF} VDbCrypt, VDbPageCrypto, VDbParallel, VDbErr;
+  {$IFDEF WINDOWS}Windows,{$ENDIF} VDbCrypt, VDbPageCrypto, VDbParallel, VDbErr
+  {$IFDEF CPUPROF}, VDbCpuProf{$ENDIF};
 
 const
   VDB_FILE_MAGIC   = $33424456;   // 'VDB3' (little endian)
@@ -373,6 +374,12 @@ type
         FSigFileIdOk = False ise kimlik bilinmiyor (yok sayilir). }
       FSigFileId: QWord;
       FSigFileIdOk: Boolean;
+      { H28: Windows dizin degisiklik bildirimi (0 = kurulamadi; o halde
+        her kontrolde tam VDbFileIdentity calisir). Yalniz Windows'ta
+        kullanilir; dosya adi degismedikce kimlik sorgusu atlanir. }
+{$IFDEF WINDOWS}
+      FDirNotify: THandle;
+{$ENDIF}
       { P-58c: TEK SURECLI ERISIM. True ise AcquireWrite/ReleaseWrite dosya
         kilidi syscall'larini TAMAMEN atlar (LockReserve + LockExclusive +
         UnlockGen + UnlockStream + RefreshIfStaleForce + BumpGen). Tek surec
@@ -556,6 +563,9 @@ type
       Baska bir surec VACUUM/Compact/Restore/Rekey ile dosyayi degistirdiyse
       (Unix'te acik fd eski inode'a bagli kalir) fail-closed hata verir. }
     procedure EnsureFileIdentity;
+    { H28: Windows dizin bildirimi kur/birak (yalniz Windows'ta etkin). }
+    procedure ArmDirNotify;
+    procedure DropDirNotify;
     { v3.18 DUZELTME — VERI BUTUNLUGU: tazelemeyi VERI dosyasinin tam kilidi
       altinda yapar, sonra kilidi birakir (islemin goruntusu yine sabit
       degildir; yalniz bu okuma penceresi korunur). Rezervasyon (.gen) kilidi
@@ -1495,6 +1505,7 @@ begin
   except
     { yikici hata firlatmaz }
   end;
+  DropDirNotify;
   if FRoPages <> nil then
   begin
     for p in FRoPages.Values do
@@ -2182,6 +2193,43 @@ begin
   end;
 end;
 
+procedure TVDbPageStore.DropDirNotify;
+begin
+{$IFDEF WINDOWS}
+  if FDirNotify <> 0 then
+  begin
+    Windows.FindCloseChangeNotification(FDirNotify);
+    FDirNotify := 0;
+  end;
+{$ENDIF}
+end;
+
+procedure TVDbPageStore.ArmDirNotify;
+{$IFDEF WINDOWS}
+var
+  dirA: string;
+  cp: UINT;
+  ws: WideString;
+  n: Integer;
+{$ENDIF}
+begin
+{$IFDEF WINDOWS}
+  DropDirNotify;
+  dirA := ExtractFileDir(FPath);
+  if dirA = '' then Exit;
+  cp := DefaultSystemCodePage;
+  if cp = CP_ACP then cp := GetACP;
+  n := MultiByteToWideChar(cp, 0, PAnsiChar(dirA), Length(dirA), nil, 0);
+  SetLength(ws, n);
+  if n > 0 then
+    MultiByteToWideChar(cp, 0, PAnsiChar(dirA), Length(dirA),
+      PWideChar(ws), n);
+  FDirNotify := FindFirstChangeNotificationW(PWideChar(ws), False,
+    FILE_NOTIFY_CHANGE_FILE_NAME or FILE_NOTIFY_CHANGE_DIR_NAME);
+  if FDirNotify = INVALID_HANDLE_VALUE then FDirNotify := 0;
+{$ENDIF}
+end;
+
 procedure TVDbPageStore.EnsureFileIdentity;
 var
   id: QWord;
@@ -2194,8 +2242,24 @@ begin
     Kimlik bilinmiyorsa (dosya silinmis / stat hatasi) yok sayilir: bu
     durumda zaten eski davranis gecerli, ek bir yanlis-pozitif uretmeyiz. }
   if (FStream = nil) or (not FSigFileIdOk) then Exit;
+{$IFDEF WINDOWS}
+  { H28 (olculen: yol basina taze CreateFileW+GetFileInformationByHandle
+    ~35 us/commit; autokommit INSERT'in ~%46'si): dizin degisiklik
+    bildirimi kuruluysa ve dizinde ad degisikligi OLMADIYSA kimlik
+    sorgusu atlanir. Rename/unlink/create her zaman bildirim uretir ->
+    supheli durumda tam VDbFileIdentity calisir (fail-closed ayni). }
+  if FDirNotify <> 0 then
+  begin
+    if WaitForSingleObject(FDirNotify, 0) = WAIT_TIMEOUT then Exit;
+    ArmDirNotify;   // yeniden kur; asagidaki tam denetim dogrular
+  end;
+{$ENDIF}
   if not VDbFileIdentity(FPath, id) then Exit;
-  if id = FSigFileId then Exit;
+  if id = FSigFileId then
+  begin
+    ArmDirNotify;
+    Exit;
+  end;
   raise EVdbPageStore.Create(
     'veritabani dosyasi degistirildi (baska bir surec VACUUM/Compact/' +
     'Restore/Rekey yapti): ' + FPath + ' — bu oturum eski dosyaya bagli; ' +
@@ -3073,7 +3137,14 @@ begin
 end;
 
 procedure TVDbPageStore.AcquireDataWrite;
+{$IFDEF CPUPROF}
+var
+  pA, pB: Int64;
+{$ENDIF}
 begin
+{$IFDEF CPUPROF}
+  pA := CpuProfNow;
+{$ENDIF}
   if FStream = nil then
     raise EVdbPageStore.Create('kapali veritabani: yazma kilidi alinamaz');
   if FReadOnly then
@@ -3100,6 +3171,9 @@ begin
       FLocked := False;
     end;
     Trace('dataw:ex');
+{$IFDEF CPUPROF}
+    pB := CpuProfNow; CP[23] := CP[23] + (pB - pA);
+{$ENDIF}
     { R-40: LockExclusive mesgulde istisna atarsa paylasimli kilit yukarida
       birakilmis, FReadDepth ise hala okuyucu sahipligini gosteriyor olurdu;
       sonraki ReleaseRead derinlik>0 sanip kilidi hic birakamaz ve okumalar
@@ -3109,6 +3183,9 @@ begin
       istisna atilmaz cunku asil nedeni (mesgul/kimlik hatasi) maskelerdi. }
     try
       LockExclusive;
+{$IFDEF CPUPROF}
+      pA := CpuProfNow; CP[20] := CP[20] + (pA - pB);
+{$ENDIF}
     except
       if FReadDepth > 0 then
       begin
@@ -3132,7 +3209,13 @@ begin
         kaybolurdu. AcquireWrite/AcquireRead/AcquireWriteHold ile ayni sira:
         once EnsureFileIdentity, sonra RefreshIfStaleForce. }
       EnsureFileIdentity;
+{$IFDEF CPUPROF}
+      pB := CpuProfNow; CP[22] := CP[22] + (pB - pA); pA := pB;
+{$ENDIF}
       RefreshIfStaleForce;
+{$IFDEF CPUPROF}
+      pB := CpuProfNow; CP[21] := CP[21] + (pB - pA);
+{$ENDIF}
     except
       VDbUnlockStream(FStream);
       FLockedExcl := False;
@@ -3255,6 +3338,7 @@ begin
     { v3.63 (SKILL5 7.1): ACILAN FIZIKSEL DOSYANIN KIMLIGI saklanir; her
       kilit alisinda karsilastirilir (bkz. EnsureFileIdentity). }
     FSigFileIdOk := VDbFileIdentity(FPath, FSigFileId);
+    ArmDirNotify;
     FLockedShared := False;
     FLockedExcl := False;
     FLocked := False;
@@ -3587,6 +3671,7 @@ begin
         rezervasyon ALINMADAN yazma yoluna girilir (sayac sizintisi). }
       FHoldDepth := 0;
       FHoldOwner := 0;
+      DropDirNotify;
     end;
   finally
     DropCache;
@@ -3615,6 +3700,7 @@ begin
   FHoldDepth := 0;
   { R-43: sahiplik etiketi de kapanista temizlenir. }
   FHoldOwner := 0;
+  DropDirNotify;
   FMetaDirty := False;
   DropCache;
   FreeIndexClear;

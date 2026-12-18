@@ -1101,6 +1101,13 @@ begin
     VDbNoteOpenStream(Result.Handle, APath, 'probe');
 end;
 
+{$IFDEF WINDOWS}
+threadvar
+  GFileIdCachePath: string;
+  GFileIdCacheW: WideString;
+  GFileIdCacheCp: UINT;
+{$ENDIF}
+
 function VDbFileIdentity(const APath: string; out AId: QWord): Boolean;
 {$IFDEF WINDOWS}
 var
@@ -1117,14 +1124,22 @@ begin
   AId := 0;
   {$IFDEF WINDOWS}
   { Yalniz oznitelik okuma; paylasim modu herkese acik (kimlik sormak
-    dosyayi kilitlememeli). }
+    dosyayi kilitlememeli). H28: yol→UTF-16 donusumu threadvar onbellekte
+    (ayni dosya her commit'te yeniden cevrilmez); kimlik yine yol uzerinden
+    taze acilir — baska surec dosyayi degistirmisse yakalanir. }
   cp := DefaultSystemCodePage;
   if cp = CP_ACP then cp := GetACP;
-  n := MultiByteToWideChar(cp, 0, PAnsiChar(APath), Length(APath), nil, 0);
-  SetLength(ws, n);
-  if n > 0 then
-    MultiByteToWideChar(cp, 0, PAnsiChar(APath), Length(APath),
-      PWideChar(ws), n);
+  if (GFileIdCachePath <> APath) or (GFileIdCacheCp <> cp) then
+  begin
+    n := MultiByteToWideChar(cp, 0, PAnsiChar(APath), Length(APath), nil, 0);
+    SetLength(GFileIdCacheW, n);
+    if n > 0 then
+      MultiByteToWideChar(cp, 0, PAnsiChar(APath), Length(APath),
+        PWideChar(GFileIdCacheW), n);
+    GFileIdCachePath := APath;
+    GFileIdCacheCp := cp;
+  end;
+  ws := GFileIdCacheW;
   h := CreateFileW(PWideChar(ws), $0080 { FILE_READ_ATTRIBUTES },
     FILE_SHARE_READ or FILE_SHARE_WRITE or FILE_SHARE_DELETE, nil,
     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
