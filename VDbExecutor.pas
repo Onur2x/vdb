@@ -6714,7 +6714,7 @@ begin
          (ci = Td.PkIndex) and
          (op = sboEq) then
       begin
-        if FT.ReadRowEx(Td.Name, pkVal, oneRow, oneNulls) then
+        if FT.ReadRowExT(Td, pkVal, oneRow, oneNulls) then
         begin
           FCurNulls := oneNulls;
           if RowMatches(WhereClause, oneRow, ColNames, ColTypes) then
@@ -6772,7 +6772,7 @@ begin
             for n := 0 to TSqlInNode(conj[i]).List.Count - 1 do
             begin
               if not VdbInConstText(TSqlInNode(conj[i]).List[n], pkVal) then Continue;
-              if FT.ReadRowEx(Td.Name, pkVal, oneRow, oneNulls) then
+              if FT.ReadRowExT(Td, pkVal, oneRow, oneNulls) then
               begin
                 Pks[ci] := pkVal;
                 Rows[ci] := oneRow;
@@ -7064,7 +7064,7 @@ begin
           SetLength(FNarrowNulls[n], 0);
           Inc(n);
         end
-        else if FT.ReadRowEx(Td.Name, e[i].Pk, oneRow, oneNulls) then
+        else if FT.ReadRowExT(Td, e[i].Pk, oneRow, oneNulls) then
         begin
           Pks[n] := e[i].Pk;
           Rows[n] := oneRow;
@@ -22615,6 +22615,7 @@ var
   colTypes: TByteArray;
   i, j, ci, setIdx, rCount: Integer;
   k: Integer;
+  assignIdx: TIntArray;
   o1, o2: string;
   newVals: TStrArray;
   allColNames: TStrArray;
@@ -23031,13 +23032,24 @@ begin
   // kolonu guncellerken bile cocuk satirlari SILINIYORDU. Satir mantigi
   // TVTableDb.UpdateRowInPlace'e tasindi (UpdateWhere ile ortak).
   // Ayrica PK kolonu SET edilemez (satir anahtari degismez).
+  // H26: SET hedef kolon indeksleri bir kez cozulur (satir basina SameText yok).
+  SetLength(assignIdx, Stmt.Assignments.Count);
   for j := 0 to Stmt.Assignments.Count - 1 do
+  begin
+    assignIdx[j] := -1;
     for setIdx := 0 to High(colNames) do
       if SameText(colNames[setIdx], Stmt.Assignments[j].ColName) then
+      begin
+        assignIdx[j] := setIdx;
         // F2-22: PkIndex<0 ise PK tanimlanmamis; koruma yok.
         if (td.PkIndex >= 0) and (setIdx = td.PkIndex) then
           raise EVDbException.Create(ecUnsupported,
             'UPDATE: PK kolonu guncellenemez: ' + colNames[setIdx]);
+        Break;
+      end;
+  end;
+  // H26: newVals dizisi satirlar arasinda yeniden kullanilir.
+  SetLength(newVals, Length(td.Cols));
 
   // Tetikleyici / RLS meta verisi UPDATE boyunca degismez: bir kez bak,
   // yoksa satir basina FireTriggers + Rls* cagrisini tamamen atla (sicak yol).
@@ -23057,7 +23069,6 @@ begin
         if (not isExact) and (not RowMatches(Stmt.WhereClause, allRows[i], colNames, colTypes)) then Continue;
         // R-19: gorunmeyen satir guncellenemez (USING)
         if hasRls and not RlsRowVisible(Stmt.Table, 3, allRows[i], colNames, colTypes) then Continue;
-        SetLength(newVals, Length(td.Cols));
         for j := 0 to High(td.Cols) do newVals[j] := allRows[i][j];
         // F-49 (2c): eski satirin maskesi yeni maskeye tasinir; SET edilen
         // kolonlar EvalExpr'in FLastNull sonucuyla guncellenir.
@@ -23074,10 +23085,7 @@ begin
           SetLength(newMask, 0);
         for j := 0 to Stmt.Assignments.Count - 1 do
         begin
-          ci := -1;
-          for setIdx := 0 to High(colNames) do
-            if SameText(colNames[setIdx], Stmt.Assignments[j].ColName) then
-            begin ci := setIdx; Break; end;
+          ci := assignIdx[j];
           if ci >= 0 then
           begin
             newVals[ci] := EvalExpr(TSqlExprNode(Stmt.Assignments[j].Expr), allRows[i], colNames, colTypes);
@@ -23096,12 +23104,12 @@ begin
         if nullOk then
         begin
           if i < Length(allNulls) then
-            updOk := FT.UpdateRowInPlace(Stmt.Table, pks[i], newVals, allRows[i], newMask, allNulls[i])
+            updOk := FT.UpdateRowInPlaceT(td, pks[i], newVals, allRows[i], newMask, allNulls[i])
           else
-            updOk := FT.UpdateRowInPlace(Stmt.Table, pks[i], newVals, allRows[i], newMask, nil);
+            updOk := FT.UpdateRowInPlaceT(td, pks[i], newVals, allRows[i], newMask, nil);
         end
         else
-          updOk := FT.UpdateRowInPlace(Stmt.Table, pks[i], newVals, allRows[i]);
+          updOk := FT.UpdateRowInPlaceT(td, pks[i], newVals, allRows[i]);
         if updOk then
         begin
           Inc(rCount);
@@ -23148,7 +23156,6 @@ begin
       if (not isExact) and (not RowMatches(Stmt.WhereClause, allRows[i], colNames, colTypes)) then Continue;
       // R-19: gorunmeyen satir guncellenemez (USING)
       if hasRls and not RlsRowVisible(Stmt.Table, 3, allRows[i], colNames, colTypes) then Continue;
-      SetLength(newVals, Length(td.Cols));
       for j := 0 to High(td.Cols) do newVals[j] := allRows[i][j];
       // F-49 (2c): eski satirin maskesi yeni maskeye tasinir; SET edilen
       // kolonlar EvalExpr'in FLastNull sonucuyla guncellenir.
@@ -23165,10 +23172,7 @@ begin
         SetLength(newMask, 0);
       for j := 0 to Stmt.Assignments.Count - 1 do
       begin
-        ci := -1;
-        for setIdx := 0 to High(colNames) do
-          if SameText(colNames[setIdx], Stmt.Assignments[j].ColName) then
-          begin ci := setIdx; Break; end;
+        ci := assignIdx[j];
         if ci >= 0 then
         begin
           newVals[ci] := EvalExpr(TSqlExprNode(Stmt.Assignments[j].Expr), allRows[i], colNames, colTypes);
@@ -23187,12 +23191,12 @@ begin
       if nullOk then
       begin
         if i < Length(allNulls) then
-          updOk := FT.UpdateRowInPlace(Stmt.Table, pks[i], newVals, allRows[i], newMask, allNulls[i])
+          updOk := FT.UpdateRowInPlaceT(td, pks[i], newVals, allRows[i], newMask, allNulls[i])
         else
-          updOk := FT.UpdateRowInPlace(Stmt.Table, pks[i], newVals, allRows[i], newMask, nil);
+          updOk := FT.UpdateRowInPlaceT(td, pks[i], newVals, allRows[i], newMask, nil);
       end
       else
-        updOk := FT.UpdateRowInPlace(Stmt.Table, pks[i], newVals, allRows[i]);
+        updOk := FT.UpdateRowInPlaceT(td, pks[i], newVals, allRows[i]);
       if updOk then
       begin
         Inc(rCount);

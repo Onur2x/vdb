@@ -614,6 +614,9 @@ type
     // cagri aninda kopyaladigi (batch: ValBuf; non-batch: sayfaya Move)
     // icin tampon guvenle paylasilir. Kapasite hic kucultulmez.
     FEncBuf: TBytes;
+    // H26: okuma/guncelleme/silme sicak yolunda tablo+pk hash onbellegi.
+    FKeyPrefixName: string;
+    FKeyPrefixVal: QWord;
     // P-26: batch'te vals dizi on-tahsisi — SetLength atlanir.
     FBatchVals: TStrArray;
     // G/1 (2026-10-29): toplu eklemede duplicate check atlama. Her satirda
@@ -842,6 +845,7 @@ type
       const Nulls: TNulArr = nil);
     // F-41: baska oturumun satir kilidi bu yazmayi engelliyor mu?
     procedure CheckRowWritable(const Table, Pk: string);
+    function FastKeyHash(const T: TTableDef; const Pk: string): QWord;
     // ON DELETE/ON UPDATE degistirilebilir mi? (ALTER ile degismez)
     procedure SetFkAction(const Table, Column, RefTable: string;
       const OnEvent, Action: string);
@@ -1040,6 +1044,9 @@ type
       True ise Vals[i] NULL'dur. Maske her zaman kolon sayisi kadardir. }
     function ReadRowEx(const Table: string; const Pk: string;
       out Vals: TStrArray; out Nulls: TNulArr): Boolean;
+    // H26: tablo tanimi hazirken GetTable/VDbNorm atlanir.
+    function ReadRowExT(const T: TTableDef; const Pk: string;
+      out Vals: TStrArray; out Nulls: TNulArr): Boolean;
     // DELETE/UPDATE icin WHERE'i tam tarama yapmadan daraltmayi dener:
     // PK nokta aramasi (O(1)) veya indeks dilimi. False -> tam tarama.
     function CandidatePks(const T: TTableDef; const Groups: TWhereGroups;
@@ -1095,6 +1102,10 @@ type
     // eskisi gibi satir okunur. UPDATE hizli yolu ve genel yol bunu
     // kullanir: satir zaten eldeyken tekrar diskten cozmek israftir.
     function UpdateRowInPlace(const Table: string; const Pk: string;
+      const SrcVals: TStrArray; PreReadVals: TStrArray = nil;
+      const NewNulls: TNulArr = nil; const PreReadNulls: TNulArr = nil): Boolean;
+    // H26: tablo tanimi hazirken GetTable/VDbNorm atlanir.
+    function UpdateRowInPlaceT(const ATable: TTableDef; const Pk: string;
       const SrcVals: TStrArray; PreReadVals: TStrArray = nil;
       const NewNulls: TNulArr = nil; const PreReadNulls: TNulArr = nil): Boolean;
     { v3.71 / SKILL6 03 (F-49, 2c): UpdateRowInPlace + NULL maskesi.
@@ -1497,6 +1508,9 @@ procedure VDbUnregisterDeferredTv(ATv: TVTableDb);
   procedure TableProfReset;
   procedure TableProfUs(out TblUs, MapUs, ChkUs, WrUs, EncUs: Double;
     out N: Int64);
+  procedure UpdateProfReset;
+  procedure UpdateProfUs(out TblUs, GetUs, GenUs, SetUs, ChkUs, FkUs,
+    EncUs, PutUs, IdxUs: Double; out N: Int64);
 {$ENDIF}
 
 implementation
@@ -1618,6 +1632,8 @@ var
   TPWr: Int64 = 0;    // EncodeRowInto + PutPtr
   TPEnc: Int64 = 0;   // EncodeRowInto (ayri; PutPtr = TPWr - TPEnc)
   TPN: Int64 = 0;
+  { UPDATE satir yolu alt zamanlari (APPLPROF). }
+  UPTbl, UPGet, UPGen, UPSet, UPChk, UPFk, UPEnc, UPPut, UPIdx, UPN: Int64;
   TPFreqTsc: Double = 0;   // dongu/us (kalibrasyon)
 
 procedure CalibTsc;
@@ -1657,6 +1673,28 @@ begin
   WrUs := TPWr / TPFreqTsc;
   EncUs := TPEnc / TPFreqTsc;
   N := TPN;
+end;
+
+procedure UpdateProfReset;
+begin
+  UPTbl := 0; UPGet := 0; UPGen := 0; UPSet := 0; UPChk := 0;
+  UPFk := 0; UPEnc := 0; UPPut := 0; UPIdx := 0; UPN := 0;
+end;
+
+procedure UpdateProfUs(out TblUs, GetUs, GenUs, SetUs, ChkUs, FkUs,
+  EncUs, PutUs, IdxUs: Double; out N: Int64);
+begin
+  if TPFreqTsc = 0 then CalibTsc;
+  TblUs := UPTbl / TPFreqTsc;
+  GetUs := UPGet / TPFreqTsc;
+  GenUs := UPGen / TPFreqTsc;
+  SetUs := UPSet / TPFreqTsc;
+  ChkUs := UPChk / TPFreqTsc;
+  FkUs := UPFk / TPFreqTsc;
+  EncUs := UPEnc / TPFreqTsc;
+  PutUs := UPPut / TPFreqTsc;
+  IdxUs := UPIdx / TPFreqTsc;
+  N := UPN;
 end;
 {$ENDIF}
 
@@ -1723,9 +1761,11 @@ var
   k: string;
 begin
   Result := 0;
-  k := RowLockKeyOf(Table, Pk);
   FRowLockCs.Enter;
   try
+    // H26: kilit tablosu bosken anahtar string'i hic uretilmez.
+    if FRowLocks.Count = 0 then Exit;
+    k := RowLockKeyOf(Table, Pk);
     if not FRowLocks.TryGetValue(k, Result) then Result := 0;
   finally
     FRowLockCs.Leave;
@@ -14978,7 +15018,7 @@ begin
   CheckRowWritable(t.Name, Pk);
   CheckRestrict(t, Vals, 'DELETE', '');
   IdxDelRow(t, Vals, Pk, -1);
-  Result := FKvB.Delete(VDbHashKey(t.Name, Pk));
+  Result := FKvB.Delete(FastKeyHash(t, Pk));
 end;
 
 function TVTableDb.Delete(const Table: string; const Pk: string): Boolean;
@@ -14991,7 +15031,7 @@ begin
   if not ReadRow(t.Name, Pk, vals) then Exit(False);
   CheckRestrict(t, vals, 'DELETE', '');
   IdxDelRow(t, vals, Pk, -1);
-  Result := FKvB.Delete(VDbHashKey(t.Name, Pk));
+  Result := FKvB.Delete(FastKeyHash(t, Pk));
 end;
 
 function TVTableDb.CandidatePks(const T: TTableDef; const Groups: TWhereGroups;
@@ -15128,7 +15168,7 @@ begin
       if not VDbMatchGroups(rows[i], Groups) then Continue;
       CheckRestrict(t, rows[i], 'DELETE', '');
       IdxDelRow(t, rows[i], pks[i], -1);
-      FKvB.Delete(VDbHashKey(t.Name, pks[i]));
+      FKvB.Delete(FastKeyHash(t, pks[i]));
       Inc(Result);
     end;
     if ownBatch then
@@ -15146,6 +15186,26 @@ begin
   end;
 end;
 
+function TVTableDb.FastKeyHash(const T: TTableDef; const Pk: string): QWord;
+// H26: VDbHashKey(t.Name, Pk) ile ayni sonuc; tablo prefix'i onbellekte.
+// ASCII pk'da UTF8Encode+string birlesimi yoktur (InsertEx H10 yolu).
+begin
+  if FKeyPrefixName <> T.Name then
+  begin
+    FKeyPrefixName := T.Name;
+    FKeyPrefixVal := VDbHashKeyPrefix(T.Name);
+  end;
+  if VDbIsPureAscii(Pk) then
+  begin
+    if Length(Pk) > 0 then
+      Result := VDbHashKeyBytes(FKeyPrefixVal, PByte(@Pk[1]), Length(Pk))
+    else
+      Result := VDbHashKeyBytes(FKeyPrefixVal, nil, 0);
+  end
+  else
+    Result := VDbHashKey(T.Name, Pk);
+end;
+
 function TVTableDb.ReadRow(const Table: string; const Pk: string; out Vals: TStrArray): Boolean;
 var
   t: TTableDef;
@@ -15156,7 +15216,7 @@ var
 begin
   Result := False;
   t := GetTable(Table);
-  hk := VDbHashKey(t.Name, Pk);
+  hk := FastKeyHash(t, Pk);
   if not FKvB.Get(hk, b) then Exit;
   if not DecodeRow(b, tid, apk, Vals) then Exit;
   if (tid = t.TableId) and (apk = Pk) then
@@ -15176,10 +15236,9 @@ end;
   NULL maskesini de dondurur. Nulls[i] = True ise Vals[i] NULL'dur
   (Vals[i] bos metin tutar). Maske uzunlugu her zaman kolon sayisi
   kadardir; bos donmez. }
-function TVTableDb.ReadRowEx(const Table: string; const Pk: string;
+function TVTableDb.ReadRowExT(const T: TTableDef; const Pk: string;
   out Vals: TStrArray; out Nulls: TNulArr): Boolean;
 var
-  t: TTableDef;
   b: TBytes;
   tid: Word;
   apk: string;
@@ -15187,18 +15246,26 @@ var
 begin
   Result := False;
   SetLength(Nulls, 0);
-  t := GetTable(Table);
-  hk := VDbHashKey(t.Name, Pk);
+  hk := FastKeyHash(T, Pk);
   if not FKvB.Get(hk, b) then Exit;
   if not DecodeRowEx(b, tid, apk, Vals, Nulls) then Exit;
-  if (tid = t.TableId) and (apk = Pk) then
+  if (tid = T.TableId) and (apk = Pk) then
   begin
     Result := True;
     Exit;
   end;
   raise EVDbException.CreateFmt(ecHashCollision,
     'HASH CARPISMASI: tablo %s, istenen pk=%s ama kayit %s satiri iceriyor. ' +
-    'Veritabani bozulmus; yedekten geri yukleyin.', [t.Name, Pk, apk]);
+    'Veritabani bozulmus; yedekten geri yukleyin.', [T.Name, Pk, apk]);
+end;
+
+function TVTableDb.ReadRowEx(const Table: string; const Pk: string;
+  out Vals: TStrArray; out Nulls: TNulArr): Boolean;
+var
+  t: TTableDef;
+begin
+  t := GetTable(Table);
+  Result := ReadRowExT(t, Pk, Vals, Nulls);
 end;
 
 function TVTableDb.ScanRows(const Table: string; out Pks: TStrArray; out Rows: TStrMatrix): Integer;
@@ -15608,6 +15675,16 @@ function TVTableDb.UpdateRowInPlace(const Table: string; const Pk: string;
   const NewNulls: TNulArr; const PreReadNulls: TNulArr): Boolean;
 var
   t: TTableDef;
+begin
+  t := GetTable(Table);
+  Result := UpdateRowInPlaceT(t, Pk, SrcVals, PreReadVals, NewNulls, PreReadNulls);
+end;
+
+function TVTableDb.UpdateRowInPlaceT(const ATable: TTableDef; const Pk: string;
+  const SrcVals: TStrArray; PreReadVals: TStrArray;
+  const NewNulls: TNulArr; const PreReadNulls: TNulArr): Boolean;
+var
+  t: TTableDef;
   i, j, k2, k3: Integer;
   setIdx, idxCols: TIntArray;
   needUpd, isRefCol: Boolean;
@@ -15621,6 +15698,9 @@ var
   kv: TPair<string, TTableDef>;
   n: Integer;
   hasNewMask, hasOldMask, anyNull: Boolean;
+{$IFDEF APPLPROF}
+  p0, p1, p2, p3, p4, p5, p6, p7, p8: Int64;
+{$ENDIF}
 
   function OldIsNull(AIdx: Integer): Boolean;
   begin
@@ -15635,10 +15715,16 @@ var
   end;
 
 begin
+{$IFDEF APPLPROF}
+  p0 := TTsc;
+{$ENDIF}
   hasNewMask := (NewNulls <> nil) and (Length(NewNulls) > 0);
   hasOldMask := (PreReadNulls <> nil) and (Length(PreReadNulls) > 0);
-  t := GetTable(Table);
+  t := ATable;
   CheckRowWritable(t.Name, Pk);
+{$IFDEF APPLPROF}
+  p1 := TTsc; UPGet := UPGet + (p1 - p0);
+{$ENDIF}
   if PreReadVals <> nil then
   begin
     oldVals := PreReadVals;       // satir zaten okunmus — KV Get + DecodeRow atlaniyor
@@ -15660,6 +15746,9 @@ begin
   VDbApplyGenerated(t, newVals);
   // M10: IDENTITY degeri UPDATE ile degistirilemez.
   VDbCheckIdentityUnchanged(t, oldVals, newVals);
+{$IFDEF APPLPROF}
+  p2 := TTsc; UPGen := UPGen + (p2 - p1);
+{$ENDIF}
 
   // Yalnizca GERCEKTEN degisen kolonlar. (Once SET edilen tum kolonlar
   // listeleniyordu; degismeyenleri indeks bakiminda gezmek gereksizdi.)
@@ -15672,6 +15761,9 @@ begin
       setIdx[High(setIdx)] := i;
     end;
   if Length(setIdx) = 0 then Exit(True);   // hicbir sey degismemis
+{$IFDEF APPLPROF}
+  p3 := TTsc; UPSet := UPSet + (p3 - p2);
+{$ENDIF}
 
   CheckConstraints(t, newVals, Pk);
   if not VDbCheckOK(newVals, t.Checks) then
@@ -15681,6 +15773,9 @@ begin
     CheckFkEx(t, newVals, NewNulls)
   else
     CheckFk(t, newVals);
+{$IFDEF APPLPROF}
+  p4 := TTsc; UPChk := UPChk + (p4 - p3);
+{$ENDIF}
 
   // Referans degeri degistiriliyorsa cocuklarin hala bu satiri
   // gostermesi lazim. Tetikleyici, kolonun UNIQUE/PK olmasi degil
@@ -15689,6 +15784,7 @@ begin
   // hic tetiklenmez.
   // F1-4: yalniz DEGISEN kolon bir cocuk FK'nin RefCol'u ise cagir;
   // RefColFilter ile o kolona ait FK'lar isaretlenir, digerleri atlanir.
+  if FTables.Count > 1 then
   for j := 0 to High(setIdx) do
   begin
     isRefCol := False;
@@ -15707,22 +15803,33 @@ begin
     if isRefCol then
       CheckRestrict(t, oldVals, 'UPDATE', newVals[setIdx[j]], setIdx[j]);
   end;
+{$IFDEF APPLPROF}
+  p5 := TTsc; UPFk := UPFk + (p5 - p4);
+{$ENDIF}
 
+  // H26: EncodeRowInto (yeniden kullanilan FEncBuf) + PutPtr: satir basina
+  // gecici TBytes tahsisi ve EncodeRow'un kopyasi kalkar.
   if hasNewMask then
-    b := EncodeRowEx(t.TableId, Pk, t, newVals, NewNulls)
+    n := EncodeRowInto(FEncBuf, t.TableId, Pk, t, newVals, NewNulls)
   else
-    b := EncodeRow(t.TableId, Pk, t, newVals);
+    n := EncodeRowInto(FEncBuf, t.TableId, Pk, t, newVals);
+{$IFDEF APPLPROF}
+  p6 := TTsc; UPEnc := UPEnc + (p6 - p5);
+{$ENDIF}
   anyNull := False;
   if hasNewMask then
     for i := 0 to High(NewNulls) do
       if NewNulls[i] then begin anyNull := True; Break; end;
   if anyNull then
     NoteTableNulls(t.Name);
-  key := VDbHashKey(t.Name, Pk);
+  key := FastKeyHash(t, Pk);
   { Hash carpisma denetimi zaten ReadRow'da yapildi (orada raise eder).
     Burada ikinci kez Get+DecodeRow yapmak her UPDATE'te satiri bir kez
     daha cozuyordu; gereksiz. }
-  FKvB.Put(key, b);
+  FKvB.PutPtr(key, Pointer(FEncBuf), n);
+{$IFDEF APPLPROF}
+  p7 := TTsc; UPPut := UPPut + (p7 - p6);
+{$ENDIF}
 
   // Indeks bakimi: yalniz degisen kolonlardan birini iceren indeksler.
   // Once IdxDel(eski)+IdxAdd(yeni) idi; batch icinde eski deger bayat
@@ -15764,6 +15871,10 @@ begin
     end;
   end;
   Result := True;
+{$IFDEF APPLPROF}
+  p8 := TTsc; UPIdx := UPIdx + (p8 - p7); UPTbl := UPTbl + (p8 - p0);
+  Inc(UPN);
+{$ENDIF}
 end;
 
 function TVTableDb.UpdateWhere(const Table: string; const SetCols: array of string; const SetExprs: TSetExprs;
