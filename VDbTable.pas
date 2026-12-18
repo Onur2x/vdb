@@ -10297,12 +10297,37 @@ var
   op: TIdxOp;
   m: TDictionary<string, string>;
   key, s: string;
+  pkK: Int64;
 begin
   FIdxCs.Enter;   // B-02: yaprak kilit; FKvB/GetTable/ScanRows YOK
   try
   // PK lazy index kirli isaretle (T.Idx'te PK yok, burada yakalanir)
   if FPkIdx.ContainsKey(T.TableId) then
+  begin
     FPkIdxDirty.AddOrSetValue(T.TableId, True);
+    // H25: PK lazy index canli skiplist olarak tutuluyorsa bekleyen islemi
+    // O(log N) uygula; her yazmadan sonra tum FPkIdx'i yeniden insa etme.
+    if (OnlyPos < 0) and (T.PkIndex >= 0) and
+       (T.PkIndex <= High(T.Cols)) then
+    begin
+      pkK := IdxKey(T.TableId, T.PkIndex);
+      if FSkipIdx.ContainsKey(pkK) then
+      begin
+        if not FIdxOps.TryGetValue(pkK, l) then
+        begin
+          l := TList<TIdxOp>.Create;
+          FIdxOps.AddOrSetValue(pkK, l);
+        end;
+        op.Key := Pk;
+        op.Pk := Pk;
+        op.Cov := '';
+        op.IsDel := False;
+        l.Add(op);
+        FIdxCtype.AddOrSetValue(pkK, T.Cols[T.PkIndex].Ctype);
+        AddDirty(pkK);
+      end;
+    end;
+  end;
   for j := 0 to High(T.Idx) do
   begin
     if (OnlyPos >= 0) and (j <> OnlyPos) then Continue;
@@ -10366,12 +10391,36 @@ var
   op: TIdxOp;
   m: TDictionary<string, string>;
   key, s: string;
+  pkK: Int64;
 begin
   FIdxCs.Enter;   // B-02
   try
   // PK lazy index kirli isaretle
   if FPkIdx.ContainsKey(T.TableId) then
+  begin
     FPkIdxDirty.AddOrSetValue(T.TableId, True);
+    // H25: canli PK skiplist'i varsa silmeyi bekleyen isleme yaz.
+    if (OnlyPos < 0) and (T.PkIndex >= 0) and
+       (T.PkIndex <= High(T.Cols)) then
+    begin
+      pkK := IdxKey(T.TableId, T.PkIndex);
+      if FSkipIdx.ContainsKey(pkK) then
+      begin
+        if not FIdxOps.TryGetValue(pkK, l) then
+        begin
+          l := TList<TIdxOp>.Create;
+          FIdxOps.AddOrSetValue(pkK, l);
+        end;
+        op.Key := Pk;
+        op.Pk := Pk;
+        op.Cov := '';
+        op.IsDel := True;
+        l.Add(op);
+        FIdxCtype.AddOrSetValue(pkK, T.Cols[T.PkIndex].Ctype);
+        AddDirty(pkK);
+      end;
+    end;
+  end;
   for j := 0 to High(T.Idx) do
   begin
     if (OnlyPos >= 0) and (j <> OnlyPos) then Continue;
@@ -13907,11 +13956,16 @@ begin
             try
               FPkIdx.AddOrSetValue(TableId, Entries);
               FPkIdxDirty.AddOrSetValue(TableId, False);
+              FIdxCtype.AddOrSetValue(IdxKey(TableId, ColIdx),
+                t.Cols[t.PkIndex].Ctype);
               // P-65: HasIdxWork onbellegi artik bu tabloda IdxAddRow gerektirir.
               FHasIdxWorkTid := 0;
             finally
               FIdxCs.Leave;
             end;
+            // H25: PK lazy index'i canli skiplist olarak da kur. Sonraki
+            // yazmalar FIdxOps ile O(log N) guncellenir; tam yeniden insa yok.
+            SetIdxSkipFromEntries(IdxKey(TableId, ColIdx), Entries);
           end;
         finally
           FIdxBuildCs.Leave;

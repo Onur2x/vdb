@@ -882,12 +882,22 @@ function TVDbBTree.CollectRange(const LoKey, HiKey: string;
   out Arr: TVDbSkipEntryArray): Integer;
 var
   n: TVDbBTreeNode;
-  i, c, cap, pos: Integer;
-  done: Boolean;
+  i, cap, pos: Integer;
+  remaining, total: Int64;
 begin
   SetLength(Arr, 0);
   Result := 0;
   if FRoot = nil then Exit;
+  // Ust sinir karsilastirmasi her girdi icin degil, O(log N) RankBefore ile
+  // bir kez yapilir. Ardindan yalniz istenen adet girdi kopyalanir; genis
+  // araliklarda dugum basina callback karsilastirmasi kaldirilir.
+  if HasHi then
+  begin
+    total := CountRange(LoKey, HiKey, HasLo, HasHi, LoInc, HiInc, ACompare);
+    if total <= 0 then Exit;
+  end
+  else
+    total := -1;
   if HasLo then
     n := SeekLeafAt(LoKey, ACompare, LoInc, pos)
   else
@@ -895,33 +905,37 @@ begin
     n := LeftmostLeaf;
     pos := 0;
   end;
+  remaining := total;
+  if total > 0 then
+    SetLength(Arr, total);
   cap := 0;
-  done := False;
-  while (n <> nil) and (not done) do
+  while n <> nil do
   begin
     // ilk yaprakta HasLo zaten saglandi (Pos'e kadar atlandi); sonraki
     // yapraklarin tamami alt sinirin ustunde.
     for i := pos to High(n.Entries) do
     begin
-      if HasHi then
-      begin
-        c := ACompare(n.Entries[i].Key, HiKey);
-        if (c > 0) or ((c = 0) and (not HiInc)) then
-        begin
-          done := True;
-          Break;
-        end;
-      end;
+      if remaining = 0 then
+        Break;
       if Result >= cap then
       begin
-        if cap = 0 then cap := 16
-        else cap := cap * 2;
-        SetLength(Arr, cap);
+        if total > 0 then
+          cap := Length(Arr)
+        else if cap = 0 then
+          cap := 16
+        else
+          cap := cap * 2;
+        if cap > Result then
+          SetLength(Arr, cap);
       end;
       Arr[Result] := n.Entries[i];
       Inc(Result);
+      if remaining > 0 then
+        Dec(remaining);
     end;
     pos := 0;
+    if remaining = 0 then
+      Break;
     n := n.Next;
   end;
   SetLength(Arr, Result);
