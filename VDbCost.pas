@@ -70,9 +70,23 @@ const
       PK filtreli satir 5,2-5,6 us -> ~40 birim
     Oran ~25: 30k tabloda ~1200, 100k tabloda ~4000 satirlik dilime kadar
     indeks kazanir (olculen kirilma: 30k'da 1000 satir indeks lehine,
-    10000 satir tam tarama lehine). }
-  VDB_C_PK_FETCH  = 1000.0;
+    10000 satir tam tarama lehine).
+
+    GUNCELLEME (IVdbReadGate okuma kapsami): 135 us/satir olcumu her
+    ReadRowEx'in ayri backend.Get cagrisiyla paylasimli dosya kilidi
+    alip birakmasindan geliyordu. SQL okuyucusu artik dilim fetch
+    dongusunu tek okuma kapsaminda tutuyor; ayni 100.000 satirlik
+    tabloda 1000 satirlik PK dilimi 1684 us = ~1,7 us/satir
+    (build/s9/diag_rw, 05b; RANGE val rows=1000). 1,7 us / 0,14 us
+    ~= 12 birim; muhafazakar 15 birim kullanilir. }
+  VDB_C_PK_FETCH  = 15.0;
   VDB_C_PRED_ROW  = 40.0;
+  { Genel planda PK dilimi ile karsilastirilan sirali tarama satir maliyeti.
+    Okuma kapsami sonrasi PK fetch 15 birime indi; eski VDB_C_PRED_ROW=40
+    ile esik %37,5'e cikiyor ve pk_index_agg A10 (10000/30000) indekse
+    dusuyordu. 4.0 birim ~%27 esik verir: 10000/100000 (%10) indeks,
+    10000/30000 (%33) tam tarama (A10 beklentisi). }
+  VDB_C_PK_SEQ_ROW = 4.0;
 
   { SKILL22 P1-D/2: AKISLI aggregate yolunun satir maliyeti.
     `TryStreamGroupBy` tum tabloyu ham akistan gecer ve WHERE'i derlenmis
@@ -227,8 +241,13 @@ end;
 function VdbPkRangeIsSelective(RowCount, EstRows: Int64;
   IndexOnly: Boolean): Boolean;
 // SKILL22 P1-D: PK dilimi. IndexOnly'de tabloya gidilmez -> ucuz model.
-// Aksi halde her satir rastgele okunur (VDB_C_PK_FETCH) ve SEQ tarafi PK
-// filtresiyle satir basina VDB_C_PRED_ROW oder (olculdu, bkz. const blogu).
+// Aksi halde her satir rastgele okunur (VDB_C_PK_FETCH). Okuma kapsami
+// (IVdbReadGate) sonrasi PK fetch 1,7 us/satira indi; bu yuzden genel
+// planda SEQ tarafini eski VDB_C_PRED_ROW (5,2 us/satir, kapsamsiz
+// EvalBool) ile degil gercek sirali tarama maliyetiyle karsilastiriyoruz.
+// Aksi halde 15 < 40 oldugu icin tablonun tamamina yakin dilimler bile
+// indeksten okunur seciliyordu (pk_index_agg A10). Akisli aggregate yolu
+// icin ayri karar VdbPkIndexBeatsStream'dedir (VDB_C_STREAM_ROW).
 begin
   if RowCount <= 0 then Exit(True);
   if IndexOnly then
@@ -236,7 +255,7 @@ begin
       VdbSeqScanCost(RowCount)
   else
     Result := VDB_C_IDX_PROBE + EstRows * (VDB_C_IDX_PROBE + VDB_C_PK_FETCH) <
-      RowCount * VDB_C_PRED_ROW;
+      RowCount * VDB_C_PK_SEQ_ROW;
 end;
 
 function VdbPkIndexBeatsStream(RowCount, EstRows: Int64): Boolean;

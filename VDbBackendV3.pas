@@ -212,7 +212,8 @@ type
   end;
 
   TVdbBackendV3 = class(TInterfacedObject, IVDbBackend,
-    IVDbStoreRefreshNotify, IVdbReplHost, IVdbDiagHost, IVdbStoreKeyProvider)
+    IVDbStoreRefreshNotify, IVdbReplHost, IVdbDiagHost, IVdbStoreKeyProvider,
+    IVdbReadGate)
   private
     type
       TBatchRec = record
@@ -919,6 +920,9 @@ type
     { R3: cagiran is parcacigi FEngCs'i tutuyor mu (kilit ters cevrilmesi
       denetimi). Tembel indeks insasi bu durumda FIdxBuildCs ALMAZ. }
     function EngineGateHeld: Boolean;
+    { IVdbReadGate: okuma dongusu kapsaminda motor kapisini tut. }
+    procedure EnterReadGate;
+    procedure LeaveReadGate;
 
     { v3.2: ALTER DATABASE KEY — dosya yeni parola ile yeniden sifrelenir.
       Acik parti varken reddedilir; islem atomiktir (tmp + .bak). }
@@ -1709,6 +1713,16 @@ begin
   { R3: yalniz BU is parcaciginin tuttugu kilit sayilir; baska bir
     parcacigin FEngCs sahipligi tembel insayi engellememelidir. }
   Result := FEngCs.HeldByCurrentThread;
+end;
+
+procedure TVdbBackendV3.EnterReadGate;
+begin
+  FEngCs.Enter;
+end;
+
+procedure TVdbBackendV3.LeaveReadGate;
+begin
+  FEngCs.Leave;
 end;
 
 procedure TVdbBackendV3.StoreReadEnter;

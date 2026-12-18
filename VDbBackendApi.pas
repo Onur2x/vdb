@@ -442,6 +442,16 @@ type
   { v3.2: IVDbKvStore'un IVdbBackend uzerinden uygulanmasi. v2'de TVDb
     adaptoru (VDbCore.TVDbKvStore) vardi; artik motor SOMUT tipi taninmadan
     da ayni arayuz kullanilabilir. Nesne backend'i SAHIPLENMEZ. }
+  { Opsiyonel okuma kapisi: cok satirli okuma dongulerinde motor kapisini
+    (v3: FEngCs -> paylasimli dosya kilidi + tazelik denetimi) dongu boyunca
+    BIR KEZ tutar. Ayni thread'de ic ice Get cagrilari hizli yola girer;
+    boylece satir basina OS kilidi maliyeti olusmaz. v2 desteklemez. }
+  IVdbReadGate = interface(IInterface)
+    ['{7C2E9B10-4D6A-4F58-9A21-3E5D8C1B7F64}']
+    procedure EnterReadGate;
+    procedure LeaveReadGate;
+  end;
+
   EVdbBackendApi = class(Exception);
 
   TVdbBackendKvStore = class(TInterfacedObject, IVDbKvStore)

@@ -1045,6 +1045,33 @@ type
 
 implementation
 
+type
+  { Cok satirli okuma dongularinda motor kapisini dongu boyunca bir kez
+    tutar (IVdbReadGate). v2 ve desteklemeyen backend'lerde sessizce atlar. }
+  TVdbReadScope = record
+    Active: Boolean;
+    Gate: IVdbReadGate;
+    procedure Enter(Be: IVdbBackend);
+    procedure Leave;
+  end;
+
+procedure TVdbReadScope.Enter(Be: IVdbBackend);
+begin
+  Active := (Be <> nil) and Supports(Be, IVdbReadGate, Gate);
+  if Active then Gate.EnterReadGate;
+end;
+
+procedure TVdbReadScope.Leave;
+begin
+  if not Active then Exit;
+  Active := False;
+  try
+    Gate.LeaveReadGate;
+  finally
+    Gate := nil;
+  end;
+end;
+
 var
   { Sprint 2.7: v3 backend'inde DataSeqValue/DataEpochValue yok. FTS ve VEC
     onbellegi "veri degisti mi" sinyalini bu sayac uzerinden alir: her
@@ -6599,6 +6626,7 @@ var
   bestLoVal, bestHiVal: string;
   condLoVal, condHiVal, minVal, maxVal: string;
   cmpV: Integer;
+  rscope: TVdbReadScope;
 
   procedure Push(C: TSqlExprNode);
   begin
@@ -6678,7 +6706,6 @@ begin
   try
     Push(WhereClause);
     if conj.Count = 0 then Exit;
-
     // --- 1) PK nokta aramasi (en degerli yol) ---
     // SK15-09: sonda modunda (EXPLAIN) hicbir satir OKUNMAZ; PK yolu da atlanir.
     for i := 0 to conj.Count - 1 do
@@ -6740,16 +6767,21 @@ begin
           SetLength(Rows, TSqlInNode(conj[i]).List.Count);
           SetLength(FNarrowNulls, TSqlInNode(conj[i]).List.Count);
           ci := 0;  // ci'yi sayac olarak yeniden kullan (PkIndex artik gerekmez)
-          for n := 0 to TSqlInNode(conj[i]).List.Count - 1 do
-          begin
-            if not VdbInConstText(TSqlInNode(conj[i]).List[n], pkVal) then Continue;
-            if FT.ReadRowEx(Td.Name, pkVal, oneRow, oneNulls) then
+          rscope.Enter(FT.Backend);
+          try
+            for n := 0 to TSqlInNode(conj[i]).List.Count - 1 do
             begin
-              Pks[ci] := pkVal;
-              Rows[ci] := oneRow;
-              FNarrowNulls[ci] := oneNulls;
-              Inc(ci);
+              if not VdbInConstText(TSqlInNode(conj[i]).List[n], pkVal) then Continue;
+              if FT.ReadRowEx(Td.Name, pkVal, oneRow, oneNulls) then
+              begin
+                Pks[ci] := pkVal;
+                Rows[ci] := oneRow;
+                FNarrowNulls[ci] := oneNulls;
+                Inc(ci);
+              end;
             end;
+          finally
+            rscope.Leave;
           end;
           SetLength(Pks, ci);
           SetLength(Rows, ci);
@@ -7018,25 +7050,30 @@ begin
     n := 0;
     covPos := FT.IdxPosOfCol(Td.TableId, bestCol);
     covAll := (covPos >= 0) and FT.IdxCoversAll(Td, covPos);
-    for i := 0 to High(e) do
-      if covAll and FT.ReadRowCovered(Td, covPos, e[i], oneRow) then
-      begin
-        Pks[n] := e[i].Pk;
-        Rows[n] := oneRow;
-        { Kapsayan indeks yolunda degerler indeks girdisinden kurulur;
-          indeks anahtari NULL ile bos metni ayirt ETMEZ -> maske
-          bilinmiyor (bos dizi). Cagiran, bilinmeyen maske varsa
-          sonucun RowNulls'unu tamamen bosaltir. }
-        SetLength(FNarrowNulls[n], 0);
-        Inc(n);
-      end
-      else if FT.ReadRowEx(Td.Name, e[i].Pk, oneRow, oneNulls) then
-      begin
-        Pks[n] := e[i].Pk;
-        Rows[n] := oneRow;
-        FNarrowNulls[n] := oneNulls;
-        Inc(n);
-      end;
+    rscope.Enter(FT.Backend);
+    try
+      for i := 0 to High(e) do
+        if covAll and FT.ReadRowCovered(Td, covPos, e[i], oneRow) then
+        begin
+          Pks[n] := e[i].Pk;
+          Rows[n] := oneRow;
+          { Kapsayan indeks yolunda degerler indeks girdisinden kurulur;
+            indeks anahtari NULL ile bos metni ayirt ETMEZ -> maske
+            bilinmiyor (bos dizi). Cagiran, bilinmeyen maske varsa
+            sonucun RowNulls'unu tamamen bosaltir. }
+          SetLength(FNarrowNulls[n], 0);
+          Inc(n);
+        end
+        else if FT.ReadRowEx(Td.Name, e[i].Pk, oneRow, oneNulls) then
+        begin
+          Pks[n] := e[i].Pk;
+          Rows[n] := oneRow;
+          FNarrowNulls[n] := oneNulls;
+          Inc(n);
+        end;
+    finally
+      rscope.Leave;
+    end;
     SetLength(Pks, n);
     SetLength(Rows, n);
     SetLength(FNarrowNulls, n);
@@ -22612,6 +22649,7 @@ var
   newMask: TNulArr;
   nullOk: Boolean;
   updOk: Boolean;
+  rscope: TVdbReadScope;
 
   { Sprint P / SKILL6 07: UPDATE ... FROM icin hash join.
     ONCEDEN hedef x kaynak KARTEZYEN dongusuydu (O(N x M)): 100.000 satirlik
@@ -23010,6 +23048,8 @@ begin
 
   if ownBatch then
   begin
+      rscope.Enter(FT.Backend);
+      try
       for i := 0 to High(allRows) do
       begin
 
@@ -23087,6 +23127,9 @@ begin
           FireTriggers(Stmt.Table, Byte(ttAfter), Byte(teUpdate),
             allRows[i], newVals, colNames, Res, True);
       end;
+      finally
+        rscope.Leave;
+      end;
       // Sprint A (3.5): AFTER UPDATE STATEMENT tetikleyicileri COMMIT'TEN
       // ONCE calisir. Trigger hata verirse except blogu AbortBatch ile bu
       // statement'in TUM degisikliklerini geri alir (eskiden commit coktan
@@ -23097,6 +23140,8 @@ begin
   end
   else
   begin
+    rscope.Enter(FT.Backend);
+    try
     for i := 0 to High(allRows) do
     begin
       if nullOk and (i < Length(allNulls)) then FCurNulls := allNulls[i] else FCurNulls := nil;
@@ -23173,6 +23218,9 @@ begin
         FireTriggers(Stmt.Table, Byte(ttAfter), Byte(teUpdate),
           allRows[i], newVals, colNames, Res, True);
     end;
+    finally
+      rscope.Leave;
+    end;
       // F-36: AFTER UPDATE STATEMENT tetikleyiciler (tum satirlardan sonra)
       if hasRowTrig then
         FireTriggers(Stmt.Table, Byte(ttAfter), Byte(teUpdate), nil, nil, [], Res, False);
@@ -23234,6 +23282,7 @@ var
   // Sprint B: BEFORE DELETE STATEMENT tetiklendi mi (0 satir dalinda batch
   // AbortBatch yerine CommitBatch ile kapatilir; trigger DML'i korunur).
   befStmtFired: Boolean;
+  rscope: TVdbReadScope;
 begin
   // F-33: View guncellenebilirlik kontrolü
   baseTable := '';
@@ -23329,6 +23378,8 @@ begin
     rCount := toDelete.Count;
     if rCount > 0 then
     begin
+      rscope.Enter(FT.Backend);
+      try
       for i := 0 to toDelete.Count - 1 do
       begin
         // F-36: BEFORE DELETE ROW tetikleyiciler (satir silinmeden once)
@@ -23345,6 +23396,9 @@ begin
         if hasRowTrig then
           FireTriggers(Stmt.Table, Byte(ttAfter), Byte(teDelete),
             allRows[toDelete[i]], nil, allColNames, Res, True);
+      end;
+      finally
+        rscope.Leave;
       end;
       // Sprint A (3.5): AFTER DELETE STATEMENT tetikleyicileri COMMIT'TEN
       // ONCE. Hata -> except blogu AbortBatch ile statement geri alinir.
