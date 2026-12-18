@@ -1,10 +1,11 @@
-> **Reviewed HEAD:** `87dd77d3fc5dd7821bf16f6d2df0b77510d35cf9` (2026-12-18)
-> **Güncel tam süit (tur 3, HEAD `87dd77d`):** 112 kapı → Windows FPC 3.2.4 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_full30.log`), Windows FPC 3.2.2 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win322d.log`), Win64 FPC 3.2.2 `x86_64-win64` `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win64d.log`), WSL FPC 3.2.2 `linux-x86_64` `108 PASS / 4 SKIP / 0 FAIL` (`build/s9/gates_wsl6.log`); 4341 PASS / 0 FAIL / 11 SKIP alt kontrol; tek SKIP nedeni `pg_client_matrix` (gerçek PostgreSQL istemcisi yok); WSL SKIP'leri `pg_client_matrix`, `interop_external` (pyarrow yok), `fixtures_openssl`, `selftest_openssl` (OpenSSL DLL yolu verilmedi). Makine okunur: `docs/finalization/gate_summary.csv` (112 satır) + `notrun_register.csv` (9 satır).
+> **Reviewed HEAD:** `087fe5e6cfe87560949a7db6a4b9e721d08fc40c` (2026-12-18)
+> **Güncel tam süit (tur 3, kaynak `87dd77d`; motor kodu sonrasında değişmedi — yalnız bağımsız `bench_10m` testi eklendi, 112 kapı listesi sabit):** 112 kapı → Windows FPC 3.2.4 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_full30.log`), Windows FPC 3.2.2 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win322d.log`), Win64 FPC 3.2.2 `x86_64-win64` `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win64d.log`), WSL FPC 3.2.2 `linux-x86_64` `108 PASS / 4 SKIP / 0 FAIL` (`build/s9/gates_wsl6.log`); 4341 PASS / 0 FAIL / 11 SKIP alt kontrol; tek SKIP nedeni `pg_client_matrix` (gerçek PostgreSQL istemcisi yok); WSL SKIP'leri `pg_client_matrix`, `interop_external` (pyarrow yok), `fixtures_openssl`, `selftest_openssl` (OpenSSL DLL yolu verilmedi). Makine okunur: `docs/finalization/gate_summary.csv` (112 satır) + `notrun_register.csv` (9 satır).
+> **10M odaklı 64-bit test seti (`087fe5e`, `tests/bench_10m/bench_10m.lpr`):** Win64 FPC 3.2.2 `ppcx64` `x86_64-win64`, `B10M_10000000_r4` (C: çalışma dizini, `DurableOnFlush=0`, varsayılan 64 MB WAL): 310 s, **13 PASS / 0 FAIL**, RC=0; 10M toplu INSERT 67,68 s, ikincil indeks 30,00 s, bileşik indeks 32,27 s, nokta p50 58 µs, range p50 47,5 ms (1 uç tarama 8,755 s), COUNT(*) 3,35 s, GROUP BY 4,55 s, aggregate JOIN 25,37 s, UPDATE 1.000 satır 7,95 s, DELETE 100 satır 12,51 s, yedek 515.141.632 bayt/3,09 s, restore 7,60 s, recovery_open 7,82 s; RSS 4.812.259.328, tepe 6.469.918.720. `B10M_10000000_r1` (D: disk doldu, WAL yazma hatası) ve `r2` (RC=127 path) kanıtı korunur; `r3` sıralanmamış yüzdelik nedeniyle `r4` ile değiştirildi (tarihsel). **10M tam 42 fazlı SQLite karşılaştırmalı benchmark NOT-RUN.**
 > **Aggregate JOIN 2M tavanı düzeltmesi (`87dd77d`):** `VDbExecutor.pas` `TryJoinAgg`/`EmitMatch` 2M eşleşme tavanı yalnız non-aggregate yolda kalır (aggregate satır materyalize etmez); sayaçlar Int64. Kırmızı `build/s9/lim_red_join` 28 PASS/3 FAIL (`L9a/L9c/L9e` `ecLimit JOIN sonucu cok buyuk`), yeşil `build/s9/lim_green` 31 PASS/0 FAIL (`L9a/L9c=2000100`, `L9b/L9d=ecLimit`, `L9e=0`).
-> **Win64 büyük veri (`87dd77d` + `bench_scale` `VDB_BENCH_WAL_MAX_BYTES`):** FPC 3.2.2 `ppcx64` `x86_64-win64`; `B64_2000000_wal1g_r2` (63 s) ve `B64_5000000_wal1g_r2` (170 s), profil B (`DurableOnFlush=0` ↔ SQLite `synchronous=NORMAL`), `VDB_BENCH_WAL_MAX_BYTES=1 GiB` açıkça ayarlı: 42 faz, 11 PASS/0 FAIL, 13/13 doğruluk kontrolü iki motorda eşit, S7 4.999.500, S8 50/0, S8b doğru, S9 toplam=81.400 yanlış=0. 5M: RSS 2.514.391.040, tepe 4.245.078.016. Varsayılan 64 MB WAL tavanı tek büyük UPDATE'te yetmedi (`B64_2000000_r1`/`B64_5000000_r1` 14 fazda `WAL boyu siniri asildi` NOT-RUN kanıtı korunur). 10M NOT-RUN.
-> **32/64-bit denetimi tur 2 (`0b7aed3`):** Önceki kanıt korunur (WAL tampon sert tavanı, `InstallPage` `VDB_MAX_PAGES`, `NextLSN` sarma, `VDbIdxFile` 2 GB, `VDbUndo` Int64, Arrow/Events/Replication/ChangeLog sınırları; WSL Valgrind 11 hedef `build/s9/valgrind3/` 0 hata).
-> **SKILL23 turları ek kanıtlar:** 15 dk soak `build/s9/soak900g` (HEAD `3834f5a`) 12 PASS/0 FAIL; 1 saat soak `build/s9/soak3600a` (HEAD `471bc06`) 12 PASS/0 FAIL; WSL Valgrind Memcheck 11 hedef `9b731aa`'da 0 hata, 0 definitely lost (`build/s9/valgrind2/`); heaptrc 12 hedef (`build/s9/heaptrc/`); benchmark/SQLite A/B `bench_new`, `bench_extra_out`, `bench_workloads` (HEAD `471bc06`); 6h/24h soak, 10M büyük veri (1M/2M/5M Win64 PASS), gerçek PostgreSQL, ARM/macOS/BSD, 32-bit Linux/big-endian NOT-RUN (`notrun_register.csv`).
-> **STALE:** Bu belgenin aşağıdaki eski tarihli/SHA'lı bölümleri tarihsel kayıttır; güncel durum bu blokta ve sona eklenen SKILL23 bölümlerindedir.
+> **Win64 büyük veri (`87dd77d` + `bench_scale` `VDB_BENCH_WAL_MAX_BYTES`):** FPC 3.2.2 `ppcx64` `x86_64-win64`; `B64_2000000_wal1g_r2` (63 s) ve `B64_5000000_wal1g_r2` (170 s), profil B (`DurableOnFlush=0` ↔ SQLite `synchronous=NORMAL`), `VDB_BENCH_WAL_MAX_BYTES=1 GiB` açıkça ayarlı: 42 faz, 11 PASS/0 FAIL, 13/13 doğruluk kontrolü iki motorda eşit, S7 4.999.500, S8 50/0, S8b doğru, S9 toplam=81.400 yanlış=0. 5M: RSS 2.514.391.040, tepe 4.245.078.016. Varsayılan 64 MB WAL tavanı tek büyük UPDATE'te yetmedi (`B64_2000000_r1`/`B64_5000000_r1` 14 fazda `WAL boyu siniri asildi` NOT-RUN kanıtı korunur).
+> **32/64-bit denetimi tur 2 (`0b7aed3`):** Önceki kanıt korunur (WAL tampon sert tavanı, `InstallPage` `VDB_MAX_PAGES`, `NextLSN` sarma, `VDbIdxFile` 2 GB, `VDbUndo` Int64, Arrow/Events/Replication/ChangeLog sınırları; WSL Valgrind 11 hedef `build/s9/valgrind4/` 0 hata, 0 definitely lost).
+> **SKILL23 turları ek kanıtlar:** 15 dk soak `build/s9/soak900g` (HEAD `3834f5a`) 12 PASS/0 FAIL; 1 saat soak `build/s9/soak3600a` (HEAD `471bc06`) 12 PASS/0 FAIL; WSL Valgrind Memcheck 11 hedef `build/s9/valgrind4/` 0 hata, 0 definitely lost; heaptrc 12 hedef (`build/s9/heaptrc/`); benchmark/SQLite A/B `bench_new`, `bench_extra_out`, `bench_workloads` (HEAD `471bc06`); 6h/24h soak, 10M tam benchmark, gerçek PostgreSQL, ARM/macOS/BSD, 32-bit Linux/big-endian NOT-RUN (`notrun_register.csv`).
+> **STALE:** Bu belgenin aşağıdaki eski tarihli/SHA'lı bölümleri tarihsel kayıttır; güncel durum bu blokta ve sona eklenen SKILL23 bölümlerindendir.
 
 # Platform Doğrulama Raporu — VDB V3
 
@@ -376,3 +377,66 @@ materyalize eden yol olduğu için korunmuştur.
 Yeni HEAD'de (kaynak: JOIN aggregate düzeltmesi + bench_scale env) 4 platform tam süiti
 sırayla koşuldu: Windows FPC 3.2.4 i386, Windows FPC 3.2.2 i386, Win64 ppcx64 3.2.2,
 WSL FPC 3.2.2 linux-x86_64. Sonuçlar `reviewed_block.txt` / `gate_summary.csv` içindedir.
+
+## SKILL23 §5 (tur 4) — 10M Odaklı 64-bit Büyük Veri Testi (`bench_10m`)
+
+> Bu bölüm `087fe5e6cfe87560949a7db6a4b9e721d08fc40c` HEAD'inde eklenen bağımsız
+> `tests/bench_10m/bench_10m.lpr` testinin kanıtıdır. 112 kapılık süite DAHİL DEĞİLDİR
+> (kapı sayısı 112 sabit); ayrı standalone koşulmuştur.
+
+### 1. Kapsam ve profil
+
+SKILL23 §5'te 10M için istenen odaklı set: veri oluşturma (toplu INSERT), ikincil +
+bileşik indeks, nokta sorgusu, aralık taraması, COUNT(*), GROUP BY, aggregate JOIN,
+küçük UPDATE/DELETE, yedekleme, geri yükleme, yeniden açılış (kurtarma).
+ORDER BY / DISTINCT / tam sonuç akışı gibi 10M satırı materyalize eden fazlar bu odaklı
+sete bilinçli olarak DAHİL DEĞİLDİR (RAM sınırı; bunlar `bench_scale` kapısında 5k/100k/1M
+ve Win64 2M/5M olarak ölçülür).
+
+- Hedef: Win64 FPC 3.2.2 `ppcx64` `x86_64-win64`; `SOURCE_SHA256=2dd7e6bee895b4b36d28fe7cfbe51228dfa065fe5f6fd4d7928bcc695fdaee33`,
+  `EXE_SHA256=01f8bd429e3c1f1936ce5df06380904c5c1f68c54c5f143a5d64e6404731738a`.
+- Profil: `DurableOnFlush=0`, WAL tavanı **varsayılan** (64 MB) — küçük UPDATE/DELETE
+  bu tavanın altında kaldı; `.out` `WAL_MAX_BYTES=vdb:default` yazar.
+- Veri/çalışma dizini C: üzerinde (D: 0,5 GB boş; 10M çalışma dizini ~5 GB).
+
+### 2. Sonuç: `B10M_10000000_r4` — 13 PASS, 0 FAIL, RC=0 (310 s)
+
+| Faz | Ölçüm |
+|---|---|
+| schema | 1,76 ms |
+| bulk_insert (10.000.000 satır, 100'lük batch) | 67,68 s |
+| index_secondary `ix_bench_grp` | 30,00 s |
+| index_composite `ix_bench_val_grp` | 32,27 s |
+| point_lookup (100 tekrar, id=5.000.000) | toplam 16,6 ms; p50 58 µs, p95 80 µs, p99 251 µs |
+| range_scan (10 tekrar, 1.000 satır aralığı) | toplam 9,19 s; p50 47,5 ms, p95/p99 8,755 s (1 tarama uç değer) |
+| count_all (`COUNT(*)`) | 3,35 s |
+| group_by (10 grup) | 4,55 s |
+| aggregate JOIN (`bench JOIN dim`) | 25,37 s |
+| update (1.000 satır, id < 1000) | 7,95 s |
+| delete (100 satır, id >= 9.999.900) | 12,51 s |
+| backup | 3,09 s; yedek 515.141.632 bayt (~491 MB) |
+| restore | 7,60 s |
+| recovery_open (yeniden açılış) | 7,82 s |
+
+Doğruluk kontrolleri (hepsi PASS): INSERT=10.000.000; nokta `val=5.000.000`;
+range `count=1000, sum=2.000.499.500`; `COUNT(*)=10.000.000`;
+GROUP BY rows=10, count_sum=10.000.000, sum=49.999.995.000.000; JOIN=10.000.000;
+UPDATE `id500=501, sum=500.500`; DELETE sonrası 9.999.900; güncelleme+silme sonrası
+range/sum/JOIN tutarlı; yedek+geri yükleme+reopen tüm değerleri korudu (9.999.900).
+Bellek: RSS 4.812.259.328 (4,81 GB), tepe RSS 6.469.918.720 (6,47 GB), yığın 658.273.472.
+
+### 3. Dürüst sınırlar ve tarihsel denemeler
+
+- **10M tam 42 fazlı benchmark (SQLite karşılaştırmalı) KOŞULMADI** → NOT-RUN.
+  Bu bölüm 10M için yalnız odaklı test setini kanıtlar; 10M tam benchmark iddiası yoktur.
+- `B10M_10000000_r1` (D: üzerinde): 63 s'de `WAL yazma hatasi: konum 7555868, 12368 bayt
+  (Stream write error)` — çalışma dizini D: doldu (D: 245,4 GB toplam, 0,0 GB boş). Kanıt
+  `build/s9/bench10m/runs/B10M_10000000_r1/` altında; çalışma dizini silinmeden C: temp'e
+  taşındı (`bench10m_failedwork_r1`). Bu bir motor kusuru değil, ortam/disk sınırıdır.
+- `B10M_10000000_r2`: RC=127 (script göreli exe yolu); script mutlak yola çevrildi.
+- `B10M_10000000_r3`: 312 s, 13 PASS; yüzdelikler sıralanmamış diziden alınıyordu
+  (p50/p95/p99 hatalı etiket). Sıralı `PctOf` düzeltmesinden sonra r4 koşuldu; r3
+  tarihsel kayıt olarak korunur.
+- **Gözlem (performans açığı):** 10M ölçeğinde 1.000 satırlık UPDATE 7,95 s, 100 satırlık
+  DELETE 12,51 s sürdü; `range_scan` tekrarlarının biri 8,7 s (diğerleri ~47 ms).
+  Bu, mevcut performans açıklarının 10M'de de görüldüğünü gösterir; kapatılmadı.

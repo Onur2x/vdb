@@ -5,6 +5,6 @@ gate:crypto_kat,1,Page envelope icin resmi RFC/NIST vektoru yok (ozel bicim)
 gate:pg_client_matrix,1,gercek PostgreSQL istemcisi yok; kapi SKIP (PASS degil)
 platform_arm_macos_bsd,1,ARM / macOS / BSD ortami yok
 platform_linux32_bigendian,1,32-bit Linux ve buyuk-endian ortami yok
-bench_10m,1,10M satir benchmark: 64-bit'te henuz kosulmadi (1M/2M/5M Win64 benchmark kosuldu)
+bench_10m,1,"10M odakli test seti kosuldu (B10M_10000000_r4, 13 PASS/0 FAIL, Win64); 10M tam 42 fazli SQLite karsilastirmali benchmark NOT-RUN"
 bench_subquery_upsert_1m,1,1M subquery/upsert: 100k'da OOM kaniti nedeniyle atlandi (BENCH_EXTRA_SKIP)
 soak_long_6h_24h,1,6h / 24h uzun sureli soak yapilmadi (15 dk + 1 saat soak kosuldu)
