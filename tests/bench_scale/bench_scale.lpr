@@ -133,6 +133,7 @@ var
     Esdeger profiller: (1,FULL) tam dayaniklilik; (0,NORMAL) dengeli. }
   GVDbDurable: Boolean;
   GSQLiteSync: string;
+  GHead: string;
   GProfileMatch: Boolean;
   GProfileWhy: string;
   { SKILL23 §5 (64-bit buyuk veri): VDB_BENCH_WAL_MAX_BYTES ile WAL bayt
@@ -774,7 +775,12 @@ begin
       Exec1(Sq, 'INSERT INTO dim VALUES ' + rows);
       AddOne('vdb', AN, 'schema', 1, t0);
 
+      { SKILL24 Tur A: SQLite tarafi TUM toplu INSERT'i TEK islemde
+        (implicit BEGIN ... commit) yapar; VDB tarafi her 100 satirlik
+        paketi ayri Exec1 ile autocommit ediyordu (100k satirda 1000
+        commit/fsync). Esit islem siniri: tek BEGIN ... COMMIT. }
       t0 := NowUs;
+      Exec1(Sq, 'BEGIN');
       base := 0;
       while base < AN do
       begin
@@ -789,6 +795,7 @@ begin
         Exec1(Sq, 'INSERT INTO bench VALUES ' + rows);
         Inc(base, BATCH);
       end;
+      Exec1(Sq, 'COMMIT');
       AddOne('vdb', AN, 'bulk_insert', AN, t0);
       GChecks.Add(Format('VDB_%d_COUNT_INSERT=%s', [AN, Scalar(Sq, 'SELECT COUNT(*) FROM bench')]));
 
@@ -1217,23 +1224,31 @@ var
   line: string;
   first: Boolean;
   rss, peak: Int64;
+  dur, comp, plat: string;
 begin
+  if GVDbDurable then dur := 'vdb=1:' else dur := 'vdb=0:';
+  dur := dur + 'sqlite=' + GSQLiteSync;
+  comp := 'FPC ' + {$I %FPCVERSION%};
+  plat := {$I %FPCTARGETOS%} + '/' + {$I %FPCTARGETCPU%};
   csv := TStringList.Create;
   js := TStringList.Create;
   outL := TStringList.Create;
   try
-    csv.Add('engine,size,phase,ops,total_us,p50_us,p95_us,p99_us');
+    csv.Add('engine,size,phase,ops,total_us,p50_us,p95_us,p99_us,head,compiler,platform,durability');
     js.Add('[');
     first := True;
     for i := 0 to GPhaseCount - 1 do
     begin
-      csv.Add(Format('%s,%d,%s,%d,%d,%d,%d,%d',
+      csv.Add(Format('%s,%d,%s,%d,%d,%d,%d,%d,%s,%s,%s,%s',
         [GPhases[i].Engine, GPhases[i].N, GPhases[i].Name, GPhases[i].Ops,
-         GPhases[i].TotalUs, GPhases[i].P50, GPhases[i].P95, GPhases[i].P99]));
+         GPhases[i].TotalUs, GPhases[i].P50, GPhases[i].P95, GPhases[i].P99,
+         GHead, comp, plat, dur]));
       line := Format('  {"engine":"%s","size":%d,"phase":"%s","ops":%d,' +
-        '"total_us":%d,"p50_us":%d,"p95_us":%d,"p99_us":%d}',
+        '"total_us":%d,"p50_us":%d,"p95_us":%d,"p99_us":%d,' +
+        '"head":"%s","compiler":"%s","platform":"%s","durability":"%s"}',
         [GPhases[i].Engine, GPhases[i].N, GPhases[i].Name, GPhases[i].Ops,
-         GPhases[i].TotalUs, GPhases[i].P50, GPhases[i].P95, GPhases[i].P99]);
+         GPhases[i].TotalUs, GPhases[i].P50, GPhases[i].P95, GPhases[i].P99,
+         GHead, comp, plat, dur]);
       if not first then
         js[js.Count - 1] := js[js.Count - 1] + ',';
       js.Add(line);
@@ -1250,6 +1265,11 @@ begin
     else
       outL.Add('DURABILITY=vdb:DurableOnFlush=0 (fsync checkpoint''e ertelenir)');
     outL.Add('DURABILITY=sqlite:journal_mode=wal,synchronous=' + GSQLiteSync);
+    outL.Add('HEAD_SHA=' + GHead);
+    outL.Add('COMPILER=FPC ' + {$I %FPCVERSION%});
+    outL.Add('PLATFORM=' + {$I %FPCTARGETOS%} + '/' + {$I %FPCTARGETCPU%});
+    outL.Add('BENCH_TX=bulk_insert:vdb=1tx/1commit sqlite=1tx/1commit; ' +
+      'single_insert:200tx/200commit; update:1tx/1commit; delete:1tx/1commit');
     if GProfileMatch then
       outL.Add('PROFILE_MATCH=yes')
     else
@@ -1286,6 +1306,8 @@ var
   sqliteOk: Boolean;
   phase: Integer;
   monotone: Boolean;
+  gitOut: string;
+  gitCode: Integer;
 begin
   GPass := 0;
   GFail := 0;
@@ -1330,8 +1352,13 @@ begin
       ExitCode := SKIP_CODE;
       Exit;
     end;
+    GHead := '';
+    if TryRun('git', ['rev-parse', 'HEAD'], gitOut, gitCode) and (gitCode = 0) then
+      GHead := Trim(gitOut);
+    if GHead = '' then GHead := 'unknown';
     WriteLn('BILGI python=', GPy);
     WriteLn('BILGI boyutlar=', sizes.CommaText);
+    WriteLn('BILGI HEAD=', GHead);
 
     { SKILL18: dayaniklilik profili. Iki motor AYNI seviyede kosmali.
       Esdeger ciftler: (DurableOnFlush=1, synchronous=FULL) tam dayaniklilik;

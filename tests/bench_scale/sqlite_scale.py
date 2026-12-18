@@ -87,7 +87,10 @@ def main():
     con.commit()
     phase('schema', 1, [int((time.perf_counter() - t) * 1e6)])
 
+    # SKILL24 Tur A: VDB tarafi ile ayni islem siniri - tek BEGIN ... COMMIT
+    # (her 100 satirlik paket ayri INSERT deyimi, tek commit).
     t = time.perf_counter()
+    cur.execute('BEGIN')
     for base in range(0, n, BATCH):
         stop = min(base + BATCH, n)
         batch = [(i, i % 10, i, 'row-%d' % i) for i in range(base, stop)]
