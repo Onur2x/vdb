@@ -202,6 +202,87 @@ begin
   Chk('L8 okunan idx icerigi korundu', msg = '', msg);
 end;
 
+{ L9: SKILL23 §5/64-bit: aggregate JOIN 2M eslesme tavanina takilmamali.
+  COUNT(*) eslesme satirlarini materyalize etmez; 100 x 20001 satir
+  = 2.000.100 eslesme 2M sinirini asar. Hem akisli/hash join (indekssiz)
+  hem TryJoinAgg (indeksli) yolu sinaniyor. Non-agg SELECT ayni siniri
+  korumali; WHERE yanlis (ja.v+jb.v=0) oldugu icin satir birikmeden
+  eslesme sayaci dolar (hizli red). }
+procedure RunJoinAggLimit(const ADir: string);
+var
+  rows: string;
+  i, j, base: Integer;
+  n: Int64;
+  ok: Boolean;
+  msg: string;
+  function TryCount(const ASql: string; out AMsg: string): Int64;
+  var
+    r: TSqlResult;
+  begin
+    Result := -1;
+    AMsg := '';
+    try
+      r := Sq.Exec(ASql);
+      if (Length(r.Rows) > 0) and (Length(r.Rows[0]) > 0) then
+        Result := StrToInt64Def(Trim(r.Rows[0][0]), -1);
+    except
+      on E: EVDbException do
+        AMsg := VDbErrorName(E.ErrorCode) + ': ' + E.Message;
+      on E: Exception do
+        AMsg := E.ClassName + ': ' + E.Message;
+    end;
+  end;
+begin
+  Sq.Exec('CREATE TABLE ja (id INTEGER PRIMARY KEY, v INTEGER)');
+  Sq.Exec('CREATE TABLE jb (id INTEGER PRIMARY KEY, v INTEGER)');
+  rows := '';
+  for i := 0 to 99 do
+  begin
+    if i > 0 then rows := rows + ',';
+    rows := rows + Format('(%d,1)', [i + 1]);
+  end;
+  Sq.Exec('INSERT INTO ja VALUES ' + rows);
+  base := 0;
+  while base < 20001 do
+  begin
+    rows := '';
+    for j := 0 to 499 do
+    begin
+      if base + j >= 20001 then Break;
+      if j > 0 then rows := rows + ',';
+      rows := rows + Format('(%d,1)', [base + j + 1]);
+    end;
+    Sq.Exec('INSERT INTO jb VALUES ' + rows);
+    Inc(base, 500);
+  end;
+  Chk('L9 hazirlik: 100 x 20001 = 2.000.100 eslesme',
+    (IntQ('SELECT COUNT(*) FROM ja') = 100) and
+    (IntQ('SELECT COUNT(*) FROM jb') = 20001));
+
+  n := TryCount('SELECT COUNT(*) FROM ja JOIN jb ON ja.v = jb.v', msg);
+  Chk('L9a indekssiz akisli/hash JOIN COUNT(*) 2M eslesmeyi asar',
+    n = 2000100, 'n=' + IntToStr(n) + ' ' + msg);
+  ok := RejectedWith(
+    'SELECT ja.id FROM ja JOIN jb ON ja.v = jb.v WHERE ja.v + jb.v = 0',
+    ecLimit, msg);
+  Chk('L9b indekssiz JOIN non-agg 2M siniri korunur', ok, msg);
+
+  Sq.Exec('CREATE INDEX ix_jb_v ON jb(v)');
+  n := TryCount('SELECT COUNT(*) FROM ja JOIN jb ON ja.v = jb.v', msg);
+  Chk('L9c indeksli JOIN COUNT(*) 2M eslesmeyi asar',
+    n = 2000100, 'n=' + IntToStr(n) + ' ' + msg);
+  ok := RejectedWith(
+    'SELECT ja.id FROM ja JOIN jb ON ja.v = jb.v WHERE ja.v + jb.v = 0',
+    ecLimit, msg);
+  Chk('L9d indeksli JOIN non-agg 2M siniri korunur', ok, msg);
+  { Aggregate + WHERE yanlis: eslesme var, satir yok -> COUNT=0, sinir yok.
+    (Sinir eslesme sayacinda oldugu icin bu da 2M eslesmeyi gecmeli.) }
+  n := TryCount('SELECT COUNT(*) FROM ja JOIN jb ON ja.v = jb.v ' +
+    'WHERE ja.v + jb.v = 0', msg);
+  Chk('L9e JOIN COUNT(*) WHERE yanlis: 2M eslesme sonrasi 0 satir',
+    n = 0, 'n=' + IntToStr(n) + ' ' + msg);
+end;
+
 var
   bigSql, bigVal, msg: string;
   i: Integer;
@@ -307,6 +388,11 @@ begin
     Chk('L6 yeniden acilista veri bozulmadi',
       IntQ('SELECT COUNT(*) FROM t') = 5,
       'satir=' + IntToStr(IntQ('SELECT COUNT(*) FROM t')));
+
+    { L9: SKILL23 §5/64-bit aggregate JOIN 2M siniri. L6'dan sonra:
+      indexli buyuk tablolar .gen kalintisi L6'nin dosya kumesi kontrolunu
+      etkilemesin (L6'nin olctugu yol degismesin). }
+    RunJoinAggLimit(GDir);
   finally
     FreeAndNil(Sq);
     FreeAndNil(Tb);

@@ -22,6 +22,11 @@ program bench_scale;
     (VDB_BENCH_VDB_DURABLE=1|0, varsayilan 1 = her autocommit yaziminda
     fsync). Iki ayar AYNI seviyede degilse rapora PROFILE_MATCH=no yazilir ve
     hicbir hiz karsilastirmasi kurulmaz (bkz. DURUST SINIRLAR).
+  - WAL bayt tavani acikca ayarlanabilir: VDB_BENCH_WAL_MAX_BYTES (0 =
+    sinirsiz; bos = motor varsayilani VDB_WAL_MAX_BYTES 64 MB). Buyuk
+    veri setlerinde tek bir UPDATE/DELETE isleminin WAL'i 64 MB'i asabilir
+    ve motor kontrollu ecLimit verir; kosu ayarini rapora WAL_MAX_BYTES
+    satiri yazar. Varsayilan degismez.
 
   DURUST SINIRLAR
   - P50/P95/P99, TEKRARLANAN olcumlerin dagilimindan gelir; tek tek islem
@@ -46,7 +51,7 @@ program bench_scale;
 uses
   {$IFDEF USE_CTHREADS}cthreads,{$ENDIF}
   SysUtils, Classes, Process,
-  VDbTypes, VDbFactory, VDbBackendApi, VDbTable, VDbSql;
+  VDbTypes, VDbFactory, VDbBackendApi, VDbBackendV3, VDbTable, VDbSql;
 
 const
   SKIP_CODE = 77;
@@ -130,6 +135,10 @@ var
   GSQLiteSync: string;
   GProfileMatch: Boolean;
   GProfileWhy: string;
+  { SKILL23 §5 (64-bit buyuk veri): VDB_BENCH_WAL_MAX_BYTES ile WAL bayt
+    tavani acikca ayarlanir. Varsayilan (bos) motor varsayilanidir. }
+  GWalMaxSet: Boolean;
+  GWalMaxBytes: Int64;
 
 { ---------------------------------------------------------------- zaman --- }
 
@@ -253,8 +262,10 @@ end;
   baslamadan ONCE yapilmalidir. }
 procedure ApplyDurability(const ABe: IVdbBackend);
 begin
-  if ABe <> nil then
-    ABe.DurableOnFlush := GVDbDurable;
+  if ABe = nil then Exit;
+  ABe.DurableOnFlush := GVDbDurable;
+  if GWalMaxSet then
+    (ABe as TVdbBackendV3).WalMaxBytes := GWalMaxBytes;
 end;
 
 function FileBytes(const APath: string): Int64;
@@ -1244,6 +1255,11 @@ begin
     else
       outL.Add('PROFILE_MATCH=no');
     outL.Add('PROFILE_NOTE=' + GProfileWhy);
+    if GWalMaxSet then
+      outL.Add(Format('WAL_MAX_BYTES=vdb:%d (VDB_BENCH_WAL_MAX_BYTES)',
+        [GWalMaxBytes]))
+    else
+      outL.Add('WAL_MAX_BYTES=vdb:default');
     MemInfo(rss, peak);
     outL.Add(Format('PROC_RSS_BYTES=%d', [rss]));
     outL.Add(Format('PROC_PEAK_RSS_BYTES=%d', [peak]));
@@ -1360,6 +1376,20 @@ begin
       WriteLn(Format('BILGI profil: vdb DurableOnFlush=0 / sqlite synchronous=%s / esit=%s',
         [GSQLiteSync, BoolToStr(GProfileMatch, 'yes', 'no')]));
     WriteLn('BILGI profil notu: ', GProfileWhy);
+    GWalMaxSet := Trim(GetEnvironmentVariable('VDB_BENCH_WAL_MAX_BYTES')) <> '';
+    GWalMaxBytes := 0;
+    if GWalMaxSet then
+    begin
+      GWalMaxBytes := StrToInt64Def(
+        Trim(GetEnvironmentVariable('VDB_BENCH_WAL_MAX_BYTES')), -1);
+      if GWalMaxBytes < 0 then
+      begin
+        WriteLn('HATA: VDB_BENCH_WAL_MAX_BYTES negatif olamaz');
+        Halt(2);
+      end;
+      WriteLn(Format('BILGI WAL bayt tavani (VDB_BENCH_WAL_MAX_BYTES)=%d',
+        [GWalMaxBytes]));
+    end;
 
     sqliteOk := True;
     for i := 0 to sizes.Count - 1 do

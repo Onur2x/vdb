@@ -12403,7 +12403,8 @@ var
   plans: array of TJaPlan;
   fn: TSqlFuncCallNode;
   cref: TSqlColumnRefNode;
-  j, k, matchCnt: Integer;
+  j, k: Integer;
+  matchCnt: Int64;
   jv: string;
   ncntL, ncntR: Int64;
   IsAgg: Boolean;              // True: aggregate tek satir; False: kolon cikti
@@ -13019,7 +13020,12 @@ begin
       end;
 
       if not EvalBool(Stmt.Join.OnCondition, merged, cnM, ctM) then Continue;
-      if matchCnt >= 2000000 then
+      { SKILL23 §5/64-bit: 2M sinirinin amaci MATERYALIZE EDILEN sonuc
+        matrisini sinirlamaktir. Aggregate modunda satir birikmez
+        (AccOne yalniz sayac/toplam gunceller); eslesme sayaci da 2M'de
+        kesildiginde 2M+ satirli tabloda COUNT(*) haksiz ecLimit veriyordu
+        (olculdu: 5M satir JOIN COUNT(*) = 2M sinir). Aggregate'de sinir yok. }
+      if (not IsAgg) and (matchCnt >= 2000000) then
         raise EVDbException.Create(ecLimit, 'JOIN sonucu cok buyuk (2M sinir)');
       Inc(matchCnt);
 
@@ -13153,7 +13159,7 @@ type
     OutRows: TStrMatrix;
     OutCap: Integer;
     OutN: Integer;
-    MatchCnt: Integer;
+    MatchCnt: Int64;
     Failed: Boolean;
     // SKILL22 P1-D/4: akisli join + GROUP BY/aggregate (OutRows yerine
     // grup sayaclari; birlesik satirlar matrise yazilmaz).
@@ -13317,7 +13323,9 @@ var
     k: Integer;
   begin
     Result := True;
-    if C^.MatchCnt >= 2000000 then
+    { SKILL23 §5/64-bit: aggregate (akisli GROUP BY/agg) modunda satir
+      birikmez; 2M eslesme siniri yalniz materyalize eden dal icindir. }
+    if (not C^.AggMode) and (C^.MatchCnt >= 2000000) then
       raise EVDbException.Create(ecLimit, 'JOIN sonucu cok buyuk (2M sinir)');
     Inc(C^.MatchCnt);
     if C^.AggMode then
