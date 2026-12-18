@@ -1,7 +1,9 @@
-> **Reviewed HEAD:** `0b7aed3ff10b125e32a83d2d156274c5684de707` (2026-12-17)
-> **Güncel tam süit (32/64-bit denetimi tur 2, HEAD `0b7aed3`):** 112 kapı → Windows FPC 3.2.4 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_full29.log`), Windows FPC 3.2.2 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win322c.log`), Win64 FPC 3.2.2 `x86_64-win64` `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win64c.log`), WSL FPC 3.2.2 `linux-x86_64` `108 PASS / 4 SKIP / 0 FAIL` (`build/s9/gates_wsl5.log`); 4335 PASS / 0 FAIL / 11 SKIP alt kontrol; tek SKIP nedeni `pg_client_matrix` (gerçek PostgreSQL istemcisi yok); WSL SKIP'leri `pg_client_matrix`, `interop_external` (pyarrow yok), `fixtures_openssl`, `selftest_openssl` (OpenSSL DLL yolu verilmedi). Makine okunur: `docs/finalization/gate_summary.csv` (112 satır) + `notrun_register.csv` (9 satır).
-> **32/64-bit denetimi tur 2 (`0b7aed3`):** 7 latent taşma şüphesi kırmızı/yeşil test ile kapatıldı: `VDbPageWal` WAL commit tampon sert tavanı (`VDB_WAL_BUF_MAX` 256 MB, Int64 ofset) — kırmızı `build/s9/wl_red` 20 PASS/5 FAIL, yeşil `wl_green` 25 PASS/0 FAIL; `VDbPageStore.InstallPage` `VDB_MAX_PAGES` tavanı — kırmızı `ipc_red` (C2/C3 FAIL), yeşil `ipc_green` 11 PASS/0 FAIL; `VDbPageStore.NextLSN` LSN sarma yerine kontrollü `ecLimit`, `VDbIdxFile` 2 GB sınırı, `VDbUndo` Int64 offset, `VDbArrow/VDbEvents/VDbReplication/VDbChangeLog` 2 GB / 256 MB kontrolleri — kırmızı `lim_red` 21 PASS/4 FAIL, yeşil `lim_green` 25 PASS/0 FAIL. WSL Valgrind Memcheck 11 hedef yeni HEAD'de rc=0, 0 hata, 0 definitely lost (`build/s9/valgrind3/`).
-> **SKILL23 turları ek kanıtlar:** 15 dk soak `build/s9/soak900g` (HEAD `3834f5a`) 12 PASS/0 FAIL; 1 saat soak `build/s9/soak3600a` (HEAD `471bc06`, sonrasında yalnız `VDbPageEngine.Close` `closeOk := False` düzeltmesi `9b731aa`) 12 PASS/0 FAIL; WSL Valgrind Memcheck 11 hedef `9b731aa`'da 0 hata, 0 definitely lost (`build/s9/valgrind2/`); heaptrc 12 hedef (`build/s9/heaptrc/`); benchmark/SQLite A/B `bench_new`, `bench_extra_out`, `bench_workloads` (HEAD `471bc06`); 6h/24h soak, 2M/5M/10M büyük veri, gerçek PostgreSQL, ARM/macOS/BSD, 32-bit Linux/big-endian NOT-RUN (`notrun_register.csv`).
+> **Reviewed HEAD:** `87dd77d3fc5dd7821bf16f6d2df0b77510d35cf9` (2026-12-18)
+> **Güncel tam süit (tur 3, HEAD `87dd77d`):** 112 kapı → Windows FPC 3.2.4 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_full30.log`), Windows FPC 3.2.2 i386 `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win322d.log`), Win64 FPC 3.2.2 `x86_64-win64` `111 PASS / 1 SKIP / 0 FAIL` (`build/s9/gates_win64d.log`), WSL FPC 3.2.2 `linux-x86_64` `108 PASS / 4 SKIP / 0 FAIL` (`build/s9/gates_wsl6.log`); 4341 PASS / 0 FAIL / 11 SKIP alt kontrol; tek SKIP nedeni `pg_client_matrix` (gerçek PostgreSQL istemcisi yok); WSL SKIP'leri `pg_client_matrix`, `interop_external` (pyarrow yok), `fixtures_openssl`, `selftest_openssl` (OpenSSL DLL yolu verilmedi). Makine okunur: `docs/finalization/gate_summary.csv` (112 satır) + `notrun_register.csv` (9 satır).
+> **Aggregate JOIN 2M tavanı düzeltmesi (`87dd77d`):** `VDbExecutor.pas` `TryJoinAgg`/`EmitMatch` 2M eşleşme tavanı yalnız non-aggregate yolda kalır (aggregate satır materyalize etmez); sayaçlar Int64. Kırmızı `build/s9/lim_red_join` 28 PASS/3 FAIL (`L9a/L9c/L9e` `ecLimit JOIN sonucu cok buyuk`), yeşil `build/s9/lim_green` 31 PASS/0 FAIL (`L9a/L9c=2000100`, `L9b/L9d=ecLimit`, `L9e=0`).
+> **Win64 büyük veri (`87dd77d` + `bench_scale` `VDB_BENCH_WAL_MAX_BYTES`):** FPC 3.2.2 `ppcx64` `x86_64-win64`; `B64_2000000_wal1g_r2` (63 s) ve `B64_5000000_wal1g_r2` (170 s), profil B (`DurableOnFlush=0` ↔ SQLite `synchronous=NORMAL`), `VDB_BENCH_WAL_MAX_BYTES=1 GiB` açıkça ayarlı: 42 faz, 11 PASS/0 FAIL, 13/13 doğruluk kontrolü iki motorda eşit, S7 4.999.500, S8 50/0, S8b doğru, S9 toplam=81.400 yanlış=0. 5M: RSS 2.514.391.040, tepe 4.245.078.016. Varsayılan 64 MB WAL tavanı tek büyük UPDATE'te yetmedi (`B64_2000000_r1`/`B64_5000000_r1` 14 fazda `WAL boyu siniri asildi` NOT-RUN kanıtı korunur). 10M NOT-RUN.
+> **32/64-bit denetimi tur 2 (`0b7aed3`):** Önceki kanıt korunur (WAL tampon sert tavanı, `InstallPage` `VDB_MAX_PAGES`, `NextLSN` sarma, `VDbIdxFile` 2 GB, `VDbUndo` Int64, Arrow/Events/Replication/ChangeLog sınırları; WSL Valgrind 11 hedef `build/s9/valgrind3/` 0 hata).
+> **SKILL23 turları ek kanıtlar:** 15 dk soak `build/s9/soak900g` (HEAD `3834f5a`) 12 PASS/0 FAIL; 1 saat soak `build/s9/soak3600a` (HEAD `471bc06`) 12 PASS/0 FAIL; WSL Valgrind Memcheck 11 hedef `9b731aa`'da 0 hata, 0 definitely lost (`build/s9/valgrind2/`); heaptrc 12 hedef (`build/s9/heaptrc/`); benchmark/SQLite A/B `bench_new`, `bench_extra_out`, `bench_workloads` (HEAD `471bc06`); 6h/24h soak, 10M büyük veri (1M/2M/5M Win64 PASS), gerçek PostgreSQL, ARM/macOS/BSD, 32-bit Linux/big-endian NOT-RUN (`notrun_register.csv`).
 > **STALE:** Bu belgenin aşağıdaki eski tarihli/SHA'lı bölümleri tarihsel kayıttır; güncel durum bu blokta ve sona eklenen SKILL23 bölümlerindedir.
 
 # SQLite ile Adil Benchmark — VDB V3
@@ -1859,3 +1861,65 @@ B = 0.
 - DurableOnFlush=0 checkpoint öncesi crash farkı: tarihsel `write_path` W1 ve
   benchmark sözleşmesi (yukarıda §7.2 notu) geçerlidir; bu turda yeni crash
   enjeksiyonu koşulmadı.
+
+## SKILL23 §5/§7 (tur 3) — Win64'te 2M/5M Büyük Veri ve Aggregate JOIN Düzeltmesi (2026-12-18)
+
+> Yukarıdaki bölümler tarihsel kayıttır. Bu bölüm 5f2ce07 sonrası çalışma ağacının
+> kaynak düzeltmesiyle (JOIN aggregate 2M sınırı) koşulan yeni turun kanıtıdır.
+
+### 1. Ölçülen kusur: aggregate JOIN 2M satır tavanına yanlış takılıyordu
+
+`bench_scale` Win64 2M/5M ilk koşusunda `SELECT COUNT(*) FROM bench b JOIN dim d
+ON b.grp=d.id WHERE d.id < 50` sorgusu `ecLimit: JOIN sonucu cok buyuk (2M sinir)`
+hatasıyla NOT-RUN oldu. Kök neden: `VDbExecutor.pas` `TryJoinAgg` (`matchCnt`,
+~13022) ve akışlı/hash join `EmitMatch` (`C^.MatchCnt`, ~13320) 2M eşleşme tavanını
+**aggregate modunda da** uyguluyordu; oysa aggregate satır materyalize etmez
+(`AggAdd` yalnız sayaç/toplam günceller). Non-aggregate JOIN tavanı gerçekten
+materyalize eden yol olduğu için korunmuştur.
+
+**Düzeltme (`VDbExecutor.pas`):**
+- `TryJoinAgg`: `matchCnt: Int64`; tavan `if (not IsAgg) and (matchCnt >= 2000000)`.
+- `EmitMatch`: tavan `if (not C^.AggMode) and (C^.MatchCnt >= 2000000)`; `TStreamJoinCtx.MatchCnt: Int64`.
+
+**Kırmızı/yeşil (`tests/limits/limits_gate.lpr` L9):** 100×20001 satır aynı anahtar
+(2.000.100 eşleşme):
+- Kırmızı (eski `VDbExecutor`): 28 PASS, 3 FAIL (`L9a/L9c/L9e` `ecLimit JOIN sonucu cok buyuk`,
+  L9b/L9d non-agg tavan PASS) → RC=1.
+- Yeşil: 31 PASS, 0 FAIL → RC=0 (`L9a/L9c=2000100`, `L9b/L9d=ecLimit`, `L9e=0`).
+
+### 2. Win64 2M/5M benchmark (FPC 3.2.2 `ppcx64` x86_64-win64)
+
+- Exe: `build/s9/bench64/bench_scale.exe`; `EXE_SHA256=e88485974a16cf50e466923fc7ef6644d7b603ed25fb9c021dfc925a00bbb317`,
+  `SOURCE_SHA256=6f62e3f895b6309566a68dcde6c8dcca8c3a929bf07b69d1a611d545a660749f`
+  (HEAD 5f2ce07 + JOIN aggregate düzeltmesi + `VDB_BENCH_WAL_MAX_BYTES` desteği).
+- Profil: B (`DurableOnFlush=0` ↔ SQLite `synchronous=NORMAL`); `VDB_BENCH_WAL_MAX_BYTES=1073741824`
+  (1 GiB) açıkça verildi, `.out` dosyasında `WAL_MAX_BYTES=vdb:1073741824` yazılıdır.
+- `B64_2000000_wal1g_r2`: 63 s, RC=0, 11 PASS / 0 FAIL, 42 faz satırı, 13/13 doğruluk
+  kontrolü iki motorda eşit, S7=1.999.500, S8 50 başarılı/0 ret, S8b doğru, S9 toplam=81.400
+  yanlış=0. RSS 1.008.988.160 (başlangıç? son) / tepe 1.693.978.624.
+- `B64_5000000_wal1g_r2`: 170 s, RC=0, 11 PASS / 0 FAIL, 42 faz satırı; RSS 2.514.391.040,
+  tepe 4.245.078.016; S7=4.999.500, S8 50/0, S8b doğru.
+- Ölçülen VDB/SQLite oranları (5M, profil B): bulk_insert 29,48 s / 3,56 s (8,29x);
+  index_secondary 14,43 s / 1,54 s (9,37x); index_composite 15,30 s / 1,94 s (7,90x);
+  point_lookup p50 38 µs / 3 µs (12,75x); range_scan p50 28,2 ms / 47 µs (551x);
+  group_by 2,14 s / 1,83 s (1,17x); join 11,12 s / 0,29 s (38,2x); order_by 5,39 s / 1,33 s (4,04x);
+  distinct 2,50 s / 0,31 s (8,07x); result_stream 5,53 s / 1,58 s (3,50x);
+  tx_commit 0,176 s / 0,003 s (55,6x); tx_rollback 0,011 s / 0,001 s (18,6x);
+  update 28,46 s / 1,28 s (22,2x); scan 2,90 s / 0,20 s (14,7x); delete 10,09 s / 0,002 s;
+  recovery_open 3,37 s / 0,031 s (109x); backup 1,03 s / 0,12 s (8,57x); restore 3,13 s / 0,13 s (24,5x).
+- **Dürüst sınır — varsayılan WAL tavanı:** İlk 2M/5M koşusu varsayılan `WalMaxBytes=64 MB` ile
+  tek büyük UPDATE'te (`grp=2`, satırların %10'u) `WAL boyu siniri asildi (101–257 MB > 64 MB)`
+  verdi ve benchmark 14 fazda durdu; bu koşular (`B64_2000000_r1`, `B64_5000000_r1`) kanıt
+  olarak korunur. 1 GiB açıkça ayarlanınca tam koşu geçti. Yani **varsayılan 64 MB WAL tavanı
+  2M/5M ölçeğinde tek işlemde yetersizdir**; test/araç tavanı değiştirmedi, yalnız
+  `VDB_BENCH_WAL_MAX_BYTES` ile açıkça raporladı.
+- **order_by gözlemi:** 2M/5M'de `SELECT val FROM bench ORDER BY val DESC` 2.000.200 / 5.000.200
+  satır döndürdü ve 2M sonuç satırı tavanına takılmadı (bu yolda tavan uygulanmıyor); bu
+  davranış ayrıca ele alınmalıdır, ancak benchmark'ı engellemedi.
+- **10M:** 64-bit'te henüz koşulmadı → NOT-RUN. 1M/2M/5M kademeli ölçüm tamamlandı.
+
+### 3. Aynı turda 4 platform 112 kapı
+
+Yeni HEAD'de (kaynak: JOIN aggregate düzeltmesi + bench_scale env) 4 platform tam süiti
+sırayla koşuldu: Windows FPC 3.2.4 i386, Windows FPC 3.2.2 i386, Win64 ppcx64 3.2.2,
+WSL FPC 3.2.2 linux-x86_64. Sonuçlar `reviewed_block.txt` / `gate_summary.csv` içindedir.
