@@ -16314,6 +16314,7 @@ var
   e: TIdxEntries;
   pks: TStrArray;
   rows: TStrMatrix;
+  tmp: TStrArray;
 begin
   Result := False;
   FoundPk := '';
@@ -16328,6 +16329,21 @@ begin
   end;
   ikey := VDbIdxJoin(Vals, icols);
   if ikey = '' then Exit;            // NULL hedef catismaz
+  { PK hedefi T.Idx listesinde yoktur (lazy PK indeksi) ve TryGetMemIndex
+    False doner; eski kod bu yuzden her ON CONFLICT(<pk>) icin tam tablo
+    taramasi yapiyordu (100k satirda 200 upsert ~19 s). PK tek kolonsa
+    dogrudan O(1) satir okumasi yeterlidir. }
+  if (Length(icols) = 1) and (T.PkIndex >= 0) and
+     (icols[0] = T.PkIndex) then
+  begin
+    if ReadRow(T.Name, Vals[icols[0]], tmp) then
+    begin
+      if T.PkIndex <= High(tmp) then FoundPk := tmp[T.PkIndex]
+      else FoundPk := Vals[icols[0]];
+      Result := True;
+    end;
+    Exit;
+  end;
   if (Length(icols) = 1) and TryGetMemIndex(T.TableId, icols[0], e) then
   begin
     lo := 0; hi := 0;
