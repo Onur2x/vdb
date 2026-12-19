@@ -20720,6 +20720,8 @@ var
   rows: array of TStrArray;
   nrows, expNv, bi, bi2: Integer;
   vIsNull: Boolean;
+  rlsOn: Boolean;
+  rs: TVdbReadScope;
 
   procedure SkipWs;
   begin
@@ -20790,7 +20792,10 @@ var
             st := p;
             Continue;
           end;
-          S := S + Copy(Sql, st, p - st);
+          if S = '' then
+            S := Copy(Sql, st, p - st)
+          else
+            S := S + Copy(Sql, st, p - st);
           Inc(p);
           Result := True;
           Exit;
@@ -20921,14 +20926,18 @@ begin
     SkipWs;
     if (p > n) or (Sql[p] <> '(') then Exit;
     Inc(p);
-    if expNv > 0 then begin SetLength(vals, expNv); cap := expNv; end  // P-21
-    else begin SetLength(vals, 8); cap := 8; end;
+    { H28: satir dogrudan rows[nrows] icine ayrilir; eski kod vals'i
+      rows[nrows]'e paylasip sonraki turda SetLength(vals,...) ile
+      refcount>1 kopyasi yapiyordu (satir basina ekstra dizi kopyasi). }
+    if nrows >= Length(rows) then SetLength(rows, nrows * 2 + 16);
+    if expNv > 0 then begin SetLength(rows[nrows], expNv); cap := expNv; end
+    else begin SetLength(rows[nrows], 8); cap := 8; end;
     nv := 0;
     repeat
       if not ReadValue(s, vIsNull) then Exit;
       if vIsNull then Exit;   // NULL literali: maske gerekir -> genel yol
-      if nv >= cap then begin cap := cap * 2; SetLength(vals, cap); end;
-      vals[nv] := s;
+      if nv >= cap then begin cap := cap * 2; SetLength(rows[nrows], cap); end;
+      rows[nrows][nv] := s;
       Inc(nv);
       SkipWs;
       if (p <= n) and (Sql[p] = ',') then begin Inc(p); Continue; end;
@@ -20937,11 +20946,9 @@ begin
     if (p > n) or (Sql[p] <> ')') then Exit;
     Inc(p);
     if nv = 0 then Exit;                  // '()' -> genel yol
-    SetLength(vals, nv);
+    SetLength(rows[nrows], nv);
     if expNv < 0 then expNv := nv
     else if nv <> expNv then Exit;        // satirlar arasi deger sayisi farkli -> genel
-    if nrows >= Length(rows) then SetLength(rows, nrows * 2);  // P-21
-    rows[nrows] := vals;
     Inc(nrows);
     SkipWs;
     if (p <= n) and (Sql[p] = ',') then begin Inc(p); Continue; end;
@@ -20950,7 +20957,7 @@ begin
   if p <= n then Exit;      // RETURNING / ON CONFLICT / ';' / kuyruk
   nv := expNv;
 
-  // ---- Semantik kapilar: gecilirse genel yolun ayni sirasi ayni hata ----
+  // ---- Semantik kapilar: gecilirse genel yolun ayni sira ayni hata ----
   { P-51: tek tablo araması — TableExists + IsView + GetTable yerine
     TryGetTableDef (tek VDbNorm + tek sozluk aramasi). }
   if not FT.TryGetTableDef(tbl, td) then Exit;   // genel: 'tablo bulunamadi'
@@ -20985,11 +20992,24 @@ begin
     bi := 1;
   end;
   try
-    for bi2 := 0 to nrows - 1 do
-    begin
-      TickAbort;   // P-176: cok satirli INSERT de iptal edilebilir
-      RlsRequireInsert(tbl, cnames, rows[bi2]);   // R-19
-      FT.Insert(tbl, cnames, rows[bi2], @td);   // P-55
+    { H28: RLS tablo bazli sabittir; RlsApplies her satirda VDbNorm(ATable)
+      yapiyordu. Cumle basina bir kez sorulur. }
+    rlsOn := FT.RlsApplies(tbl);
+    { H28: her satirdaki InsertEx -> FKvB.Exists motor kapisini (FEngCs ->
+      paylasimli dosya kilidi + tazelik denetimi) satir basina alip
+      birakiyordu (~0,5 us/satir). Okuma kapisi ayni thread'de ic ice
+      girisleri hizli yola sokar; cumle boyunca bir kez tutulur. }
+    rs.Enter(FT.Backend);
+    try
+      for bi2 := 0 to nrows - 1 do
+      begin
+        TickAbort;   // P-176: cok satirli INSERT de iptal edilebilir
+        if rlsOn then
+          RlsRequireInsert(tbl, cnames, rows[bi2]);   // R-19
+        FT.Insert(tbl, cnames, rows[bi2], @td);   // P-55
+      end;
+    finally
+      rs.Leave;
     end;
     if bi = 1 then FT.CommitBatch;
   except

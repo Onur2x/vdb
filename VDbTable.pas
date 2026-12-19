@@ -1508,6 +1508,7 @@ procedure VDbUnregisterDeferredTv(ATv: TVTableDb);
   procedure TableProfReset;
   procedure TableProfUs(out TblUs, MapUs, ChkUs, WrUs, EncUs: Double;
     out N: Int64);
+  procedure ChkProfUs(out PkUs, CcUs, OkUs, FkUs, HashUs, ExUs, GetUs: Double);
   procedure UpdateProfReset;
   procedure UpdateProfUs(out TblUs, GetUs, GenUs, SetUs, ChkUs, FkUs,
     EncUs, PutUs, IdxUs: Double; out N: Int64);
@@ -1632,6 +1633,8 @@ var
   TPWr: Int64 = 0;    // EncodeRowInto + PutPtr
   TPEnc: Int64 = 0;   // EncodeRowInto (ayri; PutPtr = TPWr - TPEnc)
   TPN: Int64 = 0;
+  { InsertEx chk blogu alt zamanlari (APPLPROF). }
+  TKPk, TKCc, TKOk, TKFk, TKHash, TKEx, TKGet: Int64;
   { UPDATE satir yolu alt zamanlari (APPLPROF). }
   UPTbl, UPGet, UPGen, UPSet, UPChk, UPFk, UPEnc, UPPut, UPIdx, UPN: Int64;
   TPFreqTsc: Double = 0;   // dongu/us (kalibrasyon)
@@ -1660,6 +1663,19 @@ begin
   TPWr := 0;
   TPEnc := 0;
   TPN := 0;
+  TKPk := 0; TKCc := 0; TKOk := 0; TKFk := 0; TKHash := 0; TKEx := 0; TKGet := 0;
+end;
+
+procedure ChkProfUs(out PkUs, CcUs, OkUs, FkUs, HashUs, ExUs, GetUs: Double);
+begin
+  if TPFreqTsc = 0 then CalibTsc;
+  PkUs := TKPk / TPFreqTsc;
+  CcUs := TKCc / TPFreqTsc;
+  OkUs := TKOk / TPFreqTsc;
+  FkUs := TKFk / TPFreqTsc;
+  HashUs := TKHash / TPFreqTsc;
+  ExUs := TKEx / TPFreqTsc;
+  GetUs := TKGet / TPFreqTsc;
 end;
 
 procedure TableProfUs(out TblUs, MapUs, ChkUs, WrUs, EncUs: Double;
@@ -1669,7 +1685,7 @@ begin
     CalibTsc;
   TblUs := TPTbl / TPFreqTsc;
   MapUs := TPMap / TPFreqTsc;
-  ChkUs := TPChk / TPFreqTsc;
+  ChkUs := (TKPk + TKCc + TKOk + TKFk + TKHash + TKEx + TKGet + TPChk) / TPFreqTsc;
   WrUs := TPWr / TPFreqTsc;
   EncUs := TPEnc / TPFreqTsc;
   N := TPN;
@@ -14954,7 +14970,13 @@ begin
     end;
     if pk = '' then raise EVDbException.Create(ecInvalidName, 'PK bos olamaz');
   end;
+{$IFDEF APPLPROF}
+  tp2 := TTsc; TKPk := TKPk + (tp2 - tp1); tp1 := tp2;
+{$ENDIF}
   CheckConstraints(tp^, vals, '');
+{$IFDEF APPLPROF}
+  tp2 := TTsc; TKCc := TKCc + (tp2 - tp1); tp1 := tp2;
+{$ENDIF}
   // tarih-PK normallesmis olabilir (sentetik anahtarda dokunulmaz)
   if tp^.PkIndex >= 0 then
   begin
@@ -14962,12 +14984,23 @@ begin
     // PK asla NULL degildir: oto-sayac ya da verilen deger gercek degerdir.
     if hasMask then mask[tp^.PkIndex] := False;
   end;
-  if not VDbCheckOK(vals, tp^.Checks) then
+  { H28: CHECK/FK yoksa (yaygin durum) cagri ve kayit parametresi
+    hazirligi tamamen atlanir. }
+  if (Length(tp^.Checks) > 0) and not VDbCheckOK(vals, tp^.Checks) then
     raise EVDbException.Create(ecCheckViolation, 'CHECK ihlali: ' + tp^.Name);
-  if hasMask then
-    CheckFkEx(tp^, vals, mask)
-  else
-    CheckFk(tp^, vals);
+{$IFDEF APPLPROF}
+  tp2 := TTsc; TKOk := TKOk + (tp2 - tp1); tp1 := tp2;
+{$ENDIF}
+  if Length(tp^.Fks) > 0 then
+  begin
+    if hasMask then
+      CheckFkEx(tp^, vals, mask)
+    else
+      CheckFk(tp^, vals);
+  end;
+{$IFDEF APPLPROF}
+  tp2 := TTsc; TKFk := TKFk + (tp2 - tp1); tp1 := tp2;
+{$ENDIF}
   if hasMask then
     for i := 0 to High(mask) do
       if mask[i] then begin anyNull := True; Break; end;
@@ -14979,6 +15012,9 @@ begin
     key := VDbHashKeyBytes(prefix, PByte(@pk[1]), Length(pk))
   else
     key := VDbHashKey(tp^.Name, pk);
+{$IFDEF APPLPROF}
+  tp2 := TTsc; TKHash := TKHash + (tp2 - tp1); tp1 := tp2;
+{$ENDIF}
   // P-17c: cakisma denetimi icin Get degeri (TBytes) ayirip cok atiyordu.
   // Exists saf aramadir (pending+index+tombstone); yalniz anahtar GERCEKTEN
   // varsa deger okunur ve "duplicate vs hash carpismasi" siniflandirmasi
@@ -14986,12 +15022,29 @@ begin
   // G/1: SkipDupCheck=True iken atla — toplu eklemede cagiran benzersiz PK
   // garantisi verir; Exists her satirda dosya kilidi aldigindan ~1,8 us tasarruf.
   if not FSkipDupCheck then
-  if FKvB.Exists(key) and FKvB.Get(key, b) then
   begin
-    if DecodeRow(b, exTid, exPk, exVals) and (exTid = tp^.TableId) and (exPk = pk) then
-      raise EVDbException.Create(ecDuplicatePrimaryKey, 'duplicate PK: ' + pk)
+    if FKvB.Exists(key) then
+    begin
+{$IFDEF APPLPROF}
+      tp2 := TTsc; TKEx := TKEx + (tp2 - tp1); tp1 := tp2;
+{$ENDIF}
+      if FKvB.Get(key, b) then
+      begin
+{$IFDEF APPLPROF}
+        tp2 := TTsc; TKGet := TKGet + (tp2 - tp1); tp1 := tp2;
+{$ENDIF}
+        if DecodeRow(b, exTid, exPk, exVals) and (exTid = tp^.TableId) and (exPk = pk) then
+          raise EVDbException.Create(ecDuplicatePrimaryKey, 'duplicate PK: ' + pk)
+        else
+          raise EVDbException.CreateFmt(ecHashCollision, 'VDb: hash carpismasi (%s, %s)', [tp^.Name, pk]);
+      end;
+    end
     else
-      raise EVDbException.CreateFmt(ecHashCollision, 'VDb: hash carpismasi (%s, %s)', [tp^.Name, pk]);
+    begin
+{$IFDEF APPLPROF}
+      tp2 := TTsc; TKEx := TKEx + (tp2 - tp1); tp1 := tp2;
+{$ENDIF}
+    end;
   end;
 {$IFDEF APPLPROF}
   tp2 := TTsc;
