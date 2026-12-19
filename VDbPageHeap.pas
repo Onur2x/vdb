@@ -203,6 +203,11 @@ type
     { Var olan anahtari gunceller. Anahtar yoksa False. }
     function Update(Key: QWord; const Value: TBytes): Boolean; overload;
     function Update(Key: QWord; Data: PByte; DataLen: Integer): Boolean; overload;
+    { H30: tek dizin sondalamasiyla ekle-veya-guncelle; guncellemede eski
+      degeri de dondurur (ApplyBatch'in Insert+TryGet+Update uclu aramasi
+      yerine). Inserted=True ise yeni anahtar eklendi, OldValue bos. }
+    function PutWithOld(Key: QWord; Data: PByte; DataLen: Integer;
+      out Inserted: Boolean; out OldValue: TBytes): Boolean;
     function Delete(Key: QWord): Boolean;
     { Tek dizin aramasi + tek sayfa erisimiyle eski degeri okur ve siler. }
     function DeleteWithOld(Key: QWord; out Value: TBytes): Boolean;
@@ -1631,6 +1636,119 @@ end;
 { P-184: Update'in geri yukleme adimi — tek yerden tanimla (False ve
   istisna yollari ayni davranir). Geri yuklemenin kendi hatasi, zaten
   bozulmus sayfanin altindan orijinal hatayi ezmesin diye yutulur. }
+function TVdbHeap.PutWithOld(Key: QWord; Data: PByte; DataLen: Integer;
+  out Inserted: Boolean; out OldValue: TBytes): Boolean;
+var
+  L: TLoc;
+  h, guard, slot, idxFound: LongWord;
+  found, saturated, existsFound: Boolean;
+  retry: Integer;
+  P: PVdbPage;
+  d: PByte;
+  dl: Integer;
+  len: LongWord;
+  inPlace, freed: Boolean;
+begin
+  Result := False;
+  Inserted := False;
+  SetLength(OldValue, 0);
+  retry := 0;
+  repeat
+    Inc(retry);
+    if (FCap = 0) or ((FUsed + 1) * 4 > LongWord(FCap) * 3) then
+      DirGrow;
+    h := DirHash(Key);
+    guard := 0;
+    slot := 0;
+    found := False;
+    saturated := False;
+    existsFound := False;
+    idxFound := 0;
+    while FDir[h].Used <> 0 do
+    begin
+      if (FDir[h].Used = 1) and (FDir[h].Key = Key) then
+      begin
+        idxFound := h;
+        existsFound := True;
+        Break;
+      end;
+      if (not found) and (FDir[h].Used = 2) then
+      begin
+        slot := h;
+        found := True;
+      end;
+      h := (h + 1) and (FCap - 1);
+      Inc(guard);
+      if guard > FCap then
+      begin
+        saturated := True;
+        Break;
+      end;
+    end;
+    if saturated then Continue;
+    if existsFound then
+    begin
+      { Var olan anahtar: yerinde yaz ya da eskiyi saklayip sil+ekle. }
+      L := FDir[idxFound].Loc;
+      if FStore.GetPage(L.PageNo, P) then
+      begin
+        inPlace := False;
+        if PageGetCell(P, L.Slot, d, dl) and (dl >= VDB_CELL_HDR) then
+        begin
+          Move((d + 8)^, len, 4);
+          if ((len and VDB_OVF_FLAG) = 0) and (Integer(len) = DataLen) and
+             (DataLen <= dl - VDB_CELL_HDR) then
+          begin
+            if DataLen > 0 then
+            begin
+              SetLength(OldValue, DataLen);
+              Move((d + VDB_CELL_HDR)^, OldValue[0], DataLen);
+              Move(Data^, (d + VDB_CELL_HDR)^, DataLen);
+            end;
+            inPlace := True;
+          end;
+        end;
+        FStore.Release(L.PageNo, inPlace);
+        if inPlace then Exit(True);
+      end;
+      if not ReadCellAt(L, Key, OldValue) then Exit;
+      if not DeleteAt(L, freed) then Exit;
+      DirDelAt(idxFound);
+      try
+        if not InsertRaw(Key, Data, DataLen, L) then
+        begin
+          RestoreOld(Key, OldValue);
+          Exit(False);
+        end;
+      except
+        RestoreOld(Key, OldValue);
+        raise;
+      end;
+      DirAdd(Key, L);
+      Exit(True);
+    end;
+    if not found then slot := h;
+    if FDir[slot].Used = 0 then Inc(FUsed);
+    if not InsertRaw(Key, Data, DataLen, L) then
+    begin
+      if FDir[slot].Used = 0 then Dec(FUsed);
+      Exit;
+    end;
+    FDir[slot].Key := Key;
+    FDir[slot].Loc := L;
+    FDir[slot].Used := 1;
+    Inc(FCount);
+    PageMapAdd(L.PageNo, Key);
+    Inserted := True;
+    Result := True;
+    Break;
+  until retry > 2;
+  if not Result then
+    raise EVdbHeap.Create(Format(
+      'dizin doydu: buyutmeden sonra yuva bulunamadi (cap=%d, count=%d, dolu=%d)',
+      [FCap, FCount, FUsed]));
+end;
+
 procedure TVdbHeap.RestoreOld(Key: QWord; const oldVal: TBytes);
 var
   L: TLoc;

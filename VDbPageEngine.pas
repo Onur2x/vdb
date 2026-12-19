@@ -317,6 +317,9 @@ type
     function Insert(Key: QWord; Data: PByte; DataLen: Integer): Boolean; overload;
     function Update(Key: QWord; const Value: TBytes): Boolean; overload;
     function Update(Key: QWord; Data: PByte; DataLen: Integer): Boolean; overload;
+    { H30: tek aramada ekle-veya-guncelle; eski degeri de dondurur. }
+    function PutWithOld(Key: QWord; Data: PByte; DataLen: Integer;
+      out Inserted: Boolean; out OldValue: TBytes): Boolean;
     function Delete(Key: QWord): Boolean;
     function DeleteWithOld(Key: QWord; out Value: TBytes): Boolean;
     function TryGet(Key: QWord; out Value: TBytes): Boolean;
@@ -1511,6 +1514,14 @@ function TVdbPageEngine.Update(Key: QWord; Data: PByte; DataLen: Integer): Boole
 begin
   RequireWritable;
   Result := FHeap.Update(Key, Data, DataLen);
+  if Result then SetInTxn(True);
+end;
+
+function TVdbPageEngine.PutWithOld(Key: QWord; Data: PByte; DataLen: Integer;
+  out Inserted: Boolean; out OldValue: TBytes): Boolean;
+begin
+  RequireWritable;
+  Result := FHeap.PutWithOld(Key, Data, DataLen, Inserted, OldValue);
   if Result then SetInTxn(True);
 end;
 

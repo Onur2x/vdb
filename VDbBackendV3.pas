@@ -2810,7 +2810,7 @@ var
   key: QWord;
   rec: TBatchRec;
   s: TWriteSet;
-  ok: Boolean;
+  ok, wasInserted: Boolean;
   oldTag, newTag: Integer;
   oldVal: TBytes;
   vptr: PByte;
@@ -2945,17 +2945,21 @@ begin
       vptr := nil;
     if rec.Present then
     begin
-      { ONCEDEN her anahtar icin ayrica `Contains` cagriliyordu; `Insert`
-        zaten "anahtar var mi" diye bakiyor. Once eklemeyi dene, yalniz
-        cakismada guncelle: toplu eklemede bir hash aramasi eksilir. }
+      { H30: tek dizin sondalamasi: anahtar yoksa ekler, varsa gunceller
+        ve eski degeri dondurur (eski Insert+TryGet+Update uclu aramasi
+        yerine). }
+      oldVal := nil;
 {$IFDEF APPLPROF}
       apt := APQpc;
 {$ENDIF}
-      ok := FEng.Insert(key, vptr, vlen);
+      ok := FEng.PutWithOld(key, vptr, vlen, wasInserted, oldVal);
 {$IFDEF APPLPROF}
       APIns := APIns + (APQpc - apt);
 {$ENDIF}
-      if ok then
+      if not ok then
+        raise EVdbBackendV3.Create(Format(
+          'toplu yazim basarisiz: anahtar $%.16x', [key]));
+      if wasInserted then
       begin
         { v3.1: yeni satir -> etiket sayaci +1 }
 {$IFDEF APPLPROF}
@@ -2988,19 +2992,13 @@ begin
       end
       else
       begin
-        { Var olan anahtar: etiket degismis olabilir; eski deger YALNIZCA
-          bu yolda okunur (toplu eklemede hic okunmaz). }
-        oldVal := nil;
-        FEng.TryGet(key, oldVal);
+        { Var olan anahtar: PutWithOld eski degeri zaten dondurdu; yeniden
+          okuma/arama yok. }
         oldTag := -2;
         if vlen > 0 then
           if Length(oldVal) > 0 then
             oldTag := TagOf(@oldVal[0], Length(oldVal));
         AddScopeTag(oldTag);
-        ok := FEng.Update(key, vptr, vlen);
-        if not ok then
-          raise EVdbBackendV3.Create(Format(
-            'toplu yazim basarisiz: anahtar $%.16x', [key]));
         if vlen > 0 then
         begin
           newTag := TagOf(vptr, vlen);
