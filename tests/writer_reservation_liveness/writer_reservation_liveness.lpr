@@ -26,6 +26,7 @@ program writer_reservation_liveness;
 
 uses
   {$IFDEF UNIX}cthreads,{$ENDIF}
+  {$IFDEF MSWINDOWS}Windows,{$ENDIF}
   SysUtils, Classes, Math, Process, SyncObjs,
   VDbBackendApi, VDbFactory, VDbBackendV3, VDbPageEngine,
   VDbTable, VDbSql;
@@ -246,6 +247,44 @@ begin
   Sleep(0);
   Result := True;
 end;
+
+{ Eszamanlilik penceresi icin yuksek cozunurluklu saat. GetTickCount64
+  Windows'ta ~15,6 ms kuantize olur; 200 satirlik ayni-anahtar UPDATE bir
+  tick icine siginca StartMs=FinishMs okunup ortusme yanlislikla 0 cikiyordu.
+  Esik (> 0) ayni kalir; olcum mikrosaniyeye tasinir. }
+{$IFDEF UNIX}
+const
+  CLOCK_MONOTONIC = 1;
+function clock_gettime(clk_id: LongInt; tp: Pointer): LongInt; cdecl; external 'c';
+{$ENDIF}
+function NowUs: Int64;
+{$IFDEF UNIX}
+var
+  ts: record
+    sec: Int64;
+    nsec: Int64;
+  end;
+begin
+  if clock_gettime(CLOCK_MONOTONIC, @ts) <> 0 then
+    Exit(GetTickCount64 * 1000);
+  Result := ts.sec * 1000000 + ts.nsec div 1000;
+end;
+{$ENDIF}
+{$IFDEF MSWINDOWS}
+var
+  c, f: Int64;
+begin
+  if (not QueryPerformanceFrequency(f)) or (f <= 0) then
+    Exit(GetTickCount64 * 1000);
+  QueryPerformanceCounter(c);
+  Result := (c div f) * 1000000 + ((c mod f) * 1000000) div f;
+end;
+{$ENDIF}
+{$IFNDEF UNIX}{$IFNDEF MSWINDOWS}
+begin
+  Result := GetTickCount64 * 1000;
+end;
+{$ENDIF}{$ENDIF}
 
 function TryWrite(S: TSession; const ASql: string): TAttempt;
 var
@@ -547,7 +586,7 @@ type
   TWorkerStats = record
     Ok, Busy, Real, Attempts: Integer;
     MaxWaitUs: Int64;
-    StartMs, FinishMs: Int64;
+    StartUs, FinishUs: Int64;
     FirstMsg: string;
     Keys: string;
   end;
@@ -640,8 +679,8 @@ begin
       S := TSession.Create(FDb, False, FBusyMs);
       { Bariyer: iki thread ayni anda yazmaya baslar. }
       FStart.WaitFor(30000);
-      FStats.StartMs := GetTickCount64;
-      { SKILL22 P4: randevu bariyeri. Iki thread de StartMs'i aldiktan
+      FStats.StartUs := NowUs;
+      { SKILL22 P4: randevu bariyeri. Iki thread de StartUs'i aldiktan
         SONRA yazmaya baslar; boylece olculen pencere, iki yazarin da
         HAZIR oldugu andan itibaren acilir (yaris kaybolmaz). }
       FStartBar.Arrive;
@@ -684,7 +723,7 @@ begin
           yazara birakilir ve olculen ortusme gercek olur. }
         YieldCpu;
       end;
-      FStats.FinishMs := GetTickCount64;
+      FStats.FinishUs := NowUs;
       { Bitis bariyeri: iki thread de yazmayi bitirdikten SONRA okur. }
       FEnd.Arrive;
       FEnd.Ev.WaitFor(30000);
@@ -796,11 +835,11 @@ begin
     'sure_ms=' + IntToStr(el) + ' sinir_ms=120000 thread=2');
   { Gercek eszamanlilik kaniti: iki thread'in calisma araligi ortusuyor. }
   Chk(ATag + '_gercek_eszamanlilik',
-    (Min(s1.FinishMs, s2.FinishMs) - Max(s1.StartMs, s2.StartMs)) > 0,
-    'ortusme_ms=' + IntToStr(Min(s1.FinishMs, s2.FinishMs)
-      - Max(s1.StartMs, s2.StartMs))
-    + ' A=[' + IntToStr(s1.StartMs) + ',' + IntToStr(s1.FinishMs) + ']'
-    + ' B=[' + IntToStr(s2.StartMs) + ',' + IntToStr(s2.FinishMs) + ']');
+    (Min(s1.FinishUs, s2.FinishUs) - Max(s1.StartUs, s2.StartUs)) > 0,
+    'ortusme_us=' + IntToStr(Min(s1.FinishUs, s2.FinishUs)
+      - Max(s1.StartUs, s2.StartUs))
+    + ' A=[' + IntToStr(s1.StartUs) + ',' + IntToStr(s1.FinishUs) + ']'
+    + ' B=[' + IntToStr(s2.StartUs) + ',' + IntToStr(s2.FinishUs) + ']');
 
   A := TSession.Create(ADb, False, ABusyMs);
   try
@@ -849,16 +888,16 @@ var
   att: TAttempt;
   sql: string;
   f: TextFile;
-  startMs, finishMs: Int64;
+  startUs, finishUs: Int64;
 begin
   Result := 2;
   okN := 0; busyN := 0; realN := 0;
-  startMs := 0; finishMs := 0;
+  startUs := 0; finishUs := 0;
   S := nil;
   try
     S := TSession.Create(ADb, False, 2000);
     if not WaitFlag(AStartFlag, 30000) then Exit(3);
-    startMs := GetTickCount64;
+    startUs := NowUs;
     { SKILL22 P4: "yazmaya BASLADIM" isareti. Ebeveyn bunu bekleyip kendi
       yazimlarina oyle baslar; boylece iki surec GERCEKTEN eszamanli yazar.
       Onceden ebeveyn cocugun surec acilis gecikmesinden (~50 ms) kisa
@@ -896,7 +935,7 @@ begin
         Inc(busyN);
       end;
     end;
-    finishMs := GetTickCount64;
+    finishUs := NowUs;
     { Ebeveyn de bitene kadar bekle; anahtar kumesi yarisa bagli olmasin. }
     WaitFlag(APDoneFlag, 120000);
     AssignFile(f, AKeysFile);
@@ -904,8 +943,8 @@ begin
     WriteLn(f, 'ok=', okN);
     WriteLn(f, 'busy=', busyN);
     WriteLn(f, 'real=', realN);
-    WriteLn(f, 'start_ms=', startMs);
-    WriteLn(f, 'finish_ms=', finishMs);
+    WriteLn(f, 'start_us=', startUs);
+    WriteLn(f, 'finish_us=', finishUs);
     WriteLn(f, 'keys=', S.Keys);
     CloseFile(f);
     Result := 0;
@@ -942,7 +981,7 @@ var
     keysA, childKeys, keysRO, keysRe: string;
   sl: TStringList;
   t0, el: Int64;
-  pStartMs, pFinishMs, cStartMs, cFinishMs: Int64;
+  pStartUs, pFinishUs, cStartUs, cFinishUs: Int64;
   childStarted: Boolean;
 begin
   MakeBase(ADb);
@@ -975,7 +1014,7 @@ begin
     t0 := GetTickCount64;
     P.Execute;
     TouchFlag(startFlag);
-    pStartMs := GetTickCount64;
+    pStartUs := NowUs;
 
     { SKILL22 P4: kendi yazimlarimiza cocuk "yazmaya basladim" diyene kadar
       BASLAMAYIZ. Eszamanliligi sansa birakmak yerine belirleyici hale
@@ -1017,7 +1056,7 @@ begin
     end;
 
     { Ebeveyn yazmayi bitirdi; cocuk simdi okuyabilir. }
-    pFinishMs := GetTickCount64;
+    pFinishUs := NowUs;
     TouchFlag(pDoneFlag);
 
     while P.Running do
@@ -1041,8 +1080,8 @@ begin
       cBusy := StrToIntDef(ItemVal(sl, 'busy'), -1);
       cReal := StrToIntDef(ItemVal(sl, 'real'), -1);
       childKeys := ItemVal(sl, 'keys');
-      cStartMs := StrToInt64Def(ItemVal(sl, 'start_ms'), 0);
-      cFinishMs := StrToInt64Def(ItemVal(sl, 'finish_ms'), 0);
+      cStartUs := StrToInt64Def(ItemVal(sl, 'start_us'), 0);
+      cFinishUs := StrToInt64Def(ItemVal(sl, 'finish_us'), 0);
     end;
   finally
     sl.Free;
@@ -1063,11 +1102,11 @@ begin
   Chk(ATag + '_cocuk_yazmaya_basladi', childStarted,
     'cocuk basladi=' + BoolToStr(childStarted, True));
   Chk(ATag + '_gercek_eszamanlilik',
-    (Min(pFinishMs, cFinishMs) - Max(pStartMs, cStartMs)) > 0,
-    'ortusme_ms=' + IntToStr(Min(pFinishMs, cFinishMs)
-      - Max(pStartMs, cStartMs))
-    + ' ebeveyn=[' + IntToStr(pStartMs) + ',' + IntToStr(pFinishMs) + ']'
-    + ' cocuk=[' + IntToStr(cStartMs) + ',' + IntToStr(cFinishMs) + ']');
+    (Min(pFinishUs, cFinishUs) - Max(pStartUs, cStartUs)) > 0,
+    'ortusme_us=' + IntToStr(Min(pFinishUs, cFinishUs)
+      - Max(pStartUs, cStartUs))
+    + ' ebeveyn=[' + IntToStr(pStartUs) + ',' + IntToStr(pFinishUs) + ']'
+    + ' cocuk=[' + IntToStr(cStartUs) + ',' + IntToStr(cFinishUs) + ']');
 
   keysA := A.Keys;
   Chk(ATag + '_anahtar_kumeleri',
