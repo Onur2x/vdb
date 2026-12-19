@@ -1812,10 +1812,13 @@ begin
     Exit;
   end;
   Result := ReplReplaceFile(tmp, GroupFileName(ADir, ASeq));
-  if Result then
-    VDbFlushDir(ADir)
-  else
+  if not Result then
     SysUtils.DeleteFile(tmp);
+  { Dizin fsync'ini cagiran (ShipOnce) parti sonunda BIR KEZ yapar:
+    her grup icin ayri dir fsync, 9p/WSL'te 400 grupluk tek PUMP'u
+    saniyelerce uzatip kardes surecin kilit zaman asimina yol aciyordu.
+    Dosya verisi her grupta yine fsync edilir; ad kaliciligi ShipOnce
+    donmeden ve slot konumu kaydedilmeden once tamamlanir. }
 end;
 
 function ReadGroupFile(const APath: string; const AKey: TBytes;
@@ -2152,6 +2155,7 @@ var
 begin
   Result := 0;
   AErr := '';
+  dir := '';
   if not ABe.ReplSupported then
   begin
     AErr := 'degisim gunlugu yok: ' + ABe.LogStatus;
@@ -2267,6 +2271,8 @@ begin
     end;
   finally
     rd.Free;
+    if (dir <> '') and (Result > 0) then
+      VDbFlushDir(dir);
   end;
 end;
 
