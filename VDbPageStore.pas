@@ -351,6 +351,10 @@ type
       FHoldOwner: TThreadID;
       { Rezervasyon su an `.gen` handle'i uzerinde tutuluyor mu? }
       FReserved: Boolean;
+      { H29c: son TryAcquireWriteHold cagrisi nesil degisikligi nedeniyle
+        tam tazeleme yapti mi? (BeginBatch'in gereksiz WAL basligi okumasini
+        onlemek icin.) }
+      FHeldRefreshed: Boolean;
       { v3.18: iyimser yazma islemi acikken okuma yolu tazeleme yapmaz
         (islemin goruntusu sabit kalir). Bkz. RefreshIfStale. Sayac:
         ic ice islemler icin. }
@@ -631,6 +635,7 @@ type
     { P-58c: tek surecli erisim modu. True iken dosya kilidi syscall'lari
       atlanir (bkz. FExclusiveAccess). Varsayilan False. }
     property ExclusiveAccess: Boolean read FExclusiveAccess write FExclusiveAccess;
+    property HoldRefreshed: Boolean read FHeldRefreshed;
 
     { v3.32 TEK DOSYA: kapanista `.gen` (surecler arasi sayac + kapsam
       bolgesi) silinsin mi? Varsayilan False (eski davranis). True iken
@@ -3077,12 +3082,14 @@ begin
     if FHoldDepth > 0 then
     begin
       Inc(FHoldDepth);
+      FHeldRefreshed := False;
       Exit(True);
     end;
     { P-58c: tek surecli erisim — rezervasyon basarisiz olamaz. }
     if FExclusiveAccess then
     begin
       FHoldDepth := 1;
+      FHeldRefreshed := False;
       { R-43: rezervasyonu kuran thread etiketlenir. }
       FHoldOwner := VdbPageStoreThreadId;
       Exit(True);
@@ -3096,8 +3103,12 @@ begin
         neslini yalniz yazar artirir). Nesil degismediyse tam kilit turu
         (LockExclusive + ReadGen + unlock + paylasimliyi geri alma = 4 sistem
         cagrisi) gereksizdir; olculen kazanc ~10 us/commit. }
+      FHeldRefreshed := False;
       if ReadGen <> FSigGen then
+      begin
         RefreshUnderExclusive;
+        FHeldRefreshed := True;
+      end;
       { B-05: derinlik YALNIZ rezervasyon kurulduktan sonra artar. }
       FHoldDepth := 1;
       { R-43: rezervasyonu KURAN thread sahibi olarak etiketlenir. }

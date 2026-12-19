@@ -4574,7 +4574,7 @@ begin
 {$ENDIF}
   RequireWritable;
   sid := VdbBackendSessionId;
-  FEng.Store.NoteEv(Format('bb:giris sid=%d kume=%d', [Int64(sid), FSets.Count]));
+  FEng.Store.NoteEv('bb:giris');
   { SKILL9 (Fix 9d/9o) - YAZARLAR SAYFA DUZEYINDE SERILESTIRILIR.
     Olculen kayip (60 s coklu yazici): yazici 124181 INSERT bildirdi,
     yeniden acilista 123462 satir vardi -> 719 ONAYLI SATIR SESSIZCE
@@ -4600,7 +4600,7 @@ begin
       P2-RACE: tazeleme FEngCs kapisi ALTINDA yapilir; ayni backend'i
       paylasan baska bir thread'in commit/WAL erisimiyle FWal.FStream
       konumu yarisamaz (olculen: EReadError / VFW1 sihirli sayi). }
-    if gotReserve then
+    if gotReserve and FEng.Store.HoldRefreshed then
       FEng.RefreshForeign;
     if FSets.TryGetValue(sid, s) then
     begin
@@ -5180,8 +5180,7 @@ begin
       FLastCommitProblem := 'commit sonrasi sayac tabani: ' + E.Message;
   end;
   commitOk := True;
-  FEng.Store.NoteEv(Format('cm:ok lsn=%u sync=%u view=%u',
-    [Int64(FEng.Store.LSN), Int64(syncLsn), Int64(FEng.Store.ViewLsn)]));
+  FEng.Store.NoteEv('cm:ok');
   VDbSyncProbe('cm:bitti');
   finally
     { SKILL9 (Fix 9o): commit basarisiz olsa da kume ACIK kalabilir; tutulan

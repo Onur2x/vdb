@@ -14,7 +14,11 @@ interface
 uses
   Classes, SysUtils, SyncObjs, Generics.Collections, VDbCore, VDbCrypt, VDbErr,
   VDbBackendApi, VDbBackendV2,
-  VDbText, VDbTypes, VDbSkipList, VDbBTree, VDbDiskIdx;
+  VDbText, VDbTypes, VDbSkipList, VDbBTree, VDbDiskIdx
+{$IFDEF CPUPROF}
+  , VDbCpuProf
+{$ENDIF}
+  ;
 
 type
   // Use Pointer for TSqlSelectStmt parameters to avoid circular dependency with VDbAst
@@ -435,6 +439,12 @@ type
     SnapAutoInc: TDictionary<Word, Int64>;
   end;
 
+  TPkOrdCache = class
+    Valid: Boolean;
+    Count: Integer;
+    Keys: array of Int64;
+  end;
+
   TVTableDb = class
   private
     FKv: TVDb;
@@ -484,6 +494,7 @@ type
     FLastPostCommitErr: string;
     FPkIdx: TDictionary<Word, TIdxEntries>;  // PK lazy index (tableId -> sorted)
     FPkIdxDirty: TDictionary<Word, Boolean>; // PK index kirli mi?
+    FPkOrd: TDictionary<Word, TPkOrdCache>;  // H29: artan INT PK ordinal onbellegi
     // P-17a (2026-10-16): AutoInc sayaci SICAK yolda ayri sozlukte tutulur.
     // ONCEDEN sayaci ilerleyen her INSERT (acik artan PK dahil) tum TTableDef
     // kaydini (Cols/Idx/Fks/Checks dizileriyle) FTables'a geri yaziyordu:
@@ -1038,6 +1049,20 @@ type
     // ReadRow tekrari atlanir. Vals TAM satir olmali (tum kolonlar).
     function DeleteKnown(const Table: string; const Pk: string;
       const Vals: TStrArray): Boolean;
+    { H29: PK ordinal onbellegi (artan INT PK eklemelerinde O(1) guncel).
+      FastDeletePkRange yalniz onbellek gecerliyken ve cagiran semantik
+      kosullari (tetikleyici/RLS/indeks/FK yok) dogruladiysa kullanilir. }
+    procedure PkOrdAdd(TableId: Word; V: Int64);
+    procedure PkOrdInvalidate(TableId: Word);
+    procedure PkOrdInvalidateAll;
+    function FastDeletePkRange(const Table: string; ALo, AHi: Int64;
+      out ADeleted: Integer): Boolean;
+    function CanFastPkRangeDelete(const Table: string): Boolean;
+    { H29b: PK BETWEEN araliginda tek INT kolonu basit SET (x = x op k
+      veya x = k) icin indeks/kisit/FK'siz tabloda hizli guncelleme. }
+    function FastUpdatePkRange(const Table: string; ALo, AHi: Int64;
+      ColIdx: Integer; SetMode: Boolean; Op: Char; Operand: Int64;
+      out AUpdated: Integer): Boolean;
     function DeleteWhere(const Table: string; const Groups: TWhereGroups): Integer;
     function ReadRow(const Table: string; const Pk: string; out Vals: TStrArray): Boolean;
     { v3.71 / SKILL6 03 (F-49) asama 2b: ReadRow + NULL maskesi. Nulls[i] =
@@ -6677,6 +6702,7 @@ begin
   FIdxBuildCs := TCriticalSection.Create;   // B-02: tembel insa kilidi
   FPkIdx := TDictionary<Word, TIdxEntries>.Create;
   FPkIdxDirty := TDictionary<Word, Boolean>.Create;
+  FPkOrd := TDictionary<Word, TPkOrdCache>.Create;
   FAutoInc := TDictionary<Word, Int64>.Create;   // P-17a
   FConcCs := TCriticalSection.Create;           // P-129: conc defter kilidi
   FConcBuilders := TList<TVdbConcRec>.Create;   // R-22 Full
@@ -6761,6 +6787,8 @@ begin
   FIdxDirty.Free;
   FPkIdx.Free;
   FPkIdxDirty.Free;
+  PkOrdInvalidateAll;
+  FPkOrd.Free;
   FAutoInc.Free;   // P-17a
   FConcBuilders.Free;   // R-22 Full
   FConcCs.Free;         // P-129
@@ -8183,6 +8211,7 @@ begin
       'savepoint bulunamadi: %s', [Name]);
   { 1) KV kaplamasi: backend gunlugu (v2'de TVDb WAL tabanli geri alir). }
   FKvB.RollbackToSavepoint(Name);
+  PkOrdInvalidateAll;
   { 2) Bellekteki sema (DDL geri alinmasi). }
   ResetBatchTableCache;
   RestoreSavepointSchema(ix);
@@ -8308,6 +8337,7 @@ procedure TVTableDb.ReloadSchema;
 begin
   { R-22: yarim kalan eszamanli indeks insasi yeni dosyaya ait degildir. }
   StopConcBuilders;
+  PkOrdInvalidateAll;
   ResetBatchTableCache;
   ClearSchemaSnapshot;
   ClearDeferredOwn;   // R2-B-3: baska oturumun girdileri korunur
@@ -8508,6 +8538,7 @@ var
   touched: TList<Int64>;
 begin
   ResetBatchTableCache;
+  PkOrdInvalidateAll;
   // R-22 Full: geri alma tum indeksleri VERIDEN yeniden kurar; surmekte
   // olan CONCURRENTLY insalari da bu noktada iptal edilir (sonuctan
   // vazgec: indeks INVALID kalir). Bekleyen islemler islem isaretli
@@ -10767,6 +10798,310 @@ begin
   Inc(ctx.N);
 end;
 
+procedure TVTableDb.PkOrdAdd(TableId: Word; V: Int64);
+var
+  c: TPkOrdCache;
+  n: Integer;
+begin
+  if not FPkOrd.TryGetValue(TableId, c) then
+  begin
+    c := TPkOrdCache.Create;
+    c.Valid := True;
+    c.Count := 0;
+    FPkOrd.AddOrSetValue(TableId, c);
+  end;
+  if not c.Valid then Exit;
+  if (c.Count > 0) and (V <= c.Keys[c.Count - 1]) then
+  begin
+    c.Valid := False;
+    SetLength(c.Keys, 0);
+    c.Count := 0;
+    Exit;
+  end;
+  if c.Count >= Length(c.Keys) then
+  begin
+    if Length(c.Keys) = 0 then n := 64 else n := Length(c.Keys) * 2;
+    SetLength(c.Keys, n);
+  end;
+  c.Keys[c.Count] := V;
+  Inc(c.Count);
+end;
+
+procedure TVTableDb.PkOrdInvalidate(TableId: Word);
+var
+  c: TPkOrdCache;
+begin
+  if FPkOrd.TryGetValue(TableId, c) then
+  begin
+    c.Valid := False;
+    SetLength(c.Keys, 0);
+    c.Count := 0;
+  end;
+end;
+
+procedure TVTableDb.PkOrdInvalidateAll;
+var
+  c: TPkOrdCache;
+begin
+  if FPkOrd = nil then Exit;
+  for c in FPkOrd.Values do
+    c.Free;
+  FPkOrd.Clear;
+end;
+
+function TVTableDb.FastDeletePkRange(const Table: string; ALo, AHi: Int64;
+  out ADeleted: Integer): Boolean;
+var
+  t: TTableDef;
+  c: TPkOrdCache;
+  lo, hi, mid, i, n, delCnt: Integer;
+  pk: string;
+  key, prefix: QWord;
+  hadPkIdx: Boolean;
+begin
+  Result := False;
+  ADeleted := 0;
+  if ALo > AHi then Exit(True);
+  t := GetTable(Table);
+  if (t.PkIndex < 0) or (t.PkIndex > High(t.Cols)) or
+     (t.Cols[t.PkIndex].Ctype <> VCT_INT) then Exit;
+  if not FPkOrd.TryGetValue(t.TableId, c) then Exit;
+  if not c.Valid then Exit;
+  // lower_bound(ALo)
+  lo := 0; hi := c.Count;
+  while lo < hi do
+  begin
+    mid := (lo + hi) shr 1;
+    if c.Keys[mid] < ALo then lo := mid + 1 else hi := mid;
+  end;
+  n := lo;
+  // upper_bound(AHi)
+  hi := c.Count;
+  while lo < hi do
+  begin
+    mid := (lo + hi) shr 1;
+    if c.Keys[mid] <= AHi then lo := mid + 1 else hi := mid;
+  end;
+  if n >= lo then Exit(True);
+  FIdxCs.Enter;
+  try
+    hadPkIdx := FPkIdx.ContainsKey(t.TableId);
+    if hadPkIdx then FPkIdxDirty.AddOrSetValue(t.TableId, True);
+  finally
+    FIdxCs.Leave;
+  end;
+  delCnt := 0;
+  for i := n to lo - 1 do
+  begin
+    pk := IntToStr(c.Keys[i]);
+    CheckRowWritable(t.Name, pk);
+    key := FastKeyHash(t, pk);
+    if FKvB.Delete(key) then Inc(delCnt);
+    if hadPkIdx then IdxDelRow(t, nil, pk, -1);
+  end;
+  if lo < c.Count then
+    Move(c.Keys[lo], c.Keys[n], (c.Count - lo) * SizeOf(Int64));
+  Dec(c.Count, lo - n);
+  if c.Count = 0 then c.Valid := True;
+  ADeleted := delCnt;
+  Result := True;
+end;
+
+function TVTableDb.FastUpdatePkRange(const Table: string; ALo, AHi: Int64;
+  ColIdx: Integer; SetMode: Boolean; Op: Char; Operand: Int64;
+  out AUpdated: Integer): Boolean;
+var
+  t: TTableDef;
+  c: TPkOrdCache;
+  lo, hi, mid, i, n, updCnt, j, encLen: Integer;
+  iv, rv: Int64;
+  pk: string;
+  key: QWord;
+  raw: TBytes;
+  hdr: TVdbRowHdr;
+  p, codeStart, payStart, vl, codeLen, rest, encN, newLen: Integer;
+  ct: Byte;
+  tmp: array[0..8] of Byte;
+  u: QWord;
+  pn: Integer;
+begin
+  Result := False;
+  AUpdated := 0;
+  if ALo > AHi then Exit(True);
+  t := GetTable(Table);
+  if not CanFastPkRangeDelete(t.Name) then Exit;
+  if (ColIdx < 0) or (ColIdx > High(t.Cols)) then Exit;
+  if ColIdx = t.PkIndex then Exit;
+  if t.Cols[ColIdx].Ctype <> VCT_INT then Exit;
+  if Length(t.Checks) > 0 then Exit;
+  for j := 0 to High(t.Cols) do
+  begin
+    if t.Cols[j].Generated or (t.Cols[j].Identity <> 0) or t.Cols[j].Unique then Exit;
+  end;
+  if not FPkOrd.TryGetValue(t.TableId, c) then Exit;
+  if not c.Valid then Exit;
+  lo := 0; hi := c.Count;
+  while lo < hi do
+  begin
+    mid := (lo + hi) shr 1;
+    if c.Keys[mid] < ALo then lo := mid + 1 else hi := mid;
+  end;
+  n := lo;
+  hi := c.Count;
+  while lo < hi do
+  begin
+    mid := (lo + hi) shr 1;
+    if c.Keys[mid] <= AHi then lo := mid + 1 else hi := mid;
+  end;
+  if n >= lo then Exit(True);
+  updCnt := 0;
+  for i := n to lo - 1 do
+  begin
+    pk := IntToStr(c.Keys[i]);
+    CheckRowWritable(t.Name, pk);
+    key := FastKeyHash(t, pk);
+    if not FKvB.Get(key, raw) then Continue;
+    if Length(raw) < 2 then Exit(False);
+    if not VdbRowHdrOf(@raw[0], Length(raw), hdr) then Exit(False);
+    { H29d: yalniz guncel genisletilmis satir bicimi; eski bicim genel yola. }
+    if not hdr.Ext then Exit(False);
+    if hdr.TableId <> t.TableId then Exit(False);
+    if (hdr.ColCount <= ColIdx) or (hdr.ColOff < 0) then Exit(False);
+    p := hdr.ColOff;
+    codeStart := -1;
+    payStart := -1;
+    vl := -1;
+    ct := 0;
+    for j := 0 to ColIdx do
+    begin
+      if p >= Length(raw) then Exit(False);
+      ct := raw[p];
+      codeStart := p;
+      Inc(p);
+      if not VdbRowColLen(@raw[0], Length(raw), p, hdr.Ext, vl) then Exit(False);
+      if j = ColIdx then
+      begin
+        payStart := p;
+        Break;
+      end;
+      if (vl < 0) then Continue;
+      if p + vl > Length(raw) then Exit(False);
+      Inc(p, vl);
+    end;
+    if ct <> VCT_INT then Exit(False);
+    if vl = -1 then
+    begin
+      { NULL + aritmetik: SQL sonucu NULL kalir, satira dokunma. }
+      if not SetMode then Continue;
+      rv := Operand;
+    end
+    else
+    begin
+      if (vl < 0) or (payStart + vl > Length(raw)) then Exit(False);
+      if not VDbIntFromPayload(@raw[payStart], vl, iv) then Exit(False);
+      if SetMode then
+        rv := Operand
+      else
+      begin
+        case Op of
+          '+': rv := iv + Operand;
+          '-': rv := iv - Operand;
+          '*': rv := iv * Operand;
+          '/': begin
+                 if Operand = 0 then Exit(False);
+                 rv := iv div Operand;
+               end;
+          '%': begin
+                 if Operand = 0 then Exit(False);
+                 rv := iv mod Operand;
+               end;
+        else
+          Exit(False);
+        end;
+      end;
+    end;
+    { Yeni INT kodlamasi (PutIntCompact ile ayni): lencode tek bayt. }
+    if rv < 0 then
+      u := (QWord(-(rv + 1)) shl 1) or 1
+    else
+      u := QWord(rv) shl 1;
+    pn := 1;
+    while pn < 10 do
+    begin
+      if (u shr (7 * pn)) = 0 then Break;
+      Inc(pn);
+    end;
+    if pn >= 8 then
+    begin
+      tmp[0] := 9;
+      Move(rv, tmp[1], 8);
+      encN := 9;
+    end
+    else
+    begin
+      tmp[0] := Byte(pn + 1);
+      for j := 0 to pn - 1 do
+      begin
+        tmp[1 + j] := Byte(u and $7F);
+        if j < pn - 1 then tmp[1 + j] := tmp[1 + j] or $80;
+        u := u shr 7;
+      end;
+      encN := pn + 1;
+    end;
+    codeLen := payStart - codeStart;
+    if vl > 0 then
+      newLen := Length(raw) - codeLen - vl + encN
+    else
+      newLen := Length(raw) - codeLen + encN;
+    if newLen = Length(raw) then
+    begin
+      Move(tmp[0], raw[codeStart], encN);
+      FKvB.PutPtr(key, Pointer(raw[0]), newLen);
+    end
+    else
+    begin
+      SetLength(FEncBuf, newLen);
+      if codeStart > 0 then Move(raw[0], FEncBuf[0], codeStart);
+      Move(tmp[0], FEncBuf[codeStart], encN);
+      if vl > 0 then
+      begin
+        rest := Length(raw) - (payStart + vl);
+        if rest > 0 then
+          Move(raw[payStart + vl], FEncBuf[codeStart + encN], rest);
+      end
+      else
+      begin
+        rest := Length(raw) - payStart;
+        if rest > 0 then
+          Move(raw[payStart], FEncBuf[codeStart + encN], rest);
+      end;
+      FKvB.PutPtr(key, Pointer(FEncBuf), newLen);
+    end;
+    Inc(updCnt);
+  end;
+  AUpdated := updCnt;
+  Result := True;
+end;
+
+function TVTableDb.CanFastPkRangeDelete(const Table: string): Boolean;
+var
+  t: TTableDef;
+  kv: TPair<string, TTableDef>;
+  j: Integer;
+begin
+  Result := False;
+  t := GetTable(Table);
+  if (t.PkIndex < 0) or (t.PkIndex > High(t.Cols)) or
+     (t.Cols[t.PkIndex].Ctype <> VCT_INT) then Exit;
+  if Length(t.Idx) > 0 then Exit;
+  if Length(t.Fks) > 0 then Exit;
+  for kv in FTables do
+    if kv.Value.Name <> t.Name then
+      for j := 0 to High(kv.Value.Fks) do
+        if VDbNorm(kv.Value.Fks[j].RefTable) = t.Name then Exit;
+  Result := True;
+end;
+
 procedure TVTableDb.BuildPkIdx(const T: TTableDef; out E: TIdxEntries);
 // PK kolonu icin tembel (lazy) sirali index kurar. T.Idx'e KAYIT YAPMAZ;
 // yalnizca FPkIdx'de saklanir. Boylece IndexNames/CheckConstraints/schema
@@ -11446,6 +11781,7 @@ var
   kv: TPair<string, TTableDef>;
   j: Integer;
 begin
+  PkOrdInvalidateAll;
   // R-22: tum indeksler veriden yeniden kurulacagi icin surmekte olan
   // CONCURRENTLY insalari iptal edilir (INVALID kalirlar).
   StopConcBuilders;
@@ -14263,6 +14599,7 @@ begin
   // listede gorunmez hale geliyordu.
   if Trim(Name) = '' then raise EVDbException.Create(ecInvalidName, 'tablo adi bos olamaz');
   if TableExists(Name) then raise EVDbException.Create(ecTableExists, 'tablo var: ' + Name);
+  PkOrdInvalidateAll;
   if Length(Cols) = 0 then raise EVDbException.Create(ecColumnNotFound, 'kolon yok');
   // F2-22: PRIMARY KEY tanimlanmadiysa -1 kalir (PK yok). Once 0'a
   // zorlaniyordu; boylece PK'siz tabloda ilk kolon PK saniliyor ve
@@ -14485,6 +14822,7 @@ var
   dropped: Boolean;
 begin
   if not FTables.TryGetValue(VDbNorm(Name), t) then Exit;
+  PkOrdInvalidateAll;
   // F-36: tabloyla birlikte bagli TETIKLEYICILER de kaldirilir. Aksi
   // halde katalogda tetikleyicisiz tabloya sahip (orphan) kayit kalir ve
   // ayni adli tablo yeniden olusturuldugunda eski tetikleyici ona baglanir.
@@ -14724,6 +15062,8 @@ var
   inBatch: Boolean;
   mapOk: Boolean;           // R2-D-YENI-1
   hasMask, anyNull: Boolean;
+  pkIntOk: Boolean;
+  pkIntVal: Int64;
 {$IFDEF APPLPROF}
   tp0, tp1, tp2: Int64;
 {$ENDIF}
@@ -14831,7 +15171,9 @@ begin
   begin
     { F-49 (2c): verilmemis kolon NULL'dur (varsayilan True). Verilen
       kolonlar maskeden birebir kopyalanir: '' gercek bos metin olabilir. }
-    SetLength(mask, Length(tp^.Cols));
+    pkIntOk := False;
+  pkIntVal := 0;
+  SetLength(mask, Length(tp^.Cols));
     for i := 0 to High(mask) do mask[i] := True;
   end;
 
@@ -14963,10 +15305,17 @@ begin
         vals[tp^.PkIndex] := IntToStr(iv);
         pk := vals[tp^.PkIndex];
         BumpAutoInc(tp^, iv);
+        pkIntVal := iv;
+        pkIntOk := True;
       end
-      else if VDbParseInt(pk, iv) and (iv > AutoIncOf(tp^)) then
-        // acik PK verildiyse sayaci ilerlet ki sonraki oto deger cakismasin
-        BumpAutoInc(tp^, iv);
+      else if VDbParseInt(pk, iv) then
+      begin
+        pkIntVal := iv;
+        pkIntOk := True;
+        if iv > AutoIncOf(tp^) then
+          // acik PK verildiyse sayaci ilerlet ki sonraki oto deger cakismasin
+          BumpAutoInc(tp^, iv);
+      end;
     end;
     if pk = '' then raise EVDbException.Create(ecInvalidName, 'PK bos olamaz');
   end;
@@ -15067,6 +15416,10 @@ begin
   // yuzunden cagri HER SATIRDA yapiliyordu.
   if HasIdxWork(tp^) then
     IdxAddRow(tp^, vals, pk, -1);
+  if (tp^.PkIndex >= 0) and (tp^.Cols[tp^.PkIndex].Ctype = VCT_INT) and pkIntOk then
+    PkOrdAdd(tp^.TableId, pkIntVal)
+  else if tp^.PkIndex >= 0 then
+    PkOrdInvalidate(tp^.TableId);
 {$IFDEF APPLPROF}
   tp2 := TTsc;
   TPWr := TPWr + (tp2 - tp1);
@@ -15087,6 +15440,7 @@ begin
   CheckRestrict(t, Vals, 'DELETE', '');
   IdxDelRow(t, Vals, Pk, -1);
   Result := FKvB.Delete(FastKeyHash(t, Pk));
+  if Result then PkOrdInvalidate(t.TableId);
 end;
 
 function TVTableDb.Delete(const Table: string; const Pk: string): Boolean;
@@ -15100,6 +15454,7 @@ begin
   CheckRestrict(t, vals, 'DELETE', '');
   IdxDelRow(t, vals, Pk, -1);
   Result := FKvB.Delete(FastKeyHash(t, Pk));
+  if Result then PkOrdInvalidate(t.TableId);
 end;
 
 function TVTableDb.CandidatePks(const T: TTableDef; const Groups: TWhereGroups;
@@ -15239,6 +15594,7 @@ begin
       FKvB.Delete(FastKeyHash(t, pks[i]));
       Inc(Result);
     end;
+    if Result > 0 then PkOrdInvalidate(t.TableId);
     if ownBatch then
     begin
       { Eslesen satir yoksa write-set'i gen artirmadan kapat. }

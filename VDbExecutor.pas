@@ -22626,8 +22626,18 @@ end;
 { ------------------------------------------------------------
   ExecUpdate - AST WHERE filtreli, expression-based SET
   //---------------------------------------------------------- }
+function ExtractPkBetweenRange(const WhereClause: TSqlExprNode;
+  const Td: TTableDef; out ALo, AHi: Int64): Boolean; forward;
+function ExtractSimpleUpdate(Stmt: TSqlUpdateStmt; const Td: TTableDef;
+  out ColIdx: Integer; out SetMode: Boolean; out Op: Char;
+  out Operand: Int64): Boolean; forward;
+
 procedure TVSqlExecutor.ExecUpdate(Stmt: TSqlUpdateStmt; out Res: TSqlResult);
 var
+  fLo, fHi, fOper: Int64;
+  fCol, fUpd: Integer;
+  fSet: Boolean;
+  fOp: Char;
   td: TTableDef;
   pks: TStrArray;
   allRows: TStrMatrix;
@@ -22923,6 +22933,25 @@ begin
     Artik batch acildiktan sonra, satirlar bulunmadan once bir kez calisir;
     hatasi AbortBatch ile tum UPDATE'i geri alir. }
   FireTriggers(Stmt.Table, Byte(ttBefore), Byte(teUpdate), nil, nil, [], Res, False);
+  if (not hasReturning) and (not Assigned(VdbDmlProbe)) and
+     (viewColMap = nil) and (Stmt.FromTable = '') and (Stmt.FromSelect = nil) and
+     (Length(FT.TriggersFor(Stmt.Table, Byte(ttBefore), Byte(teUpdate))) = 0) and
+     (Length(FT.TriggersFor(Stmt.Table, Byte(ttAfter), Byte(teUpdate))) = 0) and
+     (not FT.RlsApplies(Stmt.Table)) and
+     FT.CanFastPkRangeDelete(Stmt.Table) and
+     ExtractSimpleUpdate(Stmt, td, fCol, fSet, fOp, fOper) and
+     ExtractPkBetweenRange(Stmt.WhereClause, td, fLo, fHi) and
+     FT.FastUpdatePkRange(Stmt.Table, fLo, fHi, fCol, fSet, fOp, fOper, fUpd) then
+  begin
+    if ownBatch then
+    begin
+      if fUpd > 0 then FT.CommitBatch else FT.AbortBatch;
+    end;
+    Res.Affected := fUpd;
+    Res.LastTable := Stmt.Table;
+    Res.Msg := 'OK';
+    Exit;
+  end;
   if Assigned(VdbDmlProbe) then VdbDmlProbe(VDB_DML_PROBE_BEFORE);
   isExact := False;
   nullOk := False;
@@ -23276,8 +23305,90 @@ end;
 { ------------------------------------------------------------
   ExecDelete - AST WHERE filtreli
   //---------------------------------------------------------- }
+function ExtractPkBetweenRange(const WhereClause: TSqlExprNode;
+  const Td: TTableDef; out ALo, AHi: Int64): Boolean;
+var
+  cr: TSqlColumnRefNode;
+  ci, n: Integer;
+  a, b: string;
+begin
+  Result := False;
+  if not (WhereClause is TSqlBetweenNode) then Exit;
+  if TSqlBetweenNode(WhereClause).IsNot then Exit;
+  if not (TSqlBetweenNode(WhereClause).Expr is TSqlColumnRefNode) then Exit;
+  cr := TSqlColumnRefNode(TSqlBetweenNode(WhereClause).Expr);
+  ci := -1;
+  for n := 0 to High(Td.Cols) do
+    if VDbNorm(Td.Cols[n].Name) = VDbNorm(cr.ColumnName) then
+    begin
+      ci := n;
+      Break;
+    end;
+  if ci <> Td.PkIndex then Exit;
+  if not VdbInConstText(TSqlBetweenNode(WhereClause).LowBound, a) then Exit;
+  if not VdbInConstText(TSqlBetweenNode(WhereClause).HighBound, b) then Exit;
+  if not VDbParseInt(a, ALo) then Exit;
+  if not VDbParseInt(b, AHi) then Exit;
+  Result := True;
+end;
+
+function ExtractSimpleUpdate(Stmt: TSqlUpdateStmt; const Td: TTableDef;
+  out ColIdx: Integer; out SetMode: Boolean; out Op: Char;
+  out Operand: Int64): Boolean;
+var
+  k, n: Integer;
+  bin: TSqlBinaryOpNode;
+  cr: TSqlColumnRefNode;
+  lit: TSqlLiteralNode;
+begin
+  Result := False;
+  if Stmt.Assignments.Count <> 1 then Exit;
+  ColIdx := -1;
+  for n := 0 to High(Td.Cols) do
+    if VDbNorm(Td.Cols[n].Name) = VDbNorm(Stmt.Assignments[0].ColName) then
+    begin
+      ColIdx := n;
+      Break;
+    end;
+  if (ColIdx < 0) or (ColIdx = Td.PkIndex) then Exit;
+  if Td.Cols[ColIdx].Ctype <> VCT_INT then Exit;
+  SetMode := False;
+  Op := '=';
+  Operand := 0;
+  if Stmt.Assignments[0].Expr is TSqlLiteralNode then
+  begin
+    lit := TSqlLiteralNode(Stmt.Assignments[0].Expr);
+    if lit.LitType <> sltInt then Exit;
+    SetMode := True;
+    Operand := lit.IntVal;
+    Result := True;
+    Exit;
+  end;
+  if not (Stmt.Assignments[0].Expr is TSqlBinaryOpNode) then Exit;
+  bin := TSqlBinaryOpNode(Stmt.Assignments[0].Expr);
+  case bin.Op of
+    sboAdd: Op := '+';
+    sboSub: Op := '-';
+    sboMul: Op := '*';
+    sboDiv: Op := '/';
+    sboMod: Op := '%';
+  else
+    Exit;
+  end;
+  if not (bin.Left is TSqlColumnRefNode) then Exit;
+  cr := TSqlColumnRefNode(bin.Left);
+  if VDbNorm(cr.ColumnName) <> VDbNorm(Td.Cols[ColIdx].Name) then Exit;
+  if not (bin.Right is TSqlLiteralNode) then Exit;
+  lit := TSqlLiteralNode(bin.Right);
+  if lit.LitType <> sltInt then Exit;
+  Operand := lit.IntVal;
+  Result := True;
+end;
+
 procedure TVSqlExecutor.ExecDelete(Stmt: TSqlDeleteStmt; out Res: TSqlResult);
 var
+  fLo, fHi: Int64;
+  fDel: Integer;
   td: TTableDef;
   pks: TStrArray;
   allRows: TStrMatrix;
@@ -23366,6 +23477,28 @@ begin
     Artik batch acildiktan sonra, satirlar bulunmadan once bir kez calisir. }
   befStmtFired := Length(FT.TriggersFor(Stmt.Table, Byte(ttBefore), Byte(teDelete))) > 0;
   FireTriggers(Stmt.Table, Byte(ttBefore), Byte(teDelete), nil, nil, [], Res, False);
+  { H29: PK BETWEEN hizli silme yolu. Yalniz semantik olarak etkisiz
+    (tetikleyici/RLS/indeks/FK/cocuk FK/VIEW/RETURNING yok) ve PK ordinal
+    onbellegi gecerliyken devreye girer; aksi halde genel yol aynen calisir. }
+  if (not hasReturning) and (not Assigned(VdbDmlProbe)) and
+     (viewColMap = nil) and
+     (Length(FT.TriggersFor(Stmt.Table, Byte(ttBefore), Byte(teDelete))) = 0) and
+     (Length(FT.TriggersFor(Stmt.Table, Byte(ttAfter), Byte(teDelete))) = 0) and
+     (not FT.RlsApplies(Stmt.Table)) and
+     FT.CanFastPkRangeDelete(Stmt.Table) and
+     ExtractPkBetweenRange(Stmt.WhereClause, td, fLo, fHi) and
+     FT.FastDeletePkRange(Stmt.Table, fLo, fHi, fDel) then
+  begin
+    if ownBatch then
+    begin
+      if (fDel > 0) or befStmtFired then FT.CommitBatch
+      else FT.AbortBatch;
+    end;
+    Res.Affected := fDel;
+    Res.LastTable := Stmt.Table;
+    Res.Msg := 'OK';
+    Exit;
+  end;
   if Assigned(VdbDmlProbe) then VdbDmlProbe(VDB_DML_PROBE_BEFORE);
   isExact := False;
   if not NarrowRows(td, Stmt.WhereClause, colNames, colTypes, pks, allRows, isExact) then
