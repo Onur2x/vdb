@@ -448,3 +448,47 @@ Bellek: RSS 4.812.259.328 (4,81 GB), tepe RSS 6.469.918.720 (6,47 GB), yığın 
   performans açıkları (10M'de küçük UPDATE/DELETE süreleri dahil), 1M subquery/upsert OOM,
   varsayılan 64 MB WAL tavanının büyük toplu güncellemelerde yetersizliği (ayar rehberi).
 - "ÜRETİME HAZIR" seçilmedi: 6h/24h soak, gerçek PostgreSQL ve 10M tam benchmark yok.
+
+## Tur A–E — Yazma Performansı Karar Güncellemesi (2026-12-19, HEAD `d8d290cc1b5925bdb14812487e489c8ff37486b1`)
+
+> `VDB_V3_CRITICAL_WRITE_PERFORMANCE_SKILL.md` §7/§9 Tur A–E sonucudur. Önceki
+> bölümler tarihseldir.
+
+### 1. Tur E kararı
+
+**`FAIL — WRITE PERFORMANCE STILL BLOCKING`**
+
+Tam `write_gates` A/B koşuları (1 ısınma + 5 tekrar, p50, `PROFILE_MATCH=yes`,
+`ERRORS=0`, Windows FPC 3.2.4 i386, SQLite 3.50.4; `build/s9/wg_A_full_d8d/`,
+`build/s9/wg_B_full_d8d/`):
+
+| İş yükü | Profil A oranı | Profil B oranı | 3× kapısı |
+|---|---:|---:|---|
+| bulk_insert 100K | 1,608x | 2,446x | PASS |
+| bulk_insert 1M | 2,126x | 2,484x | PASS |
+| autocommit_insert 10K | 1,203x | 2,321x | PASS |
+| autocommit_insert 100K | 1,156x | 1,974x | PASS |
+| point_delete 100K | 0,270x | 2,182x | PASS |
+| range_delete_500 | **3,333x** | **8,809x** | **FAIL** |
+| range_delete_10k | **10,562x** | **15,221x** | **FAIL** |
+| update_10k | **10,113x** | **13,533x** | **FAIL** |
+
+### 2. Kanıt ve dürüst sınırlar
+
+- Güvenlik/regresyon: WSL tam 112-kapı süiti `d8d290c` üzerinde **108 PASS / 4 SKIP /
+  0 FAIL** (`build/s9/gates_wsl10.log`, `KOSAN KAPI: 108`, `FULL_SUITE_RC=0`);
+  SKIP'ler `pg_client_matrix`, `interop_external`, `fixtures_openssl`,
+  `selftest_openssl` (PASS sayılmadı). `repl_v3` 270 PASS / 0 FAIL / 0 NOTRUN
+  (`d8d290c` dizin fsync düzeltmesi). Windows 112-kapı süiti sonucu
+  `build/s9/gates_full31.log` dosyasındadır (aynı HEAD `d8d290c`).
+- H29/H30 optimizasyonları range_delete/update oranını önceki ~50–150x'ten
+  ~10–15x'e indirdi; H31 (bitişik undo tamponu) kazanç vermedi ve geri alındı.
+- Kalan farkın kökü heap dizininin rastgele hash dağılımıdır (`DirHash` ardışık
+  PK'ları L3 dışındaki `FDir` içine saçar); SQLite sıralı B-tree'de aralık aynı
+  sayfalarda kalır. 3× eşiğine inmek derin motor değişikliği gerektirir.
+- Adalet notu: VDB otomatik checkpoint eşiği 8 MB; SQLite WAL checkpoint zamanlaması
+  farklıdır (`wal_bytes` raporlanmıştır); VDB `TPkOrdCache` ön-dolgusu prefill
+  sırasında dolar, testte ayrıca `BuildPkIdx` ısıtması yapılmamıştır.
+- Bu karar yalnız yazma performansı kabul kapıları içindir; üretim hazırlığı kararı
+  ayrıca 6h/24h soak, gerçek PostgreSQL, 10M tam benchmark ve WSL/Win64 performans
+  ölçümlerine bağlıdır. "ÜRETİME HAZIR" değildir.

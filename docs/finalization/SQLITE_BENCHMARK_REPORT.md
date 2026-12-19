@@ -1987,3 +1987,101 @@ Bellek: RSS 4.812.259.328 (4,81 GB), tepe RSS 6.469.918.720 (6,47 GB), yığın 
 - **Gözlem (performans açığı):** 10M ölçeğinde 1.000 satırlık UPDATE 7,95 s, 100 satırlık
   DELETE 12,51 s sürdü; `range_scan` tekrarlarının biri 8,7 s (diğerleri ~47 ms).
   Bu, mevcut performans açıklarının 10M'de de görüldüğünü gösterir; kapatılmadı.
+
+---
+
+## Tur A–E — Yazma Performansı Kabul Kapıları (`write_gates`, 2026-12-19, HEAD `d8d290c`)
+
+> Bu bölüm `VDB_V3_CRITICAL_WRITE_PERFORMANCE_SKILL.md` §7/§9 Tur A–E turunun
+> güncel ölçümüdür. Önceki bölümler tarihsel kayıttır; bu bölümdeki sayılar
+> `d8d290cc1b5925bdb14812487e489c8ff37486b1` HEAD'ine aittir.
+
+### 1. Düzenek ve adalet
+
+- Araç: `tests/bench_scale/write_gates.lpr` + `tests/bench_scale/write_gates.py`
+  (`2b491ca`, `18caacc`). Her iki motor aynı şemayla
+  (`bench(id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER, txt TEXT)`), aynı satır
+  verisiyle ve aynı işlem sınırıyla çalışır: `bulk_insert`, `range_delete_500`,
+  `range_delete_10k`, `update_10k` tek tx; `autocommit_insert` satır başına tx;
+  `point_delete` 200 ayrı tx.
+- Profil eşleşmesi: **A** = VDB `DurableOnFlush=1` ↔ SQLite WAL + `synchronous=FULL`;
+  **B** = VDB `DurableOnFlush=0` ↔ SQLite WAL + `synchronous=NORMAL`.
+  `write_gates.out`: `PROFILE_MATCH=yes`, `ERRORS=0` (her iki profil).
+- Yöntem (Skill §2): 1 ısınma + 5 bağımsız tekrar; P50/P95/P99; rows/s, tx/s;
+  `db_bytes`/`wal_bytes`; her satırda `head`, `compiler`, `platform`, `durability`,
+  `transaction`. Derleme: Windows FPC 3.2.4 i386 (`BENCH_SCALE_BUILD_RC=0`,
+  `WRITE_GATES_BUILD_RC=0`); Python 3.14.0; SQLite 3.50.4.
+- Ham çıktı: `build/s9/wg_A_full_d8d/` ve `build/s9/wg_B_full_d8d/`
+  (`write_gates.csv`, `write_gates.json`, `write_gates_summary.csv/json`,
+  `write_gates.out`).
+- **Adalet sınırları (dürüst not):** (a) VDB `CheckpointBytes=8 MB` eşiğiyle otomatik
+  checkpoint yapar; SQLite WAL checkpoint zamanlaması birebir aynı değildir
+  (`wal_bytes` satır başına raporlanmıştır). (b) H29 hızlı PK-BETWEEN yolları
+  `TPkOrdCache` (`FPkOrd`) ön-dolgusuna dayanır; bu önbellek testin kendi
+  `InsertEx`/prefill sırasında dolar, ayrıca `BuildPkIdx` ısıtması yapılmamıştır.
+  (c) SQLite tarafı Python `sqlite3` ile ölçülür; süre yalnız `cur.execute`/commit
+  bölümüdür (doğrulama sorguları dışarıda). (d) H31 (bitişik undo tamponu) denendi,
+  ölçülebilir kazanç vermedi ve geri alındı; bu koşular H31'siz `d8d290c` iledir.
+
+### 2. Profil A (VDB `DurableOnFlush=1` ↔ SQLite WAL+FULL), 5 tekrar, µs
+
+| İş yükü | Boyut | VDB p50 | VDB p95 | VDB p99 | SQLite p50 | SQLite p95 | SQLite p99 | Oran p50 | 3× kapısı |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| bulk_insert | 100.000 | 237.950 | 245.619 | 245.619 | 147.957 | 196.102 | 196.102 | 1,608x | PASS |
+| bulk_insert | 1.000.000 | 3.077.102 | 4.240.875 | 4.240.875 | 1.447.336 | 1.692.027 | 1.692.027 | 2,126x | PASS |
+| autocommit_insert | 10.000 | 4.191.553 | 4.972.594 | 4.972.594 | 3.482.839 | 3.519.555 | 3.519.555 | 1,203x | PASS |
+| autocommit_insert | 100.000 | 43.881.546 | 44.786.572 | 44.786.572 | 37.957.959 | 39.771.582 | 39.771.582 | 1,156x | PASS |
+| point_delete | 100.000 | 75.623 | 85.303 | 85.303 | 280.060 | 299.149 | 299.149 | 0,270x | PASS |
+| range_delete_500 | 100.000 | 1.430 | 1.819 | 1.819 | 429 | 502 | 502 | **3,333x** | **FAIL** |
+| range_delete_10k | 100.000 | 13.973 | 15.596 | 15.596 | 1.323 | 1.465 | 1.465 | **10,562x** | **FAIL** |
+| update_10k | 100.000 | 40.089 | 43.171 | 43.171 | 3.964 | 4.210 | 4.210 | **10,113x** | **FAIL** |
+
+### 3. Profil B (VDB `DurableOnFlush=0` ↔ SQLite WAL+NORMAL), 5 tekrar, µs
+
+| İş yükü | Boyut | VDB p50 | VDB p95 | VDB p99 | SQLite p50 | SQLite p95 | SQLite p99 | Oran p50 | 3× kapısı |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| bulk_insert | 100.000 | 254.914 | 264.261 | 264.261 | 104.203 | 109.575 | 109.575 | 2,446x | PASS |
+| bulk_insert | 1.000.000 | 3.379.887 | 4.539.456 | 4.539.456 | 1.360.858 | 1.535.821 | 1.535.821 | 2,484x | PASS |
+| autocommit_insert | 10.000 | 765.790 | 804.844 | 804.844 | 329.917 | 350.499 | 350.499 | 2,321x | PASS |
+| autocommit_insert | 100.000 | 6.371.801 | 8.403.065 | 8.403.065 | 3.227.243 | 3.394.932 | 3.394.932 | 1,974x | PASS |
+| point_delete | 100.000 | 11.231 | 11.558 | 11.558 | 5.148 | 5.511 | 5.511 | 2,182x | PASS |
+| range_delete_500 | 100.000 | 1.339 | 1.896 | 1.896 | 152 | 184 | 184 | **8,809x** | **FAIL** |
+| range_delete_10k | 100.000 | 13.455 | 14.276 | 14.276 | 884 | 942 | 942 | **15,221x** | **FAIL** |
+| update_10k | 100.000 | 24.292 | 24.796 | 24.796 | 1.795 | 1.946 | 1.946 | **13,533x** | **FAIL** |
+
+Not: 5 tekrarlık örnekte p95/p99 indeks formülü (`round((n-1)*p/100)`) 5 eleman
+için aynı uç değere (maks) düşer; p50 medyandır.
+
+### 4. Tur C kök neden (ölçülen, kapatılmayan)
+
+- `update_10k` / `range_delete_10k`: satır başına maliyet `FastUpdatePkRange` /
+  `FastDeletePkRange` içinde get (~1,06 µs/satır) + binary patch (~0,17 µs/satır) +
+  put (~0,47 µs/satır) + `ApplyBatch` `PutWithOld`/`DeleteWithOld` (~0,7–0,8 µs/satır)
+  + WAL/commit'ten oluşur (profwrite 10K, H30). Ana kaynak heap anahtar uzayının
+  rastgele hash dağılımıdır: `FastKeyHash` → `DirHash` ardışık PK'ları `FDir`
+  (~6 MB, L3 dışında sık erişim) içinde rastgele yuvalara dağıtır; SQLite sıralı
+  B-tree'de aynı aralık yakın sayfalarda kalır.
+- `autocommit_insert` (B): commit başına ~40,7 µs (WAL okuma/yazma 20,2; hazırlık 10,3;
+  checkpoint 5,9; `cm:apply` 5,9; datawrite 3,2; release 3,2 µs).
+- `point_delete` (B) 2,18x PASS; bulk 100K/1M 2,1–2,5x PASS (marj dar).
+- H31 (bitişik undo tamponu: `PutWithOldInto`/`DeleteWithOldInto`,
+  `AppendOldToBuf`) denendi; `update_cold` UPD ~15,8–16,1 ms (H30 ~14,3 ms),
+  `range_cold` 10K commit ~7,2 ms (H30 ~7,1 ms), quick B8 16,6/21,6 ms — belirgin
+  kazanç yok, **geri alındı** (`build/s9/h31_reverted.diff`), üretim ağacına girmedi.
+
+### 5. Tur E kararı
+
+**`FAIL — WRITE PERFORMANCE STILL BLOCKING`**
+
+- PASS: bulk INSERT 100K/1M (A/B), autocommit INSERT 10K/100K (A/B), PK point DELETE
+  (A/B).
+- FAIL: PK range DELETE 500 (3,33x A / 8,81x B), PK range DELETE 10K (10,56x A /
+  15,22x B), UPDATE 10K (10,11x A / 13,53x B) — 3× release eşiği aşılıyor.
+- Güvenlik/regresyon: WSL tam 112-kapı süiti `d8d290c` üzerinde `108 PASS / 4 SKIP /
+  0 FAIL` (`build/s9/gates_wsl10.log`, `KOSAN KAPI: 108`, `FULL_SUITE_RC=0`;
+  SKIP'ler `pg_client_matrix`, `interop_external`, `fixtures_openssl`,
+  `selftest_openssl` — PASS sayılmadı); WSL `run_regs_one.sh` 14 kapı (Skill §8)
+  `REGS_FAILED=0`; `run_literal_insert.sh` 14 PASS / 0 FAIL; `repl_v3` 270 PASS /
+  0 FAIL / 0 NOTRUN (`d8d290c` dizin fsync düzeltmesiyle). Kalan yavaş yollar için
+  derin motor değişikliği (PK-sıralı sayfa-yerel toplu silme/güncelleme veya dizin
+  yapısı değişimi) gerekir; bu turda yapılmadı.

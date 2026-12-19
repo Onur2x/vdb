@@ -1407,3 +1407,58 @@ sonuç değil, ölçüm fotoğrafıdır.
   ölçümü YAPILMADI.
 - Bu belge bir üretim onayı değildir; karar `PRODUCTION_READINESS.md` §"SKILL23 §10
   Karar Matrisi"ndedir.
+
+## Tur A–E — Yazma Performansı Kabul Kapıları (2026-12-19, HEAD `d8d290cc1b5925bdb14812487e489c8ff37486b1`)
+
+> Bu bölüm `VDB_V3_CRITICAL_WRITE_PERFORMANCE_SKILL.md` §7/§9 turunun güncel
+> durumudur; yukarıdaki bölümler tarihsel kayıttır. Tam sayılar
+> `SQLITE_BENCHMARK_REPORT.md` §"Tur A–E" ve `VDB_VS_SQLITE_KARSILASTIRMA.md` §7'dedir.
+
+### 1. Release kapıları (1 ısınma + 5 tekrar, p50, VDB/SQLite)
+
+| İş yükü | Profil A (durable=1 ↔ WAL+FULL) | Profil B (durable=0 ↔ WAL+NORMAL) | 3× kapısı |
+|---|---:|---:|---|
+| bulk_insert 100K | 1,608x | 2,446x | PASS |
+| bulk_insert 1M | 2,126x | 2,484x | PASS |
+| autocommit_insert 10K | 1,203x | 2,321x | PASS |
+| autocommit_insert 100K | 1,156x | 1,974x | PASS |
+| point_delete 100K | 0,270x | 2,182x | PASS |
+| range_delete_500 | **3,333x** | **8,809x** | **FAIL** |
+| range_delete_10k | **10,562x** | **15,221x** | **FAIL** |
+| update_10k | **10,113x** | **13,533x** | **FAIL** |
+
+`PROFILE_MATCH=yes`, `ERRORS=0`; ham çıktı `build/s9/wg_A_full_d8d/` ve
+`build/s9/wg_B_full_d8d/`. 3× sınırı aşıldığı için Tur E kararı
+**`FAIL — WRITE PERFORMANCE STILL BLOCKING`**.
+
+### 2. H26–H30 / H31 kaydı
+
+- Uygulanan ve push'lu: H26 (`0899ee1`, `FastKeyHash`/`ReadRowExT`/`UpdateRowInPlaceT`),
+  H27 (`47e0af8`, silmede tek dizin araması + tek sayfa erişimi), H28a/b/c
+  (`f8f734f`, `ce55d82`, `a03445b`), H29 (`1206e1c`, `TPkOrdCache` + PK BETWEEN
+  hızlı DELETE/UPDATE), H30 (`ec370b9`, heap `PutWithOld` tek dizin sondalaması).
+- H31 (bitişik undo tamponu `PutWithOldInto`/`DeleteWithOldInto`, `AppendOldToBuf`):
+  ölçüldü, kazanç yok (update_cold UPD ~15,8–16,1 ms vs H30 ~14,3 ms; range_cold
+  10K commit ~7,2 ms vs ~7,1 ms), **geri alındı** (`build/s9/h31_reverted.diff`).
+- WSL `repl_v3` d11 FAIL kök nedeni: `WriteGroupFile` her grupta `VDbFlushDir`
+  çağırıyordu; WSL 9p'de 400 grup dir fsync'i >5 s süren kardeş süreç
+  `VDBREPL_LOCK_MS=5000` kilit zaman aşımına düşüyordu. Çözüm (`d8d290c`):
+  dizin fsync'i `ShipOnce` sonunda parti başına bir kez; dosya verisi her grupta
+  fsync. `run_repl_one.sh`: 270 PASS / 0 FAIL / 0 NOTRUN.
+
+### 3. Açık kalan kalemler (kapatılmadı)
+
+- **PK range DELETE 500/10K** (A ve B): `FastDeletePkRange` satır döngüsü +
+  commit `ApplyBatch` `DeleteWithOld`; heap dizini `DirHash` rastgele dağılım
+  (~6 MB `FDir`, L3 dışı). Gereken: PK-sıralı sayfa-yerel toplu silme veya dizin
+  yapısı değişikliği.
+- **UPDATE 10K** (A ve B): `FastUpdatePkRange` get + binary patch + put +
+  `ApplyBatch` `PutWithOld`; aynı rastgele dizin maliyeti.
+- **Autocommit durable=0 10K**: 2,321x PASS fakat marj orta; commit başına ~40,7 µs'de
+  WAL 20,2 µs, hazırlık 10,3 µs, checkpoint 5,9 µs.
+- **Bulk 100K/1M ve point_delete**: PASS fakat marj dar (2,1–2,5x); checkpoint
+  zamanlaması (`CheckpointBytes=8 MB` vs SQLite WAL) ve `TPkOrdCache` ön-dolgu
+  adaleti belgelenmiştir.
+- Ölçüm yalnız Windows FPC 3.2.4 i386 içindir; WSL/Win64 performans ölçümü
+  YAPILMADI. 10M tam benchmark, 6h/24h soak, gerçek PostgreSQL ve 1M subquery/upsert
+  hâlâ NOT-RUN/açık.
