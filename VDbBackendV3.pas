@@ -133,6 +133,8 @@ type
     function EnumNext(var Pos: Integer; out Key: QWord; out Val: Integer): Boolean;
     procedure PutFree(Key: QWord; Val: Integer);
     procedure Grow;
+    procedure GrowTo(NCap: Integer);
+    procedure EnsureCapacity(MinCount: Integer);
   public
     function TryGetValue(Key: QWord; out Value: Integer): Boolean;
     function ContainsKey(Key: QWord): Boolean;
@@ -213,7 +215,7 @@ type
 
   TVdbBackendV3 = class(TInterfacedObject, IVDbBackend,
     IVDbStoreRefreshNotify, IVdbReplHost, IVdbDiagHost, IVdbStoreKeyProvider,
-    IVdbReadGate)
+    IVdbReadGate, IVdbBatchDml)
   private
     type
       TBatchRec = record
@@ -381,6 +383,21 @@ type
           ertelenmis tazeleme) KULLANILMAZ: olculen 719 satirlik kaybin
           kaynagi buydu. }
         Reserved: Boolean;
+        { SKILL25: bu kume hizli DML toplu girisiyle (BatchDeleteKeys/
+          BatchPutFlat) dolduruldu; ApplyBatch page-local toplu uygulama
+          yolunu kullanabilir. Semantik her zaman aynidir. }
+        FastDml: Boolean;
+        { SKILL25: saf toplu silme/guncelleme plani. Order/Recs/Map/ValBuf
+          dolmadan once tum anahtarlar duz dizilerde tutulur; herhangi bir
+          okuma/karma islem gelirse MaterializeFlat ile klasik kumeye cevrilir.
+          FlatPut=True ise degerler ValBuf + FlatValOff/FlatValLen'dedir;
+          False ise yalniz silme anahtarlaridir. }
+        FlatActive: Boolean;
+        FlatPut: Boolean;
+        FlatN: Integer;
+        FlatKeys: array of QWord;
+        FlatValOff: array of Integer;
+        FlatValLen: array of Integer;
         { F-45 (SKILL6 01): bu YAZMA KUMESI icin SERIALIZABLE dogrulamasi.
           BeginBatch'te oturumun bekleyen bayragindan kopyalanir; commit
           aninda YALNIZ bu kume okunur. Ayni backend'i paylasan diger
@@ -652,6 +669,10 @@ type
       procedure RequireBatchWrite;
       { v3.4: oturum basina yazma kumesine cozulen erisimciler. }
       function OwnSet: TWriteSet;
+      { SKILL25: saf flat plani klasik Order/Recs/Map kumesine cevirir. }
+      procedure MaterializeFlat(S: TWriteSet);
+      { SKILL25: kume bos ve yan etkisiz toplu DML icin uygun mu? }
+      function CanStartFlat(S: TWriteSet): Boolean;
       { v3.24: yazma kumesi havuzu (bkz. FSetPool). }
       function AcquireSet(ASession: Cardinal): TWriteSet;
       procedure ReleaseSet(S: TWriteSet);
@@ -696,6 +717,10 @@ type
     procedure EnsureLogBase(AFlags: LongWord; const AReason: string);
     procedure LogPut(AKey: QWord; const AOld: TBytes; ANew: PByte; ANewLen: Integer);
     procedure LogDel(AKey: QWord; const AOld: TBytes);
+    { SKILL25: eski deger isaretci+uzunluk — kopya TBytes yok. }
+    procedure LogPutOldPtr(AKey: QWord; AOld: PByte; AOldLen: Integer;
+      ANew: PByte; ANewLen: Integer);
+    procedure LogDelPtr(AKey: QWord; AOld: PByte; AOldLen: Integer);
     procedure LogFinish;
     procedure LogAbort;
     procedure LogReplayCb(const E: TVdbLogEntry);
@@ -1029,6 +1054,17 @@ type
     procedure StoreReadEnter;
     procedure StoreReadLeave;
     function DebugLockMaxDepth: Integer;
+    { SKILL25: opsiyonel toplu DML (IVdbBatchDml). Satir-satir
+      Delete/Get/PutPtr ile ayni yazma kumesi semantigi. }
+    procedure BatchDeleteImpl(const Keys: array of QWord; AllExist: Boolean;
+      out ADeleted: Integer);
+    procedure BatchDeleteKeys(const Keys: array of QWord; out ADeleted: Integer);
+    procedure BatchDeleteExistingKeys(const Keys: array of QWord;
+      out ADeleted: Integer);
+    procedure BatchGetFlat(const Keys: array of QWord; out Buf: TBytes;
+      out Offs: array of Integer; out Lens: array of Integer);
+    procedure BatchPutFlat(const Keys: array of QWord; const Buf: TBytes;
+      const Offs: array of Integer; const Lens: array of Integer);
     { R-06: kilit teshisi (IVdbDiagHost). Salt okunur; kilit almaz. }
     procedure DiagLockInfo(out AInfo: TVdbDiagLockInfo);
     { P-150 B-4: YALNIZ testler icin ariza enjeksiyonu. N > 0 ise
@@ -1452,6 +1488,48 @@ begin
     FLog.AddDel(LogTag(@AOld[0], Length(AOld)), AKey, AOld)
   else
     FLog.AddDel(LogTag(nil, 0), AKey, AOld);
+end;
+
+procedure TVdbBackendV3.LogPutOldPtr(AKey: QWord; AOld: PByte;
+  AOldLen: Integer; ANew: PByte; ANewLen: Integer);
+begin
+  if FLogSuspended then Exit;
+  if (FLog = nil) or (not FLog.Enabled) then Exit;
+  if not FLogInGroup then
+  begin
+    FLog.BeginGroup;
+    FLogInGroup := True;
+  end;
+  if (AOldLen = 0) and (ANewLen > 0) then
+    FLog.AddPutPtr(LogTag(ANew, ANewLen), AKey, ANew, ANewLen)
+  else
+  begin
+    if ANewLen > 0 then
+    begin
+      if Length(FLogNewBuf) <> ANewLen then
+        SetLength(FLogNewBuf, ANewLen);
+      Move(ANew^, FLogNewBuf[0], ANewLen);
+      FLog.AddPutOldPtr(LogTag(ANew, ANewLen), AKey, AOld, AOldLen,
+        @FLogNewBuf[0], ANewLen);
+    end
+    else
+      FLog.AddPutOldPtr(LogTag(ANew, ANewLen), AKey, AOld, AOldLen, nil, 0);
+  end;
+end;
+
+procedure TVdbBackendV3.LogDelPtr(AKey: QWord; AOld: PByte; AOldLen: Integer);
+begin
+  if FLogSuspended then Exit;
+  if (FLog = nil) or (not FLog.Enabled) then Exit;
+  if not FLogInGroup then
+  begin
+    FLog.BeginGroup;
+    FLogInGroup := True;
+  end;
+  if AOldLen > 0 then
+    FLog.AddDelPtr(LogTag(AOld, AOldLen), AKey, AOld, AOldLen)
+  else
+    FLog.AddDelPtr(LogTag(nil, 0), AKey, nil, 0);
 end;
 
 procedure TVdbBackendV3.LogFinish;
@@ -1948,13 +2026,18 @@ end;
 
 { Anahtarlar FNV ciktisidir ama dagilimi garanti degil; splitmix64
   sonlandiricisiyla karistirip dusuk bitlere iniyoruz. }
-function KvMix64(k: QWord): QWord;
+function KvHash32(k: QWord): LongWord;
+var
+  x: LongWord;
 begin
-  k := k xor (k shr 30);
-  k := k * QWord($BF58476D1CE4E5B9);
-  k := k xor (k shr 27);
-  k := k * QWord($94D049BB133111EB);
-  Result := k xor (k shr 31);
+  { i386'da 64-bit carpim runtime yardimcisi cagiriyordu; 32-bit
+    karistirici ayni dagilimi cok daha ucuza verir. }
+  x := LongWord(k) xor LongWord(k shr 32);
+  x := x xor (x shr 16);
+  x := x * LongWord($7FEB352D);
+  x := x xor (x shr 15);
+  x := x * LongWord($846CA68B);
+  Result := x xor (x shr 16);
 end;
 
 constructor TVdbKvIdxEnum.Create(AMap: TVdbKvIdxMap);
@@ -1991,7 +2074,7 @@ procedure TVdbKvIdxMap.PutFree(Key: QWord; Val: Integer);
 var
   h: LongWord;
 begin
-  h := LongWord(KvMix64(Key)) and LongWord(FCap - 1);
+  h := KvHash32(Key) and LongWord(FCap - 1);
   while FUsed[h] <> 0 do
     h := (h + 1) and LongWord(FCap - 1);
   FKeys[h] := Key;
@@ -2001,23 +2084,31 @@ end;
 
 procedure TVdbKvIdxMap.Grow;
 var
-  ncap, i: Integer;
+  ncap: Integer;
+begin
+  ncap := FCap * 2;
+  if ncap = 0 then ncap := 256;
+  GrowTo(ncap);
+end;
+
+procedure TVdbKvIdxMap.GrowTo(NCap: Integer);
+var
+  i: Integer;
   oldKeys: array of QWord;
   oldVals: array of Integer;
   oldUsed: array of Byte;
 begin
-  ncap := FCap * 2;
-  if ncap = 0 then ncap := 256;
+  if NCap <= FCap then Exit;
   oldKeys := FKeys;
   oldVals := FVals;
   oldUsed := FUsed;
   FKeys := nil;
   FVals := nil;
   FUsed := nil;
-  FCap := ncap;
-  SetLength(FKeys, ncap);
-  SetLength(FVals, ncap);
-  SetLength(FUsed, ncap);
+  FCap := NCap;
+  SetLength(FKeys, NCap);
+  SetLength(FVals, NCap);
+  SetLength(FUsed, NCap);
   FCount := 0;
   for i := 0 to High(oldUsed) do
     if oldUsed[i] <> 0 then
@@ -2027,13 +2118,44 @@ begin
     end;
 end;
 
+procedure TVdbKvIdxMap.EnsureCapacity(MinCount: Integer);
+var
+  ncap: Integer;
+begin
+  ncap := 256;
+  while MinCount * 4 >= ncap * 3 do
+  begin
+    ncap := ncap * 2;
+    if ncap <= 0 then Exit;
+  end;
+  if FCount = 0 then
+  begin
+    { Bos harita: kapasiteyi istenen toplu boyuta gore yeniden ayarla.
+      Onceki buyuk islemden kalan genis tablo (or. 65536 yuva) 10K toplu
+      islemde bosuna cache satiri tutuyordu; kucuk tablo ayni girdi
+      sayisinda daha az bellek erisimi demek. }
+    if ncap <> FCap then
+    begin
+      FKeys := nil;
+      FVals := nil;
+      FUsed := nil;
+      FCap := ncap;
+      SetLength(FKeys, ncap);
+      SetLength(FVals, ncap);
+      SetLength(FUsed, ncap);
+    end;
+    Exit;
+  end;
+  if ncap > FCap then GrowTo(ncap);
+end;
+
 function TVdbKvIdxMap.TryGetValue(Key: QWord; out Value: Integer): Boolean;
 var
   h: LongWord;
 begin
   Result := False;
   if FCap = 0 then Exit;
-  h := LongWord(KvMix64(Key)) and LongWord(FCap - 1);
+  h := KvHash32(Key) and LongWord(FCap - 1);
   while FUsed[h] <> 0 do
   begin
     if FKeys[h] = Key then
@@ -2058,7 +2180,7 @@ var
 begin
   if (FCap = 0) or (FCount * 4 >= FCap * 3) then
     Grow;
-  h := LongWord(KvMix64(Key)) and LongWord(FCap - 1);
+  h := KvHash32(Key) and LongWord(FCap - 1);
   while FUsed[h] <> 0 do
   begin
     if FKeys[h] = Key then
@@ -2086,7 +2208,7 @@ var
   v: Integer;
 begin
   if FCap = 0 then Exit;
-  h := LongWord(KvMix64(Key)) and LongWord(FCap - 1);
+  h := KvHash32(Key) and LongWord(FCap - 1);
   while FUsed[h] <> 0 do
   begin
     if FKeys[h] = Key then
@@ -2141,7 +2263,7 @@ procedure TVdbKvGenMap.PutFree(Key: QWord; Val: Int64; AStoreGen: QWord;
 var
   h: LongWord;
 begin
-  h := LongWord(KvMix64(Key)) and LongWord(FCap - 1);
+  h := KvHash32(Key) and LongWord(FCap - 1);
   while FSlots[h].Val <> 0 do
     h := (h + 1) and LongWord(FCap - 1);
   FSlots[h].Key := Key;
@@ -2177,7 +2299,7 @@ var
 begin
   Result := False;
   if FCap = 0 then Exit;
-  h := LongWord(KvMix64(Key)) and LongWord(FCap - 1);
+  h := KvHash32(Key) and LongWord(FCap - 1);
   while FSlots[h].Val <> 0 do
   begin
     if FSlots[h].Key = Key then
@@ -2202,7 +2324,7 @@ begin
   Result := False;
   AStoreGen := 0;
   if FCap = 0 then Exit;
-  h := LongWord(KvMix64(Key)) and LongWord(FCap - 1);
+  h := KvHash32(Key) and LongWord(FCap - 1);
   while FSlots[h].Val <> 0 do
   begin
     if FSlots[h].Key = Key then
@@ -2224,7 +2346,7 @@ begin
   AStoreGen := 0;
   AScope := -1;
   if FCap = 0 then Exit;
-  h := LongWord(KvMix64(Key)) and LongWord(FCap - 1);
+  h := KvHash32(Key) and LongWord(FCap - 1);
   while FSlots[h].Val <> 0 do
   begin
     if FSlots[h].Key = Key then
@@ -2252,7 +2374,7 @@ begin
   if (FCap = 0) or (FCount * 4 >= FCap * 3) then
     Grow;
   Inc(Value);   // 0 rezerve: bos slot
-  h := LongWord(KvMix64(Key)) and LongWord(FCap - 1);
+  h := KvHash32(Key) and LongWord(FCap - 1);
   while FSlots[h].Val <> 0 do
   begin
     if FSlots[h].Key = Key then
@@ -2357,12 +2479,16 @@ begin
   ScanGlobalStamp := 0;
   StoreOverflowStamp := 0;
   ValLen := 0;   // ValBuf kapasitesi korunur, yalnizca uzunluk sifirlanir
+  FlatActive := False;
+  FlatPut := False;
+  FlatN := 0;
   Session := ASession;
   StartGen := 0;
   NeedBefore := False;
   SnapDirty := False;
   Optimistic := False;
   Reserved := False;
+  FastDml := False;
   StartStoreGen := 0;
   StartStoreGenOk := False;
   Serializable := False;
@@ -2393,7 +2519,8 @@ begin
     R-yeni: buyuk OKUMA kumesi de havuzda tutulmaz; aksi halde bir
     milyonluk okuma haritasi islem sonrasi kalici olarak siserdi. }
   Result := (FSetPool <> nil) and (FSetPool.Count < 8) and
-    (S.Map.Capacity <= 16384) and (S.ReadGen.Capacity <= 16384);
+    (S.Map.Capacity <= 16384) and (S.ReadGen.Capacity <= 16384) and
+    (Length(S.FlatKeys) <= 16384);
   if Result then
     FSetPool.Add(S);
 end;
@@ -2452,12 +2579,77 @@ begin
   end;
 end;
 
+procedure TVdbBackendV3.MaterializeFlat(S: TWriteSet);
+var
+  i, oldIdx: Integer;
+  rec: TBatchRec;
+begin
+  if (S = nil) or (not S.FlatActive) then Exit;
+  if S.FlatN > 0 then
+  begin
+    S.Map.EnsureCapacity(S.Map.Count + S.FlatN);
+    for i := 0 to S.FlatN - 1 do
+    begin
+      rec.Present := S.FlatPut;
+      rec.Value := nil;
+      if S.FlatPut then
+      begin
+        rec.ValOff := S.FlatValOff[i];
+        rec.ValLen := S.FlatValLen[i];
+      end
+      else
+      begin
+        rec.ValOff := -1;
+        rec.ValLen := 0;
+      end;
+      if S.Map.TryGetValue(S.FlatKeys[i], oldIdx) then
+      begin
+        rec.Idx := oldIdx;
+        S.Recs[oldIdx] := rec;
+      end
+      else
+      begin
+        rec.Idx := S.Order.Count;
+        S.Order.Add(S.FlatKeys[i]);
+        S.Recs.Add(rec);
+        S.Map.Add(S.FlatKeys[i], rec.Idx);
+      end;
+    end;
+  end;
+  S.FlatActive := False;
+  S.FlatPut := False;
+  S.FlatN := 0;
+end;
+
+function TVdbBackendV3.CanStartFlat(S: TWriteSet): Boolean;
+var
+  i: Integer;
+begin
+  Result := False;
+  if (S = nil) or S.FlatActive then Exit;
+  if (S.Map.Count <> 0) or (S.Order.Count <> 0) or (S.Recs.Count <> 0) then Exit;
+  if (S.Before.Count <> 0) or S.NeedBefore or S.SnapDirty or S.Optimistic then
+    Exit;
+  if FDebugApplyFaultAfter > 0 then Exit;
+  { Statement kapsami sifir uzunluklu bir savepoint olusturur; kume bos
+    oldugu icin rollback flat plani temizleyerek ayni sonucu verir. Onceki
+    kayitli savepoint varsa (OrderLen > 0) flat kullanilmaz. }
+  for i := 0 to S.Savepoints.Count - 1 do
+    if S.Savepoints[i].OrderLen <> 0 then Exit;
+  Result := True;
+end;
+
 function TVdbBackendV3.GetBatchMap: TVdbKvIdxMap;
 var
   s: TWriteSet;
 begin
   s := OwnSet;
-  if s = nil then Result := nil else Result := s.Map;
+  if s = nil then Result := nil
+  else
+  begin
+    if s.FlatActive then MaterializeFlat(s);
+    Result := s.Map;
+  end;
 end;
 
 function TVdbBackendV3.GetBatchOrder: TList<QWord>;
@@ -2465,7 +2657,12 @@ var
   s: TWriteSet;
 begin
   s := OwnSet;
-  if s = nil then Result := nil else Result := s.Order;
+  if s = nil then Result := nil
+  else
+  begin
+    if s.FlatActive then MaterializeFlat(s);
+    Result := s.Order;
+  end;
 end;
 
 function TVdbBackendV3.GetBatchTagDelta: TDictionary<Integer, Int64>;
@@ -2536,6 +2733,7 @@ begin
   try
     n := FEng.Count;
     s := OwnSet;
+    if (s <> nil) and s.FlatActive then MaterializeFlat(s);
     if s <> nil then
       for pair in s.Map do
       begin
@@ -2803,6 +3001,8 @@ type
     Key: QWord;
     OldTag: Integer;
     NewTag: Integer;
+    OldOff: Integer;
+    OldLen: Integer;
     Kind: Byte;
   end;
 var
@@ -2813,12 +3013,15 @@ var
   ok, wasInserted: Boolean;
   oldTag, newTag: Integer;
   oldVal: TBytes;
+  oldOff, oldLen: Integer;
+  oldPtr: PByte;
   vptr: PByte;
   vlen: Integer;
   uInline: array[0..UNDO_INLINE - 1] of TUndoRec;
   uHeap: array of TUndoRec;
-  uOldIn: array[0..UNDO_INLINE - 1] of TBytes;
-  uOldHeap: array of TBytes;
+  applyOld: TBytes;
+  applyOldUsed: Integer;
+  slowOff, slowLen: Integer;
   uUseHeap: Boolean;
   uN: Integer;
   u: ^TUndoRec;
@@ -2834,6 +3037,27 @@ var
   {$IFDEF APPLPROF}
   apt: Int64;
   {$ENDIF}
+  { SKILL25: page-local toplu uygulama (yalniz hizli DML kumeleri). }
+  fastGo, anyPutFail: Boolean;
+  cnt, putN, delN, fj, flatN: Integer;
+  putKeys, delKeys: array of QWord;
+  putPtrs: array of PByte;
+  putLens, putMap, delMap: array of Integer;
+  putDone, putIns, delDone: array of Boolean;
+  putOldOffs, putOldLens, delOldOffs, delOldLens: array of Integer;
+  rowOldOff, rowOldLen: array of Integer;
+  rowIns, rowDone: array of Boolean;
+
+  procedure AppendSlowOld(const AVal: TBytes; out AOff, ALen: Integer);
+  begin
+    AOff := applyOldUsed;
+    ALen := Length(AVal);
+    if ALen <= 0 then Exit;
+    Inc(applyOldUsed, ALen);
+    if applyOldUsed > Length(applyOld) then
+      SetLength(applyOld, applyOldUsed * 2 + 256);
+    Move(AVal[0], applyOld[AOff], ALen);
+  end;
 
   procedure AddScopeTag(T: Integer);
   var
@@ -2857,11 +3081,19 @@ var
   var
     k: Integer;
     ur: ^TUndoRec;
-    ov: TBytes;
+    op: PByte;
+    ol: Integer;
   begin
     for k := uN - 1 downto 0 do
     begin
       if uUseHeap then ur := @uHeap[k] else ur := @uInline[k];
+      op := nil;
+      ol := ur^.OldLen;
+      if (ol > 0) and (ur^.OldOff >= 0) and
+         (ur^.OldOff + ol <= Length(applyOld)) then
+        op := @applyOld[ur^.OldOff]
+      else
+        ol := 0;
       case ur^.Kind of
         0:
           begin
@@ -2873,12 +3105,8 @@ var
           end;
         1:
           begin
-            if uUseHeap then ov := uOldHeap[k] else ov := uOldIn[k];
             try
-              if Length(ov) > 0 then
-                FEng.Update(ur^.Key, @ov[0], Length(ov))
-              else
-                FEng.Update(ur^.Key, nil, 0);
+              FEng.Update(ur^.Key, op, ol);
             except
             end;
             if ur^.NewTag >= 0 then
@@ -2893,12 +3121,8 @@ var
           end;
         2:
           begin
-            if uUseHeap then ov := uOldHeap[k] else ov := uOldIn[k];
             try
-              if Length(ov) > 0 then
-                FEng.Insert(ur^.Key, @ov[0], Length(ov))
-              else
-                FEng.Insert(ur^.Key, nil, 0);
+              FEng.Insert(ur^.Key, op, ol);
             except
             end;
             if ur^.OldTag >= 0 then TagAdd(ur^.OldTag, 1);
@@ -2909,7 +3133,9 @@ var
 
 begin
   s := OwnSet;
-  if (s = nil) or (s.Order.Count = 0) then Exit;
+  if s = nil then Exit;
+  if s.FlatActive then flatN := s.FlatN else flatN := s.Order.Count;
+  if flatN = 0 then Exit;
   { Giris sirasi: sayfalara ARDISIK yazilir (rastgele dolasim = sayfa
     sicramasi = yavas toplu yazim).
     P-36: rec dogrudan Recs[i]'den okunur — satir basina Map.TryGetValue
@@ -2919,18 +3145,463 @@ begin
     B-4: her uygulanmis yazim geri alma kaydiyla eslenir; dongu ortasinda
     hata cikarsa motor yarim uygulanmis halde BIRAKILMAZ (asagidaki
     except). Kayit maliyeti satir basina birkac yazimdir. }
-  uUseHeap := s.Order.Count > UNDO_INLINE;
+  uUseHeap := flatN > UNDO_INLINE;
   if uUseHeap then
   begin
-    SetLength(uHeap, s.Order.Count);
-    { Eski degerler yalnizca guncelleme/silme satirlarinda yazilir; toplu
-      ekleme yolunda bu diziye hic dokunulmaz. }
-    SetLength(uOldHeap, s.Order.Count);
+    SetLength(uHeap, flatN);
   end;
   uN := 0;
   scN := 0;
   scOver := False;
+  applyOldUsed := 0;
   try
+  fastGo := (not s.FlatActive) and s.FastDml and (s.Order.Count >= 2) and
+    (FDebugApplyFaultAfter <= 0);
+  if s.FlatActive then
+  begin
+    cnt := s.FlatN;
+    if s.FlatPut then
+    begin
+      SetLength(putPtrs, cnt);
+      SetLength(putLens, cnt);
+      SetLength(putDone, cnt);
+      SetLength(putIns, cnt);
+      SetLength(putOldOffs, cnt);
+      SetLength(putOldLens, cnt);
+      for i := 0 to cnt - 1 do
+      begin
+        putLens[i] := s.FlatValLen[i];
+        if putLens[i] > 0 then
+          putPtrs[i] := @s.ValBuf[s.FlatValOff[i]]
+        else
+          putPtrs[i] := nil;
+      end;
+{$IFDEF APPLPROF}
+      apt := APQpc;
+{$ENDIF}
+      FEng.BatchPutWithOld(s.FlatKeys, putPtrs, putLens, putDone, putIns,
+        applyOld, applyOldUsed, putOldOffs, putOldLens);
+{$IFDEF APPLPROF}
+      APIns := APIns + (APQpc - apt);
+{$ENDIF}
+      anyPutFail := False;
+      for fj := 0 to cnt - 1 do
+        if not putDone[fj] then
+        begin
+          anyPutFail := True;
+          Break;
+        end;
+      if anyPutFail then
+      begin
+        for fj := cnt - 1 downto 0 do
+          if putDone[fj] then
+          begin
+            if putIns[fj] then
+              FEng.Delete(s.FlatKeys[fj])
+            else if putOldLens[fj] > 0 then
+              FEng.Update(s.FlatKeys[fj], @applyOld[putOldOffs[fj]],
+                putOldLens[fj])
+            else
+              FEng.Update(s.FlatKeys[fj], nil, 0);
+          end;
+        raise EVdbBackendV3.Create(
+          'toplu yazim basarisiz: page-local guncelleme');
+      end;
+{$IFDEF APPLPROF}
+      apt := APQpc;
+{$ENDIF}
+      for i := 0 to cnt - 1 do
+      begin
+        if not putDone[i] then Continue;
+        key := s.FlatKeys[i];
+        oldOff := putOldOffs[i];
+        oldLen := putOldLens[i];
+        if (oldLen > 0) and (oldOff + oldLen <= Length(applyOld)) then
+          oldPtr := @applyOld[oldOff]
+        else
+        begin
+          oldPtr := nil;
+          oldLen := 0;
+        end;
+        vlen := s.FlatValLen[i];
+        if vlen > 0 then vptr := @s.ValBuf[s.FlatValOff[i]] else vptr := nil;
+        if putIns[i] then
+        begin
+          newTag := -1;
+          if vlen > 0 then
+          begin
+            newTag := TagOf(vptr, vlen);
+            AddScopeTag(newTag);
+            TagAdd(newTag, 1);
+          end;
+          if uUseHeap then u := @uHeap[uN] else u := @uInline[uN];
+          u^.Key := key;
+          u^.Kind := 0;
+          u^.OldTag := 0;
+          u^.NewTag := newTag;
+          u^.OldOff := 0;
+          u^.OldLen := 0;
+          Inc(uN);
+        end
+        else
+        begin
+          oldTag := -2;
+          if (vlen > 0) and (oldLen > 0) then
+            oldTag := TagOf(oldPtr, oldLen);
+          AddScopeTag(oldTag);
+          newTag := -1;
+          if vlen > 0 then
+          begin
+            newTag := TagOf(vptr, vlen);
+            AddScopeTag(newTag);
+            if oldTag = -2 then TagAdd(newTag, 1)
+            else if oldTag <> newTag then
+            begin
+              TagAdd(oldTag, -1);
+              TagAdd(newTag, 1);
+            end;
+          end;
+          if uUseHeap then u := @uHeap[uN] else u := @uInline[uN];
+          u^.Key := key;
+          u^.Kind := 1;
+          u^.OldTag := oldTag;
+          u^.NewTag := newTag;
+          u^.OldOff := oldOff;
+          u^.OldLen := oldLen;
+          Inc(uN);
+        end;
+      end;
+{$IFDEF APPLPROF}
+      APTag := APTag + (APQpc - apt);
+      APN := APN + cnt;
+      apt := APQpc;
+{$ENDIF}
+      for i := 0 to cnt - 1 do
+      begin
+        if not putDone[i] then Continue;
+        key := s.FlatKeys[i];
+        oldOff := putOldOffs[i];
+        oldLen := putOldLens[i];
+        if (oldLen > 0) and (oldOff + oldLen <= Length(applyOld)) then
+          oldPtr := @applyOld[oldOff]
+        else
+        begin
+          oldPtr := nil;
+          oldLen := 0;
+        end;
+        vlen := s.FlatValLen[i];
+        if vlen > 0 then vptr := @s.ValBuf[s.FlatValOff[i]] else vptr := nil;
+        if putIns[i] then
+          LogPutOldPtr(key, nil, 0, vptr, vlen)
+        else
+          LogPutOldPtr(key, oldPtr, oldLen, vptr, vlen);
+      end;
+{$IFDEF APPLPROF}
+      APLog := APLog + (APQpc - apt);
+{$ENDIF}
+    end
+    else
+    begin
+      SetLength(delDone, cnt);
+      SetLength(delOldOffs, cnt);
+      SetLength(delOldLens, cnt);
+{$IFDEF APPLPROF}
+      apt := APQpc;
+{$ENDIF}
+      FEng.BatchDeleteWithOld(s.FlatKeys, delDone, applyOld, applyOldUsed,
+        delOldOffs, delOldLens);
+{$IFDEF APPLPROF}
+      APIns := APIns + (APQpc - apt);
+      apt := APQpc;
+{$ENDIF}
+      for i := 0 to cnt - 1 do
+      begin
+        if not delDone[i] then Continue;
+        key := s.FlatKeys[i];
+        oldOff := delOldOffs[i];
+        oldLen := delOldLens[i];
+        if (oldLen > 0) and (oldOff + oldLen <= Length(applyOld)) then
+          oldPtr := @applyOld[oldOff]
+        else
+        begin
+          oldPtr := nil;
+          oldLen := 0;
+        end;
+        oldTag := -1;
+        if oldLen > 0 then
+        begin
+          oldTag := TagOf(oldPtr, oldLen);
+          AddScopeTag(oldTag);
+          TagAdd(oldTag, -1);
+        end;
+        if uUseHeap then u := @uHeap[uN] else u := @uInline[uN];
+        u^.Key := key;
+        u^.Kind := 2;
+        u^.OldTag := oldTag;
+        u^.NewTag := -1;
+        u^.OldOff := oldOff;
+        u^.OldLen := oldLen;
+        Inc(uN);
+      end;
+{$IFDEF APPLPROF}
+      APTag := APTag + (APQpc - apt);
+      APN := APN + cnt;
+      apt := APQpc;
+{$ENDIF}
+      for i := 0 to cnt - 1 do
+      begin
+        if not delDone[i] then Continue;
+        key := s.FlatKeys[i];
+        oldOff := delOldOffs[i];
+        oldLen := delOldLens[i];
+        if (oldLen > 0) and (oldOff + oldLen <= Length(applyOld)) then
+          oldPtr := @applyOld[oldOff]
+        else
+        begin
+          oldPtr := nil;
+          oldLen := 0;
+        end;
+        LogDelPtr(key, oldPtr, oldLen);
+      end;
+{$IFDEF APPLPROF}
+      APLog := APLog + (APQpc - apt);
+{$ENDIF}
+    end;
+  end
+  else if fastGo then
+  begin
+    cnt := s.Order.Count;
+    SetLength(rowOldOff, cnt);
+    SetLength(rowOldLen, cnt);
+    SetLength(rowIns, cnt);
+    SetLength(rowDone, cnt);
+    putN := 0;
+    delN := 0;
+    SetLength(putKeys, cnt);
+    SetLength(putPtrs, cnt);
+    SetLength(putLens, cnt);
+    SetLength(putMap, cnt);
+    SetLength(delKeys, cnt);
+    SetLength(delMap, cnt);
+    for i := 0 to cnt - 1 do
+    begin
+      rowDone[i] := False;
+      rowIns[i] := False;
+      rowOldOff[i] := 0;
+      rowOldLen[i] := 0;
+      rec := s.Recs[i];
+      if rec.Present then
+      begin
+        putKeys[putN] := s.Order[i];
+        if rec.ValLen > 0 then
+          putPtrs[putN] := @s.ValBuf[rec.ValOff]
+        else
+          putPtrs[putN] := nil;
+        putLens[putN] := rec.ValLen;
+        putMap[putN] := i;
+        Inc(putN);
+      end
+      else
+      begin
+        delKeys[delN] := s.Order[i];
+        delMap[delN] := i;
+        Inc(delN);
+      end;
+    end;
+    if putN > 0 then
+    begin
+      SetLength(putKeys, putN);
+      SetLength(putPtrs, putN);
+      SetLength(putLens, putN);
+      SetLength(putMap, putN);
+      SetLength(putDone, putN);
+      SetLength(putIns, putN);
+      SetLength(putOldOffs, putN);
+      SetLength(putOldLens, putN);
+{$IFDEF APPLPROF}
+      apt := APQpc;
+{$ENDIF}
+      FEng.BatchPutWithOld(putKeys, putPtrs, putLens, putDone, putIns,
+        applyOld, applyOldUsed, putOldOffs, putOldLens);
+{$IFDEF APPLPROF}
+      APIns := APIns + (APQpc - apt);
+{$ENDIF}
+      anyPutFail := False;
+      for fj := 0 to putN - 1 do
+        if not putDone[fj] then
+        begin
+          anyPutFail := True;
+          Break;
+        end;
+      if anyPutFail then
+      begin
+        for fj := putN - 1 downto 0 do
+          if putDone[fj] then
+          begin
+            if putIns[fj] then
+              FEng.Delete(putKeys[fj])
+            else if putOldLens[fj] > 0 then
+              FEng.Update(putKeys[fj], @applyOld[putOldOffs[fj]],
+                putOldLens[fj])
+            else
+              FEng.Update(putKeys[fj], nil, 0);
+          end;
+        raise EVdbBackendV3.Create(
+          'toplu yazim basarisiz: page-local guncelleme');
+      end;
+      for fj := 0 to putN - 1 do
+      begin
+        rowDone[putMap[fj]] := True;
+        rowIns[putMap[fj]] := putIns[fj];
+        rowOldOff[putMap[fj]] := putOldOffs[fj];
+        rowOldLen[putMap[fj]] := putOldLens[fj];
+      end;
+    end;
+    if delN > 0 then
+    begin
+      SetLength(delKeys, delN);
+      SetLength(delMap, delN);
+      SetLength(delDone, delN);
+      SetLength(delOldOffs, delN);
+      SetLength(delOldLens, delN);
+{$IFDEF APPLPROF}
+      apt := APQpc;
+{$ENDIF}
+      FEng.BatchDeleteWithOld(delKeys, delDone, applyOld, applyOldUsed,
+        delOldOffs, delOldLens);
+{$IFDEF APPLPROF}
+      APIns := APIns + (APQpc - apt);
+{$ENDIF}
+      for fj := 0 to delN - 1 do
+        if delDone[fj] then
+        begin
+          rowDone[delMap[fj]] := True;
+          rowOldOff[delMap[fj]] := delOldOffs[fj];
+          rowOldLen[delMap[fj]] := delOldLens[fj];
+        end;
+    end;
+{ Faz 2a: etiket + geri alma kayitlari (tum satirlar icin once). }
+{$IFDEF APPLPROF}
+    apt := APQpc;
+{$ENDIF}
+    for i := 0 to cnt - 1 do
+    begin
+      if not rowDone[i] then Continue;
+      key := s.Order[i];
+      rec := s.Recs[i];
+      oldOff := rowOldOff[i];
+      oldLen := rowOldLen[i];
+      if (oldLen > 0) and (oldOff + oldLen <= Length(applyOld)) then
+        oldPtr := @applyOld[oldOff]
+      else
+      begin
+        oldPtr := nil;
+        oldLen := 0;
+      end;
+      if rec.Present then
+      begin
+        vlen := rec.ValLen;
+        if vlen > 0 then vptr := @s.ValBuf[rec.ValOff] else vptr := nil;
+        if rowIns[i] then
+        begin
+          newTag := -1;
+          if vlen > 0 then
+          begin
+            newTag := TagOf(vptr, vlen);
+            AddScopeTag(newTag);
+            TagAdd(newTag, 1);
+          end;
+          if uUseHeap then u := @uHeap[uN] else u := @uInline[uN];
+          u^.Key := key;
+          u^.Kind := 0;
+          u^.OldTag := 0;
+          u^.NewTag := newTag;
+          u^.OldOff := 0;
+          u^.OldLen := 0;
+          Inc(uN);
+        end
+        else
+        begin
+          oldTag := -2;
+          if (vlen > 0) and (oldLen > 0) then
+            oldTag := TagOf(oldPtr, oldLen);
+          AddScopeTag(oldTag);
+          newTag := -1;
+          if vlen > 0 then
+          begin
+            newTag := TagOf(vptr, vlen);
+            AddScopeTag(newTag);
+            if oldTag = -2 then TagAdd(newTag, 1)
+            else if oldTag <> newTag then
+            begin
+              TagAdd(oldTag, -1);
+              TagAdd(newTag, 1);
+            end;
+          end;
+          if uUseHeap then u := @uHeap[uN] else u := @uInline[uN];
+          u^.Key := key;
+          u^.Kind := 1;
+          u^.OldTag := oldTag;
+          u^.NewTag := newTag;
+          u^.OldOff := oldOff;
+          u^.OldLen := oldLen;
+          Inc(uN);
+        end;
+      end
+      else
+      begin
+        oldTag := -1;
+        if oldLen > 0 then
+        begin
+          oldTag := TagOf(oldPtr, oldLen);
+          AddScopeTag(oldTag);
+          TagAdd(oldTag, -1);
+        end;
+        if uUseHeap then u := @uHeap[uN] else u := @uInline[uN];
+        u^.Key := key;
+        u^.Kind := 2;
+        u^.OldTag := oldTag;
+        u^.NewTag := -1;
+        u^.OldOff := oldOff;
+        u^.OldLen := oldLen;
+        Inc(uN);
+      end;
+    end;
+{ Faz 2b: degisim gunlugu satir sirasiyla (hata olursa UndoApplied
+      tum degisiklikleri geri alir; undo kayitlari tamamdir). }
+{$IFDEF APPLPROF}
+    APTag := APTag + (APQpc - apt);
+    APN := APN + cnt;
+    apt := APQpc;
+{$ENDIF}
+    for i := 0 to cnt - 1 do
+    begin
+      if not rowDone[i] then Continue;
+      key := s.Order[i];
+      rec := s.Recs[i];
+      oldOff := rowOldOff[i];
+      oldLen := rowOldLen[i];
+      if (oldLen > 0) and (oldOff + oldLen <= Length(applyOld)) then
+        oldPtr := @applyOld[oldOff]
+      else
+      begin
+        oldPtr := nil;
+        oldLen := 0;
+      end;
+      if rec.Present then
+      begin
+        if rec.ValLen > 0 then vptr := @s.ValBuf[rec.ValOff] else vptr := nil;
+        if rowIns[i] then LogPutOldPtr(key, nil, 0, vptr, rec.ValLen)
+        else LogPutOldPtr(key, oldPtr, oldLen, vptr, rec.ValLen);
+      end
+      else
+        LogDelPtr(key, oldPtr, oldLen);
+    end;
+{$IFDEF APPLPROF}
+    APLog := APLog + (APQpc - apt);
+{$ENDIF}
+  end
+  else
   for i := 0 to s.Order.Count - 1 do
   begin
     { P-150 B-4: yalniz testler. N yazim uygulandiktan sonra yapay hata. }
@@ -2979,6 +3650,8 @@ begin
         u^.Kind := 0;
         u^.OldTag := 0;
         u^.NewTag := newTag;
+        u^.OldOff := 0;
+        u^.OldLen := 0;
         Inc(uN);
 {$IFDEF APPLPROF}
         APTag := APTag + (APQpc - apt);
@@ -3019,7 +3692,9 @@ begin
         u^.Kind := 1;
         u^.OldTag := oldTag;
         u^.NewTag := newTag;
-        if uUseHeap then uOldHeap[uN] := oldVal else uOldIn[uN] := oldVal;
+        AppendSlowOld(oldVal, slowOff, slowLen);
+        u^.OldOff := slowOff;
+        u^.OldLen := slowLen;
         Inc(uN);
         LogPut(key, oldVal, vptr, vlen);
       end;
@@ -3046,7 +3721,9 @@ begin
         u^.Kind := 2;
         u^.OldTag := oldTag;
         u^.NewTag := -1;
-        if uUseHeap then uOldHeap[uN] := oldVal else uOldIn[uN] := oldVal;
+        AppendSlowOld(oldVal, slowOff, slowLen);
+        u^.OldOff := slowOff;
+        u^.OldLen := slowLen;
         Inc(uN);
         LogDel(key, oldVal);
       end;
@@ -3080,6 +3757,9 @@ begin
   s.Map.Clear;
   s.Order.Clear;
   s.Recs.Clear;
+  s.FlatActive := False;
+  s.FlatPut := False;
+  s.FlatN := 0;
   s.ValLen := 0;   // P-38: ValBuf kapasitesi korunur, icerik bosaltildi
   FDirty := True;
 end;
@@ -3295,6 +3975,7 @@ begin
   if S = nil then Exit;
   { v3.6: ne before-image ne yabanci commit varsa yapacak is yok. }
   if (S.Before.Count = 0) and (FAlien.Count = 0) then Exit;
+  if S.FlatActive then MaterializeFlat(S);
   { P-146: BACKEND'LER/SURECLER ARASI OKUMA DAMGASI. Donguden ONCE tek bir
     CANLI `.gen` okunur (GenStamp onbellegi degil; baska backend'in commit'i
     aninda gorunur). Bu noktada WriteHold ve AcquireDataWrite tutuldugu
@@ -3450,6 +4131,7 @@ begin
   s := OwnSet;
   if s <> nil then
   begin
+    if s.FlatActive then MaterializeFlat(s);
     { v3.4: cakisma denetimi icin ILK yazimdan onceki motor degeri (v3.6:
       yalnizca gerektiginde, bkz. NoteBefore). }
     NoteBefore(s, Key);
@@ -3532,6 +4214,311 @@ begin
   end;
   finally
     FEng.Store.ReleaseWrite;
+  end;
+end;
+
+{ ==================== SKILL25: toplu DML ==================== }
+
+procedure TVdbBackendV3.BatchDeleteImpl(const Keys: array of QWord;
+  AllExist: Boolean; out ADeleted: Integer);
+var
+  s: TWriteSet;
+  i, oldIdx: Integer;
+  rec: TBatchRec;
+  had, doNote, mapEmpty: Boolean;
+{$IFDEF APPLPROF}
+  t0, t1, t2, t3: Int64;
+{$ENDIF}
+begin
+{$IFDEF APPLPROF}
+  t0 := APQpc;
+{$ENDIF}
+  ADeleted := 0;
+  RequireBatchWrite;
+  s := OwnSet;
+  if s = nil then
+  begin
+    for i := 0 to High(Keys) do
+      if Delete(Keys[i]) then Inc(ADeleted);
+    Exit;
+  end;
+  if s.FlatActive then MaterializeFlat(s);
+  s.FastDml := True;
+  if AllExist and (Length(Keys) > 0) and CanStartFlat(s) then
+  begin
+    { SKILL25: saf toplu silme — Order/Recs/Map/ValBuf'a kopya yok. }
+    SetLength(s.FlatKeys, Length(Keys));
+    Move(Keys[0], s.FlatKeys[0], Length(Keys) * SizeOf(QWord));
+    s.FlatPut := False;
+    s.FlatN := Length(Keys);
+    s.FlatActive := True;
+    ADeleted := Length(Keys);
+    Exit;
+  end;
+  doNote := s.NeedBefore or (s.Savepoints.Count > 0);
+  mapEmpty := s.Map.Count = 0;
+  if s.Order.Capacity < s.Order.Count + Length(Keys) then
+    s.Order.Capacity := s.Order.Count + Length(Keys);
+  if s.Recs.Capacity < s.Recs.Count + Length(Keys) then
+    s.Recs.Capacity := s.Recs.Count + Length(Keys);
+  s.Map.EnsureCapacity(s.Map.Count + Length(Keys));
+{$IFDEF APPLPROF}
+  if Length(Keys) > 1000 then
+    WriteLn(Format('BDI setup n=%d us=%.0f', [Length(Keys), (APQpc - t0) * 1000000 / APQpf]));
+  t0 := APQpc;
+{$ENDIF}
+  FEngCs.Enter;
+{$IFDEF APPLPROF}
+  t1 := APQpc;
+{$ENDIF}
+  try
+    for i := 0 to High(Keys) do
+    begin
+      if doNote then
+      begin
+        NoteBefore(s, Keys[i]);
+        JournalKey(s, Keys[i]);
+      end;
+      rec.Present := False;
+      rec.Value := nil;
+      rec.ValOff := -1;
+      rec.ValLen := 0;
+      if ((not AllExist) or (not mapEmpty)) and
+         s.Map.TryGetValue(Keys[i], oldIdx) then
+      begin
+        had := s.Recs[oldIdx].Present;
+        rec.Idx := oldIdx;
+        s.Recs[oldIdx] := rec;
+      end
+      else
+      begin
+        if AllExist then had := True
+        else had := FEng.Contains(Keys[i]);
+        rec.Idx := s.Order.Count;
+        s.Order.Add(Keys[i]);
+        s.Recs.Add(rec);
+        s.Map.Add(Keys[i], rec.Idx);
+      end;
+      if had then Inc(ADeleted);
+    end;
+{$IFDEF APPLPROF}
+    t2 := APQpc;
+{$ENDIF}
+  finally
+    FEngCs.Leave;
+  end;
+{$IFDEF APPLPROF}
+  t3 := APQpc;
+  if Length(Keys) > 1000 then
+    WriteLn(Format('BDI enter=%.0f loop=%.0f leave=%.0f total=%.0f us',
+      [(t1 - t0) * 1000000 / APQpf, (t2 - t1) * 1000000 / APQpf,
+       (t3 - t2) * 1000000 / APQpf, (t3 - t0) * 1000000 / APQpf]));
+{$ENDIF}
+end;
+
+procedure TVdbBackendV3.BatchDeleteKeys(const Keys: array of QWord;
+  out ADeleted: Integer);
+begin
+  BatchDeleteImpl(Keys, False, ADeleted);
+end;
+
+procedure TVdbBackendV3.BatchDeleteExistingKeys(const Keys: array of QWord;
+  out ADeleted: Integer);
+begin
+  BatchDeleteImpl(Keys, True, ADeleted);
+end;
+
+procedure TVdbBackendV3.BatchGetFlat(const Keys: array of QWord;
+  out Buf: TBytes; out Offs: array of Integer; out Lens: array of Integer);
+var
+  n, i, idx, total, ln: Integer;
+  s: TWriteSet;
+  v: TBytes;
+begin
+  n := Length(Keys);
+  Buf := nil;
+  for i := 0 to n - 1 do
+    if i <= High(Offs) then
+    begin
+      Offs[i] := 0;
+      Lens[i] := -1;
+    end;
+  if n = 0 then Exit;
+  EnsureEngineUsable;
+  s := OwnSet;
+  if (s <> nil) and s.FlatActive then
+  begin
+    FEngCs.Enter;
+    try
+      if s.FlatActive then MaterializeFlat(s);
+    finally
+      FEngCs.Leave;
+    end;
+  end;
+  if (s <> nil) and (s.Optimistic or s.SnapDirty) then
+  begin
+    total := 0;
+    for i := 0 to n - 1 do
+      if Get(Keys[i], v) then
+      begin
+        Offs[i] := total;
+        Lens[i] := Length(v);
+        if Length(v) > 0 then
+        begin
+          if total + Length(v) > Length(Buf) then
+            SetLength(Buf, (total + Length(v)) * 2 + 256);
+          Move(v[0], Buf[total], Length(v));
+          Inc(total, Length(v));
+        end;
+      end;
+    Exit;
+  end;
+  FEngCs.Enter;
+  try
+    s := OwnSet;
+    if (s <> nil) and s.FlatActive then MaterializeFlat(s);
+    if (s = nil) or (s.Map.Count = 0) then
+    begin
+      FEng.BatchGetFlat(Keys, Buf, Offs, Lens);
+      Exit;
+    end;
+    total := 0;
+    for i := 0 to n - 1 do
+    begin
+      if (s <> nil) and s.Map.TryGetValue(Keys[i], idx) then
+      begin
+        if not s.Recs[idx].Present then Continue;
+        ln := s.Recs[idx].ValLen;
+        Offs[i] := total;
+        Lens[i] := ln;
+        if ln > 0 then
+        begin
+          if total + ln > Length(Buf) then
+            SetLength(Buf, (total + ln) * 2 + 256);
+          Move(s.ValBuf[s.Recs[idx].ValOff], Buf[total], ln);
+          Inc(total, ln);
+        end;
+      end
+      else
+      begin
+        v := nil;
+        if FEng.TryGet(Keys[i], v) then
+        begin
+          ln := Length(v);
+          Offs[i] := total;
+          Lens[i] := ln;
+          if ln > 0 then
+          begin
+            if total + ln > Length(Buf) then
+              SetLength(Buf, (total + ln) * 2 + 256);
+            Move(v[0], Buf[total], ln);
+            Inc(total, ln);
+          end;
+        end;
+      end;
+    end;
+  finally
+    FEngCs.Leave;
+  end;
+end;
+
+procedure TVdbBackendV3.BatchPutFlat(const Keys: array of QWord;
+  const Buf: TBytes; const Offs, Lens: array of Integer);
+var
+  s: TWriteSet;
+  i, oldIdx, ln, needLen: Integer;
+  rec: TBatchRec;
+  doNote: Boolean;
+begin
+  if Length(Keys) = 0 then Exit;
+  RequireBatchWrite;
+  s := OwnSet;
+  if s = nil then
+  begin
+    for i := 0 to High(Keys) do
+    begin
+      ln := Lens[i];
+      if ln > 0 then
+        PutPtr(Keys[i], Pointer(@Buf[Offs[i]]), ln)
+      else
+        PutPtr(Keys[i], nil, 0);
+    end;
+    Exit;
+  end;
+  if s.FlatActive then MaterializeFlat(s);
+  s.FastDml := True;
+  if (Length(Keys) > 0) and CanStartFlat(s) then
+  begin
+    { SKILL25: saf toplu guncelleme — degerler ValBuf'a, anahtarlar duz
+      diziye yazilir; Order/Recs/Map kurulmaz. BatchPutFlat cagiranlari
+      (FastUpdatePkRange) tekil PK verir. }
+    SetLength(s.FlatKeys, Length(Keys));
+    SetLength(s.FlatValOff, Length(Keys));
+    SetLength(s.FlatValLen, Length(Keys));
+    needLen := s.ValLen;
+    for i := 0 to High(Keys) do
+      if Lens[i] > 0 then Inc(needLen, Lens[i]);
+    if needLen > Length(s.ValBuf) then
+      SetLength(s.ValBuf, needLen * 2 + 256);
+    for i := 0 to High(Keys) do
+    begin
+      ln := Lens[i];
+      s.FlatKeys[i] := Keys[i];
+      s.FlatValLen[i] := ln;
+      s.FlatValOff[i] := s.ValLen;
+      if ln > 0 then
+      begin
+        Move(Buf[Offs[i]], s.ValBuf[s.ValLen], ln);
+        Inc(s.ValLen, ln);
+      end;
+    end;
+    s.FlatPut := True;
+    s.FlatN := Length(Keys);
+    s.FlatActive := True;
+    Exit;
+  end;
+  doNote := s.NeedBefore or (s.Savepoints.Count > 0);
+  if s.Order.Capacity < s.Order.Count + Length(Keys) then
+    s.Order.Capacity := s.Order.Count + Length(Keys);
+  if s.Recs.Capacity < s.Recs.Count + Length(Keys) then
+    s.Recs.Capacity := s.Recs.Count + Length(Keys);
+  s.Map.EnsureCapacity(s.Map.Count + Length(Keys));
+  needLen := s.ValLen;
+  for i := 0 to High(Keys) do
+    if Lens[i] > 0 then Inc(needLen, Lens[i]);
+  if needLen > Length(s.ValBuf) then
+    SetLength(s.ValBuf, needLen * 2 + 256);
+  for i := 0 to High(Keys) do
+  begin
+    if doNote then
+    begin
+      NoteBefore(s, Keys[i]);
+      JournalKey(s, Keys[i]);
+    end;
+    ln := Lens[i];
+    rec.Present := True;
+    rec.ValOff := s.ValLen;
+    rec.ValLen := ln;
+    if ln > 0 then
+    begin
+      if s.ValLen + ln > Length(s.ValBuf) then
+        SetLength(s.ValBuf, (s.ValLen + ln) * 2 + 256);
+      Move(Buf[Offs[i]], s.ValBuf[s.ValLen], ln);
+      Inc(s.ValLen, ln);
+    end;
+    rec.Value := nil;
+    if s.Map.TryGetValue(Keys[i], oldIdx) then
+    begin
+      rec.Idx := oldIdx;
+      s.Recs[oldIdx] := rec;
+    end
+    else
+    begin
+      rec.Idx := s.Order.Count;
+      s.Order.Add(Keys[i]);
+      s.Recs.Add(rec);
+      s.Map.Add(Keys[i], rec.Idx);
+    end;
   end;
 end;
 
@@ -3690,6 +4677,7 @@ begin
   FEngCs.Enter;
   try
     s := OwnSet;
+    if (s <> nil) and s.FlatActive then MaterializeFlat(s);
     if (s <> nil) and s.Map.TryGetValue(Key, idx) then
     begin
       if s.Recs[idx].Present then
@@ -3744,6 +4732,7 @@ begin
   s := OwnSet;
   if s <> nil then
   begin
+    if s.FlatActive then MaterializeFlat(s);
     NoteBefore(s, Key);
     JournalKey(s, Key);
     rec.Present := False;
@@ -3809,6 +4798,15 @@ begin
   s := FBatchSet;
   if (s <> nil) and (FBatchSetSid = VdbBackendSessionId) then
   begin
+    if s.FlatActive then
+    begin
+      FEngCs.Enter;
+      try
+        if s.FlatActive then MaterializeFlat(s);
+      finally
+        FEngCs.Leave;
+      end;
+    end;
     if s.Map.TryGetValue(Key, idx) then Exit(s.Recs[idx].Present);
   end
   else
@@ -3823,6 +4821,7 @@ begin
         sid := VdbBackendSessionId;
         FSets.TryGetValue(sid, s);
       end;
+      if (s <> nil) and s.FlatActive then MaterializeFlat(s);
       if (s <> nil) and s.Map.TryGetValue(Key, idx) then
         Exit(s.Recs[idx].Present);
     end;
@@ -3926,6 +4925,8 @@ begin
     FScanFilter := TableFilter;
     { v3.9: oturumun yazma kumesi tarama boyunca sabit (kilit zaten bizde). }
     FScanSet := OwnSet;
+    if (FScanSet <> nil) and FScanSet.FlatActive then
+      MaterializeFlat(FScanSet);
     { R-yeni: write-set acikken ilk taramanin nesli (satir basina maliyet
       yok). Izin verilen ikinci katman; PK disi WHERE penceresini kapatir. }
     RecordScan(FScanSet, TableFilter);
@@ -4235,8 +5236,10 @@ begin
     FStreamFilter := TableFilter;
     if Length(FStreamTagBuf) < 8 then SetLength(FStreamTagBuf, 8);
     { R-yeni: tarama nesli (ikinci katman). }
-    RecordScan(OwnSet, TableFilter);
-    SnapBuild(OwnSet);
+    bs := OwnSet;
+    if (bs <> nil) and bs.FlatActive then MaterializeFlat(bs);
+    RecordScan(bs, TableFilter);
+    SnapBuild(bs);
     FEng.ScanAllRaw(StreamCbRaw);
     if FStreamAbort then Exit(False);
 
@@ -4832,6 +5835,7 @@ begin
         degerleri bu commit ile degisti). Bayrak kilit altinda yazilir;
         kume sahibi kilitsiz okudugu icin en kotu ihtimalle tek satir gec
         fark edilir, o satiri da FAlien defteri yakalar. }
+      if s.FlatActive then MaterializeFlat(s);
       for fpair in FSets do
         if fpair.Value <> s then
         begin
@@ -5568,6 +6572,16 @@ var
 begin
   sp := Savepoints[ix];
   st := OwnSet;
+  if (st <> nil) and st.FlatActive then
+  begin
+    { Flat plan yalniz kume tamamen bosken (OrderLen=0) baslar; savepoint'e
+      geri donus tum flat yazimlarini geri alir. JournalKey bu yolda
+      cagrilmadigi icin sp.Journal bos kalir. }
+    st.FlatActive := False;
+    st.FlatPut := False;
+    st.FlatN := 0;
+    st.ValLen := 0;
+  end;
   { 1) Savepoint'ten sonra degisen anahtarlari o andaki haline dondur.
     HadBefore=False olanlar BatchMap'te hic yoktu -> kaydi da silinir ve
     cakisma denetimindeki "onceki deger" kaydi da unutulur (aksi halde
@@ -5787,8 +6801,13 @@ begin
 end;
 
 function TVdbBackendV3.GetDirty: Boolean;
+var
+  s: TWriteSet;
 begin
-  Result := FDirty or (BatchOpen and (BatchMap.Count > 0));
+  Result := FDirty;
+  if Result then Exit;
+  s := OwnSet;
+  Result := (s <> nil) and ((s.Map.Count > 0) or (s.FlatN > 0));
 end;
 
 function TVdbBackendV3.GetDurableOnFlush: Boolean;

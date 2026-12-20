@@ -818,6 +818,15 @@ type
       Cagiran, False halinde sayfayi heap saymaya devam etmelidir. }
     function FreePage(PageNo: LongWord): Boolean;
 
+    { SKILL25: ayni islemde bosaltilmis heap sayfalarini toplu serbest birakir.
+      Her sayfa icin FreePage ile ayni guvenlik denetimleri (pin, deferred,
+      double-free, trunk/canli sayfa, bayat disk imaji) yapilir; fark yalnizca
+      trunk sayfalarinin sayfa basina degil, toplu halde doldurulup bir kez
+      muhurlenmesidir. Results[i] = False: sayfa serbest birakilmadi (ertelendi
+      ya da gecersiz); cagiran sayfayi heap saymaya devam etmelidir. }
+    procedure FreeEmptyPages(const Pages: array of LongWord;
+      out Results: array of Boolean);
+
     { Kirli sayfalari yazar, meta sayfayi gunceller. DoSync=True ise
       fsync eder (P-DUR sozlesmesi: commit fsync eder). }
     procedure Flush(DoSync: Boolean = True);
@@ -5201,6 +5210,166 @@ begin
   FMetaDirty := True;
   FStructDirty := True;
   Result := True;
+end;
+
+procedure TVDbPageStore.FreeEmptyPages(const Pages: array of LongWord;
+  out Results: array of Boolean);
+var
+  i, n, nValid, k, r, idx: Integer;
+  valid: array of LongWord;
+  resIdx: array of Integer;
+  P, TP: PVdbPage;
+  trunk, cnt, pageNo: LongWord;
+  e: string;
+  trunkOpen, trunkDirty: Boolean;
+  diskLive: Integer;
+begin
+  n := Length(Pages);
+  for i := 0 to High(Results) do
+    Results[i] := False;
+  if n = 0 then Exit;
+  if FStream = nil then
+    raise EVdbPageStore.Create('depo acik degil');
+  SetLength(valid, n);
+  SetLength(resIdx, n);
+  nValid := 0;
+  { Faz 1: hicbir seyi degistirmeden TUM sayfalari dogrula. }
+  for i := 0 to n - 1 do
+  begin
+    pageNo := Pages[i];
+    if i > High(Results) then Continue;
+    Inc(VdbStatFreeCalls);
+    if (FGenStream <> nil) and (ReadGen <> FSigGen) then
+      Inc(VdbStatFreeGenStale);
+    if (pageNo = 0) or (pageNo >= FPageCount) then
+      raise EVdbPageStore.Create(Format('FreePage: gecersiz sayfa %d', [pageNo]));
+    idx := FindFrame(pageNo);
+    if (idx >= 0) and (FFrames[idx].Pins > 0) then
+      raise EVdbPageStore.Create(Format('FreePage: sayfa %d hala pinli', [pageNo]));
+    if Assigned(FOnFreeSafe) and (not FOnFreeSafe(pageNo)) then
+    begin
+      Inc(FDeferredFree);
+      Inc(VdbStatDeferredFree);
+      Continue;
+    end;
+    FreeIndexEnsure;
+    if not FreeIndexValid then
+      raise EVdbPageStore.Create(
+        'FreePage: freelist uyelik indeksi kurulamadi (guvenli islem yok)');
+    FreeIndexEnsureSize;
+    if FTrunkBits[pageNo] then
+      raise EVdbPageStore.CreateFmt(
+        'FreePage: sayfa %d zaten freelist trunk sayfasi', [pageNo]);
+    if FFreeBits[pageNo] then
+      raise EVdbPageStore.CreateFmt(
+        'FreePage: sayfa %d zaten serbest listesinde', [pageNo]);
+    if GetPageInternal(pageNo, False, P) then
+    begin
+      if DiskNewerLiveCells(pageNo, P, diskLive) then
+      begin
+        Release(pageNo, False);
+        raise EVdbPageStore.CreateFmt(
+          'FreePage: sayfa %d diskte daha yeni imajda %d canli hucre tasiyor ' +
+          '(bayat cerceve ile serbest birakma reddedildi)',
+          [pageNo, diskLive]);
+      end;
+      if IsVdbPageImage(P) and (PageTypeOf(P) = VDB_PAGE_HEAP) and
+         (PageLiveCount(P) > 0) then
+      begin
+        Release(pageNo, False);
+        raise EVdbPageStore.CreateFmt(
+          'FreePage: sayfa %d hala %d canli hucre tasiyor',
+          [pageNo, PageLiveCount(P)]);
+      end;
+      Release(pageNo, False);
+    end;
+    valid[nValid] := pageNo;
+    resIdx[nValid] := i;
+    Inc(nValid);
+  end;
+  if nValid = 0 then Exit;
+  { Faz 2: trunk zincirini toplu doldur; her trunk bir kez pinlenir/muhurlenir. }
+  trunkOpen := False;
+  trunkDirty := False;
+  P := nil;
+  try
+    for k := 0 to nValid - 1 do
+    begin
+      pageNo := valid[k];
+      r := resIdx[k];
+      if FFreeTrunk = 0 then
+      begin
+        if not GetPageInternal(pageNo, False, TP) then
+          raise EVdbPageStore.Create('FreePage: trunk sayfasi olusturulamadi');
+        TrunkInit(TP, pageNo, 0);
+        Release(pageNo, True);
+        FFreeTrunk := pageNo;
+        FTrunkBits[pageNo] := True;
+        FMetaDirty := True;
+        FStructDirty := True;
+        Results[r] := True;
+        Continue;
+      end;
+      if not trunkOpen then
+      begin
+        trunk := FFreeTrunk;
+        if not GetPageInternal(trunk, False, P) then
+          raise EVdbPageStore.Create('FreePage: trunk okunamadi');
+        if not TrunkCheck(P, e) then
+        begin
+          Release(trunk, False);
+          FFreeIndexReady := False;
+          raise EVdbPageStore.Create('freelist bozuk: ' + e);
+        end;
+        trunkOpen := True;
+        trunkDirty := False;
+      end;
+      cnt := TrunkGet(P);
+      if cnt >= LongWord(VDB_TRUNK_MAX) then
+      begin
+        trunk := FFreeTrunk;
+        if trunkDirty then
+        begin
+          TrunkSeal(P);
+          Release(trunk, True);
+        end
+        else
+          Release(trunk, False);
+        trunkOpen := False;
+        trunkDirty := False;
+        if not GetPageInternal(pageNo, False, TP) then
+          raise EVdbPageStore.Create('FreePage: yeni trunk olusturulamadi');
+        TrunkInit(TP, pageNo, trunk);
+        Release(pageNo, True);
+        FFreeTrunk := pageNo;
+        FTrunkBits[pageNo] := True;
+        FMetaDirty := True;
+        FStructDirty := True;
+        Results[r] := True;
+        Continue;
+      end;
+      TrunkSetEntry(P, cnt, pageNo);
+      TrunkSetCount(P, cnt + 1);
+      trunkDirty := True;
+      Inc(FFreeCount);
+      FFreeBits[pageNo] := True;
+      FMetaDirty := True;
+      FStructDirty := True;
+      Results[r] := True;
+    end;
+  finally
+    if trunkOpen then
+    begin
+      trunk := FFreeTrunk;
+      if trunkDirty then
+      begin
+        TrunkSeal(P);
+        Release(trunk, True);
+      end
+      else
+        Release(trunk, False);
+    end;
+  end;
 end;
 
 function TVDbPageStore.AllocPage(PageType: Byte; out PageNo: LongWord;

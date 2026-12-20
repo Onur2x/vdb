@@ -116,6 +116,27 @@ type
     function GetStoreKey: TBytes;
   end;
 
+  { SKILL25: toplu DML icin OPSIYONEL arayuz. IVDbBackend'e metot EKLENMEZ;
+    bu yetenegi desteklemeyen motorlar eski satir-satir yola duser.
+    Semantik satir-satir PutPtr/Get/Delete cagrilariyla BIREBIR aynidir;
+    yalniz kilit/own-set alma ve kopyalama toplu yapilir. }
+  IVdbBatchDml = interface
+    ['{E7A1C4D2-5B38-4F6A-9C2E-8D1F3A7B6C54}']
+    procedure BatchDeleteKeys(const Keys: array of QWord; out ADeleted: Integer);
+    { BatchDeleteKeys ile ayni; ancak cagiran, yazma kumesinde bulunmayan
+      her anahtarin motorda VAR oldugunu garanti eder (or. PK sirali
+      onbellekten gelen aralik). Boylece anahtar basina varlik aramasi
+      yapilmaz; kume icinde onceden eklenmis/silimmis anahtarlar yine
+      kume kaydina gore ele alinir. Anahtarlar TEKILDIR (or. PK sirali
+      aralik; ayni anahtar iki kez gelmez). }
+    procedure BatchDeleteExistingKeys(const Keys: array of QWord;
+      out ADeleted: Integer);
+    procedure BatchGetFlat(const Keys: array of QWord; out Buf: TBytes;
+      out Offs: array of Integer; out Lens: array of Integer);
+    procedure BatchPutFlat(const Keys: array of QWord; const Buf: TBytes;
+      const Offs: array of Integer; const Lens: array of Integer);
+  end;
+
   { Motorun SQL katmanina sundugu tam yuzey. VDbTable'in bugun TVDb
     uzerinden yaptigi cagrilarin tamami burada; boylece motor degisir,
     ust katman degismez. }

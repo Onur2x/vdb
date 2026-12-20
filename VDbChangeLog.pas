@@ -223,7 +223,12 @@ type
       kopyalanir (cagiran TBytes tahsis etmez). Eski deger yoktur. }
     procedure AddPutPtr(ATableId: Integer; AKey: QWord;
       ANew: PByte; ANewLen: Integer);
+    { SKILL25: eski ve yeni deger isaretci+uzunluk — TBytes kopyasi yok. }
+    procedure AddPutOldPtr(ATableId: Integer; AKey: QWord;
+      AOld: PByte; AOldLen: Integer; ANew: PByte; ANewLen: Integer);
     procedure AddDel(ATableId: Integer; AKey: QWord; const AOld: TBytes);
+    procedure AddDelPtr(ATableId: Integer; AKey: QWord;
+      AOld: PByte; AOldLen: Integer);
     procedure AbortGroup;
     { Grubu diske yazar (SyncGroups=True ise fsync de eder). Basarida
       ASeq/ATsMs dolar.
@@ -1393,11 +1398,23 @@ begin
   AppendChange(VDBLOG_KIND_PUT, ATableId, AKey, nil, 0, ANew, ANewLen);
 end;
 
+procedure TVdbChangeLog.AddPutOldPtr(ATableId: Integer; AKey: QWord;
+  AOld: PByte; AOldLen: Integer; ANew: PByte; ANewLen: Integer);
+begin
+  AppendChange(VDBLOG_KIND_PUT, ATableId, AKey, AOld, AOldLen, ANew, ANewLen);
+end;
+
 procedure TVdbChangeLog.AddDel(ATableId: Integer; AKey: QWord;
   const AOld: TBytes);
 begin
   AppendChange(VDBLOG_KIND_DEL, ATableId, AKey,
     BytesPtr(AOld), Length(AOld), nil, 0);
+end;
+
+procedure TVdbChangeLog.AddDelPtr(ATableId: Integer; AKey: QWord;
+  AOld: PByte; AOldLen: Integer);
+begin
+  AppendChange(VDBLOG_KIND_DEL, ATableId, AKey, AOld, AOldLen, nil, 0);
 end;
 
 procedure TVdbChangeLog.AbortGroup;

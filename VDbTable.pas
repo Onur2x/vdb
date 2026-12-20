@@ -443,6 +443,7 @@ type
     Valid: Boolean;
     Count: Integer;
     Keys: array of Int64;
+    Hashes: array of QWord;
   end;
 
   TVTableDb = class
@@ -842,6 +843,12 @@ type
     procedure LockRow(ASession: Cardinal; const Table, Pk: string);
     procedure UnlockRows(ASession: Cardinal);
     function RowLockOwner(const Table, Pk: string): Cardinal;
+    function RowLockOwnerInt(const Table: string; V: Int64): Cardinal;
+    procedure CheckRowWritableInt(const Table: string; V: Int64);
+    { SKILL25: ayni aralik icin satir kilidi denetimini tek kritik bolgede
+      yapar; kilit tablosu bosken anahtar string'i hic uretilmez. }
+    procedure CheckRangeWritableInt(const Table: string;
+      const Keys: array of Int64; AStart, ACount: Integer);
   private
     procedure DoCheckDeferred;
     { SKILL9 (Fix 9by): commit eden oturumun ertelenen satiri var mi?
@@ -1052,7 +1059,7 @@ type
     { H29: PK ordinal onbellegi (artan INT PK eklemelerinde O(1) guncel).
       FastDeletePkRange yalniz onbellek gecerliyken ve cagiran semantik
       kosullari (tetikleyici/RLS/indeks/FK yok) dogruladiysa kullanilir. }
-    procedure PkOrdAdd(TableId: Word; V: Int64);
+    procedure PkOrdAdd(TableId: Word; V: Int64; KeyHash: QWord);
     procedure PkOrdInvalidate(TableId: Word);
     procedure PkOrdInvalidateAll;
     function FastDeletePkRange(const Table: string; ALo, AHi: Int64;
@@ -1824,6 +1831,61 @@ begin
     raise EVDbException.CreateFmt(ecLockConflict,
       'satir kilitli, yazma reddedildi: %s/%s (kilidi tutan oturum: %u)',
       [Table, Pk, owner]);
+end;
+
+{ SKILL25: INT PK hizli yol. Kilit tablosu bosken IntToStr/kilit anahtari
+  string'i hic uretilmez. RowLockOwner ile ayni kural ve ayni anahtar. }
+function TVTableDb.RowLockOwnerInt(const Table: string; V: Int64): Cardinal;
+var
+  k: string;
+begin
+  Result := 0;
+  FRowLockCs.Enter;
+  try
+    if FRowLocks.Count = 0 then Exit;
+    k := RowLockKeyOf(Table, IntToStr(V));
+    if not FRowLocks.TryGetValue(k, Result) then Result := 0;
+  finally
+    FRowLockCs.Leave;
+  end;
+end;
+
+procedure TVTableDb.CheckRowWritableInt(const Table: string; V: Int64);
+var
+  sid, owner: Cardinal;
+begin
+  sid := VdbGetWriteSession;
+  if sid = 0 then Exit;
+  owner := RowLockOwnerInt(Table, V);
+  if (owner <> 0) and (owner <> sid) then
+    raise EVDbException.CreateFmt(ecLockConflict,
+      'satir kilitli, yazma reddedildi: %s/%s (kilidi tutan oturum: %u)',
+      [Table, IntToStr(V), owner]);
+end;
+
+procedure TVTableDb.CheckRangeWritableInt(const Table: string;
+  const Keys: array of Int64; AStart, ACount: Integer);
+var
+  sid, owner, i: Cardinal;
+  k: string;
+begin
+  sid := VdbGetWriteSession;
+  if sid = 0 then Exit;
+  if ACount <= 0 then Exit;
+  FRowLockCs.Enter;
+  try
+    if FRowLocks.Count = 0 then Exit;
+    for i := 0 to Cardinal(ACount) - 1 do
+    begin
+      k := RowLockKeyOf(Table, IntToStr(Keys[AStart + Integer(i)]));
+      if FRowLocks.TryGetValue(k, owner) and (owner <> sid) then
+        raise EVDbException.CreateFmt(ecLockConflict,
+          'satir kilitli, yazma reddedildi: %s/%s (kilidi tutan oturum: %u)',
+          [Table, IntToStr(Keys[AStart + Integer(i)]), owner]);
+    end;
+  finally
+    FRowLockCs.Leave;
+  end;
 end;
 
 { ==================== R-22 Full: CONCURRENTLY insa altyapisi ==================== }
@@ -10798,7 +10860,7 @@ begin
   Inc(ctx.N);
 end;
 
-procedure TVTableDb.PkOrdAdd(TableId: Word; V: Int64);
+procedure TVTableDb.PkOrdAdd(TableId: Word; V: Int64; KeyHash: QWord);
 var
   c: TPkOrdCache;
   n: Integer;
@@ -10815,6 +10877,7 @@ begin
   begin
     c.Valid := False;
     SetLength(c.Keys, 0);
+    SetLength(c.Hashes, 0);
     c.Count := 0;
     Exit;
   end;
@@ -10822,8 +10885,10 @@ begin
   begin
     if Length(c.Keys) = 0 then n := 64 else n := Length(c.Keys) * 2;
     SetLength(c.Keys, n);
+    SetLength(c.Hashes, n);
   end;
   c.Keys[c.Count] := V;
+  c.Hashes[c.Count] := KeyHash;
   Inc(c.Count);
 end;
 
@@ -10835,6 +10900,7 @@ begin
   begin
     c.Valid := False;
     SetLength(c.Keys, 0);
+    SetLength(c.Hashes, 0);
     c.Count := 0;
   end;
 end;
@@ -10854,10 +10920,14 @@ function TVTableDb.FastDeletePkRange(const Table: string; ALo, AHi: Int64;
 var
   t: TTableDef;
   c: TPkOrdCache;
-  lo, hi, mid, i, n, delCnt: Integer;
+  lo, hi, mid, i, n, delCnt, j, m: Integer;
   pk: string;
-  key, prefix: QWord;
+  keys: array of QWord;
   hadPkIdx: Boolean;
+  bd: IVdbBatchDml;
+{$IFDEF CPUPROF}
+  ft0, ft1, ft2, ft3, ft4: Int64;
+{$ENDIF}
 begin
   Result := False;
   ADeleted := 0;
@@ -10891,20 +10961,55 @@ begin
     FIdxCs.Leave;
   end;
   delCnt := 0;
-  for i := n to lo - 1 do
+  m := lo - n;
+  if Supports(FKvB, IVdbBatchDml, bd) then
   begin
-    pk := IntToStr(c.Keys[i]);
-    CheckRowWritable(t.Name, pk);
-    key := FastKeyHash(t, pk);
-    if FKvB.Delete(key) then Inc(delCnt);
-    if hadPkIdx then IdxDelRow(t, nil, pk, -1);
-  end;
+{$IFDEF CPUPROF}
+    ft0 := CpuProfNow;
+{$ENDIF}
+    SetLength(keys, m);
+    CheckRangeWritableInt(t.Name, c.Keys, n, m);
+    for j := 0 to m - 1 do
+      keys[j] := c.Hashes[n + j];
+{$IFDEF CPUPROF}
+    ft1 := CpuProfNow;
+{$ENDIF}
+    bd.BatchDeleteExistingKeys(keys, delCnt);
+{$IFDEF CPUPROF}
+    ft2 := CpuProfNow;
+{$ENDIF}
+    if hadPkIdx then
+      for j := 0 to m - 1 do
+        IdxDelRow(t, nil, IntToStr(c.Keys[n + j]), -1);
+{$IFDEF CPUPROF}
+    ft3 := CpuProfNow;
+    if m > 1000 then
+      WriteLn(Format('FDPK m=%d hpk=%d keys=%d batchdel=%d idx=%d us',
+        [m, Ord(hadPkIdx), ft1 - ft0, ft2 - ft1, ft3 - ft2]));
+{$ENDIF}
+  end
+  else
+    for i := n to lo - 1 do
+    begin
+      pk := IntToStr(c.Keys[i]);
+      CheckRowWritable(t.Name, pk);
+      if FKvB.Delete(c.Hashes[i]) then Inc(delCnt);
+      if hadPkIdx then IdxDelRow(t, nil, pk, -1);
+    end;
   if lo < c.Count then
+  begin
     Move(c.Keys[lo], c.Keys[n], (c.Count - lo) * SizeOf(Int64));
+    Move(c.Hashes[lo], c.Hashes[n], (c.Count - lo) * SizeOf(QWord));
+  end;
   Dec(c.Count, lo - n);
   if c.Count = 0 then c.Valid := True;
   ADeleted := delCnt;
   Result := True;
+{$IFDEF CPUPROF}
+  ft4 := CpuProfNow;
+  if m > 1000 then
+    WriteLn(Format('FDPK_TOTAL m=%d total=%d us', [m, ft4 - ft0]));
+{$ENDIF}
 end;
 
 function TVTableDb.FastUpdatePkRange(const Table: string; ALo, AHi: Int64;
@@ -10913,17 +11018,26 @@ function TVTableDb.FastUpdatePkRange(const Table: string; ALo, AHi: Int64;
 var
   t: TTableDef;
   c: TPkOrdCache;
-  lo, hi, mid, i, n, updCnt, j, encLen: Integer;
+  lo, hi, mid, i, n, updCnt, j, m: Integer;
   iv, rv: Int64;
-  pk: string;
   key: QWord;
   raw: TBytes;
+  rawBuf, newBuf: TBytes;
+  keys, putKeys: array of QWord;
+  roffs, rlens, poffs, plens: array of Integer;
+  rb: PByte;
+  rawLen, baseOff, p, codeStart, payStart, vl, codeLen, rest, encN, newLen: Integer;
+  total, newOff: Integer;
   hdr: TVdbRowHdr;
-  p, codeStart, payStart, vl, codeLen, rest, encN, newLen: Integer;
   ct: Byte;
   tmp: array[0..8] of Byte;
   u: QWord;
   pn: Integer;
+  batch: Boolean;
+  bd: IVdbBatchDml;
+{$IFDEF CPUPROF}
+  ft0, ft1, ft2, ft3, ft4: Int64;
+{$ENDIF}
 begin
   Result := False;
   AUpdated := 0;
@@ -10954,15 +11068,51 @@ begin
     if c.Keys[mid] <= AHi then lo := mid + 1 else hi := mid;
   end;
   if n >= lo then Exit(True);
-  updCnt := 0;
-  for i := n to lo - 1 do
+  m := lo - n;
+  batch := Supports(FKvB, IVdbBatchDml, bd);
+  if batch then
   begin
-    pk := IntToStr(c.Keys[i]);
-    CheckRowWritable(t.Name, pk);
-    key := FastKeyHash(t, pk);
-    if not FKvB.Get(key, raw) then Continue;
-    if Length(raw) < 2 then Exit(False);
-    if not VdbRowHdrOf(@raw[0], Length(raw), hdr) then Exit(False);
+{$IFDEF CPUPROF}
+    ft0 := CpuProfNow;
+{$ENDIF}
+    SetLength(keys, m);
+    CheckRangeWritableInt(t.Name, c.Keys, n, m);
+    for j := 0 to m - 1 do
+      keys[j] := c.Hashes[n + j];
+{$IFDEF CPUPROF}
+    ft1 := CpuProfNow;
+{$ENDIF}
+    SetLength(roffs, m);
+    SetLength(rlens, m);
+    bd.BatchGetFlat(keys, rawBuf, roffs, rlens);
+{$IFDEF CPUPROF}
+    ft2 := CpuProfNow;
+{$ENDIF}
+  end;
+  updCnt := 0;
+  total := 0;
+  SetLength(putKeys, m);
+  SetLength(poffs, m);
+  SetLength(plens, m);
+  for i := 0 to m - 1 do
+  begin
+    if batch then
+    begin
+      if rlens[i] < 0 then Continue;
+      rawLen := rlens[i];
+      if rawLen < 2 then Exit(False);
+      baseOff := roffs[i];
+      rb := PByte(@rawBuf[baseOff]);
+    end
+    else
+    begin
+      raw := nil;
+      if not FKvB.Get(c.Hashes[n + i], raw) then Continue;
+      rawLen := Length(raw);
+      if rawLen < 2 then Exit(False);
+      rb := PByte(@raw[0]);
+    end;
+    if not VdbRowHdrOf(rb, rawLen, hdr) then Exit(False);
     { H29d: yalniz guncel genisletilmis satir bicimi; eski bicim genel yola. }
     if not hdr.Ext then Exit(False);
     if hdr.TableId <> t.TableId then Exit(False);
@@ -10974,18 +11124,18 @@ begin
     ct := 0;
     for j := 0 to ColIdx do
     begin
-      if p >= Length(raw) then Exit(False);
-      ct := raw[p];
+      if p >= rawLen then Exit(False);
+      ct := rb[p];
       codeStart := p;
       Inc(p);
-      if not VdbRowColLen(@raw[0], Length(raw), p, hdr.Ext, vl) then Exit(False);
+      if not VdbRowColLen(rb, rawLen, p, hdr.Ext, vl) then Exit(False);
       if j = ColIdx then
       begin
         payStart := p;
         Break;
       end;
       if (vl < 0) then Continue;
-      if p + vl > Length(raw) then Exit(False);
+      if p + vl > rawLen then Exit(False);
       Inc(p, vl);
     end;
     if ct <> VCT_INT then Exit(False);
@@ -10997,8 +11147,8 @@ begin
     end
     else
     begin
-      if (vl < 0) or (payStart + vl > Length(raw)) then Exit(False);
-      if not VDbIntFromPayload(@raw[payStart], vl, iv) then Exit(False);
+      if (vl < 0) or (payStart + vl > rawLen) then Exit(False);
+      if not VDbIntFromPayload(PByte(rb + payStart), vl, iv) then Exit(False);
       if SetMode then
         rv := Operand
       else
@@ -11050,35 +11200,52 @@ begin
     end;
     codeLen := payStart - codeStart;
     if vl > 0 then
-      newLen := Length(raw) - codeLen - vl + encN
+      rest := rawLen - (payStart + vl)
     else
-      newLen := Length(raw) - codeLen + encN;
-    if newLen = Length(raw) then
+      rest := rawLen - payStart;
+    newLen := codeStart + encN + rest;
+    newOff := total;
+    if newOff + newLen > Length(newBuf) then
+      SetLength(newBuf, (newOff + newLen) * 2 + 256);
+    if codeStart > 0 then Move(rb^, newBuf[newOff], codeStart);
+    Move(tmp[0], newBuf[newOff + codeStart], encN);
+    if rest > 0 then
     begin
-      Move(tmp[0], raw[codeStart], encN);
-      FKvB.PutPtr(key, Pointer(raw[0]), newLen);
+      if vl > 0 then
+        Move(PByte(rb + payStart + vl)^, newBuf[newOff + codeStart + encN], rest)
+      else
+        Move(PByte(rb + payStart)^, newBuf[newOff + codeStart + encN], rest);
+    end;
+    Inc(total, newLen);
+    if batch then
+    begin
+      putKeys[updCnt] := c.Hashes[n + i];
+      poffs[updCnt] := newOff;
+      plens[updCnt] := newLen;
+      Inc(updCnt);
     end
     else
     begin
-      SetLength(FEncBuf, newLen);
-      if codeStart > 0 then Move(raw[0], FEncBuf[0], codeStart);
-      Move(tmp[0], FEncBuf[codeStart], encN);
-      if vl > 0 then
-      begin
-        rest := Length(raw) - (payStart + vl);
-        if rest > 0 then
-          Move(raw[payStart + vl], FEncBuf[codeStart + encN], rest);
-      end
-      else
-      begin
-        rest := Length(raw) - payStart;
-        if rest > 0 then
-          Move(raw[payStart], FEncBuf[codeStart + encN], rest);
-      end;
-      FKvB.PutPtr(key, Pointer(FEncBuf), newLen);
+      FKvB.PutPtr(c.Hashes[n + i], Pointer(newBuf[newOff]), newLen);
+      Inc(updCnt);
     end;
-    Inc(updCnt);
   end;
+{$IFDEF CPUPROF}
+  ft3 := CpuProfNow;
+{$ENDIF}
+  if batch and (updCnt > 0) then
+  begin
+    SetLength(putKeys, updCnt);
+    SetLength(poffs, updCnt);
+    SetLength(plens, updCnt);
+    bd.BatchPutFlat(putKeys, newBuf, poffs, plens);
+  end;
+{$IFDEF CPUPROF}
+  ft4 := CpuProfNow;
+  if m > 1000 then
+    WriteLn(Format('FUPK m=%d upd=%d keys=%d get=%d xform=%d put=%d us',
+      [m, updCnt, ft1 - ft0, ft2 - ft1, ft3 - ft2, ft4 - ft3]));
+{$ENDIF}
   AUpdated := updCnt;
   Result := True;
 end;
@@ -15417,7 +15584,7 @@ begin
   if HasIdxWork(tp^) then
     IdxAddRow(tp^, vals, pk, -1);
   if (tp^.PkIndex >= 0) and (tp^.Cols[tp^.PkIndex].Ctype = VCT_INT) and pkIntOk then
-    PkOrdAdd(tp^.TableId, pkIntVal)
+    PkOrdAdd(tp^.TableId, pkIntVal, key)
   else if tp^.PkIndex >= 0 then
     PkOrdInvalidate(tp^.TableId);
 {$IFDEF APPLPROF}

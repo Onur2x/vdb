@@ -322,6 +322,18 @@ type
       out Inserted: Boolean; out OldValue: TBytes): Boolean;
     function Delete(Key: QWord): Boolean;
     function DeleteWithOld(Key: QWord; out Value: TBytes): Boolean;
+    { SKILL25: page-local toplu uygulama gecisleri. }
+    procedure BatchGetFlat(const Keys: array of QWord; out Buf: TBytes;
+      var Offs: array of Integer; var Lens: array of Integer);
+    procedure BatchDeleteWithOld(const Keys: array of QWord;
+      var Deleted: array of Boolean; var OldBuf: TBytes;
+      var OldUsed: Integer; var OldOffs: array of Integer;
+      var OldLens: array of Integer);
+    procedure BatchPutWithOld(const Keys: array of QWord;
+      const DataPtrs: array of PByte; const DataLens: array of Integer;
+      var Done: array of Boolean; var Inserted: array of Boolean;
+      var OldBuf: TBytes; var OldUsed: Integer;
+      var OldOffs: array of Integer; var OldLens: array of Integer);
     function TryGet(Key: QWord; out Value: TBytes): Boolean;
     function Contains(Key: QWord): Boolean;
     procedure ScanAll(Cb: TVdbHeap.TScanProc);
@@ -1537,6 +1549,55 @@ begin
   RequireWritable;
   Result := FHeap.DeleteWithOld(Key, Value);
   if Result then SetInTxn(True);
+end;
+
+procedure TVdbPageEngine.BatchGetFlat(const Keys: array of QWord;
+  out Buf: TBytes; var Offs: array of Integer; var Lens: array of Integer);
+begin
+  EnsureUsable;
+  FHeap.BatchGetFlat(Keys, Buf, Offs, Lens);
+end;
+
+procedure TVdbPageEngine.BatchDeleteWithOld(const Keys: array of QWord;
+  var Deleted: array of Boolean; var OldBuf: TBytes;
+  var OldUsed: Integer; var OldOffs: array of Integer;
+  var OldLens: array of Integer);
+var
+  i: Integer;
+  any: Boolean;
+begin
+  RequireWritable;
+  FHeap.BatchDeleteWithOld(Keys, Deleted, OldBuf, OldUsed, OldOffs, OldLens);
+  any := False;
+  for i := 0 to High(Deleted) do
+    if Deleted[i] then
+    begin
+      any := True;
+      Break;
+    end;
+  if any then SetInTxn(True);
+end;
+
+procedure TVdbPageEngine.BatchPutWithOld(const Keys: array of QWord;
+  const DataPtrs: array of PByte; const DataLens: array of Integer;
+  var Done: array of Boolean; var Inserted: array of Boolean;
+  var OldBuf: TBytes; var OldUsed: Integer;
+  var OldOffs: array of Integer; var OldLens: array of Integer);
+var
+  i: Integer;
+  any: Boolean;
+begin
+  RequireWritable;
+  FHeap.BatchPutWithOld(Keys, DataPtrs, DataLens, Done, Inserted, OldBuf,
+    OldUsed, OldOffs, OldLens);
+  any := False;
+  for i := 0 to High(Done) do
+    if Done[i] then
+    begin
+      any := True;
+      Break;
+    end;
+  if any then SetInTxn(True);
 end;
 
 function TVdbPageEngine.TryGet(Key: QWord; out Value: TBytes): Boolean;

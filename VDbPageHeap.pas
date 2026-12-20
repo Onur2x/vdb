@@ -211,6 +211,22 @@ type
     function Delete(Key: QWord): Boolean;
     { Tek dizin aramasi + tek sayfa erisimiyle eski degeri okur ve siler. }
     function DeleteWithOld(Key: QWord; out Value: TBytes): Boolean;
+    { SKILL25: page-local toplu islemler. Cagiran ayni anahtari tekrar
+      etmemelidir; tekrar varsa guvenli satir-satir yola dusulur.
+      Semantik tek satirlik Get/DeleteWithOld/PutWithOld ile birebir ayni:
+      silme/guncelleme eski degeri dondurur, sayfa bosalirsa freelist'e
+      ayni kurallarla verilir, DirDelAt/PageMapAdd korunur. }
+    procedure BatchGetFlat(const Keys: array of QWord; out Buf: TBytes;
+      var Offs: array of Integer; var Lens: array of Integer);
+    procedure BatchDeleteWithOld(const Keys: array of QWord;
+      var Deleted: array of Boolean; var OldBuf: TBytes;
+      var OldUsed: Integer; var OldOffs: array of Integer;
+      var OldLens: array of Integer);
+    procedure BatchPutWithOld(const Keys: array of QWord;
+      const DataPtrs: array of PByte; const DataLens: array of Integer;
+      var Done: array of Boolean; var Inserted: array of Boolean;
+      var OldBuf: TBytes; var OldUsed: Integer;
+      var OldOffs: array of Integer; var OldLens: array of Integer);
     function TryGet(Key: QWord; out Value: TBytes): Boolean;
     function Contains(Key: QWord): Boolean;
 
@@ -246,6 +262,60 @@ type
 {$ENDIF}
 
 implementation
+
+type
+  TBatchHeapItem = record
+    Key: QWord;
+    DirIdx: LongWord;
+    FPage: LongWord;
+    Slot: Word;
+    CallerIdx: Integer;
+  end;
+
+procedure SortBatchHeapItems(var A: array of TBatchHeapItem);
+  function Less(const X, Y: TBatchHeapItem): Boolean; inline;
+  begin
+    if X.FPage <> Y.FPage then Exit(X.FPage < Y.FPage);
+    if X.Slot <> Y.Slot then Exit(X.Slot < Y.Slot);
+    Result := X.CallerIdx < Y.CallerIdx;
+  end;
+  procedure QSort(L, R: Integer);
+  var
+    i, j: Integer;
+    p, t: TBatchHeapItem;
+  begin
+    while L < R do
+    begin
+      i := L;
+      j := R;
+      p := A[(L + R) shr 1];
+      repeat
+        while Less(A[i], p) do Inc(i);
+        while Less(p, A[j]) do Dec(j);
+        if i <= j then
+        begin
+          t := A[i];
+          A[i] := A[j];
+          A[j] := t;
+          Inc(i);
+          Dec(j);
+        end;
+      until i > j;
+      if j - L < R - i then
+      begin
+        if L < j then QSort(L, j);
+        L := i;
+      end
+      else
+      begin
+        if i < R then QSort(i, R);
+        R := j;
+      end;
+    end;
+  end;
+begin
+  if Length(A) > 1 then QSort(0, High(A));
+end;
 
 {$IFDEF APPLPROF}
 procedure QueryPerformanceCounter(var lpPerformanceCount: Int64);
@@ -1580,7 +1650,7 @@ var
   P: PVdbPage;
   d: PByte;
   dl: Integer;
-  len: LongWord;
+  len, newLenField: LongWord;
   oldVal: TBytes;
   inPlace, freed: Boolean;
 begin
@@ -1588,8 +1658,9 @@ begin
   if not DirFind(Key, idx) then Exit;
   L := FDir[idx].Loc;
 
-  { Ayni uzunlukta ve tasma yoksa YERINDE yaz: slot ve sayfa degismez,
-    yeni hucre ayrilmaz. En sik guncelleme yolu budur. }
+  { SKILL25: hucre kapasitesi (slot.Len - baslik) yeterliyse ve tasma yoksa
+    YERINDE yaz: ayni boyut, kucultme ve kapasite icindeki buyume slot ve
+    sayfa degistirmez, yeni hucre ayrilmaz; slot.Len kapasite olarak kalir. }
   if FStore.GetPage(L.PageNo, P) then
   begin
     inPlace := False;
@@ -1598,11 +1669,14 @@ begin
       Move((d + 8)^, len, 4);
       { R2-A-4: yerinde yazmadan once hucrenin gercek kapasitesini de
         dogrula; bozuk len sayfa disina yazmaya yol acmaz. }
-      if ((len and VDB_OVF_FLAG) = 0) and (Integer(len) = DataLen) and
+      if ((len and VDB_OVF_FLAG) = 0) and
+         (Integer(len) <= dl - VDB_CELL_HDR) and
          (DataLen <= dl - VDB_CELL_HDR) then
       begin
         if DataLen > 0 then
           Move(Data^, (d + VDB_CELL_HDR)^, DataLen);
+        newLenField := LongWord(DataLen);
+        Move(newLenField, (d + 8)^, 4);
         inPlace := True;
       end;
     end;
@@ -1646,7 +1720,8 @@ var
   P: PVdbPage;
   d: PByte;
   dl: Integer;
-  len: LongWord;
+  len, newLenField: LongWord;
+  oldLen: Integer;
   inPlace, freed: Boolean;
 begin
   Result := False;
@@ -1696,15 +1771,20 @@ begin
         if PageGetCell(P, L.Slot, d, dl) and (dl >= VDB_CELL_HDR) then
         begin
           Move((d + 8)^, len, 4);
-          if ((len and VDB_OVF_FLAG) = 0) and (Integer(len) = DataLen) and
+          if ((len and VDB_OVF_FLAG) = 0) and
+             (Integer(len) <= dl - VDB_CELL_HDR) and
              (DataLen <= dl - VDB_CELL_HDR) then
           begin
-            if DataLen > 0 then
+            oldLen := Integer(len);
+            if oldLen > 0 then
             begin
-              SetLength(OldValue, DataLen);
-              Move((d + VDB_CELL_HDR)^, OldValue[0], DataLen);
-              Move(Data^, (d + VDB_CELL_HDR)^, DataLen);
+              SetLength(OldValue, oldLen);
+              Move((d + VDB_CELL_HDR)^, OldValue[0], oldLen);
             end;
+            if DataLen > 0 then
+              Move(Data^, (d + VDB_CELL_HDR)^, DataLen);
+            newLenField := LongWord(DataLen);
+            Move(newLenField, (d + 8)^, 4);
             inPlace := True;
           end;
         end;
@@ -1845,6 +1925,648 @@ begin
   DirDelAt(idx);
   AfterDeleteCell(L.PageNo, empty, freed);
   Result := True;
+end;
+
+procedure TVdbHeap.BatchGetFlat(const Keys: array of QWord; out Buf: TBytes;
+  var Offs: array of Integer; var Lens: array of Integer);
+var
+  n, i, m, k, cnt, dl, total, ovfN, ln, ci, fidx: Integer;
+  didx: LongWord;
+  P: PVdbPage;
+  d: PByte;
+  ck: QWord;
+  len, first, pno: LongWord;
+  items: array of TBatchHeapItem;
+  ovfFirst: array of LongWord;
+  ovfLen: array of Integer;
+  ovfCaller: array of Integer;
+  v: TBytes;
+begin
+  n := Length(Keys);
+  Buf := nil;
+  for i := 0 to n - 1 do
+  begin
+    if i <= High(Offs) then Offs[i] := 0;
+    if i <= High(Lens) then Lens[i] := -1;
+  end;
+  if n = 0 then Exit;
+  SetLength(items, n);
+  cnt := 0;
+  for i := 0 to n - 1 do
+    if DirFind(Keys[i], didx) then
+    begin
+      items[cnt].Key := Keys[i];
+      items[cnt].DirIdx := didx;
+      items[cnt].FPage := FDir[didx].Loc.PageNo;
+      items[cnt].Slot := FDir[didx].Loc.Slot;
+      items[cnt].CallerIdx := i;
+      Inc(cnt);
+    end;
+  if cnt = 0 then Exit;
+  if cnt > 1 then
+  begin
+    m := 1;
+    while (m < cnt) and
+          ((items[m].FPage > items[m - 1].FPage) or
+           ((items[m].FPage = items[m - 1].FPage) and
+            (items[m].Slot >= items[m - 1].Slot))) do Inc(m);
+    if m < cnt then SortBatchHeapItems(items);
+  end;
+  total := 0;
+  ovfN := 0;
+  ovfFirst := nil;
+  ovfLen := nil;
+  ovfCaller := nil;
+  i := 0;
+  while i < cnt do
+  begin
+    pno := items[i].FPage;
+    k := i;
+    while (k < cnt) and (items[k].FPage = pno) do Inc(k);
+    if FStore.GetPageIdx(pno, P, fidx) then
+    begin
+      for m := i to k - 1 do
+      begin
+        ci := items[m].CallerIdx;
+        if not PageGetCell(P, items[m].Slot, d, dl) then Continue;
+        if dl < VDB_CELL_HDR then Continue;
+        Move(d^, ck, 8);
+        if ck <> items[m].Key then Continue;
+        Move((d + 8)^, len, 4);
+        if (len and VDB_OVF_FLAG) <> 0 then
+        begin
+          if (dl >= VDB_CELL_HDR + 4) and (ci <= High(Offs)) and
+             (ci <= High(Lens)) then
+          begin
+            Move((d + VDB_CELL_HDR)^, first, 4);
+            if ovfN >= Length(ovfFirst) then
+            begin
+              SetLength(ovfFirst, ovfN + 16);
+              SetLength(ovfLen, ovfN + 16);
+              SetLength(ovfCaller, ovfN + 16);
+            end;
+            ovfFirst[ovfN] := first;
+            ovfLen[ovfN] := Integer(len and VDB_LEN_MASK);
+            ovfCaller[ovfN] := ci;
+            Inc(ovfN);
+          end;
+          Continue;
+        end;
+        if len > LongWord(dl - VDB_CELL_HDR) then Continue;
+        ln := Integer(len);
+        if total + ln > Length(Buf) then
+          SetLength(Buf, (total + ln) * 2 + 256);
+        if ci <= High(Offs) then Offs[ci] := total;
+        if ci <= High(Lens) then Lens[ci] := ln;
+        if ln > 0 then Move((d + VDB_CELL_HDR)^, Buf[total], ln);
+        Inc(total, ln);
+      end;
+      FStore.ReleaseIdx(fidx, False);
+    end;
+    i := k;
+  end;
+  for i := 0 to ovfN - 1 do
+  begin
+    ci := ovfCaller[i];
+    v := nil;
+    if ReadOverflow(ovfFirst[i], ovfLen[i], v) then
+    begin
+      ln := Length(v);
+      if total + ln > Length(Buf) then
+        SetLength(Buf, (total + ln) * 2 + 256);
+      if ci <= High(Offs) then Offs[ci] := total;
+      if ci <= High(Lens) then Lens[ci] := ln;
+      if ln > 0 then Move(v[0], Buf[total], ln);
+      Inc(total, ln);
+    end;
+  end;
+end;
+
+procedure TVdbHeap.BatchDeleteWithOld(const Keys: array of QWord;
+  var Deleted: array of Boolean; var OldBuf: TBytes;
+  var OldUsed: Integer; var OldOffs: array of Integer;
+  var OldLens: array of Integer);
+var
+  n, i, m, k, cnt, dl, ci, ovfN, fidx, off, total: Integer;
+  didx: LongWord;
+  P: PVdbPage;
+  d: PByte;
+  ck, hk: QWord;
+  len, pno: LongWord;
+  items: array of TBatchHeapItem;
+  ovfCaller: array of Integer;
+  anyDel, empty, freed, dup: Boolean;
+  v: TBytes;
+  hKeys: array of QWord;
+  hUsed: array of Byte;
+  hCap, hMask, di, nk, emptyN: Integer;
+  emptyPages: array of LongWord;
+  freeRes: array of Boolean;
+{$IFDEF APPLPROF}
+  t0, t1, t2, t3: Int64;
+  nInline, nOvf, nDup: Integer;
+  q0, q1, accCell, accDir, accAfter, accClear: Int64;
+{$ENDIF}
+
+  procedure AppendOld(ACi: Integer; ASrc: PByte; ALen: Integer);
+  var
+    p: Integer;
+  begin
+    if ACi <= High(OldLens) then OldLens[ACi] := ALen else ALen := 0;
+    if ACi > High(OldOffs) then Exit;
+    off := OldUsed;
+    OldOffs[ACi] := off;
+    if ALen <= 0 then Exit;
+    Inc(OldUsed, ALen);
+    if OldUsed > Length(OldBuf) then
+    begin
+      total := Length(OldBuf) * 2;
+      if total < OldUsed then total := OldUsed;
+      Inc(total, 256);
+      SetLength(OldBuf, total);
+    end;
+    Move(ASrc^, OldBuf[off], ALen);
+  end;
+
+  procedure HashSetInit(ACount: Integer);
+  var
+    c: Integer;
+  begin
+    c := 8;
+    while c < ACount * 2 do c := c * 2;
+    if c > Length(hKeys) then
+    begin
+      SetLength(hKeys, c);
+      SetLength(hUsed, c);
+    end;
+    hCap := c;
+    hMask := c - 1;
+    FillChar(hUsed[0], hCap, 0);
+  end;
+
+  procedure HashSetAdd(AKey: QWord);
+  var
+    h: LongWord;
+  begin
+    h := LongWord(AKey xor (AKey shr 32));
+    h := (h * 2654435761) and LongWord(hMask);
+    while hUsed[h] <> 0 do
+    begin
+      if hKeys[h] = AKey then Exit;
+      h := (h + 1) and LongWord(hMask);
+    end;
+    hKeys[h] := AKey;
+    hUsed[h] := 1;
+  end;
+
+  function HashSetHas(AKey: QWord): Boolean;
+  var
+    h: LongWord;
+  begin
+    h := LongWord(AKey xor (AKey shr 32));
+    h := (h * 2654435761) and LongWord(hMask);
+    while hUsed[h] <> 0 do
+    begin
+      if hKeys[h] = AKey then Exit(True);
+      h := (h + 1) and LongWord(hMask);
+    end;
+    Result := False;
+  end;
+
+begin
+{$IFDEF APPLPROF}
+  t0 := HPQpc;
+{$ENDIF}
+  n := Length(Keys);
+  for i := 0 to n - 1 do
+  begin
+    if i <= High(Deleted) then Deleted[i] := False;
+    if i <= High(OldOffs) then OldOffs[i] := 0;
+    if i <= High(OldLens) then OldLens[i] := 0;
+  end;
+  if n = 0 then Exit;
+  SetLength(items, n);
+  cnt := 0;
+  for i := 0 to n - 1 do
+    if DirFind(Keys[i], didx) then
+    begin
+      items[cnt].Key := Keys[i];
+      items[cnt].DirIdx := didx;
+      items[cnt].FPage := FDir[didx].Loc.PageNo;
+      items[cnt].Slot := FDir[didx].Loc.Slot;
+      items[cnt].CallerIdx := i;
+      Inc(cnt);
+    end;
+  dup := False;
+  if cnt > 1 then
+  begin
+    i := 1;
+    while (i < cnt) and
+          ((items[i].FPage > items[i - 1].FPage) or
+           ((items[i].FPage = items[i - 1].FPage) and
+            (items[i].Slot >= items[i - 1].Slot))) do Inc(i);
+    if i < cnt then SortBatchHeapItems(items);
+    for i := 1 to cnt - 1 do
+      if (items[i].FPage = items[i - 1].FPage) and
+         (items[i].Slot = items[i - 1].Slot) then
+      begin
+        dup := True;
+        Break;
+      end;
+  end;
+  if dup then
+  begin
+    for i := 0 to n - 1 do
+      if DeleteWithOld(Keys[i], v) then
+      begin
+        if Length(v) > 0 then AppendOld(i, @v[0], Length(v))
+        else AppendOld(i, nil, 0);
+        if i <= High(Deleted) then Deleted[i] := True;
+      end;
+    Exit;
+  end;
+  if cnt = 0 then Exit;
+  if cnt = 1 then
+  begin
+    ci := items[0].CallerIdx;
+    if DeleteWithOld(Keys[ci], v) then
+    begin
+      if Length(v) > 0 then AppendOld(ci, @v[0], Length(v)) else AppendOld(ci, nil, 0);
+      if ci <= High(Deleted) then Deleted[ci] := True;
+    end;
+    Exit;
+  end;
+  ovfN := 0;
+  ovfCaller := nil;
+{$IFDEF APPLPROF}
+  t1 := HPQpc;
+  nInline := 0;
+  nOvf := 0;
+  nDup := 0;
+  accCell := 0; accDir := 0; accAfter := 0; accClear := 0;
+{$ENDIF}
+  emptyN := 0;
+  i := 0;
+  while i < cnt do
+  begin
+    pno := items[i].FPage;
+    k := i;
+    while (k < cnt) and (items[k].FPage = pno) do Inc(k);
+{$IFDEF APPLPROF}
+    q0 := HPQpc;
+{$ENDIF}
+    if FStore.GetPageIdx(pno, P, fidx) then
+    begin
+      anyDel := False;
+      for m := i to k - 1 do
+      begin
+        ci := items[m].CallerIdx;
+        if not PageGetCell(P, items[m].Slot, d, dl) then Continue;
+        if dl < VDB_CELL_HDR then Continue;
+        Move(d^, ck, 8);
+        if ck <> items[m].Key then Continue;
+        Move((d + 8)^, len, 4);
+        if (len and VDB_OVF_FLAG) <> 0 then
+        begin
+          if ovfN >= Length(ovfCaller) then
+            SetLength(ovfCaller, ovfN + 16);
+          ovfCaller[ovfN] := ci;
+          Inc(ovfN);
+          Continue;
+        end;
+        if len > LongWord(dl - VDB_CELL_HDR) then Continue;
+        if not PageDeleteCell(P, items[m].Slot) then Continue;
+        AppendOld(ci, d + VDB_CELL_HDR, Integer(len));
+        if ci <= High(Deleted) then Deleted[ci] := True;
+        anyDel := True;
+{$IFDEF APPLPROF}
+        Inc(nInline);
+{$ENDIF}
+      end;
+      if anyDel then
+      begin
+        empty := PageLiveCount(P) = 0;
+        FStore.ReleaseIdx(fidx, True);
+      end
+      else
+      begin
+        empty := False;
+        FStore.ReleaseIdx(fidx, False);
+      end;
+{$IFDEF APPLPROF}
+      q1 := HPQpc; accCell := accCell + (q1 - q0);
+{$ENDIF}
+      if anyDel then
+      begin
+        { Toplu dizin kaldirma + ters harita suzgeci: anahtar basina
+          PageMapRemove lineer taramasi yok; sayfa basina tek gecis. }
+{$IFDEF APPLPROF}
+        q0 := HPQpc;
+{$ENDIF}
+        HashSetInit(k - i);
+        for m := i to k - 1 do
+        begin
+          ci := items[m].CallerIdx;
+          if (ci <= High(Deleted)) and Deleted[ci] then
+          begin
+            di := Integer(items[m].DirIdx);
+            if (di >= 0) and (di < Integer(FCap)) and (FDir[di].Used = 1) then
+            begin
+              FDir[di].Used := 2;
+              Dec(FCount);
+            end;
+            HashSetAdd(items[m].Key);
+          end;
+        end;
+        if pno < LongWord(Length(FPageKeyCount)) then
+        begin
+          nk := FPageKeyCount[pno];
+          m := 0;
+          for di := 0 to nk - 1 do
+          begin
+            hk := FPageKeys[pno][di];
+            if not HashSetHas(hk) then
+            begin
+              if m <> di then FPageKeys[pno][m] := hk;
+              Inc(m);
+            end;
+          end;
+          FPageKeyCount[pno] := m;
+        end;
+{$IFDEF APPLPROF}
+        q1 := HPQpc; accDir := accDir + (q1 - q0);
+        q0 := HPQpc;
+{$ENDIF}
+        if empty then
+        begin
+          { Bos sayfalar sayfa basina FreePage yerine toplu serbest birakilir:
+            guvenlik denetimleri ve freelist kurallari ayni kalir, trunk
+            sayfalari bir kez pinlenip muhurlenir. }
+          if pno <> FWritePage then
+          begin
+            if emptyN >= Length(emptyPages) then
+              SetLength(emptyPages, emptyN * 2 + 8);
+            emptyPages[emptyN] := pno;
+            Inc(emptyN);
+          end;
+        end
+        else
+          AfterDeleteCell(pno, False, freed);
+{$IFDEF APPLPROF}
+        q1 := HPQpc; accAfter := accAfter + (q1 - q0);
+{$ENDIF}
+      end;
+    end;
+    i := k;
+  end;
+  if emptyN > 0 then
+  begin
+{$IFDEF APPLPROF}
+    q0 := HPQpc;
+{$ENDIF}
+    SetLength(freeRes, emptyN);
+    FStore.FreeEmptyPages(emptyPages, freeRes);
+    for m := 0 to emptyN - 1 do
+      if freeRes[m] then
+      begin
+        if FHeapPages > 0 then Dec(FHeapPages);
+        if emptyPages[m] < LongWord(Length(FPageType)) then
+          FPageType[emptyPages[m]] := 0;
+        freed := True;
+      end;
+{$IFDEF APPLPROF}
+    q1 := HPQpc; accAfter := accAfter + (q1 - q0);
+{$ENDIF}
+  end;
+{$IFDEF APPLPROF}
+  t2 := HPQpc;
+{$ENDIF}
+  for i := 0 to ovfN - 1 do
+  begin
+    ci := ovfCaller[i];
+    v := nil;
+{$IFDEF APPLPROF}
+    Inc(nOvf);
+{$ENDIF}
+    if DeleteWithOld(Keys[ci], v) then
+    begin
+      if Length(v) > 0 then AppendOld(ci, @v[0], Length(v)) else AppendOld(ci, nil, 0);
+      if ci <= High(Deleted) then Deleted[ci] := True;
+    end;
+  end;
+{$IFDEF APPLPROF}
+  t3 := HPQpc;
+  if n > 1000 then
+    WriteLn(Format('HBDEL n=%d cnt=%d inline=%d ovf=%d dup=%d res=%.0f page=%.0f defer=%.0f cell=%.0f dir=%.0f after=%.0f us',
+      [n, cnt, nInline, nOvf, nDup,
+       (t1 - t0) * 1000000 / HPQpf,
+       (t2 - t1) * 1000000 / HPQpf,
+       (t3 - t2) * 1000000 / HPQpf,
+       accCell * 1000000 / HPQpf,
+       accDir * 1000000 / HPQpf,
+       accAfter * 1000000 / HPQpf]));
+{$ENDIF}
+end;
+
+procedure TVdbHeap.BatchPutWithOld(const Keys: array of QWord;
+  const DataPtrs: array of PByte; const DataLens: array of Integer;
+  var Done: array of Boolean; var Inserted: array of Boolean;
+  var OldBuf: TBytes; var OldUsed: Integer;
+  var OldOffs: array of Integer; var OldLens: array of Integer);
+var
+  n, i, m, k, cnt, dl, ci, ln, fidx, off, total: Integer;
+  didx: LongWord;
+  P: PVdbPage;
+  d: PByte;
+  ck: QWord;
+  len, newLenField, pno: LongWord;
+  oldLen: Integer;
+  items: array of TBatchHeapItem;
+  anyCh, dup: Boolean;
+  v: TBytes;
+  ins: Boolean;
+{$IFDEF APPLPROF}
+  t0, t1, t2, t3: Int64;
+  nInline, nFallback, cNoCell, cOvf, cLenDiff, cCapFail: Integer;
+{$ENDIF}
+
+  procedure AppendOld(ACi: Integer; ASrc: PByte; ALen: Integer);
+  begin
+    if ACi <= High(OldLens) then OldLens[ACi] := ALen else ALen := 0;
+    if ACi > High(OldOffs) then Exit;
+    off := OldUsed;
+    OldOffs[ACi] := off;
+    if ALen <= 0 then Exit;
+    Inc(OldUsed, ALen);
+    if OldUsed > Length(OldBuf) then
+    begin
+      total := Length(OldBuf) * 2;
+      if total < OldUsed then total := OldUsed;
+      Inc(total, 256);
+      SetLength(OldBuf, total);
+    end;
+    Move(ASrc^, OldBuf[off], ALen);
+  end;
+
+begin
+{$IFDEF APPLPROF}
+  t0 := HPQpc;
+{$ENDIF}
+  n := Length(Keys);
+  for i := 0 to n - 1 do
+  begin
+    if i <= High(Done) then Done[i] := False;
+    if i <= High(Inserted) then Inserted[i] := False;
+    if i <= High(OldOffs) then OldOffs[i] := 0;
+    if i <= High(OldLens) then OldLens[i] := 0;
+  end;
+  if n = 0 then Exit;
+  SetLength(items, n);
+  cnt := 0;
+  for i := 0 to n - 1 do
+    if DirFind(Keys[i], didx) then
+    begin
+      items[cnt].Key := Keys[i];
+      items[cnt].DirIdx := didx;
+      items[cnt].FPage := FDir[didx].Loc.PageNo;
+      items[cnt].Slot := FDir[didx].Loc.Slot;
+      items[cnt].CallerIdx := i;
+      Inc(cnt);
+    end;
+  dup := False;
+  if cnt > 1 then
+  begin
+    i := 1;
+    while (i < cnt) and
+          ((items[i].FPage > items[i - 1].FPage) or
+           ((items[i].FPage = items[i - 1].FPage) and
+            (items[i].Slot >= items[i - 1].Slot))) do Inc(i);
+    if i < cnt then SortBatchHeapItems(items);
+    for i := 1 to cnt - 1 do
+      if (items[i].FPage = items[i - 1].FPage) and
+         (items[i].Slot = items[i - 1].Slot) then
+      begin
+        dup := True;
+        Break;
+      end;
+  end;
+  if dup then
+  begin
+    for i := 0 to n - 1 do
+    begin
+      v := nil;
+      if PutWithOld(Keys[i], DataPtrs[i], DataLens[i], ins, v) then
+      begin
+        if Length(v) > 0 then AppendOld(i, @v[0], Length(v))
+        else AppendOld(i, nil, 0);
+        if i <= High(Done) then Done[i] := True;
+        if i <= High(Inserted) then Inserted[i] := ins;
+      end
+      else
+        Break;
+    end;
+    Exit;
+  end;
+{$IFDEF APPLPROF}
+  t1 := HPQpc;
+  nInline := 0;
+  nFallback := 0;
+  cNoCell := 0;
+  cOvf := 0;
+  cLenDiff := 0;
+  cCapFail := 0;
+{$ENDIF}
+  if cnt > 0 then
+  begin
+    i := 0;
+    while i < cnt do
+    begin
+      pno := items[i].FPage;
+      k := i;
+      while (k < cnt) and (items[k].FPage = pno) do Inc(k);
+      if FStore.GetPageIdx(pno, P, fidx) then
+      begin
+        anyCh := False;
+        for m := i to k - 1 do
+        begin
+          ci := items[m].CallerIdx;
+          ln := DataLens[ci];
+          if not (PageGetCell(P, items[m].Slot, d, dl) and (dl >= VDB_CELL_HDR)) then
+          begin
+{$IFDEF APPLPROF}
+            Inc(cNoCell);
+{$ENDIF}
+          end
+          else
+          begin
+            Move(d^, ck, 8);
+            if ck <> items[m].Key then
+            begin
+{$IFDEF APPLPROF}
+              Inc(cNoCell);
+{$ENDIF}
+            end
+            else
+            begin
+              Move((d + 8)^, len, 4);
+{$IFDEF APPLPROF}
+              if (len and VDB_OVF_FLAG) <> 0 then Inc(cOvf)
+              else if ln > dl - VDB_CELL_HDR then Inc(cCapFail);
+{$ENDIF}
+              if ((len and VDB_OVF_FLAG) = 0) and (ln >= 0) and
+                 (Integer(len) <= dl - VDB_CELL_HDR) and
+                 (ln <= dl - VDB_CELL_HDR) then
+              begin
+                oldLen := Integer(len);
+                if oldLen > 0 then AppendOld(ci, d + VDB_CELL_HDR, oldLen)
+                else AppendOld(ci, nil, 0);
+                if ln > 0 then
+                  Move(DataPtrs[ci]^, (d + VDB_CELL_HDR)^, ln);
+                newLenField := LongWord(ln);
+                Move(newLenField, (d + 8)^, 4);
+                if ci <= High(Done) then Done[ci] := True;
+                anyCh := True;
+{$IFDEF APPLPROF}
+                Inc(nInline);
+{$ENDIF}
+              end;
+            end;
+          end;
+        end;
+        FStore.ReleaseIdx(fidx, anyCh);
+      end;
+      i := k;
+    end;
+  end;
+{$IFDEF APPLPROF}
+  t2 := HPQpc;
+{$ENDIF}
+  for i := 0 to n - 1 do
+  begin
+    if (i <= High(Done)) and Done[i] then Continue;
+    v := nil;
+{$IFDEF APPLPROF}
+    Inc(nFallback);
+{$ENDIF}
+    if PutWithOld(Keys[i], DataPtrs[i], DataLens[i], ins, v) then
+    begin
+      if Length(v) > 0 then AppendOld(i, @v[0], Length(v))
+      else AppendOld(i, nil, 0);
+      if i <= High(Done) then Done[i] := True;
+      if i <= High(Inserted) then Inserted[i] := ins;
+    end
+    else
+      Break;
+  end;
+{$IFDEF APPLPROF}
+  t3 := HPQpc;
+  if n > 1000 then
+    WriteLn(Format('HBPUT n=%d cnt=%d inline=%d fb=%d badCell=%d ovf=%d capFail=%d lenDiff=%d res=%.0f page=%.0f defer=%.0f us',
+      [n, cnt, nInline, nFallback, cNoCell, cOvf, cCapFail, cLenDiff,
+       (t1 - t0) * 1000000 / HPQpf,
+       (t2 - t1) * 1000000 / HPQpf,
+       (t3 - t2) * 1000000 / HPQpf]));
+{$ENDIF}
 end;
 
 function TVdbHeap.TryGet(Key: QWord; out Value: TBytes): Boolean;
