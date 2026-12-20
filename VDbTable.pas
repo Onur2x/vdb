@@ -442,8 +442,13 @@ type
   TPkOrdCache = class
     Valid: Boolean;
     Count: Integer;
+    AliveCount: Integer;
     Keys: array of Int64;
     Hashes: array of QWord;
+    { SKILL25: aralik silmede sirali diziyi 1 MB kaydirmak yerine girdi
+      mezar tasiyla isaretlenir; aralik taramalari Alive=False girdileri
+      atlar. Orani yaridan fazla olunca tek seferde sikistirilir. }
+    Alive: array of Boolean;
   end;
 
   TVTableDb = class
@@ -6666,13 +6671,18 @@ begin
   if (PlainValue = nil) or (ValueLen < 2) then Exit;
   // sema kaydi ('VSCH1') satir degildir; ilk iki bayti rastgele bir
   // tablo id'sine denk gelebilir -> mutlaka -1 yap.
-  if (ValueLen >= Length(VDB_SCHEMA_TAG)) and
+  // Hizli on eleme: satirlarin neredeyse tamami $FF $FF ile baslar; sema
+  // imzasi 'V' ('S') ile basladigindan CompareMem cagrisi atlanir.
+  if (PlainValue[0] = Ord('V')) and (PlainValue[1] = Ord('S')) and
+     (ValueLen >= Length(VDB_SCHEMA_TAG)) and
      CompareMem(PlainValue, @VDB_SCHEMA_TAG[1], Length(VDB_SCHEMA_TAG)) then
     Exit;
   // ReadU16 ile birebir ayni hesap; v3.11: v2 govdede tablo kimligi 2. sozcukte
   if ((Integer(PlainValue[0]) or (Integer(PlainValue[1]) shl 8)) = Integer(VDB_ROW_EXT)) and
      (ValueLen < 4) then Exit;   // isaret var ama basligin devami yok: satir degil
-  Result := Integer(VdbRowTableIdAt(PlainValue));
+  Result := Integer(PlainValue[0]) or (Integer(PlainValue[1]) shl 8);
+  if Result = Integer(VDB_ROW_EXT) then
+    Result := Integer(PlainValue[2]) or (Integer(PlainValue[3]) shl 8);
 end;
 
 { TVTableDb }
@@ -10870,6 +10880,7 @@ begin
     c := TPkOrdCache.Create;
     c.Valid := True;
     c.Count := 0;
+    c.AliveCount := 0;
     FPkOrd.AddOrSetValue(TableId, c);
   end;
   if not c.Valid then Exit;
@@ -10878,7 +10889,9 @@ begin
     c.Valid := False;
     SetLength(c.Keys, 0);
     SetLength(c.Hashes, 0);
+    SetLength(c.Alive, 0);
     c.Count := 0;
+    c.AliveCount := 0;
     Exit;
   end;
   if c.Count >= Length(c.Keys) then
@@ -10886,10 +10899,13 @@ begin
     if Length(c.Keys) = 0 then n := 64 else n := Length(c.Keys) * 2;
     SetLength(c.Keys, n);
     SetLength(c.Hashes, n);
+    SetLength(c.Alive, n);
   end;
   c.Keys[c.Count] := V;
   c.Hashes[c.Count] := KeyHash;
+  c.Alive[c.Count] := True;
   Inc(c.Count);
+  Inc(c.AliveCount);
 end;
 
 procedure TVTableDb.PkOrdInvalidate(TableId: Word);
@@ -10901,7 +10917,9 @@ begin
     c.Valid := False;
     SetLength(c.Keys, 0);
     SetLength(c.Hashes, 0);
+    SetLength(c.Alive, 0);
     c.Count := 0;
+    c.AliveCount := 0;
   end;
 end;
 
@@ -10920,9 +10938,10 @@ function TVTableDb.FastDeletePkRange(const Table: string; ALo, AHi: Int64;
 var
   t: TTableDef;
   c: TPkOrdCache;
-  lo, hi, mid, i, n, delCnt, j, m: Integer;
+  lo, hi, mid, i, n, delCnt, j, m, alive: Integer;
   pk: string;
   keys: array of QWord;
+  vals: array of Int64;
   hadPkIdx: Boolean;
   bd: IVdbBatchDml;
 {$IFDEF CPUPROF}
@@ -10953,6 +10972,21 @@ begin
     if c.Keys[mid] <= AHi then lo := mid + 1 else hi := mid;
   end;
   if n >= lo then Exit(True);
+  // Mezar taslarini atla; yalniz yasayan girdiler silinir.
+  alive := 0;
+  for j := n to lo - 1 do
+    if c.Alive[j] then Inc(alive);
+  if alive = 0 then Exit(True);
+  SetLength(keys, alive);
+  SetLength(vals, alive);
+  m := 0;
+  for j := n to lo - 1 do
+    if c.Alive[j] then
+    begin
+      vals[m] := c.Keys[j];
+      keys[m] := c.Hashes[j];
+      Inc(m);
+    end;
   FIdxCs.Enter;
   try
     hadPkIdx := FPkIdx.ContainsKey(t.TableId);
@@ -10961,16 +10995,12 @@ begin
     FIdxCs.Leave;
   end;
   delCnt := 0;
-  m := lo - n;
   if Supports(FKvB, IVdbBatchDml, bd) then
   begin
 {$IFDEF CPUPROF}
     ft0 := CpuProfNow;
 {$ENDIF}
-    SetLength(keys, m);
-    CheckRangeWritableInt(t.Name, c.Keys, n, m);
-    for j := 0 to m - 1 do
-      keys[j] := c.Hashes[n + j];
+    CheckRangeWritableInt(t.Name, vals, 0, m);
 {$IFDEF CPUPROF}
     ft1 := CpuProfNow;
 {$ENDIF}
@@ -10980,35 +11010,54 @@ begin
 {$ENDIF}
     if hadPkIdx then
       for j := 0 to m - 1 do
-        IdxDelRow(t, nil, IntToStr(c.Keys[n + j]), -1);
+        IdxDelRow(t, nil, IntToStr(vals[j]), -1);
 {$IFDEF CPUPROF}
     ft3 := CpuProfNow;
-    if m > 1000 then
-      WriteLn(Format('FDPK m=%d hpk=%d keys=%d batchdel=%d idx=%d us',
-        [m, Ord(hadPkIdx), ft1 - ft0, ft2 - ft1, ft3 - ft2]));
 {$ENDIF}
   end
   else
-    for i := n to lo - 1 do
+    for j := 0 to m - 1 do
     begin
-      pk := IntToStr(c.Keys[i]);
+      pk := IntToStr(vals[j]);
       CheckRowWritable(t.Name, pk);
-      if FKvB.Delete(c.Hashes[i]) then Inc(delCnt);
+      if FKvB.Delete(keys[j]) then Inc(delCnt);
       if hadPkIdx then IdxDelRow(t, nil, pk, -1);
     end;
-  if lo < c.Count then
+  // Silinen girdileri mezar tasiyla isaretle; diziyi kaydirmak yok.
+  for j := n to lo - 1 do
+    if c.Alive[j] then
+    begin
+      c.Alive[j] := False;
+      Dec(c.AliveCount);
+    end;
+  if c.AliveCount = 0 then
   begin
-    Move(c.Keys[lo], c.Keys[n], (c.Count - lo) * SizeOf(Int64));
-    Move(c.Hashes[lo], c.Hashes[n], (c.Count - lo) * SizeOf(QWord));
+    c.Count := 0;
+    SetLength(c.Keys, 0);
+    SetLength(c.Hashes, 0);
+    SetLength(c.Alive, 0);
+  end
+  else if (c.Count - c.AliveCount) > (c.Count div 2) then
+  begin
+    // Orani yaridan fazla olu girdi birikince tek seferde sikistir.
+    m := 0;
+    for j := 0 to c.Count - 1 do
+      if c.Alive[j] then
+      begin
+        c.Keys[m] := c.Keys[j];
+        c.Hashes[m] := c.Hashes[j];
+        c.Alive[m] := True;
+        Inc(m);
+      end;
+    c.Count := m;
+    SetLength(c.Keys, m);
+    SetLength(c.Hashes, m);
+    SetLength(c.Alive, m);
   end;
-  Dec(c.Count, lo - n);
-  if c.Count = 0 then c.Valid := True;
   ADeleted := delCnt;
   Result := True;
 {$IFDEF CPUPROF}
   ft4 := CpuProfNow;
-  if m > 1000 then
-    WriteLn(Format('FDPK_TOTAL m=%d total=%d us', [m, ft4 - ft0]));
 {$ENDIF}
 end;
 
@@ -11023,8 +11072,11 @@ var
   key: QWord;
   raw: TBytes;
   rawBuf, newBuf: TBytes;
-  keys, putKeys: array of QWord;
-  roffs, rlens, poffs, plens: array of Integer;
+  keys: array of QWord;
+  vals: array of Int64;
+  roffs, rlens: array of Integer;
+  hintPages: array of LongWord;
+  hintSlots: array of Integer;
   rb: PByte;
   rawLen, baseOff, p, codeStart, payStart, vl, codeLen, rest, encN, newLen: Integer;
   total, newOff: Integer;
@@ -11068,32 +11120,54 @@ begin
     if c.Keys[mid] <= AHi then lo := mid + 1 else hi := mid;
   end;
   if n >= lo then Exit(True);
-  m := lo - n;
+  m := 0;
+  for j := n to lo - 1 do
+    if c.Alive[j] then Inc(m);
+  if m = 0 then Exit(True);
+  SetLength(keys, m);
+  SetLength(vals, m);
+  i := 0;
+  for j := n to lo - 1 do
+    if c.Alive[j] then
+    begin
+      vals[i] := c.Keys[j];
+      keys[i] := c.Hashes[j];
+      Inc(i);
+    end;
   batch := Supports(FKvB, IVdbBatchDml, bd);
   if batch then
   begin
 {$IFDEF CPUPROF}
     ft0 := CpuProfNow;
 {$ENDIF}
-    SetLength(keys, m);
-    CheckRangeWritableInt(t.Name, c.Keys, n, m);
-    for j := 0 to m - 1 do
-      keys[j] := c.Hashes[n + j];
+    CheckRangeWritableInt(t.Name, vals, 0, m);
 {$IFDEF CPUPROF}
     ft1 := CpuProfNow;
 {$ENDIF}
     SetLength(roffs, m);
     SetLength(rlens, m);
-    bd.BatchGetFlat(keys, rawBuf, roffs, rlens);
+    SetLength(hintPages, m);
+    SetLength(hintSlots, m);
+    if Length(rawBuf) < m * 24 + 256 then
+      SetLength(rawBuf, m * 24 + 256);
+    bd.BatchGetFlat(keys, rawBuf, roffs, rlens, hintPages, hintSlots);
 {$IFDEF CPUPROF}
     ft2 := CpuProfNow;
 {$ENDIF}
+  end
+  else
+  begin
+    SetLength(roffs, m);
+    SetLength(rlens, m);
   end;
   updCnt := 0;
   total := 0;
-  SetLength(putKeys, m);
-  SetLength(poffs, m);
-  SetLength(plens, m);
+  { Cikti anahtarlari ve konumlari, okunan girdilerle AYNI dizilerde
+    yerinde sIKISTIRILIR (updCnt <= i); ek putKeys/poffs/plens dizisi yok.
+    Yeni satirlar once butun degisiklikler dogrulanip newBuf'a yazilir;
+    mutasyon dongu sonunda yapilir (hata halinde kismi guncelleme yok). }
+  if Length(newBuf) < m * 24 + 256 then
+    SetLength(newBuf, m * 24 + 256);
   for i := 0 to m - 1 do
   begin
     if batch then
@@ -11107,7 +11181,7 @@ begin
     else
     begin
       raw := nil;
-      if not FKvB.Get(c.Hashes[n + i], raw) then Continue;
+      if not FKvB.Get(keys[i], raw) then Continue;
       rawLen := Length(raw);
       if rawLen < 2 then Exit(False);
       rb := PByte(@raw[0]);
@@ -11203,48 +11277,56 @@ begin
       rest := rawLen - (payStart + vl)
     else
       rest := rawLen - payStart;
-    newLen := codeStart + encN + rest;
+    { Hucre bicimi: [ct][uzunluk kodu + yuk]. ct silinmemeli; yeni
+      uzunluk kodu ct'den HEMEN SONRA yazilir. }
+    newLen := codeStart + 1 + encN + rest;
     newOff := total;
     if newOff + newLen > Length(newBuf) then
-      SetLength(newBuf, (newOff + newLen) * 2 + 256);
+      SetLength(newBuf, (newOff + newLen) + ((newOff + newLen) shr 3) + 256);
     if codeStart > 0 then Move(rb^, newBuf[newOff], codeStart);
-    Move(tmp[0], newBuf[newOff + codeStart], encN);
+    newBuf[newOff + codeStart] := ct;
+    Move(tmp[0], newBuf[newOff + codeStart + 1], encN);
     if rest > 0 then
     begin
       if vl > 0 then
-        Move(PByte(rb + payStart + vl)^, newBuf[newOff + codeStart + encN], rest)
+        Move(PByte(rb + payStart + vl)^, newBuf[newOff + codeStart + 1 + encN], rest)
       else
-        Move(PByte(rb + payStart)^, newBuf[newOff + codeStart + encN], rest);
+        Move(PByte(rb + payStart)^, newBuf[newOff + codeStart + 1 + encN], rest);
     end;
     Inc(total, newLen);
+    keys[updCnt] := keys[i];
+    roffs[updCnt] := newOff;
+    rlens[updCnt] := newLen;
     if batch then
     begin
-      putKeys[updCnt] := c.Hashes[n + i];
-      poffs[updCnt] := newOff;
-      plens[updCnt] := newLen;
-      Inc(updCnt);
-    end
-    else
-    begin
-      FKvB.PutPtr(c.Hashes[n + i], Pointer(newBuf[newOff]), newLen);
-      Inc(updCnt);
+      hintPages[updCnt] := hintPages[i];
+      hintSlots[updCnt] := hintSlots[i];
     end;
+    Inc(updCnt);
   end;
 {$IFDEF CPUPROF}
   ft3 := CpuProfNow;
 {$ENDIF}
-  if batch and (updCnt > 0) then
+  if batch then
   begin
-    SetLength(putKeys, updCnt);
-    SetLength(poffs, updCnt);
-    SetLength(plens, updCnt);
-    bd.BatchPutFlat(putKeys, newBuf, poffs, plens);
-  end;
+    if updCnt > 0 then
+    begin
+      if updCnt < m then
+      begin
+        SetLength(keys, updCnt);
+        SetLength(roffs, updCnt);
+        SetLength(rlens, updCnt);
+        SetLength(hintPages, updCnt);
+        SetLength(hintSlots, updCnt);
+      end;
+      bd.BatchPutFlat(keys, newBuf, roffs, rlens, hintPages, hintSlots);
+    end;
+  end
+  else
+    for i := 0 to updCnt - 1 do
+      FKvB.PutPtr(keys[i], Pointer(@newBuf[roffs[i]]), rlens[i]);
 {$IFDEF CPUPROF}
   ft4 := CpuProfNow;
-  if m > 1000 then
-    WriteLn(Format('FUPK m=%d upd=%d keys=%d get=%d xform=%d put=%d us',
-      [m, updCnt, ft1 - ft0, ft2 - ft1, ft3 - ft2, ft4 - ft3]));
 {$ENDIF}
   AUpdated := updCnt;
   Result := True;

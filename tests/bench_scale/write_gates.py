@@ -25,7 +25,9 @@ DEFAULT_WORKLOADS = {
     'point_delete': [100000],
     'range_delete_500': [100000],
     'range_delete_10k': [100000],
+    'range_delete_100k': [100000],
     'update_10k': [100000],
+    'update_100k': [100000],
 }
 
 EXTRA_WORKLOADS = {
@@ -154,11 +156,16 @@ def run_sqlite(db, workload, n, sync, kind):
             t1 = time.perf_counter()
             ops = 200
             tx = 1 if workload == 'point_delete_tx' else 200
-        elif workload in ('range_delete_500', 'range_delete_10k'):
+        elif workload in ('range_delete_500', 'range_delete_10k', 'range_delete_100k'):
             sqlite_setup(cur, kind)
             sqlite_prefill(cur, kind, n)
             lo = n // 3
-            ops = 500 if workload == 'range_delete_500' else 10000
+            if workload == 'range_delete_500':
+                ops = 500
+            elif workload == 'range_delete_10k':
+                ops = 10000
+            else:
+                ops = 100000
             sql = 'DELETE FROM bench WHERE id BETWEEN %d AND %d' % (lo, lo + ops - 1)
             t0 = time.perf_counter()
             cur.execute('BEGIN')
@@ -166,12 +173,12 @@ def run_sqlite(db, workload, n, sync, kind):
             cur.execute('COMMIT')
             t1 = time.perf_counter()
             tx = 1
-        elif workload in ('update_10k', 'update_10k_autocommit'):
+        elif workload in ('update_10k', 'update_100k', 'update_10k_autocommit'):
             sqlite_setup(cur, kind)
             sqlite_prefill(cur, kind, n)
             lo = n // 3
-            ops = 10000
-            if workload == 'update_10k':
+            ops = 100000 if workload == 'update_100k' else 10000
+            if workload != 'update_10k_autocommit':
                 sql = 'UPDATE bench SET val = val + 1 WHERE id BETWEEN %d AND %d' % (lo, lo + ops - 1)
                 t0 = time.perf_counter()
                 cur.execute('BEGIN')

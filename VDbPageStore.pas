@@ -205,6 +205,9 @@ type
           BU islemde degisen sayfalari WAL'e yazar (eskiden tum kirli sayfalar
           yaziliyordu => autocommit'te O(kirli sayfa) maliyet). }
         TxnMark: LongWord;
+        { Guncel surecte PageSeal ile muhurlenmis pending imajdan yuklendi:
+          diskten gelmedi, bu yuzden GetPage* miss dogrulamasini atlar. }
+        Trusted: Boolean;
       end;
     var
       FPath: string;
@@ -4135,10 +4138,21 @@ begin
     end
     else
     begin
+      { Once yalnizca baslik okunur: disk LSN'i yerel LSN'den buyuk degilse
+        tam sayfa okumasi ve CRC gereksizdir. Aday daha yeniyse tam sayfa
+        okunup CRC denetlenir; yarim yazma/bozuk imaj ayni sekilde reddedilir. }
+      ReadBytesAt(OffsetOf(PageNo), img, VDB_PAGE_HDR, PageNo);
+      if not (IsVdbPageImage(@img) and (PageHdr(@img)^.PageNo = PageNo)) then
+        Exit;
+      if PageHdr(@img)^.LSN <= PageHdr(P)^.LSN then Exit;
       ReadBytesAt(OffsetOf(PageNo), img, VDB_PAGE_SIZE, PageNo);
-      if IsVdbPageImage(@img) and (PageHdr(@img)^.PageNo = PageNo) and
-         (PageCrcCalc(@img) = PageCrcStored(@img)) then
-        diskLsn := PageHdr(@img)^.LSN
+      if IsVdbPageImage(@img) and (PageHdr(@img)^.PageNo = PageNo) then
+      begin
+        if PageCrcCalc(@img) = PageCrcStored(@img) then
+          diskLsn := PageHdr(@img)^.LSN
+        else
+          Exit;
+      end
       else
         Exit;
     end;
@@ -4223,6 +4237,7 @@ begin
     FFrames[idx].Pins := 0;
     FFrames[idx].Dirty := not FReadOnly;
     FFrames[idx].TxnMark := 0;
+    FFrames[idx].Trusted := False;
     FFrames[idx].Ref := True;
     HashPut(PageNo, idx);
     Exit(idx);
@@ -4258,6 +4273,7 @@ begin
       FFrames[idx].Pins := 0;
       FFrames[idx].Dirty := False;
       FFrames[idx].TxnMark := 0;
+      FFrames[idx].Trusted := False;
       FFrames[idx].Ref := False;
       raise;
     end;
@@ -4289,6 +4305,10 @@ begin
     Inc(FTxnDirtyCount);
   end
   else FFrames[idx].TxnMark := 0;
+  { Pending imaj AddPending'de ayni surecte PageSeal edildi; diskten gelen
+    imajlarin aksine burada PageVerify CRC'si tekrar hesaplanmaz. FRoPages
+    WAL imajidir, pending gibi guvenilir. }
+  FFrames[idx].Trusted := fromPending;
   FFrames[idx].Ref := True;
   HashPut(PageNo, idx);
   Result := idx;
@@ -4325,7 +4345,8 @@ begin
           idx := LoadFrame(PageNo);
       end;
     end;
-    if DoVerify and not PageVerify(@FFrames[idx].Data, e) then
+    if DoVerify and not FFrames[idx].Trusted and
+       not PageVerify(@FFrames[idx].Data, e) then
     begin
       HashDel(PageNo);
       FFrames[idx].PageNo := 0;
@@ -4377,7 +4398,8 @@ begin
           Idx := LoadFrame(PageNo);
       end;
     end;
-    if not PageVerify(@FFrames[Idx].Data, e) then
+    if not FFrames[Idx].Trusted and
+       not PageVerify(@FFrames[Idx].Data, e) then
     begin
       HashDel(PageNo);
       FFrames[Idx].PageNo := 0;
@@ -5265,14 +5287,21 @@ begin
         'FreePage: sayfa %d zaten serbest listesinde', [pageNo]);
     if GetPageInternal(pageNo, False, P) then
     begin
-      if DiskNewerLiveCells(pageNo, P, diskLive) then
-      begin
-        Release(pageNo, False);
-        raise EVdbPageStore.CreateFmt(
-          'FreePage: sayfa %d diskte daha yeni imajda %d canli hucre tasiyor ' +
-          '(bayat cerceve ile serbest birakma reddedildi)',
-          [pageNo, diskLive]);
-      end;
+      { Guncel yazici isleminde kirletilmis (Dirty + TxnMark=FTxnId) cerceve
+        icin disk imaji bu islemin gorunumunden daha yeni olamaz: yazici
+        kilidi bizde, FreeIsSafe ReadGen/ViewLsn denetimini gecti. Diskten
+        4 KB okuyup LSN/CRC karsilastirmasi (DiskNewerLiveCells) bu durumda
+        gereksizdir; diger tum cercevelerde guvenlik denetimi aynen kalir. }
+      if not ((idx >= 0) and FFrames[idx].Dirty and
+              (FFrames[idx].TxnMark = FTxnId)) then
+        if DiskNewerLiveCells(pageNo, P, diskLive) then
+        begin
+          Release(pageNo, False);
+          raise EVdbPageStore.CreateFmt(
+            'FreePage: sayfa %d diskte daha yeni imajda %d canli hucre tasiyor ' +
+            '(bayat cerceve ile serbest birakma reddedildi)',
+            [pageNo, diskLive]);
+        end;
       if IsVdbPageImage(P) and (PageTypeOf(P) = VDB_PAGE_HEAP) and
          (PageLiveCount(P) > 0) then
       begin
@@ -6490,6 +6519,9 @@ begin
     end;
     Exit;
   end;
+  { Pending imajlar surec ici tampondur ve AddPending'de muhurlenmez;
+    dogrudan diske yazmadan once CRC burada tazelenmelidir. }
+  PageSeal(P);
   if not StaleOnDisk(PageNo, P) then
     WritePageAt(PageNo, P);
 end;

@@ -266,12 +266,15 @@ begin
       ops := 200;
       if GWork = 'point_delete_tx' then txCount := 1 else txCount := 200;
     end
-    else if (GWork = 'range_delete_500') or (GWork = 'range_delete_10k') then
+    else if (GWork = 'range_delete_500') or (GWork = 'range_delete_10k') or
+            (GWork = 'range_delete_100k') then
     begin
       SetupSchema(Sq, kind);
       Prefill(Sq, kind, GN);
       lo := GN div 3;
-      if GWork = 'range_delete_500' then ops := 500 else ops := 10000;
+      if GWork = 'range_delete_500' then ops := 500
+      else if GWork = 'range_delete_10k' then ops := 10000
+      else ops := 100000;
       t0 := NowUs;
       Exec1(Sq, 'BEGIN');
       Exec1(Sq, Format('DELETE FROM bench WHERE id BETWEEN %d AND %d',
@@ -280,14 +283,15 @@ begin
       t1 := NowUs;
       txCount := 1;
     end
-    else if (GWork = 'update_10k') or (GWork = 'update_10k_autocommit') then
+    else if (GWork = 'update_10k') or (GWork = 'update_100k') or
+            (GWork = 'update_10k_autocommit') then
     begin
       SetupSchema(Sq, kind);
       Prefill(Sq, kind, GN);
       lo := GN div 3;
-      ops := 10000;
+      if GWork = 'update_100k' then ops := 100000 else ops := 10000;
       t0 := NowUs;
-      if GWork = 'update_10k' then
+      if GWork <> 'update_10k_autocommit' then
       begin
         Exec1(Sq, 'BEGIN');
         Exec1(Sq, Format('UPDATE bench SET val = val + 1 WHERE id BETWEEN %d AND %d',
@@ -310,7 +314,7 @@ begin
         end;
         txCount := 10000;
       end;
-      if GWork = 'update_10k' then t1 := NowUs;
+      if GWork <> 'update_10k_autocommit' then t1 := NowUs;
     end
     else if (GWork = 'update_indexed') or (GWork = 'update_unindexed') then
     begin

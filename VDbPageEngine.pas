@@ -323,8 +323,9 @@ type
     function Delete(Key: QWord): Boolean;
     function DeleteWithOld(Key: QWord; out Value: TBytes): Boolean;
     { SKILL25: page-local toplu uygulama gecisleri. }
-    procedure BatchGetFlat(const Keys: array of QWord; out Buf: TBytes;
-      var Offs: array of Integer; var Lens: array of Integer);
+    procedure BatchGetFlat(const Keys: array of QWord; var Buf: TBytes;
+      var Offs: array of Integer; var Lens: array of Integer;
+      var HintPages: array of LongWord; var HintSlots: array of Integer);
     procedure BatchDeleteWithOld(const Keys: array of QWord;
       var Deleted: array of Boolean; var OldBuf: TBytes;
       var OldUsed: Integer; var OldOffs: array of Integer;
@@ -333,7 +334,8 @@ type
       const DataPtrs: array of PByte; const DataLens: array of Integer;
       var Done: array of Boolean; var Inserted: array of Boolean;
       var OldBuf: TBytes; var OldUsed: Integer;
-      var OldOffs: array of Integer; var OldLens: array of Integer);
+      var OldOffs: array of Integer; var OldLens: array of Integer;
+      const HintPages: array of LongWord; const HintSlots: array of Integer);
     function TryGet(Key: QWord; out Value: TBytes): Boolean;
     function Contains(Key: QWord): Boolean;
     procedure ScanAll(Cb: TVdbHeap.TScanProc);
@@ -1353,7 +1355,10 @@ begin
        (PageHdr(PVdbPage(FPending[i].Data))^.Magic = VDB_PAGE_MAGIC) and
        (PageHdr(PVdbPage(FPending[i].Data))^.LSN < FStore.LSN) then
       PageHdr(PVdbPage(FPending[i].Data))^.LSN := FStore.LSN;
-    PageSeal(PVdbPage(FPending[i].Data));
+    { CRC burada hesaplanmaz: pending imaj yalniz surec ici tampondur.
+      OnMiss ile cerceveye dondugunde Trusted isaretlenir (dogrulama atlanir);
+      WAL'e yazarken AppendFrame, diske yazarken Flush PageSeal ile muhurler.
+      Tahliye yolunda 4 KB CRC (yaklasik 2 us/sayfa) bosa gidiyordu. }
     FPending[i].Mark := FStore.TxnMarkOf(PageNo);
     Exit;
   end;
@@ -1377,10 +1382,8 @@ begin
      (PageHdr(PVdbPage(FPending[i].Data))^.Magic = VDB_PAGE_MAGIC) and
      (PageHdr(PVdbPage(FPending[i].Data))^.LSN < FStore.LSN) then
     PageHdr(PVdbPage(FPending[i].Data))^.LSN := FStore.LSN;
-  { Cerceveden tahliye aninda CRC BAYAT olabilir (sayfa henuz
-    muhurlenmemis). Pending imaji sonradan OnMiss ile okunup
-    dogrulanacagi icin burada muhurle. }
-  PageSeal(PVdbPage(FPending[i].Data));
+  { Cerceveden tahliye aninda CRC BAYAT olabilir; pending surec ici
+    tampondur, muhurleme WAL AppendFrame / Flush asamasinda yapilir. }
   Inc(FPendingCount);
   FPendingIdx.AddOrSetValue(PageNo, i);
 end;
@@ -1552,10 +1555,11 @@ begin
 end;
 
 procedure TVdbPageEngine.BatchGetFlat(const Keys: array of QWord;
-  out Buf: TBytes; var Offs: array of Integer; var Lens: array of Integer);
+  var Buf: TBytes; var Offs: array of Integer; var Lens: array of Integer;
+  var HintPages: array of LongWord; var HintSlots: array of Integer);
 begin
   EnsureUsable;
-  FHeap.BatchGetFlat(Keys, Buf, Offs, Lens);
+  FHeap.BatchGetFlat(Keys, Buf, Offs, Lens, HintPages, HintSlots);
 end;
 
 procedure TVdbPageEngine.BatchDeleteWithOld(const Keys: array of QWord;
@@ -1582,14 +1586,15 @@ procedure TVdbPageEngine.BatchPutWithOld(const Keys: array of QWord;
   const DataPtrs: array of PByte; const DataLens: array of Integer;
   var Done: array of Boolean; var Inserted: array of Boolean;
   var OldBuf: TBytes; var OldUsed: Integer;
-  var OldOffs: array of Integer; var OldLens: array of Integer);
+  var OldOffs: array of Integer; var OldLens: array of Integer;
+  const HintPages: array of LongWord; const HintSlots: array of Integer);
 var
   i: Integer;
   any: Boolean;
 begin
   RequireWritable;
   FHeap.BatchPutWithOld(Keys, DataPtrs, DataLens, Done, Inserted, OldBuf,
-    OldUsed, OldOffs, OldLens);
+    OldUsed, OldOffs, OldLens, HintPages, HintSlots);
   any := False;
   for i := 0 to High(Done) do
     if Done[i] then

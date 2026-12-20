@@ -94,7 +94,7 @@ function PageCrcCalc(P: PVdbPage): LongWord;
 { --- okuma --- }
 function PageTypeOf(P: PVdbPage): Byte;
 function PageNoOf(P: PVdbPage): LongWord;
-function PageSlotCount(P: PVdbPage): Integer;
+function PageSlotCount(P: PVdbPage): Integer; inline;
 function PageLiveCount(P: PVdbPage): Integer;
 function PageFragBytes(P: PVdbPage): Integer;
 { Yeni bir hucre icin kullanilabilir bayt (sikistirma olmadan). }
@@ -105,7 +105,7 @@ function PageSlotIsLive(P: PVdbPage; Slot: Integer): Boolean;
 
 { Hucreyi sayfa icinde gosterir (kopyalamaz). }
 function PageGetCell(P: PVdbPage; Slot: Integer; out Data: PByte;
-  out Len: Integer): Boolean;
+  out Len: Integer): Boolean; inline;
 
 { --- yazma --- }
 { Bos slot varsa onu kullanir, yoksa slot dizinini buyutur.
@@ -124,7 +124,7 @@ function PageInsertKV(P: PVdbPage; Key: QWord; Data: PByte; DataLen: Integer;
 function PageUpdateCell(P: PVdbPage; Slot: Integer; const Data; Len: Integer;
   out NewSlot: Integer): Boolean;
 
-function PageDeleteCell(P: PVdbPage; Slot: Integer): Boolean;
+function PageDeleteCell(P: PVdbPage; Slot: Integer): Boolean; inline;
 
 { Olu baytlari temizler, slot dizinini sikistirir. Crc tazelenir. }
 function PageCompact(P: PVdbPage): Boolean;
@@ -204,8 +204,9 @@ end;
 function PageCheckStruct(P: PVdbPage; out Err: string): Boolean;
 var
   H: PVdbPageHdr;
-  i, j, n, off, len, maxSlots, gapEnd: Integer;
-  used: array[0..VDB_PAGE_SIZE - 1] of Boolean;
+  i, j, n, off, len, maxSlots, gapEnd, e, bit, lw: Integer;
+  used: array[0..(VDB_PAGE_SIZE div 64) - 1] of QWord;
+  mask, x: QWord;
   s: PVdbPageSlot;
 begin
   Result := False;
@@ -277,14 +278,35 @@ begin
       Err := Format('slot %d sinir disi: off=%d len=%d', [i, off, len]);
       Exit;
     end;
-    for j := off to off + len - 1 do
+    { Bit haritasi: hucre araliklarini 64 bitlik kelimeler halinde isaretle;
+      eski bayt-bayt Boolean dizi (4 KB doldurma + her bayt icin dongu) her
+      sayfa dogrulamasinda pahaliydi. Ilk cakisan bayt ayni sirayla raporlanir. }
+    j := off;
+    e := off + len;
+    while j < e do
     begin
-      if used[j] then
+      bit := j and 63;
+      lw := e - j;
+      if lw > 64 - bit then lw := 64 - bit;
+      if lw >= 64 then
+        mask := High(QWord)
+      else
+        mask := ((QWord(1) shl lw) - 1) shl bit;
+      x := used[j shr 6] and mask;
+      if x <> 0 then
       begin
-        Err := Format('slot %d hucreleri cakisiyor (bayt %d)', [i, j]);
+        bit := 0;
+        while (x and 1) = 0 do
+        begin
+          x := x shr 1;
+          Inc(bit);
+        end;
+        Err := Format('slot %d hucreleri cakisiyor (bayt %d)',
+          [i, ((j shr 6) shl 6) + bit]);
         Exit;
       end;
-      used[j] := True;
+      used[j shr 6] := used[j shr 6] or mask;
+      Inc(j, lw);
     end;
   end;
   Result := True;
@@ -311,7 +333,7 @@ begin
   Result := PageHdr(P)^.PageNo;
 end;
 
-function PageSlotCount(P: PVdbPage): Integer;
+function PageSlotCount(P: PVdbPage): Integer; inline;
 begin
   Result := PageHdr(P)^.SlotCount;
 end;
@@ -348,7 +370,7 @@ begin
 end;
 
 function PageGetCell(P: PVdbPage; Slot: Integer; out Data: PByte;
-  out Len: Integer): Boolean;
+  out Len: Integer): Boolean; inline;
 var
   s: PVdbPageSlot;
 begin
@@ -584,7 +606,7 @@ begin
   Result := True;
 end;
 
-function PageDeleteCell(P: PVdbPage; Slot: Integer): Boolean;
+function PageDeleteCell(P: PVdbPage; Slot: Integer): Boolean; inline;
 var
   H: PVdbPageHdr;
   s: PVdbPageSlot;

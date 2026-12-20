@@ -947,6 +947,11 @@ type
       <lit>/'<val>' '?'/'$N' yer tutucusu olabilir; deger AParams'tan alinir. }
     function ExecFastPointUpdate(const Sql: string;
       const AParams: TStrArray; out Res: TSqlResult): Boolean;
+    { SKILL25: basit islem denetim hizli seridi (`BEGIN [TRANSACTION|WORK]`,
+      `COMMIT [TRANSACTION|WORK]`, `ROLLBACK [TRANSACTION|WORK]`). Yalniz
+      birebir bu bicimleri tanir; fazladan ek/savepoint/parametre -> False
+      ve genel yol calisir. ExecTx ile ayni cagri dizisini uygular. }
+    function ExecFastTx(const Sql: string; out Res: TSqlResult): Boolean;
   end;
 
   { SKILL6 04: gercek satir imleci (cursor).
@@ -22300,10 +22305,13 @@ var
   n, p: Integer;
   phUsed: Integer;
   phNumbered: Boolean;
-  tbl, pkCol, pkVal: string;
+  tbl, pkCol, pkVal, litA, litB: string;
   td: TTableDef;
   // P-147: hizli yol kendi write-set'ini on-okumadan ONCE acar.
   ownBatch: Boolean;
+  rangeDel: Boolean;
+  lo, hi: Int64;
+  fDel: Integer;
 
   procedure SkipWs;
   begin
@@ -22355,17 +22363,33 @@ begin
   p := 1;
   phUsed := 0;
   phNumbered := False;
+  rangeDel := False;
+  lo := 0;
+  hi := 0;
 
-  // 1. DELETE FROM <table> WHERE <pk> = <val>
+  // 1. DELETE FROM <table> WHERE <pk> = <val> | <pk> BETWEEN <lo> AND <hi>
   if not MatchKw('DELETE') then Exit;
   if not MatchKw('FROM') then Exit;
   if not ReadIdent(tbl) then Exit;
   if not MatchKw('WHERE') then Exit;
   if not ReadIdent(pkCol) then Exit;
   SkipWs;
-  if (p > n) or (Sql[p] <> '=') then Exit;
-  Inc(p);
-  if not ReadLit(pkVal) then Exit;
+  if (p <= n) and (Sql[p] = '=') then
+  begin
+    Inc(p);
+    if not ReadLit(pkVal) then Exit;
+  end
+  else if MatchKw('BETWEEN') then
+  begin
+    rangeDel := True;
+    if not ReadLit(litA) then Exit;
+    if not VDbParseInt(litA, lo) then Exit;
+    if not MatchKw('AND') then Exit;
+    if not ReadLit(litB) then Exit;
+    if not VDbParseInt(litB, hi) then Exit;
+  end
+  else
+    Exit;
   // Fail-closed: yer tutucu kullanimi parametre sayisiyla birebir olmali.
   if phUsed <> Length(AParams) then Exit;
 
@@ -22389,6 +22413,39 @@ begin
 
   // R-18: genel yolun cagirdigi AYNI metot, AYNI sira.
   FT.RequirePriv(tbl, Ord(pkDelete));
+
+  if rangeDel then
+  begin
+    // Genel yoldaki H29 hizli silme ile ayni gardlar: indeks/FK/cocuk FK
+    // olmayan, tetikleyici/RLS/probe disi PK INT araligi.
+    if Assigned(VdbDmlProbe) then Exit;
+    if not FT.CanFastPkRangeDelete(tbl) then Exit;
+    ownBatch := not FT.Backend.InBatch;
+    if ownBatch then FT.BeginBatch;
+    try
+      if not FT.FastDeletePkRange(tbl, lo, hi, fDel) then
+      begin
+        if ownBatch then FT.AbortBatch;
+        Exit;
+      end;
+      if ownBatch then
+      begin
+        if fDel > 0 then FT.CommitBatch else FT.AbortBatch;
+      end;
+    except
+      if ownBatch then
+        try FT.AbortBatch; except end;
+      raise;
+    end;
+    Res.Affected := fDel;
+    Res.LastTable := tbl;
+    Res.Msg := 'OK';
+    Res.PlanUsed := 'range_delete';
+    SetLength(Res.Fields, 0);
+    SetLength(Res.Rows, 0);
+    Result := True;
+    Exit;
+  end;
 
   { P-147: nokta DELETE'in on-okumasi FT.Delete ICINDE yapilir. Batch
     onceden acilmazsa ReadRow okuma kumesine girmez ve araya giren
@@ -22432,12 +22489,23 @@ var
   n, p, i, j, ci: Integer;
   phUsed: Integer;
   phNumbered: Boolean;
-  tbl, pkCol, pkVal, s: string;
+  tbl, pkCol, pkVal, s, litA, litB, refCol: string;
   setCols, setVals, oldVals, newVals: TStrArray;
+  setRefCols: TStrArray;
+  setOps: array of Char;
+  setOperands: array of Int64;
+  setExprUsed: array of Boolean;
   nset: Integer;
   td: TTableDef;
   // P-147: hizli yol kendi write-set'ini on-okumadan ONCE acar.
   ownBatch: Boolean;
+  rangeUpd: Boolean;
+  lo, hi, operand: Int64;
+  fUpd: Integer;
+  opCh: Char;
+  setMode: Boolean;
+  saveP: Integer;
+  exprHere: Boolean;
 
   procedure SkipWs;
   begin
@@ -22490,37 +22558,85 @@ begin
   phUsed := 0;
   phNumbered := False;
   nset := 0;
+  rangeUpd := False;
+  lo := 0;
+  hi := 0;
 
   // 1. UPDATE <table> SET
   if not MatchKw('UPDATE') then Exit;
   if not ReadIdent(tbl) then Exit;
   if not MatchKw('SET') then Exit;
 
-  // 2. SET <col> = <lit> [, <col> = <lit>]...
-  //    col adi ve literal AYRI okunur (asagidaki eslesme boyle dogru).
+  // 2. SET <col> = <lit> | <col> = <col> <op> <lit> [, ...]
+  //    (aralik hizli yolu yalniz tek atama kabul eder)
   repeat
     if not ReadIdent(s) then Exit;
     SetLength(setCols, nset + 1);
     setCols[nset] := s;
+    SetLength(setVals, nset + 1);
+    SetLength(setRefCols, nset + 1);
+    SetLength(setOps, nset + 1);
+    SetLength(setOperands, nset + 1);
+    SetLength(setExprUsed, nset + 1);
+    setVals[nset] := '';
+    setRefCols[nset] := '';
+    setOps[nset] := '=';
+    setOperands[nset] := 0;
+    setExprUsed[nset] := False;
     SkipWs;
     if (p > n) or (Sql[p] <> '=') then Exit;   // :=, ==, >= vb. serit disi
     Inc(p);
-    if not ReadLit(s) then Exit;               // ifade/fonksiyon -> genel yol
-    SetLength(setVals, nset + 1);
-    setVals[nset] := s;
+    saveP := p;
+    exprHere := False;
+    if ReadIdent(refCol) then
+    begin
+      SkipWs;
+      if (p <= n) and (Sql[p] in ['+', '-', '*', '/', '%']) then
+      begin
+        opCh := Sql[p];
+        Inc(p);
+        if not ReadLit(s) then Exit;
+        if not VDbParseInt(s, operand) then Exit;
+        setRefCols[nset] := refCol;
+        setOps[nset] := opCh;
+        setOperands[nset] := operand;
+        setExprUsed[nset] := True;
+        setVals[nset] := s;
+        exprHere := True;
+      end;
+    end;
+    if not exprHere then
+    begin
+      p := saveP;
+      if not ReadLit(s) then Exit;             // ifade/fonksiyon -> genel yol
+      setVals[nset] := s;
+    end;
     Inc(nset);
     SkipWs;
     if (p <= n) and (Sql[p] = ',') then begin Inc(p); Continue; end;
     Break;
   until False;
 
-  // 3. WHERE <pk_col> = <val>
+  // 3. WHERE <pk_col> = <val> | <pk_col> BETWEEN <lo> AND <hi>
   if not MatchKw('WHERE') then Exit;
   if not ReadIdent(pkCol) then Exit;
   SkipWs;
-  if (p > n) or (Sql[p] <> '=') then Exit;
-  Inc(p);
-  if not ReadLit(pkVal) then Exit;
+  if (p <= n) and (Sql[p] = '=') then
+  begin
+    Inc(p);
+    if not ReadLit(pkVal) then Exit;
+  end
+  else if MatchKw('BETWEEN') then
+  begin
+    rangeUpd := True;
+    if not ReadLit(litA) then Exit;
+    if not VDbParseInt(litA, lo) then Exit;
+    if not MatchKw('AND') then Exit;
+    if not ReadLit(litB) then Exit;
+    if not VDbParseInt(litB, hi) then Exit;
+  end
+  else
+    Exit;
   // Fail-closed: yer tutucu kullanimi parametre sayisiyla birebir olmali.
   if phUsed <> Length(AParams) then Exit;
 
@@ -22558,6 +22674,57 @@ begin
 
   // R-18: genel yolun cagirdigi AYNI metot, AYNI sira.
   FT.RequirePriv(tbl, Ord(pkUpdate));
+
+  if rangeUpd then
+  begin
+    // Genel yoldaki PK BETWEEN UPDATE hizli yolu ile ayni gardlar.
+    if Assigned(VdbDmlProbe) then Exit;
+    if nset <> 1 then Exit;
+    if (ci < 0) or (ci > High(td.Cols)) or (td.Cols[ci].Ctype <> VCT_INT) then Exit;
+    if setExprUsed[0] then
+    begin
+      if VDbNorm(setRefCols[0]) <> VDbNorm(setCols[0]) then Exit;
+      setMode := False;
+      opCh := setOps[0];
+      operand := setOperands[0];
+    end
+    else
+    begin
+      if not VDbParseInt(setVals[0], operand) then Exit;
+      setMode := True;
+      opCh := '=';
+    end;
+    if not FT.CanFastPkRangeDelete(tbl) then Exit;
+    ownBatch := not FT.Backend.InBatch;
+    if ownBatch then FT.BeginBatch;
+    try
+      if not FT.FastUpdatePkRange(tbl, lo, hi, ci, setMode, opCh, operand, fUpd) then
+      begin
+        if ownBatch then FT.AbortBatch;
+        Exit;
+      end;
+      if ownBatch then
+      begin
+        if fUpd > 0 then FT.CommitBatch else FT.AbortBatch;
+      end;
+    except
+      if ownBatch then
+        try FT.AbortBatch; except end;
+      raise;
+    end;
+    Res.Affected := fUpd;
+    Res.LastTable := tbl;
+    Res.Msg := 'OK';
+    Res.PlanUsed := 'range_update';
+    SetLength(Res.Fields, 0);
+    SetLength(Res.Rows, 0);
+    Result := True;
+    Exit;
+  end;
+
+  // Nokta yolu yalniz literal SET destekler; ifade formu genel yola kalir.
+  for i := 0 to nset - 1 do
+    if setExprUsed[i] then Exit;
 
   { P-147: nokta UPDATE'in ReadRow'u write-set ACIKKEN yapilmalidir;
     aksi halde okuma kumesine girmez (araya giren yabanci commit sessiz
@@ -25075,6 +25242,50 @@ end;
 { ------------------------------------------------------------
   TX Handler
   //---------------------------------------------------------- }
+function TVSqlExecutor.ExecFastTx(const Sql: string;
+  out Res: TSqlResult): Boolean;
+var
+  n, p, st: Integer;
+  kw, opt: string;
+begin
+  Result := False;
+  n := Length(Sql);
+  p := 1;
+  while (p <= n) and (Sql[p] in [' ', #9, #10, #13]) do Inc(p);
+  st := p;
+  while (p <= n) and (Sql[p] in ['A'..'Z', 'a'..'z']) do Inc(p);
+  if p = st then Exit;
+  kw := UpperCase(Copy(Sql, st, p - st));
+  while (p <= n) and (Sql[p] in [' ', #9, #10, #13]) do Inc(p);
+  st := p;
+  while (p <= n) and (Sql[p] in ['A'..'Z', 'a'..'z']) do Inc(p);
+  opt := UpperCase(Copy(Sql, st, p - st));
+  while (p <= n) and (Sql[p] in [' ', #9, #10, #13]) do Inc(p);
+  if p <= n then Exit;
+  if (opt <> '') and (opt <> 'TRANSACTION') and (opt <> 'WORK') then Exit;
+  if kw = 'BEGIN' then
+  begin
+    if FT.Backend <> nil then
+      FT.Backend.SetTxIsolation(FIsolation = ilSerializable);
+    FT.BeginBatch;
+  end
+  else if kw = 'COMMIT' then
+  begin
+    FT.CommitBatch;
+    FT.UnlockRows(FSessionId);
+  end
+  else if kw = 'ROLLBACK' then
+  begin
+    FT.AbortBatch;
+    FT.UnlockRows(FSessionId);
+  end
+  else
+    Exit;
+  Res.Affected := 0;
+  Res.Msg := 'OK';
+  Result := True;
+end;
+
 procedure TVSqlExecutor.ExecTx(Stmt: TSqlTxStmt; out Res: TSqlResult);
 begin
   case Stmt.Kind of

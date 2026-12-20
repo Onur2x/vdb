@@ -398,6 +398,8 @@ type
         FlatKeys: array of QWord;
         FlatValOff: array of Integer;
         FlatValLen: array of Integer;
+        FlatHintPage: array of LongWord;
+        FlatHintSlot: array of Integer;
         { F-45 (SKILL6 01): bu YAZMA KUMESI icin SERIALIZABLE dogrulamasi.
           BeginBatch'te oturumun bekleyen bayragindan kopyalanir; commit
           aninda YALNIZ bu kume okunur. Ayni backend'i paylasan diger
@@ -1061,10 +1063,12 @@ type
     procedure BatchDeleteKeys(const Keys: array of QWord; out ADeleted: Integer);
     procedure BatchDeleteExistingKeys(const Keys: array of QWord;
       out ADeleted: Integer);
-    procedure BatchGetFlat(const Keys: array of QWord; out Buf: TBytes;
-      out Offs: array of Integer; out Lens: array of Integer);
-    procedure BatchPutFlat(const Keys: array of QWord; const Buf: TBytes;
-      const Offs: array of Integer; const Lens: array of Integer);
+    procedure BatchGetFlat(const Keys: array of QWord; var Buf: TBytes;
+      out Offs: array of Integer; out Lens: array of Integer;
+      out HintPages: array of LongWord; out HintSlots: array of Integer);
+    procedure BatchPutFlat(const Keys: array of QWord; var Buf: TBytes;
+      const Offs: array of Integer; const Lens: array of Integer;
+      const HintPages: array of LongWord; const HintSlots: array of Integer);
     { R-06: kilit teshisi (IVdbDiagHost). Salt okunur; kilit almaz. }
     procedure DiagLockInfo(out AInfo: TVdbDiagLockInfo);
     { P-150 B-4: YALNIZ testler icin ariza enjeksiyonu. N > 0 ise
@@ -2619,6 +2623,8 @@ begin
   S.FlatActive := False;
   S.FlatPut := False;
   S.FlatN := 0;
+  SetLength(S.FlatHintPage, 0);
+  SetLength(S.FlatHintSlot, 0);
 end;
 
 function TVdbBackendV3.CanStartFlat(S: TWriteSet): Boolean;
@@ -3039,6 +3045,8 @@ var
   {$ENDIF}
   { SKILL25: page-local toplu uygulama (yalniz hizli DML kumeleri). }
   fastGo, anyPutFail: Boolean;
+  tagOn, haveScopeTag: Boolean;
+  lastScopeTag: Integer;
   cnt, putN, delN, fj, flatN: Integer;
   putKeys, delKeys: array of QWord;
   putPtrs: array of PByte;
@@ -3162,6 +3170,8 @@ begin
     cnt := s.FlatN;
     if s.FlatPut then
     begin
+      if s.ValLen > Length(applyOld) then
+        SetLength(applyOld, s.ValLen + 256);
       SetLength(putPtrs, cnt);
       SetLength(putLens, cnt);
       SetLength(putDone, cnt);
@@ -3180,7 +3190,8 @@ begin
       apt := APQpc;
 {$ENDIF}
       FEng.BatchPutWithOld(s.FlatKeys, putPtrs, putLens, putDone, putIns,
-        applyOld, applyOldUsed, putOldOffs, putOldLens);
+        applyOld, applyOldUsed, putOldOffs, putOldLens,
+        s.FlatHintPage, s.FlatHintSlot);
 {$IFDEF APPLPROF}
       APIns := APIns + (APQpc - apt);
 {$ENDIF}
@@ -3210,6 +3221,7 @@ begin
 {$IFDEF APPLPROF}
       apt := APQpc;
 {$ENDIF}
+      tagOn := FTagCountsValid;
       for i := 0 to cnt - 1 do
       begin
         if not putDone[i] then Continue;
@@ -3228,7 +3240,7 @@ begin
         if putIns[i] then
         begin
           newTag := -1;
-          if vlen > 0 then
+          if tagOn and (vlen > 0) then
           begin
             newTag := TagOf(vptr, vlen);
             AddScopeTag(newTag);
@@ -3245,12 +3257,13 @@ begin
         end
         else
         begin
-          oldTag := -2;
-          if (vlen > 0) and (oldLen > 0) then
+          oldTag := -1;
+          if tagOn then oldTag := -2;
+          if tagOn and (vlen > 0) and (oldLen > 0) then
             oldTag := TagOf(oldPtr, oldLen);
-          AddScopeTag(oldTag);
+          if tagOn then AddScopeTag(oldTag);
           newTag := -1;
-          if vlen > 0 then
+          if tagOn and (vlen > 0) then
           begin
             newTag := TagOf(vptr, vlen);
             AddScopeTag(newTag);
@@ -3302,6 +3315,8 @@ begin
     end
     else
     begin
+      if cnt * 24 + 256 > Length(applyOld) then
+        SetLength(applyOld, cnt * 24 + 256);
       SetLength(delDone, cnt);
       SetLength(delOldOffs, cnt);
       SetLength(delOldLens, cnt);
@@ -3314,6 +3329,9 @@ begin
       APIns := APIns + (APQpc - apt);
       apt := APQpc;
 {$ENDIF}
+      tagOn := FTagCountsValid;
+      haveScopeTag := False;
+      lastScopeTag := 0;
       for i := 0 to cnt - 1 do
       begin
         if not delDone[i] then Continue;
@@ -3328,11 +3346,20 @@ begin
           oldLen := 0;
         end;
         oldTag := -1;
-        if oldLen > 0 then
+        if tagOn and (oldLen > 0) then
         begin
-          oldTag := TagOf(oldPtr, oldLen);
-          AddScopeTag(oldTag);
-          TagAdd(oldTag, -1);
+          if Assigned(FRowTag) then oldTag := FRowTag(oldPtr, oldLen)
+          else oldTag := -1;
+          if (not haveScopeTag) or (oldTag <> lastScopeTag) then
+          begin
+            AddScopeTag(oldTag);
+            lastScopeTag := oldTag;
+            haveScopeTag := True;
+          end;
+          if FInApply and FApplyTagRunOn and (FApplyTagRun = oldTag) then
+            FApplyTagRunCnt := FApplyTagRunCnt - 1
+          else
+            TagAdd(oldTag, -1);
         end;
         if uUseHeap then u := @uHeap[uN] else u := @uInline[uN];
         u^.Key := key;
@@ -3422,7 +3449,8 @@ begin
       apt := APQpc;
 {$ENDIF}
       FEng.BatchPutWithOld(putKeys, putPtrs, putLens, putDone, putIns,
-        applyOld, applyOldUsed, putOldOffs, putOldLens);
+        applyOld, applyOldUsed, putOldOffs, putOldLens, s.FlatHintPage,
+        s.FlatHintSlot);
 {$IFDEF APPLPROF}
       APIns := APIns + (APQpc - apt);
 {$ENDIF}
@@ -3760,6 +3788,8 @@ begin
   s.FlatActive := False;
   s.FlatPut := False;
   s.FlatN := 0;
+  SetLength(s.FlatHintPage, 0);
+  SetLength(s.FlatHintSlot, 0);
   s.ValLen := 0;   // P-38: ValBuf kapasitesi korunur, icerik bosaltildi
   FDirty := True;
 end;
@@ -4329,7 +4359,8 @@ begin
 end;
 
 procedure TVdbBackendV3.BatchGetFlat(const Keys: array of QWord;
-  out Buf: TBytes; out Offs: array of Integer; out Lens: array of Integer);
+  var Buf: TBytes; out Offs: array of Integer; out Lens: array of Integer;
+  out HintPages: array of LongWord; out HintSlots: array of Integer);
 var
   n, i, idx, total, ln: Integer;
   s: TWriteSet;
@@ -4338,11 +4369,12 @@ begin
   n := Length(Keys);
   Buf := nil;
   for i := 0 to n - 1 do
-    if i <= High(Offs) then
-    begin
-      Offs[i] := 0;
-      Lens[i] := -1;
-    end;
+  begin
+    if i <= High(Offs) then Offs[i] := 0;
+    if i <= High(Lens) then Lens[i] := -1;
+    if i <= High(HintPages) then HintPages[i] := 0;
+    if i <= High(HintSlots) then HintSlots[i] := -1;
+  end;
   if n = 0 then Exit;
   EnsureEngineUsable;
   s := OwnSet;
@@ -4379,7 +4411,7 @@ begin
     if (s <> nil) and s.FlatActive then MaterializeFlat(s);
     if (s = nil) or (s.Map.Count = 0) then
     begin
-      FEng.BatchGetFlat(Keys, Buf, Offs, Lens);
+      FEng.BatchGetFlat(Keys, Buf, Offs, Lens, HintPages, HintSlots);
       Exit;
     end;
     total := 0;
@@ -4394,7 +4426,7 @@ begin
         if ln > 0 then
         begin
           if total + ln > Length(Buf) then
-            SetLength(Buf, (total + ln) * 2 + 256);
+            SetLength(Buf, (total + ln) + ((total + ln) shr 3) + 256);
           Move(s.ValBuf[s.Recs[idx].ValOff], Buf[total], ln);
           Inc(total, ln);
         end;
@@ -4410,7 +4442,7 @@ begin
           if ln > 0 then
           begin
             if total + ln > Length(Buf) then
-              SetLength(Buf, (total + ln) * 2 + 256);
+              SetLength(Buf, (total + ln) + ((total + ln) shr 3) + 256);
             Move(v[0], Buf[total], ln);
             Inc(total, ln);
           end;
@@ -4423,7 +4455,8 @@ begin
 end;
 
 procedure TVdbBackendV3.BatchPutFlat(const Keys: array of QWord;
-  const Buf: TBytes; const Offs, Lens: array of Integer);
+  var Buf: TBytes; const Offs, Lens: array of Integer;
+  const HintPages: array of LongWord; const HintSlots: array of Integer);
 var
   s: TWriteSet;
   i, oldIdx, ln, needLen: Integer;
@@ -4449,29 +4482,29 @@ begin
   s.FastDml := True;
   if (Length(Keys) > 0) and CanStartFlat(s) then
   begin
-    { SKILL25: saf toplu guncelleme — degerler ValBuf'a, anahtarlar duz
-      diziye yazilir; Order/Recs/Map kurulmaz. BatchPutFlat cagiranlari
-      (FastUpdatePkRange) tekil PK verir. }
+    { SKILL25: saf toplu guncelleme. Cagiran tamponu (Buf) devralinir:
+      kopyalama ve ikinci bir ValBuf tahsisi yok; degerler Buf icindeki
+      Offs konumlarindan okunur. Buf cagiranda nil'lenir (sahiplik backend). }
     SetLength(s.FlatKeys, Length(Keys));
     SetLength(s.FlatValOff, Length(Keys));
     SetLength(s.FlatValLen, Length(Keys));
-    needLen := s.ValLen;
-    for i := 0 to High(Keys) do
-      if Lens[i] > 0 then Inc(needLen, Lens[i]);
-    if needLen > Length(s.ValBuf) then
-      SetLength(s.ValBuf, needLen * 2 + 256);
+    SetLength(s.FlatHintPage, Length(Keys));
+    SetLength(s.FlatHintSlot, Length(Keys));
     for i := 0 to High(Keys) do
     begin
       ln := Lens[i];
       s.FlatKeys[i] := Keys[i];
       s.FlatValLen[i] := ln;
-      s.FlatValOff[i] := s.ValLen;
-      if ln > 0 then
-      begin
-        Move(Buf[Offs[i]], s.ValBuf[s.ValLen], ln);
-        Inc(s.ValLen, ln);
-      end;
+      if ln > 0 then s.FlatValOff[i] := Offs[i]
+      else s.FlatValOff[i] := 0;
+      if i <= High(HintPages) then s.FlatHintPage[i] := HintPages[i]
+      else s.FlatHintPage[i] := 0;
+      if i <= High(HintSlots) then s.FlatHintSlot[i] := HintSlots[i]
+      else s.FlatHintSlot[i] := -1;
     end;
+    s.ValBuf := Buf;
+    Buf := nil;
+    s.ValLen := Length(s.ValBuf);
     s.FlatPut := True;
     s.FlatN := Length(Keys);
     s.FlatActive := True;
@@ -4487,7 +4520,7 @@ begin
   for i := 0 to High(Keys) do
     if Lens[i] > 0 then Inc(needLen, Lens[i]);
   if needLen > Length(s.ValBuf) then
-    SetLength(s.ValBuf, needLen * 2 + 256);
+    SetLength(s.ValBuf, needLen + (needLen shr 3) + 256);
   for i := 0 to High(Keys) do
   begin
     if doNote then
@@ -4502,7 +4535,7 @@ begin
     if ln > 0 then
     begin
       if s.ValLen + ln > Length(s.ValBuf) then
-        SetLength(s.ValBuf, (s.ValLen + ln) * 2 + 256);
+        SetLength(s.ValBuf, (s.ValLen + ln) + ((s.ValLen + ln) shr 3) + 256);
       Move(Buf[Offs[i]], s.ValBuf[s.ValLen], ln);
       Inc(s.ValLen, ln);
     end;
@@ -6580,6 +6613,8 @@ begin
     st.FlatActive := False;
     st.FlatPut := False;
     st.FlatN := 0;
+    SetLength(st.FlatHintPage, 0);
+    SetLength(st.FlatHintSlot, 0);
     st.ValLen := 0;
   end;
   { 1) Savepoint'ten sonra degisen anahtarlari o andaki haline dondur.

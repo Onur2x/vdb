@@ -4532,6 +4532,28 @@ begin
     end;
   end;
 
+  // SKILL25: basit BEGIN/COMMIT/ROLLBACK hizli seridi (parse/plan atlanir).
+  if (Length(Sql) >= 5) and
+     (Sql[1] in ['B', 'b', 'C', 'c', 'R', 'r']) then
+  begin
+    SlowMarkStart;
+    try
+      fastOk := FExecutor.ExecFastTx(Sql, Result);
+      if fastOk then
+      begin
+        FLastMs := ElapsedMs;
+        NoteSlow(Sql, FLastMs, Length(Result.Rows));
+        RecordCommand(Sql, FLastMs * 1000, 0);
+        Exit;
+      end;
+    except
+      FLastMs := ElapsedMs;
+      NoteSlow(Sql, FLastMs, Length(Result.Rows));
+      RecordCommand(Sql, FLastMs * 1000, 0);
+      raise;
+    end;
+  end;
+
   // DB yonetim komutlari TVSql uzerinde ozel dosya yonetimi gerektirir
   pTest := 1;
   if Tok(Sql, pTest, w1) then

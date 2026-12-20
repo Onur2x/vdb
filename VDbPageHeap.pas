@@ -66,6 +66,16 @@ type
     BytesPerKey: Double;
   end;
 
+  { SKILL25: toplu heap islemlerinde gecici (FPage,Slot) girdisi. Kalici
+    calisma dizisi olarak yeniden kullanilir; ikinci cagrida tahsis/sifirlama
+    ve sayfa hatasi yok. }
+  TBatchHeapItem = record
+    DirIdx: LongWord;
+    FPage: LongWord;
+    Slot: Word;
+    CallerIdx: Integer;
+  end;
+
   TVdbHeap = class
   public
     type
@@ -135,6 +145,19 @@ type
     { v3.32: sayfa tipi izi. 0=bilinmiyor, 1=HEAP, 2=OVF. FHeapPages/FOvfPages
       guncellemesi icin eski tip bilgisi. Open ve ReindexPages'te doldurulur. }
     FPageType: array of Byte;
+    FBatchItems: array of TBatchHeapItem;
+    { SKILL25: toplu aramada anahtarlari dizin kovasina gore siralar;
+      FDir uzerindeki rastgele erisimler ardisik hale gelir. }
+    FBatchOrder: array of LongWord;
+    FBatchTmp: array of LongWord;
+    FBatchStart: array of LongWord;
+    FBatchDir: array of LongWord;
+    FBatchPage: array of LongWord;
+    FBatchSlot: array of Word;
+    FBatchFound: array of Boolean;
+    FBatchOrderN: Integer;
+    procedure PrepareBatchOrder(const Keys: array of QWord);
+    function BatchDirFind(const Keys: array of QWord): Integer;
     function DirHash(K: QWord): LongWord;
     function DirFind(K: QWord; out Idx: LongWord): Boolean;
     procedure DirGrow;
@@ -216,8 +239,9 @@ type
       Semantik tek satirlik Get/DeleteWithOld/PutWithOld ile birebir ayni:
       silme/guncelleme eski degeri dondurur, sayfa bosalirsa freelist'e
       ayni kurallarla verilir, DirDelAt/PageMapAdd korunur. }
-    procedure BatchGetFlat(const Keys: array of QWord; out Buf: TBytes;
-      var Offs: array of Integer; var Lens: array of Integer);
+    procedure BatchGetFlat(const Keys: array of QWord; var Buf: TBytes;
+      var Offs: array of Integer; var Lens: array of Integer;
+      var HintPages: array of LongWord; var HintSlots: array of Integer);
     procedure BatchDeleteWithOld(const Keys: array of QWord;
       var Deleted: array of Boolean; var OldBuf: TBytes;
       var OldUsed: Integer; var OldOffs: array of Integer;
@@ -226,7 +250,8 @@ type
       const DataPtrs: array of PByte; const DataLens: array of Integer;
       var Done: array of Boolean; var Inserted: array of Boolean;
       var OldBuf: TBytes; var OldUsed: Integer;
-      var OldOffs: array of Integer; var OldLens: array of Integer);
+      var OldOffs: array of Integer; var OldLens: array of Integer;
+      const HintPages: array of LongWord; const HintSlots: array of Integer);
     function TryGet(Key: QWord; out Value: TBytes): Boolean;
     function Contains(Key: QWord): Boolean;
 
@@ -262,15 +287,6 @@ type
 {$ENDIF}
 
 implementation
-
-type
-  TBatchHeapItem = record
-    Key: QWord;
-    DirIdx: LongWord;
-    FPage: LongWord;
-    Slot: Word;
-    CallerIdx: Integer;
-  end;
 
 procedure SortBatchHeapItems(var A: array of TBatchHeapItem);
   function Less(const X, Y: TBatchHeapItem): Boolean; inline;
@@ -364,6 +380,237 @@ end;
 {$ENDIF}
 
 { ============================================================ bellek dizini }
+
+procedure TVdbHeap.PrepareBatchOrder(const Keys: array of QWord);
+const
+  RBITS = 9;
+  RMASK = (1 shl RBITS) - 1;
+var
+  n, i, cap, bits, passes, p, shift, d: Integer;
+  sum, t, pos, h, idx: LongWord;
+  src, dst: PLongWord;
+  cnt: array[0..RMASK + 1] of LongWord;
+begin
+  FBatchOrderN := 0;
+  n := Length(Keys);
+  cap := Integer(FCap);
+  if (n < 128) or (cap < 64) then Exit;
+  if Length(FBatchOrder) < n then SetLength(FBatchOrder, n);
+  if Length(FBatchTmp) < n then SetLength(FBatchTmp, n);
+  { FDir adres sirasina gore (hash'in alt bitleri) 9 bitlik tabanli radix
+    siralamasi: O(passes*(n+512)); 18 bitlik kapasite (100K+ satir) icin
+    2 gecis yeter; eski tam-cap sayim dizisi her partide yuz binlerce bos
+    goz geziyordu. }
+  bits := 0;
+  while (bits < 32) and ((LongWord(1) shl bits) < FCap) do Inc(bits);
+  passes := (bits + RBITS - 1) div RBITS;
+  if passes < 1 then passes := 1;
+  for i := 0 to n - 1 do FBatchOrder[i] := LongWord(i);
+  src := @FBatchOrder[0];
+  dst := @FBatchTmp[0];
+  for p := 0 to passes - 1 do
+  begin
+    shift := p * RBITS;
+    FillChar(cnt[0], SizeOf(cnt), 0);
+    for i := 0 to n - 1 do
+    begin
+      idx := src[i];
+      h := LongWord((Keys[idx] xor (Keys[idx] shr 32)) and $FFFFFFFF) *
+        LongWord(2654435761);
+      d := Integer((h shr shift) and RMASK);
+      Inc(cnt[d + 1]);
+    end;
+    sum := 0;
+    for d := 0 to RMASK do
+    begin
+      t := cnt[d + 1];
+      Inc(sum, t);
+      cnt[d + 1] := sum;
+    end;
+    for i := 0 to n - 1 do
+    begin
+      idx := src[i];
+      h := LongWord((Keys[idx] xor (Keys[idx] shr 32)) and $FFFFFFFF) *
+        LongWord(2654435761);
+      d := Integer((h shr shift) and RMASK);
+      pos := cnt[d];
+      dst[pos] := idx;
+      Inc(cnt[d]);
+    end;
+    if src = @FBatchOrder[0] then
+    begin
+      src := @FBatchTmp[0];
+      dst := @FBatchOrder[0];
+    end
+    else
+    begin
+      src := @FBatchOrder[0];
+      dst := @FBatchTmp[0];
+    end;
+  end;
+  if src <> @FBatchOrder[0] then
+    for i := 0 to n - 1 do FBatchOrder[i] := src[i];
+  FBatchOrderN := n;
+end;
+
+function TVdbHeap.BatchDirFind(const Keys: array of QWord): Integer;
+const
+  LANES = 32;
+var
+  n, i, j, cnt, l, activeCount: Integer;
+  didx, h, guard: LongWord;
+  k: QWord;
+  found: Boolean;
+  laneCaller: array[0..LANES - 1] of Integer;
+  laneH, laneGuard: array[0..LANES - 1] of LongWord;
+  laneKey: array[0..LANES - 1] of QWord;
+  laneActive, laneFound: array[0..LANES - 1] of Byte;
+  laneDidx, lanePage: array[0..LANES - 1] of LongWord;
+  laneSlot: array[0..LANES - 1] of Integer;
+  laneEntry: array[0..LANES - 1] of TDirEntry;
+begin
+  n := Length(Keys);
+  if Length(FBatchItems) < n then SetLength(FBatchItems, n);
+  PrepareBatchOrder(Keys);
+  if FBatchOrderN = n then
+  begin
+    if Length(FBatchDir) < n then
+    begin
+      SetLength(FBatchDir, n);
+      SetLength(FBatchPage, n);
+      SetLength(FBatchSlot, n);
+      SetLength(FBatchFound, n);
+    end;
+    FillChar(FBatchFound[0], n * SizeOf(Boolean), 0);
+    { 8 SERIDEN ARAMA: her turda 8 bagimsiz FDir okumasi once issue edilir
+      (bellek gecikmesi ust uste biner), sonra sonuclari islenir. Sonda
+      bulunan sayfa/slot laneEntry'den alinir; ikinci rastgele okuma yok. }
+    j := 0;
+    while j < n do
+    begin
+      activeCount := 0;
+      for l := 0 to LANES - 1 do
+      begin
+        laneActive[l] := 0;
+        laneFound[l] := 0;
+        laneDidx[l] := 0;
+        lanePage[l] := 0;
+        laneSlot[l] := -1;
+        if j + l < n then
+        begin
+          i := Integer(FBatchOrder[j + l]);
+          laneCaller[l] := i;
+          k := Keys[i];
+          laneKey[l] := k;
+          if FCap <> 0 then
+          begin
+            h := LongWord((k xor (k shr 32)) and $FFFFFFFF) * LongWord(2654435761);
+            laneH[l] := h and (FCap - 1);
+            laneGuard[l] := 0;
+            laneActive[l] := 1;
+            Inc(activeCount);
+          end;
+        end;
+      end;
+      while activeCount > 0 do
+      begin
+        for l := 0 to LANES - 1 do
+          if laneActive[l] <> 0 then
+            laneEntry[l] := FDir[laneH[l]];
+        for l := 0 to LANES - 1 do
+          if laneActive[l] <> 0 then
+          begin
+            if laneEntry[l].Used = 0 then
+            begin
+              laneActive[l] := 0;
+              Dec(activeCount);
+            end
+            else if (laneEntry[l].Used = 1) and
+                    (laneEntry[l].Key = laneKey[l]) then
+            begin
+              laneFound[l] := 1;
+              laneDidx[l] := laneH[l];
+              lanePage[l] := laneEntry[l].Loc.PageNo;
+              laneSlot[l] := laneEntry[l].Loc.Slot;
+              laneActive[l] := 0;
+              Dec(activeCount);
+            end
+            else
+            begin
+              laneH[l] := (laneH[l] + 1) and (FCap - 1);
+              Inc(laneGuard[l]);
+              if laneGuard[l] > FCap then
+              begin
+                FLastErr := Format('dizin arama dongusu (cap=%d, count=%d)',
+                  [FCap, FCount]);
+                laneActive[l] := 0;
+                Dec(activeCount);
+              end;
+            end;
+          end;
+      end;
+      for l := 0 to LANES - 1 do
+        if (j + l < n) and (laneFound[l] <> 0) then
+        begin
+          i := laneCaller[l];
+          FBatchFound[i] := True;
+          FBatchDir[i] := laneDidx[l];
+          FBatchPage[i] := lanePage[l];
+          FBatchSlot[i] := laneSlot[l];
+        end;
+      Inc(j, LANES);
+    end;
+    cnt := 0;
+    for i := 0 to n - 1 do
+      if FBatchFound[i] then
+      begin
+        FBatchItems[cnt].DirIdx := FBatchDir[i];
+        FBatchItems[cnt].FPage := FBatchPage[i];
+        FBatchItems[cnt].Slot := FBatchSlot[i];
+        FBatchItems[cnt].CallerIdx := i;
+        Inc(cnt);
+      end;
+    Exit(cnt);
+  end;
+  cnt := 0;
+  for i := 0 to n - 1 do
+  begin
+    k := Keys[i];
+    found := False;
+    didx := 0;
+    if FCap <> 0 then
+    begin
+      h := LongWord((k xor (k shr 32)) and $FFFFFFFF) * LongWord(2654435761);
+      h := h and (FCap - 1);
+      guard := 0;
+      while FDir[h].Used <> 0 do
+      begin
+        if (FDir[h].Used = 1) and (FDir[h].Key = k) then
+        begin
+          didx := h;
+          found := True;
+          Break;
+        end;
+        h := (h + 1) and (FCap - 1);
+        Inc(guard);
+        if guard > FCap then
+        begin
+          FLastErr := Format('dizin arama dongusu (cap=%d, count=%d)', [FCap, FCount]);
+          Break;
+        end;
+      end;
+    end;
+    if found then
+    begin
+      FBatchItems[cnt].DirIdx := didx;
+      FBatchItems[cnt].FPage := FDir[didx].Loc.PageNo;
+      FBatchItems[cnt].Slot := FDir[didx].Loc.Slot;
+      FBatchItems[cnt].CallerIdx := i;
+      Inc(cnt);
+    end;
+  end;
+  Result := cnt;
+end;
 
 function TVdbHeap.DirHash(K: QWord): LongWord;
 begin
@@ -1927,50 +2174,40 @@ begin
   Result := True;
 end;
 
-procedure TVdbHeap.BatchGetFlat(const Keys: array of QWord; out Buf: TBytes;
-  var Offs: array of Integer; var Lens: array of Integer);
+procedure TVdbHeap.BatchGetFlat(const Keys: array of QWord; var Buf: TBytes;
+  var Offs: array of Integer; var Lens: array of Integer;
+  var HintPages: array of LongWord; var HintSlots: array of Integer);
 var
-  n, i, m, k, cnt, dl, total, ovfN, ln, ci, fidx: Integer;
+  n, i, j, m, k, cnt, dl, total, ovfN, ln, ci, fidx: Integer;
   didx: LongWord;
   P: PVdbPage;
   d: PByte;
   ck: QWord;
   len, first, pno: LongWord;
-  items: array of TBatchHeapItem;
   ovfFirst: array of LongWord;
   ovfLen: array of Integer;
   ovfCaller: array of Integer;
   v: TBytes;
 begin
   n := Length(Keys);
-  Buf := nil;
   for i := 0 to n - 1 do
   begin
     if i <= High(Offs) then Offs[i] := 0;
     if i <= High(Lens) then Lens[i] := -1;
+    if i <= High(HintPages) then HintPages[i] := 0;
+    if i <= High(HintSlots) then HintSlots[i] := -1;
   end;
   if n = 0 then Exit;
-  SetLength(items, n);
-  cnt := 0;
-  for i := 0 to n - 1 do
-    if DirFind(Keys[i], didx) then
-    begin
-      items[cnt].Key := Keys[i];
-      items[cnt].DirIdx := didx;
-      items[cnt].FPage := FDir[didx].Loc.PageNo;
-      items[cnt].Slot := FDir[didx].Loc.Slot;
-      items[cnt].CallerIdx := i;
-      Inc(cnt);
-    end;
+  cnt := BatchDirFind(Keys);
   if cnt = 0 then Exit;
   if cnt > 1 then
   begin
     m := 1;
     while (m < cnt) and
-          ((items[m].FPage > items[m - 1].FPage) or
-           ((items[m].FPage = items[m - 1].FPage) and
-            (items[m].Slot >= items[m - 1].Slot))) do Inc(m);
-    if m < cnt then SortBatchHeapItems(items);
+          ((FBatchItems[m].FPage > FBatchItems[m - 1].FPage) or
+           ((FBatchItems[m].FPage = FBatchItems[m - 1].FPage) and
+            (FBatchItems[m].Slot >= FBatchItems[m - 1].Slot))) do Inc(m);
+    if m < cnt then SortBatchHeapItems(FBatchItems);
   end;
   total := 0;
   ovfN := 0;
@@ -1980,19 +2217,21 @@ begin
   i := 0;
   while i < cnt do
   begin
-    pno := items[i].FPage;
+    pno := FBatchItems[i].FPage;
     k := i;
-    while (k < cnt) and (items[k].FPage = pno) do Inc(k);
+    while (k < cnt) and (FBatchItems[k].FPage = pno) do Inc(k);
     if FStore.GetPageIdx(pno, P, fidx) then
     begin
       for m := i to k - 1 do
       begin
-        ci := items[m].CallerIdx;
-        if not PageGetCell(P, items[m].Slot, d, dl) then Continue;
+        ci := FBatchItems[m].CallerIdx;
+        if not PageGetCell(P, FBatchItems[m].Slot, d, dl) then Continue;
         if dl < VDB_CELL_HDR then Continue;
         Move(d^, ck, 8);
-        if ck <> items[m].Key then Continue;
+        if ck <> Keys[ci] then Continue;
         Move((d + 8)^, len, 4);
+        if ci <= High(HintPages) then HintPages[ci] := pno;
+        if ci <= High(HintSlots) then HintSlots[ci] := FBatchItems[m].Slot;
         if (len and VDB_OVF_FLAG) <> 0 then
         begin
           if (dl >= VDB_CELL_HDR + 4) and (ci <= High(Offs)) and
@@ -2015,7 +2254,7 @@ begin
         if len > LongWord(dl - VDB_CELL_HDR) then Continue;
         ln := Integer(len);
         if total + ln > Length(Buf) then
-          SetLength(Buf, (total + ln) * 2 + 256);
+          SetLength(Buf, (total + ln) + ((total + ln) shr 3) + 256);
         if ci <= High(Offs) then Offs[ci] := total;
         if ci <= High(Lens) then Lens[ci] := ln;
         if ln > 0 then Move((d + VDB_CELL_HDR)^, Buf[total], ln);
@@ -2033,7 +2272,7 @@ begin
     begin
       ln := Length(v);
       if total + ln > Length(Buf) then
-        SetLength(Buf, (total + ln) * 2 + 256);
+        SetLength(Buf, (total + ln) + ((total + ln) shr 3) + 256);
       if ci <= High(Offs) then Offs[ci] := total;
       if ci <= High(Lens) then Lens[ci] := ln;
       if ln > 0 then Move(v[0], Buf[total], ln);
@@ -2047,14 +2286,16 @@ procedure TVdbHeap.BatchDeleteWithOld(const Keys: array of QWord;
   var OldUsed: Integer; var OldOffs: array of Integer;
   var OldLens: array of Integer);
 var
-  n, i, m, k, cnt, dl, ci, ovfN, fidx, off, total: Integer;
+  n, i, j, m, k, cnt, dl, ci, ovfN, fidx, off, total: Integer;
   didx: LongWord;
   P: PVdbPage;
   d: PByte;
   ck, hk: QWord;
   len, pno: LongWord;
-  items: array of TBatchHeapItem;
   ovfCaller: array of Integer;
+{$IFDEF APPLPROF}
+  qInit, qFind, qSort: Int64;
+{$ENDIF}
   anyDel, empty, freed, dup: Boolean;
   v: TBytes;
   hKeys: array of QWord;
@@ -2065,7 +2306,7 @@ var
 {$IFDEF APPLPROF}
   t0, t1, t2, t3: Int64;
   nInline, nOvf, nDup: Integer;
-  q0, q1, accCell, accDir, accAfter, accClear: Int64;
+  q0, q1, qg, accCell, accLoad, accDir, accAfter, accClear, accFree: Int64;
 {$ENDIF}
 
   procedure AppendOld(ACi: Integer; ASrc: PByte; ALen: Integer);
@@ -2080,7 +2321,7 @@ var
     Inc(OldUsed, ALen);
     if OldUsed > Length(OldBuf) then
     begin
-      total := Length(OldBuf) * 2;
+      total := Length(OldBuf) + (Length(OldBuf) shr 3);
       if total < OldUsed then total := OldUsed;
       Inc(total, 256);
       SetLength(OldBuf, total);
@@ -2145,35 +2386,34 @@ begin
     if i <= High(OldLens) then OldLens[i] := 0;
   end;
   if n = 0 then Exit;
-  SetLength(items, n);
-  cnt := 0;
-  for i := 0 to n - 1 do
-    if DirFind(Keys[i], didx) then
-    begin
-      items[cnt].Key := Keys[i];
-      items[cnt].DirIdx := didx;
-      items[cnt].FPage := FDir[didx].Loc.PageNo;
-      items[cnt].Slot := FDir[didx].Loc.Slot;
-      items[cnt].CallerIdx := i;
-      Inc(cnt);
-    end;
+  if Length(FBatchItems) < n then SetLength(FBatchItems, n);
+{$IFDEF APPLPROF}
+  qInit := HPQpc;
+{$ENDIF}
+  cnt := BatchDirFind(Keys);
+{$IFDEF APPLPROF}
+  qFind := HPQpc;
+{$ENDIF}
   dup := False;
   if cnt > 1 then
   begin
     i := 1;
     while (i < cnt) and
-          ((items[i].FPage > items[i - 1].FPage) or
-           ((items[i].FPage = items[i - 1].FPage) and
-            (items[i].Slot >= items[i - 1].Slot))) do Inc(i);
-    if i < cnt then SortBatchHeapItems(items);
+          ((FBatchItems[i].FPage > FBatchItems[i - 1].FPage) or
+           ((FBatchItems[i].FPage = FBatchItems[i - 1].FPage) and
+            (FBatchItems[i].Slot >= FBatchItems[i - 1].Slot))) do Inc(i);
+    if i < cnt then SortBatchHeapItems(FBatchItems);
     for i := 1 to cnt - 1 do
-      if (items[i].FPage = items[i - 1].FPage) and
-         (items[i].Slot = items[i - 1].Slot) then
+      if (FBatchItems[i].FPage = FBatchItems[i - 1].FPage) and
+         (FBatchItems[i].Slot = FBatchItems[i - 1].Slot) then
       begin
         dup := True;
         Break;
       end;
   end;
+{$IFDEF APPLPROF}
+  qSort := HPQpc;
+{$ENDIF}
   if dup then
   begin
     for i := 0 to n - 1 do
@@ -2188,7 +2428,7 @@ begin
   if cnt = 0 then Exit;
   if cnt = 1 then
   begin
-    ci := items[0].CallerIdx;
+    ci := FBatchItems[0].CallerIdx;
     if DeleteWithOld(Keys[ci], v) then
     begin
       if Length(v) > 0 then AppendOld(ci, @v[0], Length(v)) else AppendOld(ci, nil, 0);
@@ -2203,28 +2443,32 @@ begin
   nInline := 0;
   nOvf := 0;
   nDup := 0;
-  accCell := 0; accDir := 0; accAfter := 0; accClear := 0;
+  accCell := 0; accDir := 0; accAfter := 0; accClear := 0; accFree := 0;
+  accLoad := 0;
 {$ENDIF}
   emptyN := 0;
   i := 0;
   while i < cnt do
   begin
-    pno := items[i].FPage;
+    pno := FBatchItems[i].FPage;
     k := i;
-    while (k < cnt) and (items[k].FPage = pno) do Inc(k);
+    while (k < cnt) and (FBatchItems[k].FPage = pno) do Inc(k);
 {$IFDEF APPLPROF}
     q0 := HPQpc;
 {$ENDIF}
     if FStore.GetPageIdx(pno, P, fidx) then
     begin
+{$IFDEF APPLPROF}
+      qg := HPQpc; accLoad := accLoad + (qg - q0);
+{$ENDIF}
       anyDel := False;
       for m := i to k - 1 do
       begin
-        ci := items[m].CallerIdx;
-        if not PageGetCell(P, items[m].Slot, d, dl) then Continue;
+        ci := FBatchItems[m].CallerIdx;
+        if not PageGetCell(P, FBatchItems[m].Slot, d, dl) then Continue;
         if dl < VDB_CELL_HDR then Continue;
         Move(d^, ck, 8);
-        if ck <> items[m].Key then Continue;
+        if ck <> Keys[ci] then Continue;
         Move((d + 8)^, len, 4);
         if (len and VDB_OVF_FLAG) <> 0 then
         begin
@@ -2235,7 +2479,7 @@ begin
           Continue;
         end;
         if len > LongWord(dl - VDB_CELL_HDR) then Continue;
-        if not PageDeleteCell(P, items[m].Slot) then Continue;
+        if not PageDeleteCell(P, FBatchItems[m].Slot) then Continue;
         AppendOld(ci, d + VDB_CELL_HDR, Integer(len));
         if ci <= High(Deleted) then Deleted[ci] := True;
         anyDel := True;
@@ -2254,44 +2498,70 @@ begin
         FStore.ReleaseIdx(fidx, False);
       end;
 {$IFDEF APPLPROF}
-      q1 := HPQpc; accCell := accCell + (q1 - q0);
+      q1 := HPQpc; accCell := accCell + (q1 - qg);
 {$ENDIF}
       if anyDel then
       begin
         { Toplu dizin kaldirma + ters harita suzgeci: anahtar basina
-          PageMapRemove lineer taramasi yok; sayfa basina tek gecis. }
+          PageMapRemove lineer taramasi yok; sayfa basina tek gecis.
+          Sayfa tamamen bosalip serbest birakilacaksa ters harita filtresi
+          gereksiz: sayac sifirlanir (PageMapAdd sayaci kullanir). }
 {$IFDEF APPLPROF}
         q0 := HPQpc;
 {$ENDIF}
-        HashSetInit(k - i);
-        for m := i to k - 1 do
+        if empty then
         begin
-          ci := items[m].CallerIdx;
-          if (ci <= High(Deleted)) and Deleted[ci] then
+          for m := i to k - 1 do
           begin
-            di := Integer(items[m].DirIdx);
-            if (di >= 0) and (di < Integer(FCap)) and (FDir[di].Used = 1) then
+            ci := FBatchItems[m].CallerIdx;
+            if (ci <= High(Deleted)) and Deleted[ci] then
             begin
-              FDir[di].Used := 2;
-              Dec(FCount);
-            end;
-            HashSetAdd(items[m].Key);
-          end;
-        end;
-        if pno < LongWord(Length(FPageKeyCount)) then
-        begin
-          nk := FPageKeyCount[pno];
-          m := 0;
-          for di := 0 to nk - 1 do
-          begin
-            hk := FPageKeys[pno][di];
-            if not HashSetHas(hk) then
-            begin
-              if m <> di then FPageKeys[pno][m] := hk;
-              Inc(m);
+              di := Integer(FBatchItems[m].DirIdx);
+              if (di >= 0) and (di < Integer(FCap)) and (FDir[di].Used = 1) then
+              begin
+                FDir[di].Used := 2;
+                Dec(FCount);
+              end;
             end;
           end;
-          FPageKeyCount[pno] := m;
+          if pno < LongWord(Length(FPageKeyCount)) then
+          begin
+            FPageKeyCount[pno] := 0;
+            if Length(FPageKeys[pno]) > 0 then SetLength(FPageKeys[pno], 0);
+          end;
+        end
+        else
+        begin
+          HashSetInit(k - i);
+          for m := i to k - 1 do
+          begin
+            ci := FBatchItems[m].CallerIdx;
+            if (ci <= High(Deleted)) and Deleted[ci] then
+            begin
+              di := Integer(FBatchItems[m].DirIdx);
+              if (di >= 0) and (di < Integer(FCap)) and (FDir[di].Used = 1) then
+              begin
+                FDir[di].Used := 2;
+                Dec(FCount);
+              end;
+              HashSetAdd(Keys[ci]);
+            end;
+          end;
+          if pno < LongWord(Length(FPageKeyCount)) then
+          begin
+            nk := FPageKeyCount[pno];
+            m := 0;
+            for di := 0 to nk - 1 do
+            begin
+              hk := FPageKeys[pno][di];
+              if not HashSetHas(hk) then
+              begin
+                if m <> di then FPageKeys[pno][m] := hk;
+                Inc(m);
+              end;
+            end;
+            FPageKeyCount[pno] := m;
+          end;
         end;
 {$IFDEF APPLPROF}
         q1 := HPQpc; accDir := accDir + (q1 - q0);
@@ -2335,7 +2605,7 @@ begin
         freed := True;
       end;
 {$IFDEF APPLPROF}
-    q1 := HPQpc; accAfter := accAfter + (q1 - q0);
+    q1 := HPQpc; accFree := q1 - q0; accAfter := accAfter + (q1 - q0);
 {$ENDIF}
   end;
 {$IFDEF APPLPROF}
@@ -2356,15 +2626,6 @@ begin
   end;
 {$IFDEF APPLPROF}
   t3 := HPQpc;
-  if n > 1000 then
-    WriteLn(Format('HBDEL n=%d cnt=%d inline=%d ovf=%d dup=%d res=%.0f page=%.0f defer=%.0f cell=%.0f dir=%.0f after=%.0f us',
-      [n, cnt, nInline, nOvf, nDup,
-       (t1 - t0) * 1000000 / HPQpf,
-       (t2 - t1) * 1000000 / HPQpf,
-       (t3 - t2) * 1000000 / HPQpf,
-       accCell * 1000000 / HPQpf,
-       accDir * 1000000 / HPQpf,
-       accAfter * 1000000 / HPQpf]));
 {$ENDIF}
 end;
 
@@ -2372,17 +2633,17 @@ procedure TVdbHeap.BatchPutWithOld(const Keys: array of QWord;
   const DataPtrs: array of PByte; const DataLens: array of Integer;
   var Done: array of Boolean; var Inserted: array of Boolean;
   var OldBuf: TBytes; var OldUsed: Integer;
-  var OldOffs: array of Integer; var OldLens: array of Integer);
+  var OldOffs: array of Integer; var OldLens: array of Integer;
+  const HintPages: array of LongWord; const HintSlots: array of Integer);
 var
-  n, i, m, k, cnt, dl, ci, ln, fidx, off, total: Integer;
+  n, i, j, m, k, cnt, dl, ci, ln, fidx, off, total: Integer;
   didx: LongWord;
   P: PVdbPage;
   d: PByte;
   ck: QWord;
   len, newLenField, pno: LongWord;
   oldLen: Integer;
-  items: array of TBatchHeapItem;
-  anyCh, dup: Boolean;
+  anyCh, dup, hintOK: Boolean;
   v: TBytes;
   ins: Boolean;
 {$IFDEF APPLPROF}
@@ -2400,7 +2661,7 @@ var
     Inc(OldUsed, ALen);
     if OldUsed > Length(OldBuf) then
     begin
-      total := Length(OldBuf) * 2;
+      total := Length(OldBuf) + (Length(OldBuf) shr 3);
       if total < OldUsed then total := OldUsed;
       Inc(total, 256);
       SetLength(OldBuf, total);
@@ -2421,30 +2682,43 @@ begin
     if i <= High(OldLens) then OldLens[i] := 0;
   end;
   if n = 0 then Exit;
-  SetLength(items, n);
-  cnt := 0;
-  for i := 0 to n - 1 do
-    if DirFind(Keys[i], didx) then
+  { Onbellekli konum ipuclari (BatchGetFlat'in dogruladigi sayfa/slot):
+    hepsi mevcutsa dizin aramasi atlanir; hucre anahtari asagida yine
+    dogrulanir, tutmayan/bayat ipucu satir-satir PutWithOld yedegine duser. }
+  hintOK := (Length(HintPages) >= n) and (Length(HintSlots) >= n);
+  if hintOK then
+    for i := 0 to n - 1 do
+      if HintPages[i] = 0 then
+      begin
+        hintOK := False;
+        Break;
+      end;
+  if hintOK then
+  begin
+    if Length(FBatchItems) < n then SetLength(FBatchItems, n);
+    cnt := n;
+    for i := 0 to n - 1 do
     begin
-      items[cnt].Key := Keys[i];
-      items[cnt].DirIdx := didx;
-      items[cnt].FPage := FDir[didx].Loc.PageNo;
-      items[cnt].Slot := FDir[didx].Loc.Slot;
-      items[cnt].CallerIdx := i;
-      Inc(cnt);
+      FBatchItems[i].DirIdx := 0;
+      FBatchItems[i].FPage := HintPages[i];
+      FBatchItems[i].Slot := HintSlots[i];
+      FBatchItems[i].CallerIdx := i;
     end;
+  end
+  else
+    cnt := BatchDirFind(Keys);
   dup := False;
   if cnt > 1 then
   begin
     i := 1;
     while (i < cnt) and
-          ((items[i].FPage > items[i - 1].FPage) or
-           ((items[i].FPage = items[i - 1].FPage) and
-            (items[i].Slot >= items[i - 1].Slot))) do Inc(i);
-    if i < cnt then SortBatchHeapItems(items);
+          ((FBatchItems[i].FPage > FBatchItems[i - 1].FPage) or
+           ((FBatchItems[i].FPage = FBatchItems[i - 1].FPage) and
+            (FBatchItems[i].Slot >= FBatchItems[i - 1].Slot))) do Inc(i);
+    if i < cnt then SortBatchHeapItems(FBatchItems);
     for i := 1 to cnt - 1 do
-      if (items[i].FPage = items[i - 1].FPage) and
-         (items[i].Slot = items[i - 1].Slot) then
+      if (FBatchItems[i].FPage = FBatchItems[i - 1].FPage) and
+         (FBatchItems[i].Slot = FBatchItems[i - 1].Slot) then
       begin
         dup := True;
         Break;
@@ -2481,17 +2755,17 @@ begin
     i := 0;
     while i < cnt do
     begin
-      pno := items[i].FPage;
+      pno := FBatchItems[i].FPage;
       k := i;
-      while (k < cnt) and (items[k].FPage = pno) do Inc(k);
+      while (k < cnt) and (FBatchItems[k].FPage = pno) do Inc(k);
       if FStore.GetPageIdx(pno, P, fidx) then
       begin
         anyCh := False;
         for m := i to k - 1 do
         begin
-          ci := items[m].CallerIdx;
+          ci := FBatchItems[m].CallerIdx;
           ln := DataLens[ci];
-          if not (PageGetCell(P, items[m].Slot, d, dl) and (dl >= VDB_CELL_HDR)) then
+          if not (PageGetCell(P, FBatchItems[m].Slot, d, dl) and (dl >= VDB_CELL_HDR)) then
           begin
 {$IFDEF APPLPROF}
             Inc(cNoCell);
@@ -2500,7 +2774,7 @@ begin
           else
           begin
             Move(d^, ck, 8);
-            if ck <> items[m].Key then
+            if ck <> Keys[ci] then
             begin
 {$IFDEF APPLPROF}
               Inc(cNoCell);
@@ -2560,12 +2834,6 @@ begin
   end;
 {$IFDEF APPLPROF}
   t3 := HPQpc;
-  if n > 1000 then
-    WriteLn(Format('HBPUT n=%d cnt=%d inline=%d fb=%d badCell=%d ovf=%d capFail=%d lenDiff=%d res=%.0f page=%.0f defer=%.0f us',
-      [n, cnt, nInline, nFallback, cNoCell, cOvf, cCapFail, cLenDiff,
-       (t1 - t0) * 1000000 / HPQpf,
-       (t2 - t1) * 1000000 / HPQpf,
-       (t3 - t2) * 1000000 / HPQpf]));
 {$ENDIF}
 end;
 

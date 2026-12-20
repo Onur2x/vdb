@@ -131,10 +131,12 @@ type
       aralik; ayni anahtar iki kez gelmez). }
     procedure BatchDeleteExistingKeys(const Keys: array of QWord;
       out ADeleted: Integer);
-    procedure BatchGetFlat(const Keys: array of QWord; out Buf: TBytes;
-      out Offs: array of Integer; out Lens: array of Integer);
-    procedure BatchPutFlat(const Keys: array of QWord; const Buf: TBytes;
-      const Offs: array of Integer; const Lens: array of Integer);
+    procedure BatchGetFlat(const Keys: array of QWord; var Buf: TBytes;
+      out Offs: array of Integer; out Lens: array of Integer;
+      out HintPages: array of LongWord; out HintSlots: array of Integer);
+    procedure BatchPutFlat(const Keys: array of QWord; var Buf: TBytes;
+      const Offs: array of Integer; const Lens: array of Integer;
+      const HintPages: array of LongWord; const HintSlots: array of Integer);
   end;
 
   { Motorun SQL katmanina sundugu tam yuzey. VDbTable'in bugun TVDb
