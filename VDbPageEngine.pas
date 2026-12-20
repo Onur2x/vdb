@@ -1354,11 +1354,19 @@ begin
     if (PageNo <> VDB_HDR_PAGE) and
        (PageHdr(PVdbPage(FPending[i].Data))^.Magic = VDB_PAGE_MAGIC) and
        (PageHdr(PVdbPage(FPending[i].Data))^.LSN < FStore.LSN) then
+    begin
       PageHdr(PVdbPage(FPending[i].Data))^.LSN := FStore.LSN;
-    { CRC burada hesaplanmaz: pending imaj yalniz surec ici tampondur.
-      OnMiss ile cerceveye dondugunde Trusted isaretlenir (dogrulama atlanir);
-      WAL'e yazarken AppendFrame, diske yazarken Flush PageSeal ile muhurler.
-      Tahliye yolunda 4 KB CRC (yaklasik 2 us/sayfa) bosa gidiyordu. }
+      { LSN yukseltildi: eski CRC artik basligi kapsamiyor. Pending normalde
+        muhurlenmeden tutulur; ancak WAL kurtarmasindan gelen muhurlu imaj
+        burada damga yukseltilince yeniden muhurlenmezse acilis taramasi
+        (Heap.Open) gibi acik PageVerify cagiran yollar CRC hatasi verir. }
+      PageSeal(PVdbPage(FPending[i].Data));
+    end;
+    { CRC burada normalde hesaplanmaz: pending imaj yalniz surec ici
+      tampondur. OnMiss ile cerceveye dondugunde Trusted isaretlenir
+      (dogrulama atlanir); WAL'e yazarken AppendFrame, diske yazarken Flush
+      PageSeal ile muhurler. Tahliye yolunda 4 KB CRC (yaklasik 2 us/sayfa)
+      bosa gidiyordu. }
     FPending[i].Mark := FStore.TxnMarkOf(PageNo);
     Exit;
   end;
@@ -1381,7 +1389,12 @@ begin
   if (PageNo <> VDB_HDR_PAGE) and
      (PageHdr(PVdbPage(FPending[i].Data))^.Magic = VDB_PAGE_MAGIC) and
      (PageHdr(PVdbPage(FPending[i].Data))^.LSN < FStore.LSN) then
+  begin
     PageHdr(PVdbPage(FPending[i].Data))^.LSN := FStore.LSN;
+    { Damga yukseltilince CRC tazelenir; aksi halde WAL kurtarmasindan gelen
+      muhurlu imajin CRC'si baslikla uyumsuz kalir (Heap.Open PageVerify). }
+    PageSeal(PVdbPage(FPending[i].Data));
+  end;
   { Cerceveden tahliye aninda CRC BAYAT olabilir; pending surec ici
     tampondur, muhurleme WAL AppendFrame / Flush asamasinda yapilir. }
   Inc(FPendingCount);

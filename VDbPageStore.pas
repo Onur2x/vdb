@@ -4305,8 +4305,9 @@ begin
     Inc(FTxnDirtyCount);
   end
   else FFrames[idx].TxnMark := 0;
-  { Pending imaj AddPending'de ayni surecte PageSeal edildi; diskten gelen
-    imajlarin aksine burada PageVerify CRC'si tekrar hesaplanmaz. FRoPages
+  { Pending imaj ayni surecte uretilmis surec ici tampondur; diskten gelen
+    imajlarin aksine burada PageVerify CRC'si tekrar hesaplanmaz (CRC
+    muhurleme WAL AppendFrame / Flush / InstallPage asamasindadir). FRoPages
     WAL imajidir, pending gibi guvenilir. }
   FFrames[idx].Trusted := fromPending;
   FFrames[idx].Ref := True;
