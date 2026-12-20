@@ -156,6 +156,13 @@ type
     FBatchSlot: array of Word;
     FBatchFound: array of Boolean;
     FBatchOrderN: Integer;
+    { SKILL25: toplu silmede dizin mezar taslari (Used=2) arama sirasinda
+      (kova adresine gore artan) toplanir; hucre silme dongusu sayfa sirasina
+      gore karisik olsa da dizin guncellemesi ardisik bellek erisimiyle
+      yapilir. }
+    FBatchMarkDir: array of LongWord;
+    FBatchMarkCaller: array of Integer;
+    FBatchMarkN: Integer;
     procedure PrepareBatchOrder(const Keys: array of QWord);
     function BatchDirFind(const Keys: array of QWord): Integer;
     function DirHash(K: QWord): LongWord;
@@ -470,6 +477,7 @@ var
   laneEntry: array[0..LANES - 1] of TDirEntry;
 begin
   n := Length(Keys);
+  FBatchMarkN := 0;
   if Length(FBatchItems) < n then SetLength(FBatchItems, n);
   PrepareBatchOrder(Keys);
   if FBatchOrderN = n then
@@ -557,6 +565,14 @@ begin
           FBatchDir[i] := laneDidx[l];
           FBatchPage[i] := lanePage[l];
           FBatchSlot[i] := laneSlot[l];
+          if FBatchMarkN >= Length(FBatchMarkDir) then
+          begin
+            SetLength(FBatchMarkDir, FBatchMarkN * 2 + 64);
+            SetLength(FBatchMarkCaller, FBatchMarkN * 2 + 64);
+          end;
+          FBatchMarkDir[FBatchMarkN] := laneDidx[l];
+          FBatchMarkCaller[FBatchMarkN] := i;
+          Inc(FBatchMarkN);
         end;
       Inc(j, LANES);
     end;
@@ -607,6 +623,14 @@ begin
       FBatchItems[cnt].Slot := FDir[didx].Loc.Slot;
       FBatchItems[cnt].CallerIdx := i;
       Inc(cnt);
+      if FBatchMarkN >= Length(FBatchMarkDir) then
+      begin
+        SetLength(FBatchMarkDir, FBatchMarkN * 2 + 64);
+        SetLength(FBatchMarkCaller, FBatchMarkN * 2 + 64);
+      end;
+      FBatchMarkDir[FBatchMarkN] := didx;
+      FBatchMarkCaller[FBatchMarkN] := i;
+      Inc(FBatchMarkN);
     end;
   end;
   Result := cnt;
@@ -2511,19 +2535,6 @@ begin
 {$ENDIF}
         if empty then
         begin
-          for m := i to k - 1 do
-          begin
-            ci := FBatchItems[m].CallerIdx;
-            if (ci <= High(Deleted)) and Deleted[ci] then
-            begin
-              di := Integer(FBatchItems[m].DirIdx);
-              if (di >= 0) and (di < Integer(FCap)) and (FDir[di].Used = 1) then
-              begin
-                FDir[di].Used := 2;
-                Dec(FCount);
-              end;
-            end;
-          end;
           if pno < LongWord(Length(FPageKeyCount)) then
           begin
             FPageKeyCount[pno] := 0;
@@ -2537,15 +2548,7 @@ begin
           begin
             ci := FBatchItems[m].CallerIdx;
             if (ci <= High(Deleted)) and Deleted[ci] then
-            begin
-              di := Integer(FBatchItems[m].DirIdx);
-              if (di >= 0) and (di < Integer(FCap)) and (FDir[di].Used = 1) then
-              begin
-                FDir[di].Used := 2;
-                Dec(FCount);
-              end;
               HashSetAdd(Keys[ci]);
-            end;
           end;
           if pno < LongWord(Length(FPageKeyCount)) then
           begin
@@ -2589,6 +2592,28 @@ begin
     end;
     i := k;
   end;
+  { Dizin mezar taslari: BatchDirFind'in kaydettigi kova sirasiyla (artan
+    adres) isaretlenir; hucre silme sirasindan bagimsiz. Yalnizca gercekten
+    silinen anahtarlarin girdileri (Deleted=True) tombstona cevrilir. }
+{$IFDEF APPLPROF}
+  q0 := HPQpc;
+{$ENDIF}
+  for m := 0 to FBatchMarkN - 1 do
+  begin
+    ci := FBatchMarkCaller[m];
+    if (ci <= High(Deleted)) and Deleted[ci] then
+    begin
+      di := FBatchMarkDir[m];
+      if (di < FCap) and (FDir[di].Used = 1) then
+      begin
+        FDir[di].Used := 2;
+        Dec(FCount);
+      end;
+    end;
+  end;
+{$IFDEF APPLPROF}
+  q1 := HPQpc; accDir := accDir + (q1 - q0);
+{$ENDIF}
   if emptyN > 0 then
   begin
 {$IFDEF APPLPROF}
@@ -2626,6 +2651,13 @@ begin
   end;
 {$IFDEF APPLPROF}
   t3 := HPQpc;
+  if HPQpf = 0 then QueryPerformanceFrequency(HPQpf);
+  WriteLn('DBGDEL n=', n, ' cnt=', cnt, ' init=', Round((qInit-t0)*1000000/HPQpf),
+    ' find=', Round((qFind-qInit)*1000000/HPQpf), ' sort=', Round((qSort-qFind)*1000000/HPQpf),
+    ' load=', Round(accLoad*1000000/HPQpf), ' cell=', Round(accCell*1000000/HPQpf),
+    ' dir=', Round(accDir*1000000/HPQpf), ' after=', Round(accAfter*1000000/HPQpf),
+    ' clear=', Round(accClear*1000000/HPQpf), ' free=', Round(accFree*1000000/HPQpf),
+    ' ovf=', Round((t3-t2)*1000000/HPQpf));
 {$ENDIF}
 end;
 

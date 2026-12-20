@@ -5291,7 +5291,12 @@ begin
         icin disk imaji bu islemin gorunumunden daha yeni olamaz: yazici
         kilidi bizde, FreeIsSafe ReadGen/ViewLsn denetimini gecti. Diskten
         4 KB okuyup LSN/CRC karsilastirmasi (DiskNewerLiveCells) bu durumda
-        gereksizdir; diger tum cercevelerde guvenlik denetimi aynen kalir. }
+        gereksizdir; diger tum cercevelerde guvenlik denetimi aynen kalir.
+        Onemli: cerceve GetPageInternal icinde pending/WAL tamponundan
+        YENIDEN yuklenmis olabilir (havuz kucuk, sayfa bu islemde tahliye
+        edilmisti); bu durumda pin oncesi idx=-1'dir ama yeni cerceve
+        Dirty=True + TxnMark=FTxnId'dir. Guncel indeksi yeniden oku. }
+      idx := FindFrame(pageNo);
       if not ((idx >= 0) and FFrames[idx].Dirty and
               (FFrames[idx].TxnMark = FTxnId)) then
         if DiskNewerLiveCells(pageNo, P, diskLive) then
