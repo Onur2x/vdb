@@ -143,6 +143,13 @@ type
         bellekten okunur. Commit'te artar, Truncate'de sifirlanir,
         Open/Refresh'te diskten bir kez okunur. }
       FWrittenBytes: Int64;
+      { SKILL26 P0 (olcum): kumulatif WAL'e FIILEN yazilan cerceve/kayit
+        baytlari (truncate ile sifirlanmaz), yazilan cerceve sayisi ve
+        fsync sayisi/suresi. Yalniz teshis/benchmark icin; davranisi etkilemez. }
+      FTotalBytesWritten: Int64;
+      FTotalFramesWritten: Int64;
+      FTotalFsyncCount: Int64;
+      FTotalFsyncUs: Int64;
       { P-57: FStream konumu dosya sonunda mi? Commit'te Seek(0, soEnd)
         atlaniyor. Tek surecli modda Commit sonrasi konum zaten sondadir;
         Refresh/Recover/ReadHeader konumu bastan baslattigi icin bayrak
@@ -365,6 +372,11 @@ type
       yuk). Motor sert boy tavanini onceden hesaplarken `Bytes` ile AYNI
       formulun tek kaynagi burada kalir. }
     function FrameBytes: Int64;
+    { SKILL26 P0: kumulatif olcum sayaclari (davranisi etkilemez). }
+    property TotalBytesWritten: Int64 read FTotalBytesWritten;
+    property TotalFramesWritten: Int64 read FTotalFramesWritten;
+    property TotalFsyncCount: Int64 read FTotalFsyncCount;
+    property TotalFsyncUs: Int64 read FTotalFsyncUs;
   end;
 
 var
@@ -382,6 +394,33 @@ var
   VdbWalDebugCommitBufMax: Int64 = 0;
 
 implementation
+
+{$IFDEF WINDOWS}
+function WalQpcCounter(out C: Int64): LongBool; stdcall;
+  external 'kernel32' name 'QueryPerformanceCounter';
+function WalQpcFrequency(out F: Int64): LongBool; stdcall;
+  external 'kernel32' name 'QueryPerformanceFrequency';
+{$ENDIF}
+
+var
+  GWalQpcFreq: Int64 = 0;
+
+{ SKILL26 P0: fsync suresi icin monotonik mikrosaniye. }
+function WalNowUs: Int64;
+var
+  C: Int64;
+begin
+  {$IFDEF WINDOWS}
+  if GWalQpcFreq = 0 then
+    WalQpcFrequency(GWalQpcFreq);
+  if GWalQpcFreq > 0 then
+  begin
+    WalQpcCounter(C);
+    Exit((C * 1000000) div GWalQpcFreq);
+  end;
+  {$ENDIF}
+  Result := Int64(GetTickCount64) * 1000;
+end;
 
 type
   TPendingArray = array of TVdbPageWal.TPending;
@@ -821,6 +860,10 @@ begin
   { R2-C-YENI-1: acik dosya yokken "yazilmis" LSN iddiasi yoktur. }
   FWrittenLsn := 0;
   FWrittenBytes := 0;
+  FTotalBytesWritten := 0;
+  FTotalFramesWritten := 0;
+  FTotalFsyncCount := 0;
+  FTotalFsyncUs := 0;
   FScanPos := 0;
   FScanHdrLsn := 0;
   { v3.35: kuyruk bilgisi yok; ilk SyncTail bastan tarar. }
@@ -1183,6 +1226,7 @@ procedure TVdbPageWal.SyncDurable;
 var
   S: TFileStream;
   capPos: Int64;
+  tF0: Int64;
 begin
   { v3.19 GRUP COMMIT: kayitlar zaten yazildi (Commit(False)); burada yalniz
     isletim sisteminin tamponlari diske indirilir. Tek lider cagirir.
@@ -1209,7 +1253,12 @@ begin
     if FSyncFault then
       raise EVdbWal.Create('WAL fsync hatasi (test kancasi)')
     else
+    begin
+      tF0 := WalNowUs;
       VDbFlushStream(S);
+      Inc(FTotalFsyncCount);
+      Inc(FTotalFsyncUs, WalNowUs - tF0);
+    end;
   except
     { R2-C-3 (kalan): fsync basarisiz -> istemci commit'i BASARISIZ goruyor,
       ama kayitlar dosyada. Kurtarma bunlari "hayalet commit" olarak
@@ -1320,6 +1369,7 @@ var
   magic, zero, crc: LongWord;
   startPos, writeEnd: Int64;
   baseSet: Boolean;
+  tF0: Int64;
 begin
   Result := False;
   if FStream = nil then
@@ -1415,6 +1465,8 @@ begin
     end;
     FAtEnd := True;   // P-57: konum artik dosya sonunda
     Inc(FWrittenBytes, off);   // P-61: boyut sayaci
+    Inc(FTotalBytesWritten, off);
+    Inc(FTotalFramesWritten, FBufferCount);
     writeEnd := FWrittenBytes;
   finally
     FWriteCs.Leave;
@@ -1429,7 +1481,12 @@ begin
       if FSyncFault then
         raise EVdbWal.Create('WAL fsync hatasi (test kancasi)')
       else
+      begin
+        tF0 := WalNowUs;
         VDbFlushStream(FStream);
+        Inc(FTotalFsyncCount);
+        Inc(FTotalFsyncUs, WalNowUs - tF0);
+      end;
     except
       { C-14: kayitlar WriteBuffer ile dosyaya zaten yazildi. Tampon
         durumunu temizle ki yeniden deneme ayni kayitlari ikinci kez

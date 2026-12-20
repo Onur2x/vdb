@@ -199,6 +199,14 @@ type
       FCheckpointCount: Int64;
       FCheckpointLastMs: Int64;
       FCheckpointTotalMs: Int64;
+      { SKILL26 P0 (olcum): commit/checkpoint mikrosaniye toplamlari ve
+        commit'lerde WAL'e yazilan toplam cerceve (kirli sayfa) sayisi.
+        Yalniz teshis/benchmark; davranisi etkilemez. }
+      FCommitTotalUs: Int64;
+      FCommitWalUs: Int64;
+      FCheckpointTotalUs: Int64;
+      FCommitFramesWritten: Int64;
+      FAwaitDurableUs: Int64;
       { v3.32 TEK DOSYA: kapanista `.idx` birakilsin mi? Varsayilan HAYIR.
         `.idx` bir ONBELLEKTIR: silinmesi veri kaybi degildir, yalnizca bir
         sonraki acilis tam tarama yapar. Birakilirsa dizinde ikinci dosya
@@ -224,6 +232,7 @@ type
     { v3.19: Commit'in gercek govdesi. ASyncLsn = WAL'e yazilan en son LSN
       (yazilacak kayit yoksa 0). DoSync=False ise fsync yapilmaz. }
     function DoCommit(DoSync: Boolean; out ASyncLsn: LongWord): Boolean;
+    procedure AwaitDurableInner(ALsn: LongWord);
     { SKILL9 (Fix 9q): FInTxn TEK NOKTADAN yonetilir. Depoya da ayni bilgi
       aktarilir; depo bu halde tam tazeleme YAPMAZ (okuma: yerel goruntu,
       yazma: tekrarlanabilir hata). Onceden bunu yalniz motor biliyordu ve
@@ -397,6 +406,12 @@ type
     property CheckpointCount: Int64 read FCheckpointCount;
     property CheckpointLastMs: Int64 read FCheckpointLastMs;
     property CheckpointTotalMs: Int64 read FCheckpointTotalMs;
+    { SKILL26 P0: commit/checkpoint ayri sureler + commit'te yazilan cerceve. }
+    property CommitTotalUs: Int64 read FCommitTotalUs;
+    property CommitWalUs: Int64 read FCommitWalUs;
+    property CheckpointTotalUs: Int64 read FCheckpointTotalUs;
+    property CommitFramesWritten: Int64 read FCommitFramesWritten;
+    property AwaitDurableUs: Int64 read FAwaitDurableUs;
     { v3.3: ICERIK damgasi — sayfa duzeyi zone map onbellegi buna baglidir.
       Ayni damga = ayni satir icerigi. }
     property DataStamp: QWord read FDataStamp;
@@ -1693,6 +1708,15 @@ end;
 
 procedure TVdbPageEngine.AwaitDurable(ALsn: LongWord);
 var
+  a0: Int64;
+begin
+  a0 := OpenNowUs;
+  AwaitDurableInner(ALsn);
+  Inc(FAwaitDurableUs, OpenNowUs - a0);
+end;
+
+procedure TVdbPageEngine.AwaitDurableInner(ALsn: LongWord);
+var
   target: LongWord;
   leader: Boolean;
   err: string;
@@ -1850,6 +1874,8 @@ var
   meta: TVdbPageBuf;
   changed: Boolean;
   walNeed: Int64;
+  ct0, cw0: Int64;
+  frBefore: Int64;
 {$IFDEF CPUPROF}
   d0, d1, d2: Int64;
 {$ENDIF}
@@ -1867,6 +1893,8 @@ begin
     Exit(True);
   end;
 
+  ct0 := OpenNowUs;
+  frBefore := FWal.TotalFramesWritten;
   {$IFDEF CPUPROF}
   d0 := CpuProfNow;
   {$ENDIF}
@@ -1973,8 +2001,10 @@ begin
 
   { 5) WAL commit + fsync: artik durabil. Veritabani dosyasina bu noktada
         HICBIR SEY yazilmaz (checkpoint'e kadar). }
+  cw0 := OpenNowUs;
   if not FWal.Commit(DoSync, LSN) then
     Exit(False);
+  Inc(FCommitWalUs, OpenNowUs - cw0);
   { v3.19: WAL'e yazilan en son LSN. DoSync=True ise bu noktada durabildir;
     DoSync=False ise cagiran AwaitDurable ile bekler. }
   ASyncLsn := FWal.WrittenLsn;
@@ -1999,6 +2029,8 @@ begin
   {$ENDIF}
   { P-182: yalnizca WAL'e yazilmis basarili commit'ler sayilir. }
   Inc(FCommitCount);
+  Inc(FCommitTotalUs, OpenNowUs - ct0);
+  Inc(FCommitFramesWritten, FWal.TotalFramesWritten - frBefore);
   Result := True;
 end;
 
@@ -2156,8 +2188,10 @@ var
   st: TVdbWalStats;
   t0: LongWord;
   cpBase: LongWord;
+  cpUs0: Int64;
 begin
   t0 := GetTickCount;
+  cpUs0 := OpenNowUs;
   Result := False;
   EnsureUsable;
   if FStore = nil then
@@ -2319,6 +2353,7 @@ begin
   Inc(FCheckpointCount);
   FCheckpointLastMs := Int64(GetTickCount - t0);
   Inc(FCheckpointTotalMs, FCheckpointLastMs);
+  Inc(FCheckpointTotalUs, OpenNowUs - cpUs0);
   CrashPoint(VDB_CRASH_STAGE_CP_DONE);
   Result := True;
   finally

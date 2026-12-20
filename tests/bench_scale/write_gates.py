@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-# SKILL24 Tur A: VDB yazma kabul kapilari (write_gates).
+# SKILL24 Tur A / SKILL26 P0: VDB yazma kabul kapilari (write_gates).
 # Esdeger profiller: A -> VDB DurableOnFlush=1  <-> SQLite WAL+synchronous=FULL
 #                    B -> VDB DurableOnFlush=0  <-> SQLite WAL+synchronous=NORMAL
-# Her tekrar taze bir DB uzerinde kosar; 1 warm-up + N tekrar (varsayilan 5).
-# Her iki motorda da SQL metni uretimi surecin disinda (olcum oncesi) yapilir;
-# olculen kisim parser + storage engine + tx/commit + WAL/fsync'tir.
+# Her tekrar taze bir DB uzerinde kosar; 1 warm-up + N tekrar (SKILL26: N>=30).
+# SKILL26 P0: gercek COUNT/SUM/MIN/MAX + deterministik FNV-1a 64 checksum
+# (iki motor ayni veri); dogrulama zaman olcumunun DISINDA; uyusmazlik
+# sonucu gecersiz kilar (exit 1). VDB motor sayaclari: WAL yazilan bayt,
+# fsync sayi/sure, kirli sayfa, commit/checkpoint ayri sure. SQLite stdlib
+# bu ic sayaclari aciklamaz; ilgili alanlar -1 (NA) olarak isaretlenir.
 import argparse
 import csv
 import json
@@ -18,6 +21,10 @@ import tempfile
 import time
 
 BATCH = 100
+FNV_OFFSET = 0xCBF29CE484222325
+FNV_PRIME = 1099511628211
+MASK64 = 0xFFFFFFFFFFFFFFFF
+CHECKSUM_CHUNK = 10000
 
 DEFAULT_WORKLOADS = {
     'bulk_insert': [100000, 1000000],
@@ -105,6 +112,33 @@ def sqlite_prefill(cur, kind, n):
     for s in stmts:
         cur.execute(s)
     cur.execute('COMMIT')
+
+
+def fnv_line(h, line):
+    for b in line.encode('utf-8'):
+        h = ((h ^ b) * FNV_PRIME) & MASK64
+    return h
+
+
+def sqlite_checksum(cur, kind, n):
+    h = FNV_OFFSET
+    a = 0
+    if kind == 'pkonly':
+        sel = 'SELECT id, val FROM bench WHERE id BETWEEN ? AND ? ORDER BY id'
+    else:
+        sel = 'SELECT id, grp, val, txt FROM bench WHERE id BETWEEN ? AND ? ORDER BY id'
+    while a < n:
+        b = min(a + CHECKSUM_CHUNK - 1, n - 1)
+        for row in cur.execute(sel, (a, b)):
+            if kind == 'pkonly':
+                idv, valv = int(row[0]), int(row[1])
+                grpv, txtv = 0, ''
+            else:
+                idv, grpv, valv = int(row[0]), int(row[1]), int(row[2])
+                txtv = '' if row[3] is None else str(row[3])
+            h = fnv_line(h, '%d|%d|%d|%s\n' % (idv, grpv, valv, txtv))
+        a = b + 1
+    return h
 
 
 def run_sqlite(db, workload, n, sync, kind):
@@ -210,8 +244,15 @@ def run_sqlite(db, workload, n, sync, kind):
         else:
             raise RuntimeError('bilinmeyen workload: ' + workload)
 
-        row = cur.execute('SELECT COUNT(*) FROM bench').fetchone()
-        cnt, sumv = int(row[0]), 0
+        row = cur.execute(
+            'SELECT COUNT(*), COALESCE(SUM(val),0), COALESCE(MIN(val),0), '
+            'COALESCE(MAX(val),0), COALESCE(MIN(id),0), COALESCE(MAX(id),0) FROM bench').fetchone()
+        cnt, sumv, min_val, max_val, min_id, max_id = (int(x) for x in row)
+        if kind == 'pkonly':
+            sum_grp = 0
+        else:
+            sum_grp = int(cur.execute('SELECT COALESCE(SUM(grp),0) FROM bench').fetchone()[0])
+        checksum = sqlite_checksum(cur, kind, n)
         def probe_val(i):
             r = cur.execute('SELECT val FROM bench WHERE id = ?', (i,)).fetchone()
             return '' if r is None else str(r[0])
@@ -226,9 +267,26 @@ def run_sqlite(db, workload, n, sync, kind):
             'tx': tx,
             'count': cnt,
             'sum': sumv,
+            'sum_grp': sum_grp,
+            'min_val': min_val,
+            'max_val': max_val,
+            'min_id': min_id,
+            'max_id': max_id,
+            'checksum': checksum,
             'probe': probe,
             'db_bytes': db_bytes,
             'wal_bytes': wal_bytes,
+            'wal_bytes_written': -1,
+            'wal_frames_written': -1,
+            'fsync_count': -1,
+            'fsync_us': -1,
+            'dirty_pages': -1,
+            'commit_count': -1,
+            'commit_us': -1,
+            'commit_wal_us': -1,
+            'await_us': -1,
+            'checkpoint_count': -1,
+            'checkpoint_us': -1,
         }
     finally:
         con.close()
@@ -254,9 +312,26 @@ def run_vdb(exe, db, workload, n, durable):
         'tx': int(out['TX']),
         'count': int(out['COUNT']),
         'sum': int(out.get('SUM', '0') or 0),
+        'sum_grp': int(out.get('SUM_GRP', '0') or 0),
+        'min_val': int(out.get('MIN_VAL', '0') or 0),
+        'max_val': int(out.get('MAX_VAL', '0') or 0),
+        'min_id': int(out.get('MIN_ID', '0') or 0),
+        'max_id': int(out.get('MAX_ID', '0') or 0),
+        'checksum': int(out.get('CHECKSUM', '0') or 0),
         'probe': out.get('PROBE', ''),
         'db_bytes': int(out['DB_BYTES']),
         'wal_bytes': int(out['WAL_BYTES']),
+        'wal_bytes_written': int(out.get('WAL_BYTES_WRITTEN', '-1')),
+        'wal_frames_written': int(out.get('WAL_FRAMES_WRITTEN', '-1')),
+        'fsync_count': int(out.get('FSYNC_COUNT', '-1')),
+        'fsync_us': int(out.get('FSYNC_US', '-1')),
+        'dirty_pages': int(out.get('DIRTY_PAGES', '-1')),
+        'commit_count': int(out.get('COMMIT_COUNT', '-1')),
+        'commit_us': int(out.get('COMMIT_US', '-1')),
+        'commit_wal_us': int(out.get('COMMIT_WAL_US', '-1')),
+        'await_us': int(out.get('AWAIT_US', '-1')),
+        'checkpoint_count': int(out.get('CHECKPOINT_COUNT', '-1')),
+        'checkpoint_us': int(out.get('CHECKPOINT_US', '-1')),
     }
 
 
@@ -266,7 +341,7 @@ def main():
     ap.add_argument('--vdb-exe', required=True)
     ap.add_argument('--out', required=True)
     ap.add_argument('--workdir', default=None)
-    ap.add_argument('--reps', type=int, default=5)
+    ap.add_argument('--reps', type=int, default=30)
     ap.add_argument('--warmup', type=int, default=1)
     ap.add_argument('--workloads', default=None)
     ap.add_argument('--sizes', default=None, help='tum workload icin virgullu N listesi (override)')
@@ -342,9 +417,26 @@ def main():
                     'tx_per_sec': round(tps, 1),
                     'count': res['count'],
                     'sum': res['sum'],
+                    'sum_grp': res['sum_grp'],
+                    'min_val': res['min_val'],
+                    'max_val': res['max_val'],
+                    'min_id': res['min_id'],
+                    'max_id': res['max_id'],
+                    'checksum': res['checksum'],
                     'probe': res.get('probe', ''),
                     'db_bytes': res['db_bytes'],
                     'wal_bytes': res['wal_bytes'],
+                    'wal_bytes_written': res['wal_bytes_written'],
+                    'wal_frames_written': res['wal_frames_written'],
+                    'fsync_count': res['fsync_count'],
+                    'fsync_us': res['fsync_us'],
+                    'dirty_pages': res['dirty_pages'],
+                    'commit_count': res['commit_count'],
+                    'commit_us': res['commit_us'],
+                    'commit_wal_us': res['commit_wal_us'],
+                    'await_us': res['await_us'],
+                    'checkpoint_count': res['checkpoint_count'],
+                    'checkpoint_us': res['checkpoint_us'],
                     'head': head,
                     'compiler': args.compiler,
                     'platform': py_platform,
@@ -353,23 +445,39 @@ def main():
                 }
                 records.append(rec)
                 if measured:
-                    print('%-6s %-22s N=%-8d rep=%d us=%-12d rows/s=%-12.1f tx/s=%-10.1f cnt=%d sum=%d' %
-                          (engine, workload, n, rec['rep'], elapsed, rps, tps, res['count'], res['sum']))
+                    print('%-6s %-22s N=%-8d rep=%d us=%-12d rows/s=%-12.1f tx/s=%-10.1f cnt=%d sum=%d chk=%s' %
+                          (engine, workload, n, rec['rep'], elapsed, rps, tps, res['count'], res['sum'], res['checksum']))
             # esitlik kontrolu (bu workload/size/engine ciftinin son tekrari)
             pass
-        # iki motorun son sonucu ayni mi
+        # SKILL26 P0: TUM olcumlu tekrarlarin veri imzasi ayni mi ve iki motor
+        # birbirine esit mi? Uyusmazlik performans sonucunu gecersiz kilar.
+        DATA_FIELDS = ('count', 'sum', 'sum_grp', 'min_val', 'max_val', 'min_id',
+                       'max_id', 'checksum', 'probe')
         v = [r for r in records if r['workload'] == workload and r['size'] == n and r['engine'] == 'vdb' and r['measured']]
         s = [r for r in records if r['workload'] == workload and r['size'] == n and r['engine'] == 'sqlite' and r['measured']]
         if v and s:
-            if (v[-1]['count'] != s[-1]['count'] or v[-1]['sum'] != s[-1]['sum']
-                    or v[-1].get('probe', '') != s[-1].get('probe', '')):
-                errors.append('VERIFY %s N=%d vdb=(%d,%d,%s) sqlite=(%d,%d,%s)' % (
-                    workload, n, v[-1]['count'], v[-1]['sum'], v[-1].get('probe', ''),
-                    s[-1]['count'], s[-1]['sum'], s[-1].get('probe', '')))
+            def sig(r):
+                return tuple(r[f] for f in DATA_FIELDS)
+            base_v = sig(v[0])
+            base_s = sig(s[0])
+            if base_v != base_s:
+                errors.append('VERIFY %s N=%d vdb=%r sqlite=%r' % (workload, n, base_v, base_s))
+            for r in v:
+                if sig(r) != base_v:
+                    errors.append('VERIFY %s N=%d vdb rep=%d data drift %r' % (workload, n, r['rep'], sig(r)))
+                    break
+            for r in s:
+                if sig(r) != base_s:
+                    errors.append('VERIFY %s N=%d sqlite rep=%d data drift %r' % (workload, n, r['rep'], sig(r)))
+                    break
 
     # CSV
     cols = ['profile', 'engine', 'workload', 'size', 'rep', 'measured', 'elapsed_us', 'ops', 'tx',
-            'rows_per_sec', 'tx_per_sec', 'count', 'sum', 'probe', 'db_bytes', 'wal_bytes',
+            'rows_per_sec', 'tx_per_sec', 'count', 'sum', 'sum_grp', 'min_val', 'max_val',
+            'min_id', 'max_id', 'checksum', 'probe', 'db_bytes', 'wal_bytes',
+            'wal_bytes_written', 'wal_frames_written', 'fsync_count', 'fsync_us',
+            'dirty_pages', 'commit_count', 'commit_us', 'commit_wal_us', 'await_us',
+            'checkpoint_count', 'checkpoint_us',
             'head', 'compiler', 'platform', 'durability', 'transaction']
     with open(os.path.join(args.out, 'write_gates.csv'), 'w', newline='', encoding='utf-8') as f:
         w = csv.DictWriter(f, fieldnames=cols)
@@ -395,8 +503,23 @@ def main():
                 'min_us': min(us), 'max_us': max(us),
                 'rows_per_sec_p50': round(vals[0]['ops'] / (pct(us, 50) / 1e6), 1) if pct(us, 50) > 0 else 0,
                 'tx_per_sec_p50': round(vals[0]['tx'] / (pct(us, 50) / 1e6), 1) if pct(us, 50) > 0 else 0,
-                'count': vals[0]['count'], 'sum': vals[0]['sum'], 'probe': vals[0].get('probe', ''),
+                'count': vals[0]['count'], 'sum': vals[0]['sum'],
+                'sum_grp': vals[0]['sum_grp'], 'min_val': vals[0]['min_val'],
+                'max_val': vals[0]['max_val'], 'min_id': vals[0]['min_id'],
+                'max_id': vals[0]['max_id'], 'checksum': vals[0]['checksum'],
+                'probe': vals[0].get('probe', ''),
                 'db_bytes': vals[0]['db_bytes'], 'wal_bytes': vals[0]['wal_bytes'],
+                'wal_bytes_written_p50': pct([r['wal_bytes_written'] for r in vals], 50),
+                'wal_frames_written_p50': pct([r['wal_frames_written'] for r in vals], 50),
+                'fsync_count_p50': pct([r['fsync_count'] for r in vals], 50),
+                'fsync_us_p50': pct([r['fsync_us'] for r in vals], 50),
+                'dirty_pages_p50': pct([r['dirty_pages'] for r in vals], 50),
+                'commit_count_p50': pct([r['commit_count'] for r in vals], 50),
+                'commit_us_p50': pct([r['commit_us'] for r in vals], 50),
+                'commit_wal_us_p50': pct([r['commit_wal_us'] for r in vals], 50),
+                'await_us_p50': pct([r['await_us'] for r in vals], 50),
+                'checkpoint_count_p50': pct([r['checkpoint_count'] for r in vals], 50),
+                'checkpoint_us_p50': pct([r['checkpoint_us'] for r in vals], 50),
                 'head': head, 'compiler': args.compiler, 'platform': py_platform,
                 'durability': durability, 'transaction': vals[0]['transaction'],
                 'ratio_vdb_over_sqlite_p50': '',
@@ -421,19 +544,27 @@ def main():
     with open(os.path.join(args.out, 'write_gates_summary.json'), 'w', encoding='utf-8') as f:
         json.dump(summary, f, indent=1)
 
+    profile_match = 'yes' if ((args.profile == 'A' and durable == 1 and sync == 'FULL') or
+                              (args.profile == 'B' and durable == 0 and sync == 'NORMAL')) else 'no'
     out_lines = [
         'TOOL=write_gates.py',
         'PROFILE=' + args.profile,
-        'PROFILE_MATCH=yes',
+        'PROFILE_MATCH=' + profile_match,
         'DURABILITY=' + durability,
         'REPS=' + str(args.reps),
         'WARMUP=' + str(args.warmup),
+        'REPS_MIN_OK=' + ('yes' if args.reps >= 30 else 'no'),
         'HEAD_SHA=' + head,
         'COMPILER=' + args.compiler,
         'PLATFORM=' + py_platform,
         'TAG=' + args.tag,
+        'SQLITE_INTERNAL_METRICS=NA(-1): stdlib sqlite3 fsync/dirty/checkpoint counters sunmaz',
         'ERRORS=' + str(len(errors)),
     ]
+    if profile_match != 'yes':
+        errors.append('PROFILE_MATCH=no')
+        out_lines.append('ERROR=PROFILE_MATCH=no')
+        out_lines[out_lines.index('ERRORS=' + str(len(errors) - 1))] = 'ERRORS=' + str(len(errors))
     for e in errors:
         out_lines.append('ERROR=' + e)
     with open(os.path.join(args.out, 'write_gates.out'), 'w', encoding='utf-8') as f:

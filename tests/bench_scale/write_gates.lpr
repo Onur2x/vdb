@@ -9,7 +9,8 @@ uses
   {$IFDEF UNIX}cthreads, BaseUnix,{$ENDIF}
   {$IFDEF MSWINDOWS}Windows,{$ENDIF}
   SysUtils, Classes,
-  VDbTypes, VDbFactory, VDbBackendApi, VDbBackendV3, VDbTable, VDbSql;
+  VDbTypes, VDbFactory, VDbBackendApi, VDbBackendV3, VDbPageEngine,
+  VDbPageWal, VDbTable, VDbSql;
 
 var
   GDb, GWork: string;
@@ -52,12 +53,13 @@ end;
 
 procedure WipeDb(const APath: string);
 var
-  cand: array[0..2] of string;
+  cand: array[0..3] of string;
   i: Integer;
 begin
   cand[0] := APath;
   cand[1] := APath + '.log';
   cand[2] := APath + '.bak';
+  cand[3] := APath + '.wal';
   for i := 0 to High(cand) do
     if FileExists(cand[i]) then DeleteFile(cand[i]);
 end;
@@ -74,6 +76,87 @@ begin
   r := Sq.Exec(ASql);
   if Length(r.Rows) = 0 then Exit('');
   Result := r.Rows[0][0];
+end;
+
+{ SKILL26 P0: gercek SUM/MIN/MAX ve deterministik checksum. Checksum, iki
+  motorun AYNI veriyi tuttugunu kanitlar: id sirali, 10K'lik PK araligi
+  basina satir basina "id|grp|val|txt\n" (pkonly: grp=0, txt bos) uzerinden
+  FNV-1a 64-bit. Python tarafi birebir ayni algoritmayi uygular. }
+const
+  FNV_OFFSET: QWord = QWord($CBF29CE484222325);
+  FNV_PRIME: QWord = QWord(1099511628211);
+
+function FnvUpdate(AHash: QWord; const S: string): QWord;
+var
+  j: Integer;
+begin
+  Result := AHash;
+  for j := 1 to Length(S) do
+    Result := (Result xor QWord(Ord(S[j]))) * FNV_PRIME;
+end;
+
+function ChecksumTable(Sq: TVSql; const Kind: string; N: Int64): QWord;
+var
+  h: QWord;
+  a, b: Int64;
+  i: Integer;
+  idv, grpv, valv: Int64;
+  r: TSqlResult;
+  line: string;
+begin
+  h := FNV_OFFSET;
+  a := 0;
+  while a < N do
+  begin
+    b := a + 9999;
+    if b >= N then b := N - 1;
+    if Kind = 'pkonly' then
+      r := Sq.Exec(Format('SELECT id, val FROM bench WHERE id BETWEEN %d AND %d ORDER BY id', [a, b]))
+    else
+      r := Sq.Exec(Format('SELECT id, grp, val, txt FROM bench WHERE id BETWEEN %d AND %d ORDER BY id', [a, b]));
+    for i := 0 to High(r.Rows) do
+    begin
+      idv := StrToInt64Def(r.Rows[i][0], 0);
+      if Kind = 'pkonly' then
+      begin
+        grpv := 0;
+        valv := StrToInt64Def(r.Rows[i][1], 0);
+        line := Format('%d|%d|%d|'#10, [idv, grpv, valv]);
+      end
+      else
+      begin
+        grpv := StrToInt64Def(r.Rows[i][1], 0);
+        valv := StrToInt64Def(r.Rows[i][2], 0);
+        line := Format('%d|%d|%d|%s'#10, [idv, grpv, valv, r.Rows[i][3]]);
+      end;
+      h := FnvUpdate(h, line);
+    end;
+    a := b + 1;
+  end;
+  Result := h;
+end;
+
+type
+  TMetricSnap = record
+    CommitCount, CommitUs, CommitWalUs, CommitFrames: Int64;
+    CheckpointCount, CheckpointUs: Int64;
+    WalBytesWritten, WalFramesWritten: Int64;
+    FsyncCount, FsyncUs, AwaitUs: Int64;
+  end;
+
+function TakeSnap(Eng: TVdbPageEngine): TMetricSnap;
+begin
+  Result.CommitCount := Eng.CommitCount;
+  Result.CommitUs := Eng.CommitTotalUs;
+  Result.CommitWalUs := Eng.CommitWalUs;
+  Result.CommitFrames := Eng.CommitFramesWritten;
+  Result.CheckpointCount := Eng.CheckpointCount;
+  Result.CheckpointUs := Eng.CheckpointTotalUs;
+  Result.WalBytesWritten := Eng.Wal.TotalBytesWritten;
+  Result.WalFramesWritten := Eng.Wal.TotalFramesWritten;
+  Result.FsyncCount := Eng.Wal.TotalFsyncCount;
+  Result.FsyncUs := Eng.Wal.TotalFsyncUs;
+  Result.AwaitUs := Eng.AwaitDurableUs;
 end;
 
 function BatchSql(const Kind: string; ABase: Int64): string;
@@ -135,8 +218,12 @@ var
   j, k: Integer;
   rows, kind: string;
   stmts: TStringList;
-  cnt, sum, dbBytes, walBytes, txCount, ops: Int64;
-  probe: string;
+  cnt, sum, sumGrp, minVal, maxVal, minId, maxId: Int64;
+  dbBytes, walBytes, txCount, ops: Int64;
+  checksum: QWord;
+  probe, kindName: string;
+  Eng: TVdbPageEngine;
+  snap0, snap1: TMetricSnap;
   dbPath, dir: string;
 begin
   if ParamCount < 4 then
@@ -156,6 +243,7 @@ begin
 
   VdbOpen(GDb, Be, True, False);
   Be.DurableOnFlush := GDurable;
+  Eng := (Be as TVdbBackendV3).Engine;
   Tb := TVTableDb.CreateBackend(Be);
   Sq := nil;
   txCount := 0;
@@ -210,6 +298,7 @@ begin
             Inc(base, 100);
           end;
         end;
+        snap0 := TakeSnap(Eng);
         t0 := NowUs;
         Exec1(Sq, 'BEGIN');
         for k := 0 to stmts.Count - 1 do
@@ -236,6 +325,7 @@ begin
             stmts.Add(Format('INSERT INTO bench (id, grp, val, txt) VALUES (%d,%d,%d,''row-%d'')',
               [i, i mod 10, i, i]));
         end;
+        snap0 := TakeSnap(Eng);
         t0 := NowUs;
         for k := 0 to stmts.Count - 1 do
           Exec1(Sq, stmts[k]);
@@ -255,6 +345,7 @@ begin
         for k := 0 to 199 do
           stmts.Add(Format('DELETE FROM bench WHERE id = %d', [3 + k * 7]));
         if GWork = 'point_delete_tx' then Exec1(Sq, 'BEGIN');
+        snap0 := TakeSnap(Eng);
         t0 := NowUs;
         for k := 0 to stmts.Count - 1 do
           Exec1(Sq, stmts[k]);
@@ -275,6 +366,7 @@ begin
       if GWork = 'range_delete_500' then ops := 500
       else if GWork = 'range_delete_10k' then ops := 10000
       else ops := 100000;
+      snap0 := TakeSnap(Eng);
       t0 := NowUs;
       Exec1(Sq, 'BEGIN');
       Exec1(Sq, Format('DELETE FROM bench WHERE id BETWEEN %d AND %d',
@@ -290,6 +382,7 @@ begin
       Prefill(Sq, kind, GN);
       lo := GN div 3;
       if GWork = 'update_100k' then ops := 100000 else ops := 10000;
+      snap0 := TakeSnap(Eng);
       t0 := NowUs;
       if GWork <> 'update_10k_autocommit' then
       begin
@@ -305,6 +398,7 @@ begin
         try
           for k := 0 to 9999 do
             stmts.Add(Format('UPDATE bench SET val = val + 1 WHERE id = %d', [lo + k]));
+          snap0 := TakeSnap(Eng);
           t0 := NowUs;
           for k := 0 to stmts.Count - 1 do
             Exec1(Sq, stmts[k]);
@@ -320,6 +414,7 @@ begin
     begin
       SetupSchema(Sq, 'idx');
       Prefill(Sq, 'idx', GN);
+      snap0 := TakeSnap(Eng);
       t0 := NowUs;
       Exec1(Sq, 'BEGIN');
       if GWork = 'update_indexed' then
@@ -337,21 +432,49 @@ begin
       Halt(2);
     end;
 
+    snap1 := TakeSnap(Eng);
+    { SKILL26 P0: veri dogrulamasi tamamen zaman olcumunun DISINDADIR. }
     cnt := StrToInt64Def(Scalar(Sq, 'SELECT COUNT(*) FROM bench'), 0);
-    sum := 0;
+    sum := StrToInt64Def(Scalar(Sq, 'SELECT SUM(val) FROM bench'), 0);
+    minVal := StrToInt64Def(Scalar(Sq, 'SELECT MIN(val) FROM bench'), 0);
+    maxVal := StrToInt64Def(Scalar(Sq, 'SELECT MAX(val) FROM bench'), 0);
+    minId := StrToInt64Def(Scalar(Sq, 'SELECT MIN(id) FROM bench'), 0);
+    maxId := StrToInt64Def(Scalar(Sq, 'SELECT MAX(id) FROM bench'), 0);
+    if kind = 'pkonly' then
+      sumGrp := 0
+    else
+      sumGrp := StrToInt64Def(Scalar(Sq, 'SELECT SUM(grp) FROM bench'), 0);
+    checksum := ChecksumTable(Sq, kind, GN);
     probe := Scalar(Sq, Format('SELECT val FROM bench WHERE id = %d', [GN div 2])) + '|' +
       Scalar(Sq, Format('SELECT val FROM bench WHERE id = %d', [GN - 1])) + '|' +
       Scalar(Sq, 'SELECT val FROM bench WHERE id = 1');
     dbBytes := FileBytes(GDb);
-    walBytes := FileBytes(GDb + '.log');
+    walBytes := FileBytes(GDb + '.wal');
     WriteLn('ELAPSED_US=', t1 - t0);
     WriteLn('OPS=', ops);
     WriteLn('TX=', txCount);
     WriteLn('COUNT=', cnt);
     WriteLn('SUM=', sum);
+    WriteLn('SUM_GRP=', sumGrp);
+    WriteLn('MIN_VAL=', minVal);
+    WriteLn('MAX_VAL=', maxVal);
+    WriteLn('MIN_ID=', minId);
+    WriteLn('MAX_ID=', maxId);
+    WriteLn('CHECKSUM=', checksum);
     WriteLn('PROBE=', probe);
     WriteLn('DB_BYTES=', dbBytes);
     WriteLn('WAL_BYTES=', walBytes);
+    WriteLn('WAL_BYTES_WRITTEN=', snap1.WalBytesWritten - snap0.WalBytesWritten);
+    WriteLn('WAL_FRAMES_WRITTEN=', snap1.WalFramesWritten - snap0.WalFramesWritten);
+    WriteLn('FSYNC_COUNT=', snap1.FsyncCount - snap0.FsyncCount);
+    WriteLn('FSYNC_US=', snap1.FsyncUs - snap0.FsyncUs);
+    WriteLn('DIRTY_PAGES=', snap1.CommitFrames - snap0.CommitFrames);
+    WriteLn('COMMIT_COUNT=', snap1.CommitCount - snap0.CommitCount);
+    WriteLn('COMMIT_US=', snap1.CommitUs - snap0.CommitUs);
+    WriteLn('COMMIT_WAL_US=', snap1.CommitWalUs - snap0.CommitWalUs);
+    WriteLn('AWAIT_US=', snap1.AwaitUs - snap0.AwaitUs);
+    WriteLn('CHECKPOINT_COUNT=', snap1.CheckpointCount - snap0.CheckpointCount);
+    WriteLn('CHECKPOINT_US=', snap1.CheckpointUs - snap0.CheckpointUs);
   finally
     Sq.Free;
     Tb.Free;
