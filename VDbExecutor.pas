@@ -20723,7 +20723,7 @@ var
   fv: Double;   // P-18c: float literal kanoniklestirme (VDbParseFloat)
   // H13 (2026-10-18): cok-satirli VALUES icin satirlar
   rows: array of TStrArray;
-  nrows, expNv, bi, bi2: Integer;
+  nrows, expNv, bi, bi2, fastRows: Integer;
   vIsNull: Boolean;
   rlsOn: Boolean;
   rs: TVdbReadScope;
@@ -20921,6 +20921,20 @@ begin
     SetLength(cnames, nc);   // P-21: gercek boyuta kucult
   end;
   if not MatchKw('VALUES') then Exit;
+  { SKILL26 P1: basit tablolar icin dusuk tahsisli hizli yol. Desteklenmeyen
+    durumda hicbir durumu degistirmez ve asagidaki genel yol aynen calisir. }
+  if FT.FastLiteralInsert(tbl, Sql, p, cnames, TickAbort, fastRows) then
+  begin
+    Res.Affected := fastRows;
+    Res.LastTable := tbl;
+    Res.Msg := 'OK';
+    Res.PlanUsed := 'literal_insert';
+    SetLength(Res.Fields, 0);
+    SetLength(Res.Rows, 0);
+    NoteWrite(tbl, fastRows);
+    Result := True;
+    Exit;
+  end;
   // H13: cok-satirli VALUES '(v,..),(v,..),..' — parse BIR KEZ, AST yok.
   // Bos tuple '()' genel yola birakilir (ReadValue basarisiz -> Exit).
   // P-21: rows kapasitesi katlanarak buyur; her satirda yeniden tahsis yok.

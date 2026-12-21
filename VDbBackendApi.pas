@@ -139,6 +139,15 @@ type
       const HintPages: array of LongWord; const HintSlots: array of Integer);
   end;
 
+  { SKILL26 P1: toplu varlik sorgusu icin OPSIYONEL arayuz. IVDbBackend'e
+    metot EKLENMEZ; Exists ile ayni karar (yazma kumesi + snapshot +
+    okuma defteri + motor) tek kilit altinda toplu hesaplanir. }
+  IVdbBatchExists = interface
+    ['{B5C3E9A1-6D72-4E58-8F0A-1C94D2B76E35}']
+    procedure ExistsMany(const Keys: array of QWord;
+      var Flags: array of Boolean);
+  end;
+
   { Motorun SQL katmanina sundugu tam yuzey. VDbTable'in bugun TVDb
     uzerinden yaptigi cagrilarin tamami burada; boylece motor degisir,
     ust katman degismez. }

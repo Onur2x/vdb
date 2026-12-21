@@ -77,6 +77,9 @@ type
   TUpsertNotifyPhase = (uupBeforeUpdate, uupAfterUpdate, uupInsertCheck);
   TUpsertNotify = procedure(APhase: TUpsertNotifyPhase;
     const AOldVals: TStrArray; var ANewVals: TStrArray) of object;
+  { SKILL26 P1: hizli literal INSERT dongusunde iptal denetimi icin
+    executor'un TickAbort geri cagrisi. }
+  TFastInsertCancelProc = procedure of object;
 
 type
   TIdxDef = record
@@ -1053,6 +1056,13 @@ type
     // cakisma denetimi yapmaz (FKvB.Exists cagirmaz). Cagiran benzersiz
     // PK garantisi vermelidir. Varsayilan False.
     property SkipDupCheck: Boolean read FSkipDupCheck write FSkipDupCheck;
+    { SKILL26 P1: yalniz basit tablolar (INT/STR, kisitsiz, indekssiz,
+      tetikleyicisiz, RLS'siz) icin dusuk tahsisli, dogrudan SQL literal
+      INSERT hizli yolu. Desteklenmeyen durumda HICBIR durumu degistirmeden
+      False doner ve cagiran genel yola dusurur. }
+    function FastLiteralInsert(const Table, Sql: string; ValuesPos: Integer;
+      const ColNames: array of string; ACancel: TFastInsertCancelProc;
+      out RowsDone: Integer): Boolean;
     // COKMULU ekleme (tek atomik batch): Values satirlari = VALUES gruplari.
     procedure BatchInsert(const Table: string; const ColNames: array of string;
       const Rows: array of TStrArray);
@@ -15675,6 +15685,473 @@ begin
   TPTbl := TPTbl + (tp2 - tp0);
   Inc(TPN);
 {$ENDIF}
+end;
+
+function TVTableDb.FastLiteralInsert(const Table, Sql: string;
+  ValuesPos: Integer; const ColNames: array of string;
+  ACancel: TFastInsertCancelProc; out RowsDone: Integer): Boolean;
+var
+  T: TTableDef;
+  n, p, colCount, pkIdx, i, ri, nv, cap, sp, rowStart, contentLen: Integer;
+  keyPrefix, acc, limitU: QWord;
+  stage: TBytes;
+  keys: array of QWord;
+  offs, lens: array of Integer;
+  pkVals: array of Int64;
+  nrows, bi: Integer;
+  tokStart, tokEnd, q: Integer;
+  iv: Int64;
+  neg, closed, pkSet: Boolean;
+  c, firstCh, lastCh: Char;
+  dc: array[0..3] of Char;
+  tmpU: QWord;
+  tmpN, tmpJ: Integer;
+  tmpBuf: array[0..9] of Byte;
+  pkStr: string;
+  b: TBytes;
+  exVals: TStrArray;
+  exTid: Word;
+  exPk: string;
+  rg: IVdbReadGate;
+  bx: IVdbBatchExists;
+  haveBatch: Boolean;
+  existsFlags: array of Boolean;
+  dupIdx: array of Integer;
+  dupSlots: array of Integer;
+  dupSize, slot, probe, dupAt, ocN: Integer;
+  hMix: QWord;
+  oc: TPkOrdCache;
+  aiVal: Int64;
+
+  procedure EnsureStage(Need: Integer); inline;
+  var
+    nc: Integer;
+  begin
+    if sp + Need > Length(stage) then
+    begin
+      nc := Length(stage);
+      if nc < 1024 then nc := 1024;
+      while sp + Need > nc do nc := nc * 2;
+      SetLength(stage, nc);
+    end;
+  end;
+
+  procedure PutU16S(V: Word); inline;
+  begin
+    EnsureStage(2);
+    stage[sp] := Byte(V);
+    stage[sp + 1] := Byte(V shr 8);
+    Inc(sp, 2);
+  end;
+
+  procedure PutVarUS(V: LongWord); inline;
+  begin
+    EnsureStage(5);
+    while V >= $80 do
+    begin
+      stage[sp] := Byte(V and $7F) or $80;
+      Inc(sp);
+      V := V shr 7;
+    end;
+    stage[sp] := Byte(V);
+    Inc(sp);
+  end;
+
+  procedure PutLenCodeS(N: Integer); inline;
+  begin
+    if N < 0 then PutVarUS(0) else PutVarUS(LongWord(N) + 1);
+  end;
+
+begin
+  RowsDone := 0;
+  Result := False;
+  if not TryGetTableDef(Table, T) then Exit;
+  if T.HasNulls or T.IsView or T.IsMaterializedView then Exit;
+  if Length(TriggersFor(Table, Byte(ttBefore), Byte(teInsert))) > 0 then Exit;
+  if Length(TriggersFor(Table, Byte(ttAfter), Byte(teInsert))) > 0 then Exit;
+  if T.PartType <> '' then Exit;
+  if Length(T.Checks) > 0 then Exit;
+  if Length(T.Fks) > 0 then Exit;
+  if Length(T.Idx) > 0 then Exit;
+  colCount := Length(T.Cols);
+  if colCount = 0 then Exit;
+  pkIdx := T.PkIndex;
+  if (pkIdx < 0) or (pkIdx >= colCount) then Exit;
+  if T.Cols[pkIdx].Ctype <> VCT_INT then Exit;
+  if HasIdxWork(T) then Exit;
+  if RlsApplies(Table) then Exit;
+  for i := 0 to colCount - 1 do
+  begin
+    if not (T.Cols[i].Ctype in [VCT_INT, VCT_STR]) then Exit;
+    if T.Cols[i].VecDim > 0 then Exit;
+    if T.Cols[i].NotNull or T.Cols[i].Unique or T.Cols[i].Encrypted or
+       T.Cols[i].Generated then Exit;
+    if T.Cols[i].Identity <> 0 then Exit;
+  end;
+  if Length(ColNames) > 0 then
+  begin
+    if Length(ColNames) <> colCount then Exit;
+    for i := 0 to colCount - 1 do
+      if not SameText(ColNames[i], T.Cols[i].Name) then Exit;
+  end;
+
+  if FPrefixCacheName <> T.Name then
+  begin
+    FPrefixCacheVal := VDbHashKeyPrefix(T.Name);
+    FPrefixCacheName := T.Name;
+  end;
+  keyPrefix := FPrefixCacheVal;
+
+  n := Length(Sql);
+  p := ValuesPos;
+  sp := 0;
+  nrows := 0;
+  cap := 0;
+  SetLength(stage, 0);
+  SetLength(keys, 0);
+  SetLength(offs, 0);
+  SetLength(lens, 0);
+  SetLength(pkVals, 0);
+
+  repeat
+    while (p <= n) and (Sql[p] in [' ', #9, #10, #13]) do Inc(p);
+    if (p > n) or (Sql[p] <> '(') then Exit;
+    Inc(p);
+    if nrows >= cap then
+    begin
+      if cap = 0 then cap := 64 else cap := cap * 2;
+      SetLength(keys, cap);
+      SetLength(offs, cap);
+      SetLength(lens, cap);
+      SetLength(pkVals, cap);
+    end;
+    rowStart := sp;
+    PutU16S(VDB_ROW_EXT);
+    PutU16S(T.TableId);
+    PutVarUS(0);
+    PutVarUS(LongWord(pkIdx) + 1);
+    PutVarUS(LongWord(colCount));
+    nv := 0;
+    pkSet := False;
+    repeat
+      while (p <= n) and (Sql[p] in [' ', #9, #10, #13]) do Inc(p);
+      if nv >= colCount then Exit;
+      EnsureStage(2);
+      stage[sp] := Byte(T.Cols[nv].Ctype);
+      Inc(sp);
+      if T.Cols[nv].Ctype = VCT_INT then
+      begin
+        tokStart := p;
+        if (p <= n) and (Sql[p] = '-') then
+        begin
+          if (p < n) and (Sql[p + 1] in ['1'..'9']) then Inc(p) else Exit;
+          while (p <= n) and (Sql[p] in ['0'..'9']) do Inc(p);
+        end
+        else
+        begin
+          if (p > n) or not (Sql[p] in ['0'..'9']) then Exit;
+          if Sql[p] = '0' then
+          begin
+            Inc(p);
+            if (p <= n) and (Sql[p] in ['0'..'9']) then Exit;
+          end
+          else
+            while (p <= n) and (Sql[p] in ['0'..'9']) do Inc(p);
+        end;
+        if (p <= n) and ((Sql[p] = '.') or
+          (Sql[p] in ['A'..'Z', 'a'..'z', '0'..'9', '_', '$'])) then Exit;
+        neg := Sql[tokStart] = '-';
+        if neg then limitU := QWord(1) shl 63
+        else limitU := (QWord(1) shl 63) - 1;
+        acc := 0;
+        for q := tokStart + Ord(neg) to p - 1 do
+        begin
+          tmpN := Ord(Sql[q]) - Ord('0');
+          if (acc > limitU div 10) or
+             ((acc = limitU div 10) and (QWord(tmpN) > limitU mod 10)) then Exit;
+          acc := acc * 10 + QWord(tmpN);
+        end;
+        if neg then
+        begin
+          if acc = (QWord(1) shl 63) then iv := Low(Int64)
+          else iv := -Int64(acc);
+        end
+        else iv := Int64(acc);
+        if nv = pkIdx then
+        begin
+          acc := keyPrefix;
+          for q := tokStart to p - 1 do
+          begin
+            acc := (acc xor QWord(Byte(Sql[q]))) * QWord($100000001B3);
+          end;
+          if acc = 0 then acc := 1;
+          keys[nrows] := acc;
+          pkVals[nrows] := iv;
+          pkSet := True;
+        end;
+        if iv < 0 then
+          tmpU := (QWord(-(iv + 1)) shl 1) or 1
+        else
+          tmpU := QWord(iv) shl 1;
+        tmpN := 1;
+        while tmpN < 10 do
+        begin
+          if (tmpU shr (7 * tmpN)) = 0 then Break;
+          Inc(tmpN);
+        end;
+        if tmpN >= 8 then
+        begin
+          PutLenCodeS(8);
+          EnsureStage(8);
+          Move(iv, stage[sp], 8);
+          Inc(sp, 8);
+        end
+        else
+        begin
+          EnsureStage(tmpN + 1);
+          stage[sp] := Byte(tmpN + 1);
+          Inc(sp);
+          for tmpJ := 0 to tmpN - 1 do
+          begin
+            tmpBuf[tmpJ] := Byte(tmpU and $7F);
+            tmpU := tmpU shr 7;
+          end;
+          for tmpJ := 0 to tmpN - 1 do
+          begin
+            if tmpJ < tmpN - 1 then stage[sp] := tmpBuf[tmpJ] or $80
+            else stage[sp] := tmpBuf[tmpJ];
+            Inc(sp);
+          end;
+        end;
+      end
+      else
+      begin
+        if (p > n) or (Sql[p] <> '''') then Exit;
+        Inc(p);
+        tokStart := p;
+        contentLen := 0;
+        firstCh := #0;
+        lastCh := #0;
+        closed := False;
+        while p <= n do
+        begin
+          if Sql[p] = '''' then
+          begin
+            if (p < n) and (Sql[p + 1] = '''') then
+            begin
+              c := '''';
+              if contentLen = 0 then firstCh := c;
+              lastCh := c;
+              if contentLen < 4 then dc[contentLen] := c;
+              Inc(contentLen);
+              Inc(p, 2);
+              Continue;
+            end;
+            closed := True;
+            Break;
+          end;
+          c := Sql[p];
+          if c >= #128 then Exit;
+          if contentLen = 0 then firstCh := c;
+          lastCh := c;
+          if contentLen < 4 then dc[contentLen] := c;
+          Inc(contentLen);
+          Inc(p);
+        end;
+        if not closed then Exit;
+        tokEnd := p;
+        Inc(p);
+        if contentLen = 0 then Exit;
+        if (firstCh <= ' ') or (lastCh <= ' ') then Exit;
+        if contentLen = 4 then
+          if (UpCase(dc[0]) = 'N') and (UpCase(dc[1]) = 'U') and
+             (UpCase(dc[2]) = 'L') and (UpCase(dc[3]) = 'L') then Exit;
+        PutLenCodeS(contentLen);
+        EnsureStage(contentLen);
+        q := tokStart;
+        while q < tokEnd do
+        begin
+          if Sql[q] = '''' then
+          begin
+            stage[sp] := Ord('''');
+            Inc(sp);
+            Inc(q, 2);
+          end
+          else
+          begin
+            stage[sp] := Byte(Sql[q]);
+            Inc(sp);
+            Inc(q);
+          end;
+        end;
+      end;
+      Inc(nv);
+      while (p <= n) and (Sql[p] in [' ', #9, #10, #13]) do Inc(p);
+      if (p <= n) and (Sql[p] = ',') then
+      begin
+        Inc(p);
+        Continue;
+      end;
+      Break;
+    until False;
+    if (p > n) or (Sql[p] <> ')') then Exit;
+    Inc(p);
+    if (nv <> colCount) or (not pkSet) then Exit;
+    offs[nrows] := rowStart;
+    lens[nrows] := sp - rowStart;
+    Inc(nrows);
+    while (p <= n) and (Sql[p] in [' ', #9, #10, #13]) do Inc(p);
+    if (p <= n) and (Sql[p] = ',') then
+    begin
+      Inc(p);
+      Continue;
+    end;
+    Break;
+  until False;
+  while (p <= n) and (Sql[p] in [' ', #9, #10, #13]) do Inc(p);
+  if p <= n then Exit;
+
+  RequirePriv(Table, Ord(pkInsert));
+
+  { SKILL26 P1: ayni cumle icindeki yinelenen PK'lar yerel acik adresli
+    tabloyla, motorda var olan anahtarlar ise tek kilitli toplu sorguyla
+    (IVdbBatchExists) bulunur. Hata mesajlari/sirasi InsertEx ile ayni. }
+  SetLength(dupIdx, nrows);
+  for ri := 0 to nrows - 1 do dupIdx[ri] := -1;
+  dupSize := 4;
+  while dupSize < nrows * 2 do dupSize := dupSize * 2;
+  SetLength(dupSlots, dupSize);
+  FillChar(dupSlots[0], dupSize * SizeOf(Integer), $FF);
+  for ri := 0 to nrows - 1 do
+  begin
+    hMix := keys[ri] * QWord($9E3779B97F4A7C15);
+    hMix := hMix xor (hMix shr 29);
+    slot := Integer(hMix and QWord(dupSize - 1));
+    while dupSlots[slot] >= 0 do
+    begin
+      if keys[dupSlots[slot]] = keys[ri] then
+      begin
+        dupIdx[ri] := dupSlots[slot];
+        Break;
+      end;
+      slot := (slot + 1) and (dupSize - 1);
+    end;
+    if dupIdx[ri] < 0 then dupSlots[slot] := ri;
+  end;
+
+  haveBatch := Supports(FKvB, IVdbBatchExists, bx);
+  if haveBatch then
+  begin
+    SetLength(existsFlags, nrows);
+    bx.ExistsMany(keys, existsFlags);
+  end;
+
+  bi := 0;
+  if not FKvB.InBatch then
+  begin
+    BeginBatch;
+    bi := 1;
+  end;
+  try
+    rg := nil;
+    if Supports(FKvB, IVdbReadGate, rg) then rg.EnterReadGate;
+    try
+      { SKILL26 P1: PkOrdAdd/BumpAutoInc sozluk aramasi satir basina degil
+        ifade basina bir kez; davranis bu iki yordamin birebir kopyasi. }
+      if not FPkOrd.TryGetValue(T.TableId, oc) then
+      begin
+        oc := TPkOrdCache.Create;
+        oc.Valid := True;
+        oc.Count := 0;
+        oc.AliveCount := 0;
+        FPkOrd.AddOrSetValue(T.TableId, oc);
+      end;
+      aiVal := AutoIncOf(T);
+      for ri := 0 to nrows - 1 do
+      begin
+        if Assigned(ACancel) then ACancel;
+        dupAt := dupIdx[ri];
+        if dupAt >= 0 then
+        begin
+          pkStr := IntToStr(pkVals[ri]);
+          if pkVals[dupAt] = pkVals[ri] then
+            raise EVDbException.Create(ecDuplicatePrimaryKey,
+              'duplicate PK: ' + pkStr)
+          else
+            raise EVDbException.CreateFmt(ecHashCollision,
+              'VDb: hash carpismasi (%s, %s)', [T.Name, pkStr]);
+        end;
+        if (haveBatch and existsFlags[ri]) or
+           ((not haveBatch) and FKvB.Exists(keys[ri])) then
+        begin
+          if FKvB.Get(keys[ri], b) then
+          begin
+            pkStr := IntToStr(pkVals[ri]);
+            if DecodeRow(b, exTid, exPk, exVals) and
+               (exTid = T.TableId) and (exPk = pkStr) then
+              raise EVDbException.Create(ecDuplicatePrimaryKey,
+                'duplicate PK: ' + pkStr)
+            else
+              raise EVDbException.CreateFmt(ecHashCollision,
+                'VDb: hash carpismasi (%s, %s)', [T.Name, pkStr]);
+          end;
+        end;
+        FKvB.PutPtr(keys[ri], @stage[offs[ri]], lens[ri]);
+        if pkVals[ri] > aiVal then
+        begin
+          aiVal := pkVals[ri];
+          if FBatchAutoIncValid and (FBatchAutoIncTid = T.TableId) then
+            FBatchAutoIncVal := aiVal
+          else
+          begin
+            if FBatchAutoIncValid then
+              FAutoInc.AddOrSetValue(FBatchAutoIncTid, FBatchAutoIncVal);
+            FBatchAutoIncTid := T.TableId;
+            FBatchAutoIncVal := aiVal;
+            FBatchAutoIncValid := True;
+          end;
+          FAutoIncDirty := True;
+        end;
+        if oc.Valid then
+        begin
+          if (oc.Count > 0) and (pkVals[ri] <= oc.Keys[oc.Count - 1]) then
+          begin
+            oc.Valid := False;
+            SetLength(oc.Keys, 0);
+            SetLength(oc.Hashes, 0);
+            SetLength(oc.Alive, 0);
+            oc.Count := 0;
+            oc.AliveCount := 0;
+          end
+          else
+          begin
+            if oc.Count >= Length(oc.Keys) then
+            begin
+              if Length(oc.Keys) = 0 then ocN := 64
+              else ocN := Length(oc.Keys) * 2;
+              SetLength(oc.Keys, ocN);
+              SetLength(oc.Hashes, ocN);
+              SetLength(oc.Alive, ocN);
+            end;
+            oc.Keys[oc.Count] := pkVals[ri];
+            oc.Hashes[oc.Count] := keys[ri];
+            oc.Alive[oc.Count] := True;
+            Inc(oc.Count);
+            Inc(oc.AliveCount);
+          end;
+        end;
+      end;
+    finally
+      if rg <> nil then rg.LeaveReadGate;
+    end;
+    if bi = 1 then CommitBatch;
+  except
+    if bi = 1 then
+      try AbortBatch; except end;
+    raise;
+  end;
+  RowsDone := nrows;
+  Result := True;
 end;
 
 function TVTableDb.DeleteKnown(const Table: string; const Pk: string;
