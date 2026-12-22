@@ -27,6 +27,8 @@ uses
 type
   TQWordArray = array of QWord;
   TValArray = array of TBytes;
+  TLongWordArray = array of LongWord;
+  TInt32Array = array of Integer;
 
   { R-26: satirin icindeki TABLO ID'yi cozucu. KV katmani satir bicimini
     BILMEZ; cozucuyu VDbTable saglar.
@@ -146,6 +148,44 @@ type
     ['{B5C3E9A1-6D72-4E58-8F0A-1C94D2B76E35}']
     procedure ExistsMany(const Keys: array of QWord;
       var Flags: array of Boolean);
+  end;
+
+  { SKILL27 P2: satir INT kolon yamasi geri cagirimi. Satir bicimini
+    yalnizca VDbTable bilir; motor hUCRE yukunu oldugu gibi verir.
+    Donus False => bu satir hizli yol disi (eski bicim/bozuk) => toplu
+    islem geri alinir ve cagiran yavas yola duser.
+    Unchanged=True => satir degismedi (or. NULL + aritmetik); NewLen=0.
+    Aksi halde yeni satir NewBuf'a yazilir (max buyume: eski + 64 bayt),
+    NewLen doner. Geri cagirim yalniz okuma yapar; motoru degistirmez. }
+  TVdbRowPatchFunc = function(OldData: PByte; OldLen: Integer;
+    ColIdx: Integer; SetMode: Boolean; Op: Char; Operand: Int64;
+    NewBuf: PByte; NewCap: Integer; out NewLen: Integer;
+    out Unchanged: Boolean): Boolean;
+
+  { SKILL27 P2: aralik INT UPDATE icin OPSIYONEL birlesik okuma+yama
+    arayuzu. IVDbBackend'e metot EKLENMEZ. Tek dizin aramasi + tek sayfa
+    gecisinde eski satir yukleri yamanir ve yazma kumesine duz (flat)
+    yazim kumesi olarak eklenir; Commit ApplyBatch mevcut BatchPutWithOld
+    + undo/tag/log yoluyla uygular. Yazma kumesi baska islemler iceriyorsa
+    veya guvenli degilse False doner (cagiran eski yola duser). }
+  IVdbBatchIntPatch = interface
+    ['{C4A8E2F7-1B63-4D95-A7E8-3F52C9D16B08}']
+    { InPages/InSlots: Keys ile ayni hizada konum ipuclari (Page=0 =>
+      bilinmiyor). Ipucu sayfa/hucrede anahtar dogrulanarak kullanilir;
+      tutmayan veya eksik olanlar dizin aramasina duser (sonuc ayni). }
+    function PatchIntRows(const Keys: array of QWord;
+      const InPages: array of LongWord; const InSlots: array of Integer;
+      PatchFn: TVdbRowPatchFunc; ColIdx: Integer; SetMode: Boolean;
+      Op: Char; Operand: Int64; out AUpdated: Integer): Boolean;
+  end;
+
+  { SKILL27 P2: toplu anahtar konumu sorgusu (opsiyonel ayri arayuz;
+    IVDbBackend'e metot eklenmez). Pages/Slots Keys ile ayni hizada
+    doldurulur; bulunamayan anahtar icin Page=0 / Slot=-1 kalir. }
+  IVdbBatchLoc = interface
+    ['{7D2F5B91-3A64-4C1E-9E57-6B0A8D24F3C9}']
+    procedure GetLocations(const Keys: array of QWord;
+      out Pages: TLongWordArray; out Slots: TInt32Array);
   end;
 
   { Motorun SQL katmanina sundugu tam yuzey. VDbTable'in bugun TVDb

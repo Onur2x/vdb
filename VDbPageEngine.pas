@@ -27,7 +27,7 @@ interface
 
 uses
   SysUtils, SyncObjs, Generics.Collections, VDbErr, VDbPage, VDbPageStore,
-  VDbPageHeap, VDbPageWal, VDbIdxFile, VDbSync;
+  VDbPageHeap, VDbPageWal, VDbIdxFile, VDbSync, VDbBackendApi;
 
 const
   { v3.44 / SKILL3 §6.3: WAL icin SERT boy tavani. 8 MB'lik yumusak esik
@@ -335,6 +335,16 @@ type
     procedure BatchGetFlat(const Keys: array of QWord; var Buf: TBytes;
       var Offs: array of Integer; var Lens: array of Integer;
       var HintPages: array of LongWord; var HintSlots: array of Integer);
+    { SKILL27 P2: oku + satir guncelleme callback'i tek sayfa gecisinde. }
+    procedure BatchPatchGetFlat(const Keys: array of QWord;
+      const InPages: array of LongWord; const InSlots: array of Integer;
+      PatchFn: TVdbRowPatchFunc; ColIdx: Integer; SetMode: Boolean;
+      Op: Char; Operand: Int64; var Buf: TBytes;
+      var Offs: array of Integer; var Lens: array of Integer;
+      var HintPages: array of LongWord; var HintSlots: array of Integer;
+      out Changed: Integer; out Ok: Boolean);
+    procedure BatchLocate(const Keys: array of QWord;
+      var Pages: array of LongWord; var Slots: array of Integer);
     procedure BatchDeleteWithOld(const Keys: array of QWord;
       var Deleted: array of Boolean; var OldBuf: TBytes;
       var OldUsed: Integer; var OldOffs: array of Integer;
@@ -489,10 +499,6 @@ var
 
 implementation
 
-{$IFDEF CPUPROF}
-uses
-  VDbCpuProf;
-{$ENDIF}
 
 {$IFDEF WINDOWS}
 { P-156: `Windows` birimini implementation kapsamina almak TEvent gibi
@@ -1590,6 +1596,26 @@ begin
   FHeap.BatchGetFlat(Keys, Buf, Offs, Lens, HintPages, HintSlots);
 end;
 
+procedure TVdbPageEngine.BatchPatchGetFlat(const Keys: array of QWord;
+  const InPages: array of LongWord; const InSlots: array of Integer;
+  PatchFn: TVdbRowPatchFunc; ColIdx: Integer; SetMode: Boolean;
+  Op: Char; Operand: Int64; var Buf: TBytes;
+  var Offs: array of Integer; var Lens: array of Integer;
+  var HintPages: array of LongWord; var HintSlots: array of Integer;
+  out Changed: Integer; out Ok: Boolean);
+begin
+  EnsureUsable;
+  FHeap.BatchPatchGetFlat(Keys, InPages, InSlots, PatchFn, ColIdx, SetMode,
+    Op, Operand, Buf, Offs, Lens, HintPages, HintSlots, Changed, Ok);
+end;
+
+procedure TVdbPageEngine.BatchLocate(const Keys: array of QWord;
+  var Pages: array of LongWord; var Slots: array of Integer);
+begin
+  EnsureUsable;
+  FHeap.BatchLocate(Keys, Pages, Slots);
+end;
+
 procedure TVdbPageEngine.BatchDeleteWithOld(const Keys: array of QWord;
   var Deleted: array of Boolean; var OldBuf: TBytes;
   var OldUsed: Integer; var OldOffs: array of Integer;
@@ -1876,9 +1902,6 @@ var
   walNeed: Int64;
   ct0, cw0: Int64;
   frBefore: Int64;
-{$IFDEF CPUPROF}
-  d0, d1, d2: Int64;
-{$ENDIF}
 begin
   Result := False;
   ASyncLsn := 0;
@@ -1887,17 +1910,11 @@ begin
 
   if not FInTxn then
   begin
-    {$IFDEF CPUPROF}
-    Inc(CP[9]);
-    {$ENDIF}
     Exit(True);
   end;
 
   ct0 := OpenNowUs;
   frBefore := FWal.TotalFramesWritten;
-  {$IFDEF CPUPROF}
-  d0 := CpuProfNow;
-  {$ENDIF}
   { v3.34/v3.35 DUZELTME (olculen veri kaybi): LSN yalnizca bu oturumun
     onbelleginden alinamaz. Iki oturum ayni dosyaya yazdiginda her biri kendi
     FLSN'ini ilerletiyordu; checkpoint WAL'i kirptiginda iki oturum da AYNI
@@ -1978,9 +1995,6 @@ begin
     FStore.BuildMetaImage(meta);
     FWal.AppendFrame(VDB_HDR_PAGE, @meta, LSN);
   end;
-  {$IFDEF CPUPROF}
-  d1 := CpuProfNow; CP[6] := CP[6] + (d1 - d0);
-  {$ENDIF}
 
 
   { 4b) v3.44 / SKILL3 §6.3: WAL icin SERT boy tavani. Kontrol TEK dogru
@@ -2011,9 +2025,6 @@ begin
   { v3.31: onbellek + heap dizini bu commit'i yansitiyor. Sonraki tazeleme
     karari (ViewLsn < WAL.HeaderLsn) bu deger uzerinden verilir. }
   FStore.SetViewLsn(FWal.WrittenLsn);
-  {$IFDEF CPUPROF}
-  d2 := CpuProfNow; CP[7] := CP[7] + (d2 - d1);
-  {$ENDIF}
 
   FStore.EndTxn;
   SetInTxn(False);
@@ -2023,10 +2034,6 @@ begin
   FStore.EndIoWrite;
   { v3.3: yalnizca VERI degistiren commit zone map damgasini ilerletir. }
   if changed then NextDataStamp;
-  {$IFDEF CPUPROF}
-  CP[8] := CP[8] + (CpuProfNow - d2);
-  Inc(CPN);
-  {$ENDIF}
   { P-182: yalnizca WAL'e yazilmis basarili commit'ler sayilir. }
   Inc(FCommitCount);
   Inc(FCommitTotalUs, OpenNowUs - ct0);

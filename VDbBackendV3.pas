@@ -142,6 +142,9 @@ type
       TDictionary.Add'in cift-anahtar hatasi davranisi hic kullanilmiyor). }
     procedure Add(Key: QWord; Value: Integer);
     procedure AddOrSetValue(Key: QWord; Value: Integer);
+    { SKILL27 P2: toplu anahtar->indeks doldurma (deger = sira). Kapasite
+      bir kez ayarlanir, satir basina Grow/kapasite kontrolu yoktur. }
+    procedure AddIndices(const Keys: array of QWord);
     procedure Remove(Key: QWord);
     procedure Clear;
     function Count: Integer;
@@ -214,7 +217,7 @@ type
   end;
 
   TVdbBackendV3 = class(TInterfacedObject, IVDbBackend,
-    IVdbBatchExists,
+    IVdbBatchExists, IVdbBatchIntPatch, IVdbBatchLoc,
     IVDbStoreRefreshNotify, IVdbReplHost, IVdbDiagHost, IVdbStoreKeyProvider,
     IVdbReadGate, IVdbBatchDml)
   private
@@ -404,6 +407,10 @@ type
         { SKILL26 P1: flat put kumesindeki anahtarlar -> flat indeks. Flat
           buyurken Exists/PutPtr anahtari materialize etmeden bulur. }
         FlatSet: TVdbKvIdxMap;
+        { SKILL27 P2: FlatSet gecerli mi? PatchIntRows toplu aralik
+          guncellemesinde kurulum maliyetini atlamak icin False birakir;
+          FlatSet'e guvenen hizli yollar bu durumda materialize eder. }
+        FlatSetValid: Boolean;
         { F-45 (SKILL6 01): bu YAZMA KUMESI icin SERIALIZABLE dogrulamasi.
           BeginBatch'te oturumun bekleyen bayragindan kopyalanir; commit
           aninda YALNIZ bu kume okunur. Ayni backend'i paylasan diger
@@ -1075,6 +1082,14 @@ type
     procedure BatchPutFlat(const Keys: array of QWord; var Buf: TBytes;
       const Offs: array of Integer; const Lens: array of Integer;
       const HintPages: array of LongWord; const HintSlots: array of Integer);
+    { SKILL27 P2: toplu INT aralik UPDATE (IVdbBatchIntPatch). Tek sayfa
+      gecisinde oku+guncelle; sonuc flat yazma kumesine baglanir. }
+    function PatchIntRows(const Keys: array of QWord;
+      const InPages: array of LongWord; const InSlots: array of Integer;
+      PatchFn: TVdbRowPatchFunc; ColIdx: Integer; SetMode: Boolean;
+      Op: Char; Operand: Int64; out AUpdated: Integer): Boolean;
+    procedure GetLocations(const Keys: array of QWord;
+      out Pages: TLongWordArray; out Slots: TInt32Array);
     { SKILL26 P1: toplu varlik sorgusu (IVdbBatchExists). Exists ile ayni
       semantik; kilit/own-set bir kez alinir. }
     procedure ExistsMany(const Keys: array of QWord;
@@ -1139,10 +1154,6 @@ var
 
 implementation
 
-{$IFDEF CPUPROF}
-uses
-  VDbCpuProf;
-{$ENDIF}
 
 
 {$IFDEF APPLPROF}
@@ -2215,6 +2226,39 @@ begin
   Add(Key, Value);
 end;
 
+procedure TVdbKvIdxMap.AddIndices(const Keys: array of QWord);
+var
+  i, n, cap: Integer;
+  k: QWord;
+  h: LongWord;
+begin
+  n := Length(Keys);
+  if n = 0 then Exit;
+  EnsureCapacity(n);
+  cap := FCap;
+  for i := 0 to n - 1 do
+  begin
+    k := Keys[i];
+    h := KvHash32(k) and LongWord(cap - 1);
+    while FUsed[h] <> 0 do
+    begin
+      if FKeys[h] = k then
+      begin
+        FVals[h] := i;
+        Break;
+      end;
+      h := (h + 1) and LongWord(cap - 1);
+    end;
+    if FUsed[h] = 0 then
+    begin
+      FKeys[h] := k;
+      FVals[h] := i;
+      FUsed[h] := 1;
+      Inc(FCount);
+    end;
+  end;
+end;
+
 procedure TVdbKvIdxMap.Remove(Key: QWord);
 var
   h, j: LongWord;
@@ -2488,6 +2532,7 @@ begin
   Order.Clear;
   Map.Clear;
   FlatSet.Clear;
+  FlatSetValid := False;
   ReadGen.Clear;
   ScanGen := -1;
   ReadOverflow := False;
@@ -2637,6 +2682,7 @@ begin
   S.FlatPut := False;
   S.FlatN := 0;
   S.FlatSet.Clear;
+  S.FlatSetValid := False;
   SetLength(S.FlatKeys, 0);
   SetLength(S.FlatValOff, 0);
   SetLength(S.FlatValLen, 0);
@@ -3099,6 +3145,9 @@ var
   fastGo, anyPutFail: Boolean;
   tagOn, haveScopeTag: Boolean;
   lastScopeTag: Integer;
+  haveLastScopeTag: Boolean;
+  lastAddedScopeTag: Integer;
+  oldNeed: Integer;
   cnt, putN, delN, fj, flatN: Integer;
   putKeys, delKeys: array of QWord;
   putPtrs: array of PByte;
@@ -3124,8 +3173,14 @@ var
     k: Integer;
   begin
     if T < 0 then Exit;
+    if haveLastScopeTag and (T = lastAddedScopeTag) then Exit;
     for k := 0 to scN - 1 do
-      if scTags[k] = T then Exit;
+      if scTags[k] = T then
+      begin
+        lastAddedScopeTag := T;
+        haveLastScopeTag := True;
+        Exit;
+      end;
     if scN < Length(scTags) then
     begin
       scTags[scN] := T;
@@ -3133,10 +3188,29 @@ var
     end
     else
       scOver := True;
+    lastAddedScopeTag := T;
+    haveLastScopeTag := True;
   end;
 
   { B-4: yarim uygulamayi motorda geri alir. Uygulanmis islemler TERS
     sirada geri alinir; ikincil hatalar yutulur (asil hata maskelenmez). }
+  procedure RevertFlatPutDone(ACount: Integer);
+  var
+    k: Integer;
+  begin
+    for k := ACount - 1 downto 0 do
+      if putDone[k] then
+      try
+        if putIns[k] then FEng.Delete(s.FlatKeys[k])
+        else if putOldLens[k] > 0 then
+          FEng.Update(s.FlatKeys[k], @applyOld[putOldOffs[k]],
+            putOldLens[k])
+        else
+          FEng.Update(s.FlatKeys[k], nil, 0);
+      except
+      end;
+  end;
+
   procedure UndoApplied;
   var
     k: Integer;
@@ -3213,6 +3287,8 @@ begin
   uN := 0;
   scN := 0;
   scOver := False;
+  haveLastScopeTag := False;
+  lastAddedScopeTag := -1;
   applyOldUsed := 0;
   try
   fastGo := (not s.FlatActive) and s.FastDml and (s.Order.Count >= 2) and
@@ -3232,28 +3308,40 @@ begin
         SetLength(s.FlatHintPage, cnt);
         SetLength(s.FlatHintSlot, cnt);
       end;
-      if s.ValLen > Length(applyOld) then
-        SetLength(applyOld, s.ValLen + 256);
       SetLength(putPtrs, cnt);
       SetLength(putLens, cnt);
       SetLength(putDone, cnt);
       SetLength(putIns, cnt);
       SetLength(putOldOffs, cnt);
       SetLength(putOldLens, cnt);
+      oldNeed := 0;
       for i := 0 to cnt - 1 do
       begin
         putLens[i] := s.FlatValLen[i];
         if putLens[i] > 0 then
-          putPtrs[i] := @s.ValBuf[s.FlatValOff[i]]
+        begin
+          putPtrs[i] := @s.ValBuf[s.FlatValOff[i]];
+          Inc(oldNeed, putLens[i]);
+        end
         else
           putPtrs[i] := nil;
       end;
+      if oldNeed + (oldNeed shr 2) + 4096 > Length(applyOld) then
+        SetLength(applyOld, oldNeed + (oldNeed shr 2) + 4096);
 {$IFDEF APPLPROF}
       apt := APQpc;
 {$ENDIF}
-      FEng.BatchPutWithOld(s.FlatKeys, putPtrs, putLens, putDone, putIns,
-        applyOld, applyOldUsed, putOldOffs, putOldLens,
-        s.FlatHintPage, s.FlatHintSlot);
+      try
+        FEng.BatchPutWithOld(s.FlatKeys, putPtrs, putLens, putDone, putIns,
+          applyOld, applyOldUsed, putOldOffs, putOldLens,
+          s.FlatHintPage, s.FlatHintSlot);
+      except
+        try
+          RevertFlatPutDone(cnt);
+        except
+        end;
+        raise;
+      end;
 {$IFDEF APPLPROF}
       APIns := APIns + (APQpc - apt);
 {$ENDIF}
@@ -3266,17 +3354,7 @@ begin
         end;
       if anyPutFail then
       begin
-        for fj := cnt - 1 downto 0 do
-          if putDone[fj] then
-          begin
-            if putIns[fj] then
-              FEng.Delete(s.FlatKeys[fj])
-            else if putOldLens[fj] > 0 then
-              FEng.Update(s.FlatKeys[fj], @applyOld[putOldOffs[fj]],
-                putOldLens[fj])
-            else
-              FEng.Update(s.FlatKeys[fj], nil, 0);
-          end;
+        RevertFlatPutDone(cnt);
         raise EVdbBackendV3.Create(
           'toplu yazim basarisiz: page-local guncelleme');
       end;
@@ -3301,6 +3379,16 @@ begin
         if vlen > 0 then vptr := @s.ValBuf[s.FlatValOff[i]] else vptr := nil;
         if putIns[i] then
         begin
+          { SKILL27 P2/OOM: geri alma kaydi etiket islemlerinden ONCE
+            yazilir; etiket/log tahsisi patlarsa satir yine geri alinir. }
+          if uUseHeap then u := @uHeap[uN] else u := @uInline[uN];
+          u^.Key := key;
+          u^.Kind := 0;
+          u^.OldTag := 0;
+          u^.NewTag := -1;
+          u^.OldOff := 0;
+          u^.OldLen := 0;
+          Inc(uN);
           newTag := -1;
           if vlen > 0 then
           begin
@@ -3315,17 +3403,18 @@ begin
                 ilerlemeli; yoksa yabanci commit'in indeks damgasi tazelenmez. }
               AddScopeTag(TagOf(vptr, vlen));
           end;
-          if uUseHeap then u := @uHeap[uN] else u := @uInline[uN];
-          u^.Key := key;
-          u^.Kind := 0;
-          u^.OldTag := 0;
           u^.NewTag := newTag;
-          u^.OldOff := 0;
-          u^.OldLen := 0;
-          Inc(uN);
         end
         else
         begin
+          if uUseHeap then u := @uHeap[uN] else u := @uInline[uN];
+          u^.Key := key;
+          u^.Kind := 1;
+          u^.OldTag := -1;
+          u^.NewTag := -1;
+          u^.OldOff := oldOff;
+          u^.OldLen := oldLen;
+          Inc(uN);
           oldTag := -1;
           if tagOn then oldTag := -2;
           if (vlen > 0) and (oldLen > 0) then
@@ -3351,14 +3440,8 @@ begin
             else
               AddScopeTag(TagOf(vptr, vlen));
           end;
-          if uUseHeap then u := @uHeap[uN] else u := @uInline[uN];
-          u^.Key := key;
-          u^.Kind := 1;
           u^.OldTag := oldTag;
           u^.NewTag := newTag;
-          u^.OldOff := oldOff;
-          u^.OldLen := oldLen;
-          Inc(uN);
         end;
       end;
 {$IFDEF APPLPROF}
@@ -3366,26 +3449,27 @@ begin
       APN := APN + cnt;
       apt := APQpc;
 {$ENDIF}
-      for i := 0 to cnt - 1 do
-      begin
-        if not putDone[i] then Continue;
-        key := s.FlatKeys[i];
-        oldOff := putOldOffs[i];
-        oldLen := putOldLens[i];
-        if (oldLen > 0) and (oldOff + oldLen <= Length(applyOld)) then
-          oldPtr := @applyOld[oldOff]
-        else
+      if (FLog <> nil) and FLog.Enabled and (not FLogSuspended) then
+        for i := 0 to cnt - 1 do
         begin
-          oldPtr := nil;
-          oldLen := 0;
+          if not putDone[i] then Continue;
+          key := s.FlatKeys[i];
+          oldOff := putOldOffs[i];
+          oldLen := putOldLens[i];
+          if (oldLen > 0) and (oldOff + oldLen <= Length(applyOld)) then
+            oldPtr := @applyOld[oldOff]
+          else
+          begin
+            oldPtr := nil;
+            oldLen := 0;
+          end;
+          vlen := s.FlatValLen[i];
+          if vlen > 0 then vptr := @s.ValBuf[s.FlatValOff[i]] else vptr := nil;
+          if putIns[i] then
+            LogPutOldPtr(key, nil, 0, vptr, vlen)
+          else
+            LogPutOldPtr(key, oldPtr, oldLen, vptr, vlen);
         end;
-        vlen := s.FlatValLen[i];
-        if vlen > 0 then vptr := @s.ValBuf[s.FlatValOff[i]] else vptr := nil;
-        if putIns[i] then
-          LogPutOldPtr(key, nil, 0, vptr, vlen)
-        else
-          LogPutOldPtr(key, oldPtr, oldLen, vptr, vlen);
-      end;
 {$IFDEF APPLPROF}
       APLog := APLog + (APQpc - apt);
 {$ENDIF}
@@ -3856,7 +3940,12 @@ begin
     { B-4: dongu ortasinda hata (motor veya gunluk) -> uygulanmis
       yazimlari TERSTEN geri al; yarim islem motorda kalmasin. Ikincil
       geri alma hatalari yutulur, asil istisna korunur. Yarim gunluk
-      grubu da atilir; cagiran AbortBatch zaten ayni seyi yapacak. }
+      grubu da atilir; cagiran AbortBatch zaten ayni seyi yapacak.
+      SKILL27 P2/OOM: flat yolda etiket guncellemesi satir geri alimiyla
+      ic ice yurudugunden, hata sonrasi turetilmis sayac gecersiz kilinir;
+      sonraki COUNT gercek icerikten yeniden kurar (hayalet sayim yok). }
+    if s.FlatActive then
+      FTagCountsValid := False;
     try
       UndoApplied;
     except
@@ -3871,6 +3960,7 @@ begin
   s.FlatPut := False;
   s.FlatN := 0;
   s.FlatSet.Clear;
+  s.FlatSetValid := False;
   SetLength(s.FlatHintPage, 0);
   SetLength(s.FlatHintSlot, 0);
   s.ValLen := 0;   // P-38: ValBuf kapasitesi korunur, icerik bosaltildi
@@ -4247,8 +4337,8 @@ begin
     { SKILL26 P1: flat put kumesi basladiysa/yetiyorsa yeni anahtar
       materialize edilmeden dogrudan flat diziye eklenir. Mevcut anahtar
       (guncelleme) veya NoteBefore/SnapDirty geregi klasik yola duser. }
-    if s.FlatActive and s.FlatPut and (not s.NeedBefore) and
-       (s.Before.Count = 0) then
+    if s.FlatActive and s.FlatPut and s.FlatSetValid and
+       (not s.NeedBefore) and (s.Before.Count = 0) then
     begin
       if not s.FlatSet.TryGetValue(Key, oldIdx) then
       begin
@@ -4264,6 +4354,7 @@ begin
       s.FlatActive := True;
       s.FlatN := 0;
       s.FlatSet.Clear;
+      s.FlatSetValid := True;
       AppendFlatPut(s, Key, Data, DataLen);
       Exit;
     end;
@@ -4615,8 +4706,8 @@ begin
     s.FlatN := Length(Keys);
     s.FlatActive := True;
     s.FlatSet.Clear;
-    for i := 0 to High(Keys) do
-      s.FlatSet.AddOrSetValue(Keys[i], i);
+    s.FlatSet.AddIndices(Keys);
+    s.FlatSetValid := True;
     Exit;
   end;
   doNote := s.NeedBefore or (s.Savepoints.Count > 0);
@@ -4661,6 +4752,129 @@ begin
       s.Recs.Add(rec);
       s.Map.Add(Keys[i], rec.Idx);
     end;
+  end;
+end;
+
+function TVdbBackendV3.PatchIntRows(const Keys: array of QWord;
+  const InPages: array of LongWord; const InSlots: array of Integer;
+  PatchFn: TVdbRowPatchFunc; ColIdx: Integer; SetMode: Boolean; Op: Char;
+  Operand: Int64; out AUpdated: Integer): Boolean;
+var
+  n, i, j, changed: Integer;
+  s: TWriteSet;
+  buf: TBytes;
+  offs, lens: array of Integer;
+  hintPages: array of LongWord;
+  hintSlots: array of Integer;
+  ok: Boolean;
+begin
+  Result := False;
+  AUpdated := 0;
+  n := Length(Keys);
+  if n = 0 then Exit(True);
+  RequireBatchWrite;
+  EnsureEngineUsable;
+  FEngCs.Enter;
+  try
+    s := OwnSet;
+    if s = nil then Exit;
+    if s.FlatActive then MaterializeFlat(s);
+    if not CanStartFlat(s) then Exit;
+    SetLength(offs, n);
+    SetLength(lens, n);
+    SetLength(hintPages, n);
+    SetLength(hintSlots, n);
+    for i := 0 to n - 1 do
+    begin
+      offs[i] := 0;
+      lens[i] := -1;
+      hintPages[i] := 0;
+      hintSlots[i] := -1;
+    end;
+    { SKILL27 P2: on tahsis — cogu UPDATE satiri boy degistirmez; olcumlu
+      ortalama ~48B/satir, 56B/satir + 1KB tek seferde yeterli. }
+    SetLength(buf, n * 56 + 1024);
+    FEng.BatchPatchGetFlat(Keys, InPages, InSlots, PatchFn, ColIdx, SetMode,
+      Op, Operand, buf, offs, lens, hintPages, hintSlots, changed, ok);
+    if not ok then Exit;
+    if changed = 0 then
+    begin
+      AUpdated := 0;
+      Result := True;
+      Exit;
+    end;
+    SetLength(s.FlatKeys, changed);
+    if changed = n then
+    begin
+      { Tum satirlar degisti: ara dizileri kopyalamadan dogrudan devral. }
+      for i := 0 to n - 1 do
+        s.FlatKeys[i] := Keys[i];
+      s.FlatValOff := offs;
+      s.FlatValLen := lens;
+      s.FlatHintPage := hintPages;
+      s.FlatHintSlot := hintSlots;
+      offs := nil;
+      lens := nil;
+      hintPages := nil;
+      hintSlots := nil;
+    end
+    else
+    begin
+      j := 0;
+      for i := 0 to n - 1 do
+        if lens[i] >= 0 then
+        begin
+          s.FlatKeys[j] := Keys[i];
+          offs[j] := offs[i];
+          lens[j] := lens[i];
+          hintPages[j] := hintPages[i];
+          hintSlots[j] := hintSlots[i];
+          Inc(j);
+        end;
+      SetLength(offs, changed);
+      SetLength(lens, changed);
+      SetLength(hintPages, changed);
+      SetLength(hintSlots, changed);
+      s.FlatValOff := offs;
+      s.FlatValLen := lens;
+      s.FlatHintPage := hintPages;
+      s.FlatHintSlot := hintSlots;
+      offs := nil;
+      lens := nil;
+      hintPages := nil;
+      hintSlots := nil;
+    end;
+    s.ValBuf := buf;
+    buf := nil;
+    s.ValLen := Length(s.ValBuf);
+    s.FastDml := True;
+    s.FlatPut := True;
+    s.FlatN := changed;
+    s.FlatActive := True;
+    s.FlatSet.Clear;
+    s.FlatSetValid := False;
+    AUpdated := changed;
+    Result := True;
+  finally
+    FEngCs.Leave;
+  end;
+end;
+
+procedure TVdbBackendV3.GetLocations(const Keys: array of QWord;
+  out Pages: TLongWordArray; out Slots: TInt32Array);
+var
+  n: Integer;
+begin
+  n := Length(Keys);
+  SetLength(Pages, n);
+  SetLength(Slots, n);
+  if n = 0 then Exit;
+  EnsureEngineUsable;
+  FEngCs.Enter;
+  try
+    FEng.BatchLocate(Keys, Pages, Slots);
+  finally
+    FEngCs.Leave;
   end;
 end;
 
@@ -4940,7 +5154,7 @@ begin
   s := FBatchSet;
   if (s <> nil) and (FBatchSetSid = VdbBackendSessionId) then
   begin
-    if s.FlatActive and s.FlatPut then
+    if s.FlatActive and s.FlatPut and s.FlatSetValid then
     begin
       { SKILL26 P1: flat put anahtari materialize etmeden bulunur. }
       if s.FlatSet.TryGetValue(Key, idx) then Exit(True);
@@ -4973,7 +5187,7 @@ begin
       end;
       if (s <> nil) and s.FlatActive then
       begin
-        if s.FlatPut then
+        if s.FlatPut and s.FlatSetValid then
         begin
           if s.FlatSet.TryGetValue(Key, idx) then Exit(True);
         end
@@ -5027,7 +5241,7 @@ begin
   try
     s := OwnSet;
     if (s <> nil) and s.FlatActive and
-       ((not s.FlatPut) or s.SnapDirty) then
+       ((not s.FlatPut) or s.SnapDirty or (not s.FlatSetValid)) then
       MaterializeFlat(s);
     for i := 0 to lim - 1 do
     begin
@@ -5784,13 +5998,7 @@ var
   sid: Cardinal;
   gotSer: Boolean;
   gotReserve: Boolean;
-{$IFDEF CPUPROF}
-  pb0: Int64;
-{$ENDIF}
 begin
-{$IFDEF CPUPROF}
-  pb0 := CpuProfNow;
-{$ENDIF}
   RequireWritable;
   sid := VdbBackendSessionId;
   FEng.Store.NoteEv('bb:giris');
@@ -5871,9 +6079,6 @@ begin
     if gotReserve then FEng.Store.ReleaseWriteHold;
     raise;
   end;
-{$IFDEF CPUPROF}
-  CP[17] := CP[17] + (CpuProfNow - pb0);
-{$ENDIF}
 end;
 
 procedure TVdbBackendV3.CommitBatch;
@@ -5922,14 +6127,7 @@ var
   cleanupKeep: Boolean;
   cleanupDone: Boolean;
   cleanupErr: string;
-{$IFDEF CPUPROF}
-  p0, p1, p2, p3, p4, p5, p6, p7, p8, p9: Int64;
-  pA, pB: Int64;
-{$ENDIF}
 begin
-{$IFDEF CPUPROF}
-  p0 := CpuProfNow;
-{$ENDIF}
   RequireWritable;
   s := OwnSet;
   if s = nil then
@@ -5977,15 +6175,9 @@ begin
     s.Reserved := True;
     holdHeld := True;
   end;
-{$IFDEF CPUPROF}
-  pA := CpuProfNow; CP[10] := CP[10] + (pA - p0);
-{$ENDIF}
   VDbSyncProbe('cm:engcs-bekliyor');
   FEngCs.Enter;
   engcsHeld := True;
-{$IFDEF CPUPROF}
-  pB := CpuProfNow; CP[11] := CP[11] + (pB - pA); pA := pB;
-{$ENDIF}
   VDbSyncProbe('cm:engcs-alindi');
   FEng.Store.NoteEv('cm:enter');
   { R2-C-2: yeni commit denemesi onceki teshis metnini temizler. FEngCs
@@ -5996,9 +6188,6 @@ begin
     uzun bir islem okuyuculari bloklamaz (olculdu: 2 sn'lik islem
     sirasinda 20 okuma, en yuksek gecikme tek haneli ms). }
   FEng.Store.AcquireDataWrite;
-{$IFDEF CPUPROF}
-  pB := CpuProfNow; CP[12] := CP[12] + (pB - pA); pA := pB;
-{$ENDIF}
   FEng.Store.NoteEv('cm:dw');
   FEng.Store.Trace('commit:body');
   try
@@ -6068,9 +6257,6 @@ begin
       SnapCapture(s);
     end;
     FInApply := True;
-{$IFDEF CPUPROF}
-    pB := CpuProfNow; CP[13] := CP[13] + (pB - pA); pA := pB;
-{$ENDIF}
     try
       ApplyBatch;
     finally
@@ -6079,9 +6265,6 @@ begin
         yazilan satirlar icin sayac tutarli kalsin. }
       FlushTagRun;
     end;
-{$IFDEF CPUPROF}
-    pB := CpuProfNow; CP[14] := CP[14] + (pB - pA); pA := pB;
-{$ENDIF}
     applied := True;
     FEng.Store.NoteEv('cm:applied');
     { v3.41 / SKILL3 12.1 (olculdu: disk_full DF8c): parti ici etiket
@@ -6111,10 +6294,6 @@ begin
       cevrilmesi yok. }
     ReleaseSet(s);
     s := nil;
-{$IFDEF CPUPROF}
-    pB := CpuProfNow; CP[15] := CP[15] + (pB - pA);
-    p1 := pB; CP[0] := CP[0] + (p1 - p0);   // hazirlik+kilit+uygulama
-{$ENDIF}
     if FDirty then
     begin
       { v3.19 GRUP COMMIT: WAL'e yaz ama fsync ETME. fsync kritik bolumun
@@ -6136,9 +6315,6 @@ begin
           raise EVdbBackendV3.Create(
             'test: uygulama sonrasi enjekte edilen toplu yazim hatasi');
         FEng.CommitNoSync(syncLsn);
-{$IFDEF CPUPROF}
-        p2 := CpuProfNow; CP[1] := CP[1] + (p2 - p1);
-{$ENDIF}
         { v3.41 / SKILL3 12.1: etiket sayaclari YALNIZCA durabil commit
           sonrasi islenir; basarisiz commit sayaci kirletmez. }
         MergeTagDeltas;
@@ -6173,9 +6349,6 @@ begin
         try
           FEng.Store.Trace('commit:maint');
           LogFinish;
-{$IFDEF CPUPROF}
-          p1 := CpuProfNow; CP[2] := CP[2] + (p1 - p2);
-{$ENDIF}
           { MaybeCheckpoint kendi icinde WAL bariyerini (AwaitDurable) yapar;
             WAL budanirsa syncLsn zaten durabil hale gelir. }
           MaybeCheckpoint;
@@ -6187,9 +6360,6 @@ begin
           if MaybeAutoCompact then
             syncLsn := 0;
           FEng.Store.Trace('commit:auto');
-{$IFDEF CPUPROF}
-          CP[3] := CP[3] + (CpuProfNow - p1);
-{$ENDIF}
         except
           on E: Exception do
             FLastCommitProblem := 'commit sonrasi bakim hatasi: ' + E.Message;
@@ -6199,21 +6369,12 @@ begin
       end;
     end;
   finally
-{$IFDEF CPUPROF}
-    pB := CpuProfNow;
-{$ENDIF}
     FEng.Store.Trace('commit:rel');
     FEng.Store.ReleaseDataWrite;
     FEng.Store.Trace('commit:reldone');
     FEngCs.Leave;
     engcsHeld := False;
-{$IFDEF CPUPROF}
-    CP[16] := CP[16] + (CpuProfNow - pB);
-{$ENDIF}
   end;
-{$IFDEF CPUPROF}
-  p1 := CpuProfNow;
-{$ENDIF}
   { v3.19: durabilite beklemesi kilitlerin DISINDA. C-6: commit yolu
     istisnayla bitse bile (syncLsn <> 0) bekleme GARANTI edilir.
 
@@ -6310,9 +6471,6 @@ begin
       end;
     end;
   end;
-{$IFDEF CPUPROF}
-  p2 := CpuProfNow; CP[4] := CP[4] + (p2 - p1);
-{$ENDIF}
   { v3.41 / SKILL3 §12.1: WAL commit yazimi basarisiz olduysa (syncLsn = 0)
     diskte durabil bir sey YOK; bellek imaji gecersizdir. Kurtarilmazsa
     kapanis/checkpoint "basarisiz" commit'in satirlarini yazar (HAYALET
@@ -6499,10 +6657,6 @@ begin
     if applied and (not commitOk) then
       FEng.Store.NoteEv('cm:FAIL-applied');
   end;
-{$IFDEF CPUPROF}
-  CP[5] := CP[5] + (CpuProfNow - p2);
-  CP[18] := CP[18] + (CpuProfNow - p0);
-{$ENDIF}
 end;
 
 procedure TVdbBackendV3.AbortBatch;
@@ -6798,14 +6952,16 @@ begin
     begin
       { SKILL26 P1: flat put kumesi statement sinirlari arasinda buyuyebilir.
         Kapsam geri alinirken yalniz sonradan eklenen anahtarlar kirpilir. }
-      for i := sp.OrderLen to st.FlatN - 1 do
-        st.FlatSet.Remove(st.FlatKeys[i]);
+      if st.FlatSetValid then
+        for i := sp.OrderLen to st.FlatN - 1 do
+          st.FlatSet.Remove(st.FlatKeys[i]);
       if sp.OrderLen = 0 then
       begin
         st.FlatActive := False;
         st.FlatPut := False;
         st.FlatN := 0;
         st.FlatSet.Clear;
+        st.FlatSetValid := False;
         SetLength(st.FlatKeys, 0);
         SetLength(st.FlatValOff, 0);
         SetLength(st.FlatValLen, 0);
@@ -6834,6 +6990,7 @@ begin
       st.FlatPut := False;
       st.FlatN := 0;
       st.FlatSet.Clear;
+      st.FlatSetValid := False;
       SetLength(st.FlatHintPage, 0);
       SetLength(st.FlatHintSlot, 0);
       st.ValLen := 0;

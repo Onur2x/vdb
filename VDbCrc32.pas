@@ -44,7 +44,7 @@ implementation
 
 type
   TByteTab = array[0..255] of LongWord;
-  TSliceTab = array[0..7] of TByteTab;
+  TSliceTab = array[0..15] of TByteTab;
 
 var
   T: TSliceTab;
@@ -65,7 +65,7 @@ begin
         c := c shr 1;
     T[0][i] := c;
   end;
-  for j := 1 to 7 do
+  for j := 1 to 15 do
     for i := 0 to 255 do
       T[j][i] := (T[j - 1][i] shr 8) xor T[0][T[j - 1][i] and $FF];
 end;
@@ -87,11 +87,34 @@ begin
 end;
 
 function VDbCrc32UpdatePtr(Crc: LongWord; P: PByte; Len: Integer): LongWord;
-// Slice-by-8 (hiza guvenli: 4 bayt Move ile alinir).
+// Slice-by-16 (hiza guvenli: 4 bayt Move ile alinir; sonuc bit-bit ayni).
 var
   w: LongWord;
 begin
   if (Len <= 0) or (P = nil) then Exit(Crc);
+  while Len >= 16 do
+  begin
+    Move(P[0], w, 4);
+    Crc := Crc xor w;
+    Crc := T[15][Crc and $FF] xor
+           T[14][(Crc shr 8) and $FF] xor
+           T[13][(Crc shr 16) and $FF] xor
+           T[12][(Crc shr 24) and $FF] xor
+           T[11][P[4]] xor
+           T[10][P[5]] xor
+           T[9][P[6]] xor
+           T[8][P[7]] xor
+           T[7][P[8]] xor
+           T[6][P[9]] xor
+           T[5][P[10]] xor
+           T[4][P[11]] xor
+           T[3][P[12]] xor
+           T[2][P[13]] xor
+           T[1][P[14]] xor
+           T[0][P[15]];
+    Inc(P, 16);
+    Dec(Len, 16);
+  end;
   while Len >= 8 do
   begin
     Move(P[0], w, 4);

@@ -64,6 +64,99 @@ type
     Sq: TVSql;
   end;
 
+  { SKILL27 P2 §3: es zamanli okuyucu/yazar. VDB coklu surec modeli:
+    okuyucu ayri bir surecte salt-okunur baglantiyla dongu yapar, yazici
+    bu surecte commit eder. Her satir ya eski ya yeni degerde ve monoton
+    olmalidir (ayni surecte iki baglanti motorun surec-ici kilit
+    varsayimini bozar; bkz. rapor). }
+
+function SqScalar(S: TVSql; const ASql: string): string;
+var
+  r: TSqlResult;
+begin
+  r := S.Exec(ASql);
+  if (Length(r.Rows) = 0) or (Length(r.Rows[0]) = 0) then Exit('');
+  Result := Trim(r.Rows[0][0]);
+end;
+
+function StartCredChild(const ADb, ADir, AStop, ARes: string): TProcess;
+begin
+  Result := TProcess.Create(nil);
+  Result.Executable := ParamStr(0);
+  Result.Parameters.Add('credchild');
+  Result.Parameters.Add(ADb);
+  Result.Parameters.Add(ADir);
+  Result.Parameters.Add(AStop);
+  Result.Parameters.Add(ARes);
+  Result.Options := [];
+  Result.Execute;
+end;
+
+procedure RunCredChild(const ADb, ADir, AStop, ARes: string);
+var
+  Be: IVdbBackend;
+  Tb: TVTableDb;
+  Sq: TVSql;
+  i, id, wrong: Integer;
+  cur: Int64;
+  last: array[1..400] of Int64;
+  s, info, err: string;
+  sl: TStringList;
+  j: Integer;
+begin
+  err := '';
+  wrong := 0;
+  info := '';
+  i := 0;
+  for j := 1 to 400 do last[j] := 0;
+  try
+    VdbOpenReadOnly(ADb, Be, 0, 5000);
+    Tb := TVTableDb.CreateBackend(Be);
+    try
+      Tb.Open(ADir);
+      Sq := TVSql.Create(Tb);
+      try
+        sl := TStringList.Create;
+        try
+          sl.Text := 'ready';
+          sl.SaveToFile(ARes + '.ready');
+        finally
+          sl.Free;
+        end;
+        while not FileExists(AStop) do
+        begin
+          id := 1 + ((i * 7919) mod 400);
+          s := SqScalar(Sq, 'SELECT val FROM cr WHERE id = ' + IntToStr(id));
+          cur := StrToInt64Def(s, -1);
+          Inc(i);
+          if (cur < id) or (cur > id + 40) or (cur < last[id]) then
+          begin
+            Inc(wrong);
+            if info = '' then
+              info := Format('i=%d id=%d v=%d last=%d s=%s', [i, id, cur, last[id], s]);
+          end;
+          if cur > last[id] then last[id] := cur;
+        end;
+      finally
+        Sq.Free;
+      end;
+    finally
+      Tb.Free;
+      Be := nil;
+    end;
+  except
+    on E: Exception do
+      err := E.Message;
+  end;
+  sl := TStringList.Create;
+  try
+    sl.Add(Format('reads=%d wrong=%d info=%s err=%s', [i, wrong, info, err]));
+    sl.SaveToFile(ARes);
+  finally
+    sl.Free;
+  end;
+end;
+
 procedure OpenEnvAt(const ADir, ADbFile: string; out R: TEnv);
 begin
   R.Be := TVdbBackendV3.Create(IncludeTrailingPathDelimiter(ADir) + ADbFile);
@@ -76,6 +169,19 @@ end;
 procedure OpenEnv(const ADir: string; out R: TEnv);
 begin
   OpenEnvAt(ADir, 't.odb', R);
+end;
+
+{ SKILL27 P2 §3: es zamanli salt-okunur okuyucu varken yazici acilisi/COMMIT
+  kilidi bekleme sureli olmalidir (VDB_DEF_BUSY_MS = 0; SQLite busy_timeout
+  esdegeri). Boylece okuyucunun kisa paylasimli kilidi yazari reddettirmez. }
+procedure OpenEnvBusy(const ADir: string; ABusyMs: Integer; out R: TEnv);
+begin
+  R.Be := TVdbBackendV3.Create(IncludeTrailingPathDelimiter(ADir) + 't.odb',
+    False, 512, ABusyMs);
+  R.Be.DurableOnFlush := False;
+  R.Tb := TVTableDb.CreateBackend(R.Be);
+  R.Tb.Open(ADir);
+  R.Sq := TVSql.Create(R.Tb);
 end;
 
 procedure CloseEnv(var E: TEnv);
@@ -296,11 +402,15 @@ end;
 
 var
   E, EB: TEnv;
+  P: TProcess;
   r: TSqlResult;
-  err, dir, dir2: string;
+  err, dir, dir2, crRes, crStop, crLine, crErr: string;
+  crOk, tmo: Integer;
+  crReads, crWrong: Integer;
+  crS: TStringList;
   i: Integer;
   ok: Boolean;
-  beforeHash, t10kHash: QWord;
+  beforeHash, t10kHash, hash1: QWord;
   long1, long2, got: string;
 begin
   if ParamCount >= 4 then
@@ -309,6 +419,11 @@ begin
       RunCrashChild(ParamStr(2), ParamStr(3), StrToIntDef(ParamStr(4), 12));
       Exit;
     end;
+  if (ParamCount >= 5) and (ParamStr(1) = 'credchild') then
+  begin
+    RunCredChild(ParamStr(2), ParamStr(3), ParamStr(4), ParamStr(5));
+    Exit;
+  end;
 
   GPass := 0;
   GFail := 0;
@@ -549,6 +664,118 @@ begin
   got := Q(E, 'SELECT txt FROM ov WHERE id = 15');
   Chk('O3 freelist reuse readback', (Length(got) = 4000) and (got = long2), 'len=' + IntToStr(Length(got)));
 
+  { SKILL27 P2 §3: SAVEPOINT + ROLLBACK TO (hizli PK aralik UPDATE yolu) }
+  Run(E, 'CREATE TABLE sp (id INTEGER PRIMARY KEY, val INTEGER)');
+  Run(E, 'BEGIN');
+  for i := 0 to 199 do
+    Run(E, Format('INSERT INTO sp (id,val) VALUES (%d,%d)', [i, i]));
+  Run(E, 'COMMIT');
+  beforeHash := Checksum(E, 'sp');
+  { P1: islem basinda (OrderLen=0) savepoint -> flat hizli yol; ROLLBACK TO }
+  Run(E, 'BEGIN');
+  Run(E, 'SAVEPOINT sp0');
+  Run(E, 'UPDATE sp SET val = val + 1 WHERE id BETWEEN 0 AND 99');
+  Chk('P1 savepoint update visible in tx', Qi(E, 'SELECT val FROM sp WHERE id = 50') = 51,
+    'v=' + Q(E, 'SELECT val FROM sp WHERE id = 50'));
+  Run(E, 'ROLLBACK TO SAVEPOINT sp0');
+  Chk('P2 savepoint rollback hash', Checksum(E, 'sp') = beforeHash, '');
+  Chk('P2b savepoint rollback count', Qi(E, 'SELECT COUNT(*) FROM sp') = 200, '');
+  Chk('P2c savepoint rollback value', Qi(E, 'SELECT val FROM sp WHERE id = 50') = 50, '');
+  { Ayni islemde geri alma sonrasi yeni yazim ve commit }
+  Run(E, 'UPDATE sp SET val = val + 5 WHERE id BETWEEN 100 AND 199');
+  Run(E, 'COMMIT');
+  Chk('P3 savepoint then commit update',
+    (Qi(E, 'SELECT val FROM sp WHERE id = 150') = 155) and
+    (Qi(E, 'SELECT val FROM sp WHERE id = 50') = 50), '');
+  Run(E, 'UPDATE sp SET val = val - 5 WHERE id BETWEEN 100 AND 199');
+  Chk('P3b restore hash after savepoint tests', Checksum(E, 'sp') = beforeHash, '');
+  { P4: savepoint oncesi yazim varken (OrderLen>0, klasik yol) ROLLBACK TO }
+  Run(E, 'BEGIN');
+  Run(E, 'INSERT INTO sp (id,val) VALUES (500,500)');
+  Run(E, 'SAVEPOINT s1');
+  Run(E, 'UPDATE sp SET val = val + 7 WHERE id BETWEEN 0 AND 49');
+  Chk('P4 nested savepoint sees update', Qi(E, 'SELECT val FROM sp WHERE id = 10') = 17,
+    'v=' + Q(E, 'SELECT val FROM sp WHERE id = 10'));
+  Run(E, 'ROLLBACK TO SAVEPOINT s1');
+  Chk('P4b nested rollback reverts update', Qi(E, 'SELECT val FROM sp WHERE id = 10') = 10,
+    'v=' + Q(E, 'SELECT val FROM sp WHERE id = 10'));
+  Chk('P4c nested rollback keeps pre-savepoint insert',
+    Qi(E, 'SELECT val FROM sp WHERE id = 500') = 500, '');
+  Run(E, 'COMMIT');
+  Chk('P4d nested commit persisted',
+    (Qi(E, 'SELECT val FROM sp WHERE id = 10') = 10) and
+    (Qi(E, 'SELECT val FROM sp WHERE id = 500') = 500), '');
+  Run(E, 'DELETE FROM sp WHERE id = 500');
+  { P5: ic ice iki savepoint (sa, sb) ve kademeli geri alma }
+  Run(E, 'BEGIN');
+  Run(E, 'UPDATE sp SET val = val + 1 WHERE id BETWEEN 0 AND 9');
+  Run(E, 'SAVEPOINT sa');
+  Run(E, 'UPDATE sp SET val = val + 1 WHERE id BETWEEN 0 AND 19');
+  Run(E, 'SAVEPOINT sb');
+  Run(E, 'UPDATE sp SET val = val + 1 WHERE id BETWEEN 0 AND 29');
+  Run(E, 'ROLLBACK TO SAVEPOINT sb');
+  Chk('P5 rollback to inner savepoint',
+    (Qi(E, 'SELECT val FROM sp WHERE id = 5') = 7) and
+    (Qi(E, 'SELECT val FROM sp WHERE id = 25') = 25),
+    'v5=' + Q(E, 'SELECT val FROM sp WHERE id = 5') + ' v25=' + Q(E, 'SELECT val FROM sp WHERE id = 25'));
+  Run(E, 'ROLLBACK TO SAVEPOINT sa');
+  Chk('P5b rollback to outer savepoint',
+    (Qi(E, 'SELECT val FROM sp WHERE id = 5') = 6) and
+    (Qi(E, 'SELECT val FROM sp WHERE id = 15') = 15),
+    'v5=' + Q(E, 'SELECT val FROM sp WHERE id = 5') + ' v15=' + Q(E, 'SELECT val FROM sp WHERE id = 15'));
+  Run(E, 'COMMIT');
+  Chk('P5c nested commit state',
+    (Qi(E, 'SELECT val FROM sp WHERE id = 5') = 6) and
+    (Qi(E, 'SELECT val FROM sp WHERE id = 15') = 15), '');
+  Run(E, 'UPDATE sp SET val = val - 1 WHERE id BETWEEN 0 AND 9');
+  Chk('P5d restore hash after nested savepoints', Checksum(E, 'sp') = beforeHash, '');
+
+  { SKILL27 P2 §3: indeksli tabloda UPDATE (generic UpdateWhere yolu,
+    update_indexed / update_unindexed profiliyle ayni sema ve SQL) }
+  Run(E, 'CREATE TABLE iu (id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER, txt TEXT)');
+  Run(E, 'CREATE INDEX ix_iu_grp ON iu(grp)');
+  Run(E, 'CREATE INDEX ix_iu_val ON iu(val)');
+  Run(E, 'CREATE INDEX ix_iu_txt ON iu(txt)');
+  Run(E, 'BEGIN');
+  for i := 0 to 999 do
+    Run(E, Format('INSERT INTO iu (id,grp,val,txt) VALUES (%d,%d,%d,''r%d'')',
+      [i, i mod 10, i, i]));
+  Run(E, 'COMMIT');
+  beforeHash := Checksum(E, 'iu');
+  Run(E, 'UPDATE iu SET val = val + 1 WHERE id BETWEEN 100 AND 199');
+  Chk('I1 indexed table range update row', Qi(E, 'SELECT val FROM iu WHERE id = 150') = 151,
+    'v=' + Q(E, 'SELECT val FROM iu WHERE id = 150'));
+  Chk('I1b indexed table range update sum', Qi(E, 'SELECT SUM(val) FROM iu') = 499600, '');
+  Chk('I1c grp index count', Qi(E, 'SELECT COUNT(*) FROM iu WHERE grp = 3') = 100, '');
+  Chk('I1d updated val found via index', Qi(E, 'SELECT COUNT(*) FROM iu WHERE val = 151') = 1, '');
+  Chk('I1e updated val consistent with txt index',
+    (Qi(E, 'SELECT COUNT(*) FROM iu WHERE txt = ''r150'' AND val = 151') = 1) and
+    (Qi(E, 'SELECT COUNT(*) FROM iu WHERE txt = ''r150'' AND val = 150') = 0), '');
+  hash1 := Checksum(E, 'iu');
+  Run(E, 'BEGIN');
+  Run(E, 'UPDATE iu SET val = val + 1 WHERE id BETWEEN 200 AND 299');
+  Chk('I2 indexed update visible', Qi(E, 'SELECT val FROM iu WHERE id = 250') = 251,
+    'v=' + Q(E, 'SELECT val FROM iu WHERE id = 250'));
+  Run(E, 'ROLLBACK');
+  Chk('I2b indexed rollback hash', Checksum(E, 'iu') = hash1, '');
+  Chk('I2c indexed rollback val index',
+    (Qi(E, 'SELECT COUNT(*) FROM iu WHERE val = 250') = 1) and
+    (Qi(E, 'SELECT val FROM iu WHERE id = 250') = 250), '');
+  Run(E, 'BEGIN');
+  Run(E, 'UPDATE iu SET grp = grp + 1 WHERE grp = 3');
+  Chk('I3 indexed update old key gone', Qi(E, 'SELECT COUNT(*) FROM iu WHERE grp = 3') = 0, '');
+  Chk('I3b indexed update new key count', Qi(E, 'SELECT COUNT(*) FROM iu WHERE grp = 4') = 200, '');
+  Run(E, 'ROLLBACK');
+  Chk('I3c indexed update rollback keys',
+    (Qi(E, 'SELECT COUNT(*) FROM iu WHERE grp = 3') = 100) and
+    (Qi(E, 'SELECT COUNT(*) FROM iu WHERE grp = 4') = 100), '');
+  Chk('I3d indexed update rollback hash', Checksum(E, 'iu') = hash1, '');
+  Run(E, 'BEGIN');
+  Run(E, 'UPDATE iu SET txt = ''upd'' WHERE grp = 3');
+  Chk('I4 unindexed col update', Qi(E, 'SELECT COUNT(*) FROM iu WHERE grp = 3 AND txt = ''upd''') = 100, '');
+  Run(E, 'ROLLBACK');
+  Chk('I4b unindexed col rollback', Qi(E, 'SELECT COUNT(*) FROM iu WHERE txt = ''upd''') = 0, '');
+
   { Kapat/ac: kalicilik + checksum + ornek PK }
   CloseEnv(E);
   OpenEnv(GDir, E);
@@ -584,6 +811,106 @@ begin
 
   { Commit sirasinda gercek surec olumu (DELETE ve UPDATE). }
   TestCrash;
+
+  { SKILL27 P2 §3: es zamanli okuyucu ve yazar (ayni dosya, ayri surec) }
+  dir2 := IncludeTrailingPathDelimiter(GDir) + 'conc';
+  Wipe(dir2);
+  OpenEnv(dir2, E);
+  Run(E, 'CREATE TABLE cr (id INTEGER PRIMARY KEY, val INTEGER)');
+  Run(E, 'BEGIN');
+  for i := 1 to 400 do
+    Run(E, Format('INSERT INTO cr (id,val) VALUES (%d,%d)', [i, i]));
+  Run(E, 'COMMIT');
+  CloseEnv(E);
+  crRes := IncludeTrailingPathDelimiter(dir2) + 'conc_res.txt';
+  crStop := IncludeTrailingPathDelimiter(dir2) + 'conc.stop';
+  SysUtils.DeleteFile(crRes);
+  SysUtils.DeleteFile(crRes + '.ready');
+  SysUtils.DeleteFile(crStop);
+  P := StartCredChild(IncludeTrailingPathDelimiter(dir2) + 't.odb', dir2, crStop, crRes);
+  tmo := 0;
+  while (not FileExists(crRes + '.ready')) and (tmo < 2000) do
+  begin
+    Sleep(5);
+    Inc(tmo);
+  end;
+  crOk := 0;
+  crErr := '';
+  try
+    OpenEnvBusy(dir2, 5000, E);
+    try
+      i := 0;
+      tmo := 0;
+      while (crOk < 40) and (crErr = '') and (tmo < 20000) do
+      begin
+        try
+          Run(E, 'BEGIN');
+          Run(E, 'UPDATE cr SET val = val + 1 WHERE id BETWEEN 1 AND 400');
+          Run(E, 'COMMIT');
+          Inc(crOk);
+          i := 0;
+        except
+          on Ex: Exception do
+          begin
+            try Run(E, 'ROLLBACK'); except end;
+            Inc(tmo);
+            Inc(i);
+            if i >= 200 then
+              crErr := Ex.Message;
+            Sleep(1);
+          end;
+        end;
+      end;
+    finally
+      CloseEnv(E);
+    end;
+  except
+    on Ex: Exception do
+      crErr := Ex.Message;
+  end;
+  crS := TStringList.Create;
+  try
+    crS.Text := 'stop';
+    crS.SaveToFile(crStop);
+  finally
+    crS.Free;
+  end;
+  P.WaitOnExit;
+  P.Free;
+  crReads := 0;
+  crWrong := -1;
+  crLine := '';
+  if FileExists(crRes) then
+  begin
+    crS := TStringList.Create;
+    try
+      crS.LoadFromFile(crRes);
+      if crS.Count > 0 then crLine := crS[0];
+    finally
+      crS.Free;
+    end;
+    crReads := StrToIntDef(Copy(crLine, Pos('reads=', crLine) + 6,
+      Pos(' wrong=', crLine) - Pos('reads=', crLine) - 6), 0);
+    crWrong := StrToIntDef(Copy(crLine, Pos('wrong=', crLine) + 6,
+      Pos(' info=', crLine) - Pos('wrong=', crLine) - 6), -1);
+  end;
+  Chk('CR1 concurrent reader ok', (crReads > 0) and (crWrong = 0) and
+    (Pos('err=', crLine) > 0) and (Copy(crLine, Pos('err=', crLine) + 4, 9999) = ''),
+    crLine);
+  Chk('CR2 concurrent writer committed', (crOk = 40) and (crErr = ''),
+    'ok=' + IntToStr(crOk) + ' retries=' + IntToStr(tmo) + ' err=' + crErr);
+  OpenEnv(dir2, E);
+  Chk('CR3 final count', Qi(E, 'SELECT COUNT(*) FROM cr') = 400, '');
+  Chk('CR4 final sum', Qi(E, 'SELECT SUM(val) FROM cr') = 96200,
+    'sum=' + Q(E, 'SELECT SUM(val) FROM cr'));
+  Chk('CR5 final samples',
+    (Qi(E, 'SELECT val FROM cr WHERE id = 1') = 41) and
+    (Qi(E, 'SELECT val FROM cr WHERE id = 400') = 440), '');
+  beforeHash := Checksum(E, 'cr');
+  CloseEnv(E);
+  OpenEnv(dir2, E);
+  Chk('CR6 reopen checksum', Checksum(E, 'cr') = beforeHash, '');
+  CloseEnv(E);
 
   WriteLn('SONUC: ', GPass, ' PASS, ', GFail, ' FAIL');
   if GFail > 0 then Halt(1);

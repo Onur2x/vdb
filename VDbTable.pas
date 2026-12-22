@@ -14,11 +14,7 @@ interface
 uses
   Classes, SysUtils, SyncObjs, Generics.Collections, VDbCore, VDbCrypt, VDbErr,
   VDbBackendApi, VDbBackendV2,
-  VDbText, VDbTypes, VDbSkipList, VDbBTree, VDbDiskIdx
-{$IFDEF CPUPROF}
-  , VDbCpuProf
-{$ENDIF}
-  ;
+  VDbText, VDbTypes, VDbSkipList, VDbBTree, VDbDiskIdx;
 
 type
   // Use Pointer for TSqlSelectStmt parameters to avoid circular dependency with VDbAst
@@ -452,6 +448,10 @@ type
       mezar tasiyla isaretlenir; aralik taramalari Alive=False girdileri
       atlar. Orani yaridan fazla olunca tek seferde sikistirilir. }
     Alive: array of Boolean;
+    { SKILL27 P2: son commit'teki toplu konum ipuclari (Keys/Hashes/Alive
+      ile hizali). HintPage=0 => bilinmiyor; dizin aramasina duser. }
+    HintPage: array of LongWord;
+    HintSlot: array of Integer;
   end;
 
   TVTableDb = class
@@ -1077,6 +1077,7 @@ type
     procedure PkOrdAdd(TableId: Word; V: Int64; KeyHash: QWord);
     procedure PkOrdInvalidate(TableId: Word);
     procedure PkOrdInvalidateAll;
+    procedure PkOrdFillHints;
     function FastDeletePkRange(const Table: string; ALo, AHi: Int64;
       out ADeleted: Integer): Boolean;
     function CanFastPkRangeDelete(const Table: string): Boolean;
@@ -8554,6 +8555,14 @@ begin
   PrepareDiskIdxCommit;
   FLastPostCommitErr := '';
   FKvB.CommitBatch;
+  { SKILL27 P2: commit'lenen PK onbellegi icin toplu konum ipuclari
+    doldurulur (sonraki UPDATE'lerde dizin aramasi tekrarini onler).
+    Bakim adimidir; hata commit basarisini bozmaz. }
+  try
+    PkOrdFillHints;
+  except
+    on E: Exception do NotePost('pk konum ipuclari', E);
+  end;
   { SKILL22 §2 (P1-A): commit edilen degisiklikler artik geri alinamaz;
     undo gunlugu BOSALTILIR. Bu yapilmazsa sonraki bir ROLLBACK daha once
     commit edilmis indeks degisikliklerini geri alirdi (veri kaybi). }
@@ -10887,8 +10896,11 @@ var
 begin
   if not FPkOrd.TryGetValue(TableId, c) then
   begin
+    { SKILL27 P2: onbellek yoksa tablo bos oldugu varsayilamaz (yeniden
+      acilis, rollback/rebuild sonrasi). Gecersiz birakilir; gecerli bos
+      onbellek yalniz DDL CreateTable'da kurulur. }
     c := TPkOrdCache.Create;
-    c.Valid := True;
+    c.Valid := False;
     c.Count := 0;
     c.AliveCount := 0;
     FPkOrd.AddOrSetValue(TableId, c);
@@ -10900,6 +10912,8 @@ begin
     SetLength(c.Keys, 0);
     SetLength(c.Hashes, 0);
     SetLength(c.Alive, 0);
+    SetLength(c.HintPage, 0);
+    SetLength(c.HintSlot, 0);
     c.Count := 0;
     c.AliveCount := 0;
     Exit;
@@ -10910,10 +10924,14 @@ begin
     SetLength(c.Keys, n);
     SetLength(c.Hashes, n);
     SetLength(c.Alive, n);
+    SetLength(c.HintPage, n);
+    SetLength(c.HintSlot, n);
   end;
   c.Keys[c.Count] := V;
   c.Hashes[c.Count] := KeyHash;
   c.Alive[c.Count] := True;
+  c.HintPage[c.Count] := 0;
+  c.HintSlot[c.Count] := -1;
   Inc(c.Count);
   Inc(c.AliveCount);
 end;
@@ -10928,6 +10946,8 @@ begin
     SetLength(c.Keys, 0);
     SetLength(c.Hashes, 0);
     SetLength(c.Alive, 0);
+    SetLength(c.HintPage, 0);
+    SetLength(c.HintSlot, 0);
     c.Count := 0;
     c.AliveCount := 0;
   end;
@@ -10943,6 +10963,49 @@ begin
   FPkOrd.Clear;
 end;
 
+procedure TVTableDb.PkOrdFillHints;
+var
+  loc: IVdbBatchLoc;
+  c: TPkOrdCache;
+  i, j, n: Integer;
+  keys: array of QWord;
+  pages: TLongWordArray;
+  slots: TInt32Array;
+begin
+  if (FPkOrd = nil) or (FPkOrd.Count = 0) then Exit;
+  if not Supports(FKvB, IVdbBatchLoc, loc) then Exit;
+  for c in FPkOrd.Values do
+  begin
+    if (not c.Valid) or (c.Count = 0) then Continue;
+    if Length(c.HintPage) < c.Count then
+    begin
+      SetLength(c.HintPage, c.Count);
+      SetLength(c.HintSlot, c.Count);
+    end;
+    n := 0;
+    for i := 0 to c.Count - 1 do
+      if c.Alive[i] and (c.HintPage[i] = 0) then Inc(n);
+    if n = 0 then Continue;
+    SetLength(keys, n);
+    j := 0;
+    for i := 0 to c.Count - 1 do
+      if c.Alive[i] and (c.HintPage[i] = 0) then
+      begin
+        keys[j] := c.Hashes[i];
+        Inc(j);
+      end;
+    loc.GetLocations(keys, pages, slots);
+    j := 0;
+    for i := 0 to c.Count - 1 do
+      if c.Alive[i] and (c.HintPage[i] = 0) then
+      begin
+        c.HintPage[i] := pages[j];
+        c.HintSlot[i] := slots[j];
+        Inc(j);
+      end;
+  end;
+end;
+
 function TVTableDb.FastDeletePkRange(const Table: string; ALo, AHi: Int64;
   out ADeleted: Integer): Boolean;
 var
@@ -10954,9 +11017,6 @@ var
   vals: array of Int64;
   hadPkIdx: Boolean;
   bd: IVdbBatchDml;
-{$IFDEF CPUPROF}
-  ft0, ft1, ft2, ft3, ft4: Int64;
-{$ENDIF}
 begin
   Result := False;
   ADeleted := 0;
@@ -11007,23 +11067,11 @@ begin
   delCnt := 0;
   if Supports(FKvB, IVdbBatchDml, bd) then
   begin
-{$IFDEF CPUPROF}
-    ft0 := CpuProfNow;
-{$ENDIF}
     CheckRangeWritableInt(t.Name, vals, 0, m);
-{$IFDEF CPUPROF}
-    ft1 := CpuProfNow;
-{$ENDIF}
     bd.BatchDeleteExistingKeys(keys, delCnt);
-{$IFDEF CPUPROF}
-    ft2 := CpuProfNow;
-{$ENDIF}
     if hadPkIdx then
       for j := 0 to m - 1 do
         IdxDelRow(t, nil, IntToStr(vals[j]), -1);
-{$IFDEF CPUPROF}
-    ft3 := CpuProfNow;
-{$ENDIF}
   end
   else
     for j := 0 to m - 1 do
@@ -11038,6 +11086,8 @@ begin
     if c.Alive[j] then
     begin
       c.Alive[j] := False;
+      c.HintPage[j] := 0;
+      c.HintSlot[j] := -1;
       Dec(c.AliveCount);
     end;
   if c.AliveCount = 0 then
@@ -11046,6 +11096,8 @@ begin
     SetLength(c.Keys, 0);
     SetLength(c.Hashes, 0);
     SetLength(c.Alive, 0);
+    SetLength(c.HintPage, 0);
+    SetLength(c.HintSlot, 0);
   end
   else if (c.Count - c.AliveCount) > (c.Count div 2) then
   begin
@@ -11057,18 +11109,270 @@ begin
         c.Keys[m] := c.Keys[j];
         c.Hashes[m] := c.Hashes[j];
         c.Alive[m] := True;
+        c.HintPage[m] := c.HintPage[j];
+        c.HintSlot[m] := c.HintSlot[j];
         Inc(m);
       end;
     c.Count := m;
     SetLength(c.Keys, m);
     SetLength(c.Hashes, m);
     SetLength(c.Alive, m);
+    SetLength(c.HintPage, m);
+    SetLength(c.HintSlot, m);
   end;
   ADeleted := delCnt;
   Result := True;
-{$IFDEF CPUPROF}
-  ft4 := CpuProfNow;
-{$ENDIF}
+end;
+
+function VdbPatchIntRow(OldData: PByte; OldLen: Integer; ColIdx: Integer;
+  SetMode: Boolean; Op: Char; Operand: Int64; NewBuf: PByte; NewCap: Integer;
+  out NewLen: Integer; out Unchanged: Boolean): Boolean;
+var
+  hdr: TVdbRowHdr;
+  p, codeStart, payStart, vl, j, rest, encN, pn: Integer;
+  ct: Byte;
+  iv, rv: Int64;
+  u: QWord;
+  tmp: array[0..8] of Byte;
+  fastOk: Boolean;
+begin
+  Result := False;
+  NewLen := 0;
+  Unchanged := False;
+  if (OldData = nil) or (OldLen <= 0) then Exit;
+  if ColIdx < 0 then Exit;
+  codeStart := -1;
+  payStart := -1;
+  vl := -1;
+  ct := 0;
+  fastOk := False;
+  { Yaygin v2 satir bicimi hizli tarama: [FF FF][tablo][pkLen=0]
+    [pkIdx+1][kolonSayisi] ve tek bayt uzunluk kodu. }
+  if (OldLen >= 7) and (OldData[0] = $FF) and (OldData[1] = $FF) and
+     (OldData[4] = 0) and (OldData[5] < $80) and (OldData[6] < $80) and
+     (Integer(OldData[6]) > ColIdx) then
+  begin
+    p := 7;
+    fastOk := True;
+    for j := 0 to ColIdx do
+    begin
+      if p + 1 >= OldLen then
+      begin
+        fastOk := False;
+        Break;
+      end;
+      ct := OldData[p];
+      codeStart := p;
+      Inc(p);
+      if (OldData[p] and $80) <> 0 then
+      begin
+        fastOk := False;
+        Break;
+      end;
+      vl := Integer(OldData[p]) - 1;
+      Inc(p);
+      if j = ColIdx then
+      begin
+        payStart := p;
+        Break;
+      end;
+      if vl >= 0 then
+      begin
+        if p + vl > OldLen then
+        begin
+          fastOk := False;
+          Break;
+        end;
+        Inc(p, vl);
+      end;
+    end;
+  end;
+  if not fastOk then
+  begin
+    if not VdbRowHdrOf(OldData, OldLen, hdr) then Exit;
+    if not hdr.Ext then Exit;
+    if (ColIdx >= hdr.ColCount) or (hdr.ColOff < 0) then Exit;
+    p := hdr.ColOff;
+    for j := 0 to ColIdx do
+    begin
+      if p >= OldLen then Exit;
+      ct := OldData[p];
+      codeStart := p;
+      Inc(p);
+      if not VdbRowColLen(OldData, OldLen, p, hdr.Ext, vl) then Exit;
+      if j = ColIdx then
+      begin
+        payStart := p;
+        Break;
+      end;
+      if vl < 0 then Continue;
+      if p + vl > OldLen then Exit;
+      Inc(p, vl);
+    end;
+  end;
+  if ct <> VCT_INT then Exit;
+  if vl < 0 then
+  begin
+    if not SetMode then
+    begin
+      Unchanged := True;
+      Result := True;
+      Exit;
+    end;
+    rv := Operand;
+  end
+  else
+  begin
+    if payStart + vl > OldLen then Exit;
+    if vl = 8 then
+      Move(OldData[payStart], iv, 8)
+    else if vl = 1 then
+    begin
+      j := OldData[payStart];
+      if (j and $80) <> 0 then Exit;
+      u := QWord(j);
+      iv := Int64(u shr 1) xor -Int64(u and 1);
+    end
+    else if vl = 2 then
+    begin
+      j := OldData[payStart];
+      if (j and $80) = 0 then Exit;
+      pn := OldData[payStart + 1];
+      if (pn and $80) <> 0 then Exit;
+      if pn = 0 then Exit;
+      u := QWord(j and $7F) or (QWord(pn) shl 7);
+      iv := Int64(u shr 1) xor -Int64(u and 1);
+    end
+    else if vl = 3 then
+    begin
+      j := OldData[payStart];
+      if (j and $80) = 0 then Exit;
+      pn := OldData[payStart + 1];
+      if (pn and $80) = 0 then Exit;
+      p := OldData[payStart + 2];
+      if ((p and $80) <> 0) or (p = 0) then Exit;
+      u := QWord(j and $7F) or (QWord(pn and $7F) shl 7) or
+           (QWord(p) shl 14);
+      iv := Int64(u shr 1) xor -Int64(u and 1);
+    end
+    else
+    begin
+      u := 0;
+      for j := 0 to vl - 1 do
+      begin
+        if j < vl - 1 then
+        begin
+          if (OldData[payStart + j] and $80) = 0 then Exit;
+          u := u or (QWord(OldData[payStart + j] and $7F) shl (7 * j));
+        end
+        else
+        begin
+          if (OldData[payStart + j] and $80) <> 0 then Exit;
+          if (vl > 1) and (OldData[payStart + j] = 0) then Exit;
+          u := u or (QWord(OldData[payStart + j]) shl (7 * j));
+        end;
+      end;
+      iv := Int64(u shr 1) xor -Int64(u and 1);
+    end;
+    if SetMode then rv := Operand
+    else
+      case Op of
+        '+': rv := iv + Operand;
+        '-': rv := iv - Operand;
+        '*': rv := iv * Operand;
+        '/':
+          begin
+            if Operand = 0 then Exit;
+            rv := iv div Operand;
+          end;
+        '%':
+          begin
+            if Operand = 0 then Exit;
+            rv := iv mod Operand;
+          end;
+      else
+        Exit;
+      end;
+  end;
+  if rv < 0 then u := (QWord(-(rv + 1)) shl 1) or 1
+  else u := QWord(rv) shl 1;
+  if u < $80 then
+  begin
+    tmp[0] := 2;
+    tmp[1] := Byte(u);
+    encN := 2;
+  end
+  else if u < $4000 then
+  begin
+    tmp[0] := 3;
+    tmp[1] := Byte(u and $7F) or $80;
+    tmp[2] := Byte(u shr 7);
+    encN := 3;
+  end
+  else if u < $200000 then
+  begin
+    tmp[0] := 4;
+    tmp[1] := Byte(u and $7F) or $80;
+    tmp[2] := Byte((u shr 7) and $7F) or $80;
+    tmp[3] := Byte(u shr 14);
+    encN := 4;
+  end
+  else if u < $10000000 then
+  begin
+    tmp[0] := 5;
+    tmp[1] := Byte(u and $7F) or $80;
+    tmp[2] := Byte((u shr 7) and $7F) or $80;
+    tmp[3] := Byte((u shr 14) and $7F) or $80;
+    tmp[4] := Byte(u shr 21);
+    encN := 5;
+  end
+  else
+  begin
+    pn := 5;
+    while (pn < 10) and ((u shr (7 * pn)) <> 0) do Inc(pn);
+    if pn >= 8 then
+    begin
+      tmp[0] := 9;
+      Move(rv, tmp[1], 8);
+      encN := 9;
+    end
+    else
+    begin
+      tmp[0] := Byte(pn + 1);
+      for j := 0 to pn - 1 do
+      begin
+        tmp[1 + j] := Byte(u and $7F);
+        if j < pn - 1 then tmp[1 + j] := tmp[1 + j] or $80;
+        u := u shr 7;
+      end;
+      encN := pn + 1;
+    end;
+  end;
+  if vl > 0 then rest := OldLen - (payStart + vl)
+  else rest := OldLen - payStart;
+  NewLen := codeStart + 1 + encN + rest;
+  if NewLen > NewCap then Exit;
+  if NewLen = OldLen then
+  begin
+    { Boy ayni: tum satiri bir kez kopyala, yalniz uzunluk kodu+yuku yaz. }
+    Move(OldData^, NewBuf^, OldLen);
+    Move(tmp[0], NewBuf[codeStart + 1], encN);
+    Unchanged := False;
+    Result := True;
+    Exit;
+  end;
+  if codeStart > 0 then Move(OldData^, NewBuf^, codeStart);
+  NewBuf[codeStart] := ct;
+  Move(tmp[0], NewBuf[codeStart + 1], encN);
+  if rest > 0 then
+  begin
+    if vl > 0 then
+      Move(PByte(OldData + payStart + vl)^, NewBuf[codeStart + 1 + encN], rest)
+    else
+      Move(PByte(OldData + payStart)^, NewBuf[codeStart + 1 + encN], rest);
+  end;
+  Unchanged := False;
+  Result := True;
 end;
 
 function TVTableDb.FastUpdatePkRange(const Table: string; ALo, AHi: Int64;
@@ -11084,6 +11388,9 @@ var
   rawBuf, newBuf: TBytes;
   keys: array of QWord;
   vals: array of Int64;
+  inHintPages: array of LongWord;
+  inHintSlots: array of Integer;
+  needLockCheck: Boolean;
   roffs, rlens: array of Integer;
   hintPages: array of LongWord;
   hintSlots: array of Integer;
@@ -11092,14 +11399,14 @@ var
   total, newOff: Integer;
   hdr: TVdbRowHdr;
   ct: Byte;
+  by: Byte;
+  fastOk: Boolean;
   tmp: array[0..8] of Byte;
   u: QWord;
   pn: Integer;
-  batch: Boolean;
+  batch, inRaw: Boolean;
   bd: IVdbBatchDml;
-{$IFDEF CPUPROF}
-  ft0, ft1, ft2, ft3, ft4: Int64;
-{$ENDIF}
+  ip: IVdbBatchIntPatch;
 begin
   Result := False;
   AUpdated := 0;
@@ -11134,36 +11441,54 @@ begin
   for j := n to lo - 1 do
     if c.Alive[j] then Inc(m);
   if m = 0 then Exit(True);
+  batch := Supports(FKvB, IVdbBatchDml, bd);
+  inRaw := batch;
+  needLockCheck := False;
+  if batch and (VdbGetWriteSession <> 0) then
+  begin
+    FRowLockCs.Enter;
+    try
+      needLockCheck := FRowLocks.Count > 0;
+    finally
+      FRowLockCs.Leave;
+    end;
+  end;
   SetLength(keys, m);
-  SetLength(vals, m);
+  SetLength(inHintPages, m);
+  SetLength(inHintSlots, m);
+  if needLockCheck then SetLength(vals, m);
   i := 0;
   for j := n to lo - 1 do
     if c.Alive[j] then
     begin
-      vals[i] := c.Keys[j];
+      if needLockCheck then vals[i] := c.Keys[j];
       keys[i] := c.Hashes[j];
+      inHintPages[i] := c.HintPage[j];
+      inHintSlots[i] := c.HintSlot[j];
       Inc(i);
     end;
-  batch := Supports(FKvB, IVdbBatchDml, bd);
   if batch then
   begin
-{$IFDEF CPUPROF}
-    ft0 := CpuProfNow;
-{$ENDIF}
-    CheckRangeWritableInt(t.Name, vals, 0, m);
-{$IFDEF CPUPROF}
-    ft1 := CpuProfNow;
-{$ENDIF}
+    if needLockCheck then CheckRangeWritableInt(t.Name, vals, 0, m);
+    { SKILL27 P2: tek sayfa gecisinde oku + yamala; sonuc flat yazma
+      kumesine baglanir. Flat baslatilamazsa eski yol kullanilir. }
+    if Supports(FKvB, IVdbBatchIntPatch, ip) then
+    begin
+      if ip.PatchIntRows(keys, inHintPages, inHintSlots, @VdbPatchIntRow,
+        ColIdx, SetMode, Op, Operand, updCnt) then
+      begin
+        AUpdated := updCnt;
+        Result := True;
+        Exit;
+      end;
+    end;
     SetLength(roffs, m);
     SetLength(rlens, m);
     SetLength(hintPages, m);
     SetLength(hintSlots, m);
-    if Length(rawBuf) < m * 24 + 256 then
-      SetLength(rawBuf, m * 24 + 256);
+    if Length(rawBuf) < m * 64 + 256 then
+      SetLength(rawBuf, m * 64 + 256);
     bd.BatchGetFlat(keys, rawBuf, roffs, rlens, hintPages, hintSlots);
-{$IFDEF CPUPROF}
-    ft2 := CpuProfNow;
-{$ENDIF}
   end
   else
   begin
@@ -11175,8 +11500,11 @@ begin
   { Cikti anahtarlari ve konumlari, okunan girdilerle AYNI dizilerde
     yerinde sIKISTIRILIR (updCnt <= i); ek putKeys/poffs/plens dizisi yok.
     Yeni satirlar once butun degisiklikler dogrulanip newBuf'a yazilir;
-    mutasyon dongu sonunda yapilir (hata halinde kismi guncelleme yok). }
-  if Length(newBuf) < m * 24 + 256 then
+    mutasyon dongu sonunda yapilir (hata halinde kismi guncelleme yok).
+    SKILL27 P2: ayni uzunlukta kalan (kodlama boyu degismeyen) satirlar
+    rawBuf icinde YERINDE yamalanir; kopyalama yoktur. Uzunluk degisen ilk
+    satirda bir kez newBuf'a gecirilir. }
+  if (not batch) and (Length(newBuf) < m * 24 + 256) then
     SetLength(newBuf, m * 24 + 256);
   for i := 0 to m - 1 do
   begin
@@ -11195,6 +11523,144 @@ begin
       rawLen := Length(raw);
       if rawLen < 2 then Exit(False);
       rb := PByte(@raw[0]);
+    end;
+    { SKILL27 P2: yaygin satir bicimi icin birlesik hizli yol. Ayni
+      dogrulamalari (ext baslik, tablo kimligi, kolon sayisi, kolon
+      uzunluklari, kanonik INT kodlamasi) satir ici yapar; yalnizca
+      uzunluk kodlamasi degismeyen (pn = vl) ve yerinde yamalanabilen
+      satirlari isler. Diger tum satirlar asagidaki genel yola duser. }
+    if batch and inRaw and (rawLen >= 9) and
+       (rb[0] = $FF) and (rb[1] = $FF) and
+       ((Integer(rb[2]) or (Integer(rb[3]) shl 8)) = Integer(t.TableId)) and
+       (rb[4] = 0) and (rb[5] < $80) and (rb[6] < $80) and
+       (Integer(rb[6]) > ColIdx) then
+    begin
+      p := 7;
+      fastOk := True;
+      ct := 0;
+      vl := -1;
+      payStart := -1;
+      j := 0;
+      while j <= ColIdx do
+      begin
+        if p + 1 >= rawLen then
+        begin
+          fastOk := False;
+          Break;
+        end;
+        ct := rb[p];
+        Inc(p);
+        if (rb[p] and $80) <> 0 then
+        begin
+          fastOk := False;
+          Break;
+        end;
+        vl := Integer(rb[p]) - 1;
+        Inc(p);
+        if j = ColIdx then
+        begin
+          payStart := p;
+          Break;
+        end;
+        if vl >= 0 then
+        begin
+          if p + vl > rawLen then
+          begin
+            fastOk := False;
+            Break;
+          end;
+          Inc(p, vl);
+        end;
+        Inc(j);
+      end;
+      if fastOk and (ct = VCT_INT) and (vl > 0) and (payStart + vl <= rawLen) then
+      begin
+        if vl = 8 then
+          Move(PByte(rb + payStart)^, iv, 8)
+        else
+        begin
+          u := 0;
+          for j := 0 to vl - 1 do
+          begin
+            by := rb[payStart + j];
+            if j < vl - 1 then
+            begin
+              if (by and $80) = 0 then
+              begin
+                fastOk := False;
+                Break;
+              end;
+            end
+            else if (by and $80) <> 0 then
+            begin
+              fastOk := False;
+              Break;
+            end;
+            u := u or (QWord(by and $7F) shl (7 * j));
+          end;
+          if fastOk and (vl > 1) and (rb[payStart + vl - 1] = 0) then
+            fastOk := False;
+          if fastOk then
+            iv := Int64(u shr 1) xor -Int64(u and 1);
+        end;
+        if fastOk then
+        begin
+          if SetMode then
+            rv := Operand
+          else
+          begin
+            case Op of
+              '+': rv := iv + Operand;
+              '-': rv := iv - Operand;
+              '*': rv := iv * Operand;
+              '/': begin
+                     if Operand = 0 then fastOk := False
+                     else rv := iv div Operand;
+                   end;
+              '%': begin
+                     if Operand = 0 then fastOk := False
+                     else rv := iv mod Operand;
+                   end;
+            else
+              fastOk := False;
+            end;
+          end;
+        end;
+        if fastOk then
+        begin
+          if rv < 0 then
+            u := (QWord(-(rv + 1)) shl 1) or 1
+          else
+            u := QWord(rv) shl 1;
+          pn := 1;
+          while pn < 8 do
+          begin
+            if (u shr (7 * pn)) = 0 then Break;
+            Inc(pn);
+          end;
+          if (pn < 8) and (pn = vl) then
+          begin
+            for j := 0 to pn - 1 do
+            begin
+              by := Byte(u and $7F);
+              if j < pn - 1 then by := by or $80;
+              rb[payStart + j] := by;
+              u := u shr 7;
+            end;
+            Inc(total, rawLen);
+            if updCnt <> i then
+            begin
+              keys[updCnt] := keys[i];
+              roffs[updCnt] := baseOff;
+              rlens[updCnt] := rawLen;
+              hintPages[updCnt] := hintPages[i];
+              hintSlots[updCnt] := hintSlots[i];
+            end;
+            Inc(updCnt);
+            Continue;
+          end;
+        end;
+      end;
     end;
     if not VdbRowHdrOf(rb, rawLen, hdr) then Exit(False);
     { H29d: yalniz guncel genisletilmis satir bicimi; eski bicim genel yola. }
@@ -11290,6 +11756,39 @@ begin
     { Hucre bicimi: [ct][uzunluk kodu + yuk]. ct silinmemeli; yeni
       uzunluk kodu ct'den HEMEN SONRA yazilir. }
     newLen := codeStart + 1 + encN + rest;
+    if batch and inRaw and (newLen = rawLen) then
+    begin
+      { Yerinde yama: uzunluk kodu + yeni yuk ayni yere sigar; satirin
+        geri kalani (ct ve sonraki kolonlar) zaten yerindedir. }
+      Move(tmp[0], rb[codeStart + 1], encN);
+      Inc(total, rawLen);
+      if updCnt <> i then
+      begin
+        keys[updCnt] := keys[i];
+        roffs[updCnt] := baseOff;
+        rlens[updCnt] := rawLen;
+        hintPages[updCnt] := hintPages[i];
+        hintSlots[updCnt] := hintSlots[i];
+      end;
+      Inc(updCnt);
+      Continue;
+    end;
+    if batch and inRaw then
+    begin
+      { Ilk uzunluk degisimi: onceki satirlari newBuf'a tasi, sonra devam et. }
+      inRaw := False;
+      SetLength(newBuf, total + (m - i + 1) * 64 + 256);
+      newOff := 0;
+      for j := 0 to updCnt - 1 do
+      begin
+        rawLen := rlens[j];
+        if rawLen > 0 then
+          Move(rawBuf[roffs[j]], newBuf[newOff], rawLen);
+        roffs[j] := newOff;
+        Inc(newOff, rawLen);
+      end;
+      total := newOff;
+    end;
     newOff := total;
     if newOff + newLen > Length(newBuf) then
       SetLength(newBuf, (newOff + newLen) + ((newOff + newLen) shr 3) + 256);
@@ -11314,9 +11813,6 @@ begin
     end;
     Inc(updCnt);
   end;
-{$IFDEF CPUPROF}
-  ft3 := CpuProfNow;
-{$ENDIF}
   if batch then
   begin
     if updCnt > 0 then
@@ -11329,15 +11825,15 @@ begin
         SetLength(hintPages, updCnt);
         SetLength(hintSlots, updCnt);
       end;
-      bd.BatchPutFlat(keys, newBuf, roffs, rlens, hintPages, hintSlots);
+      if inRaw then
+        bd.BatchPutFlat(keys, rawBuf, roffs, rlens, hintPages, hintSlots)
+      else
+        bd.BatchPutFlat(keys, newBuf, roffs, rlens, hintPages, hintSlots);
     end;
   end
   else
     for i := 0 to updCnt - 1 do
       FKvB.PutPtr(keys[i], Pointer(@newBuf[roffs[i]]), rlens[i]);
-{$IFDEF CPUPROF}
-  ft4 := CpuProfNow;
-{$ENDIF}
   AUpdated := updCnt;
   Result := True;
 end;
@@ -14851,6 +15347,7 @@ var
   rt: TTableDef;
   rc: Integer;
   n: Integer;        // R-13 Full: HASH bolum sayisi
+  pc: TPkOrdCache;
 begin
   // F2-14: Bos tablo adi KABUL EDIYORDU. `VDbNorm('')` bos string
   // dondugu icin tablo anahtari olarak '' kaydediliyordu; sonraki
@@ -15053,6 +15550,17 @@ SetLength(t.Idx, 0);
   end;
   FTables.Add(t.Name, t);
   FById.Add(t.TableId, t.Name);
+  { SKILL27 P2: yeni tablo KESIN bos; INT PK ordinal onbellegi gecerli
+    bos olarak kurulur (sonraki eklemeler PkOrdAdd ile surdurulur). }
+  if (t.PkIndex >= 0) and (t.PkIndex <= High(t.Cols)) and
+     (t.Cols[t.PkIndex].Ctype = VCT_INT) then
+  begin
+    pc := TPkOrdCache.Create;
+    pc.Valid := True;
+    pc.Count := 0;
+    pc.AliveCount := 0;
+    FPkOrd.AddOrSetValue(t.TableId, pc);
+  end;
   MarkSchema;
 end;
 
@@ -16060,8 +16568,9 @@ begin
         ifade basina bir kez; davranis bu iki yordamin birebir kopyasi. }
       if not FPkOrd.TryGetValue(T.TableId, oc) then
       begin
+        { SKILL27 P2: bkz. PkOrdAdd; bos onbellek varsayimi yalniz DDL'de. }
         oc := TPkOrdCache.Create;
-        oc.Valid := True;
+        oc.Valid := False;
         oc.Count := 0;
         oc.AliveCount := 0;
         FPkOrd.AddOrSetValue(T.TableId, oc);
@@ -16120,6 +16629,8 @@ begin
             SetLength(oc.Keys, 0);
             SetLength(oc.Hashes, 0);
             SetLength(oc.Alive, 0);
+            SetLength(oc.HintPage, 0);
+            SetLength(oc.HintSlot, 0);
             oc.Count := 0;
             oc.AliveCount := 0;
           end
@@ -16132,10 +16643,14 @@ begin
               SetLength(oc.Keys, ocN);
               SetLength(oc.Hashes, ocN);
               SetLength(oc.Alive, ocN);
+              SetLength(oc.HintPage, ocN);
+              SetLength(oc.HintSlot, ocN);
             end;
             oc.Keys[oc.Count] := pkVals[ri];
             oc.Hashes[oc.Count] := keys[ri];
             oc.Alive[oc.Count] := True;
+            oc.HintPage[oc.Count] := 0;
+            oc.HintSlot[oc.Count] := -1;
             Inc(oc.Count);
             Inc(oc.AliveCount);
           end;
