@@ -205,7 +205,6 @@ begin
   begin
     Exec1(Sq, 'CREATE INDEX ix_bench_grp ON bench(grp)');
     Exec1(Sq, 'CREATE INDEX ix_bench_val ON bench(val)');
-    Exec1(Sq, 'CREATE INDEX ix_bench_grp_val ON bench(grp, val)');
   end;
 end;
 
@@ -255,7 +254,9 @@ begin
     kind := 'std';
     if (GWork = 'bulk_pkonly') then kind := 'pkonly';
     if (GWork = 'bulk_idx') or (GWork = 'bulk_idx_1000') or
-       (GWork = 'update_indexed') or (GWork = 'update_unindexed') then kind := 'idx';
+       (GWork = 'update_indexed') or (GWork = 'update_unindexed') or
+       (GWork = 'range_delete_idx_500') or (GWork = 'range_delete_idx_10k') or
+       (GWork = 'range_delete_idx_100k') then kind := 'idx';
 
     if (GWork = 'bulk_insert') or (GWork = 'bulk_1000') or
        (GWork = 'bulk_pkonly') or (GWork = 'bulk_idx') or
@@ -358,13 +359,18 @@ begin
       if GWork = 'point_delete_tx' then txCount := 1 else txCount := 200;
     end
     else if (GWork = 'range_delete_500') or (GWork = 'range_delete_10k') or
-            (GWork = 'range_delete_100k') then
+            (GWork = 'range_delete_100k') or
+            (GWork = 'range_delete_idx_500') or
+            (GWork = 'range_delete_idx_10k') or
+            (GWork = 'range_delete_idx_100k') then
     begin
       SetupSchema(Sq, kind);
       Prefill(Sq, kind, GN);
       lo := GN div 3;
-      if GWork = 'range_delete_500' then ops := 500
-      else if GWork = 'range_delete_10k' then ops := 10000
+      if (GWork = 'range_delete_500') or
+         (GWork = 'range_delete_idx_500') then ops := 500
+      else if (GWork = 'range_delete_10k') or
+              (GWork = 'range_delete_idx_10k') then ops := 10000
       else ops := 100000;
       snap0 := TakeSnap(Eng);
       t0 := NowUs;

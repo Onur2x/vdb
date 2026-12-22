@@ -217,8 +217,9 @@ type
   end;
 
   TVdbBackendV3 = class(TInterfacedObject, IVDbBackend,
-    IVdbBatchExists, IVdbBatchIntPatch, IVdbBatchLoc,
-    IVDbStoreRefreshNotify, IVdbReplHost, IVdbDiagHost, IVdbStoreKeyProvider,
+    IVdbBatchExists, IVdbBatchIntPatch, IVdbBatchLoc, IVdbBatchLocDir,
+    IVdbBatchDeleteHinted,
+    IVdbStoreRefreshNotify, IVdbReplHost, IVdbDiagHost, IVdbStoreKeyProvider,
     IVdbReadGate, IVdbBatchDml)
   private
     type
@@ -404,6 +405,7 @@ type
         FlatValLen: array of Integer;
         FlatHintPage: array of LongWord;
         FlatHintSlot: array of Integer;
+        FlatHintDir: array of LongWord;
         { SKILL26 P1: flat put kumesindeki anahtarlar -> flat indeks. Flat
           buyurken Exists/PutPtr anahtari materialize etmeden bulur. }
         FlatSet: TVdbKvIdxMap;
@@ -1073,9 +1075,15 @@ type
       Delete/Get/PutPtr ile ayni yazma kumesi semantigi. }
     procedure BatchDeleteImpl(const Keys: array of QWord; AllExist: Boolean;
       out ADeleted: Integer);
+    procedure BatchDeleteImplHinted(const Keys: array of QWord; AllExist: Boolean;
+      const HintPages: array of LongWord; const HintSlots: array of Integer;
+      const HintDirs: array of LongWord; out ADeleted: Integer);
     procedure BatchDeleteKeys(const Keys: array of QWord; out ADeleted: Integer);
     procedure BatchDeleteExistingKeys(const Keys: array of QWord;
       out ADeleted: Integer);
+    procedure BatchDeleteExistingKeysHinted(const Keys: array of QWord;
+      const HintPages: array of LongWord; const HintSlots: array of Integer;
+      const HintDirs: array of LongWord; out ADeleted: Integer);
     procedure BatchGetFlat(const Keys: array of QWord; var Buf: TBytes;
       out Offs: array of Integer; out Lens: array of Integer;
       out HintPages: array of LongWord; out HintSlots: array of Integer);
@@ -1090,6 +1098,9 @@ type
       Op: Char; Operand: Int64; out AUpdated: Integer): Boolean;
     procedure GetLocations(const Keys: array of QWord;
       out Pages: TLongWordArray; out Slots: TInt32Array);
+    procedure GetLocationsDir(const Keys: array of QWord;
+      out Pages: TLongWordArray; out Slots: TInt32Array;
+      out Dirs: TLongWordArray);
     { SKILL26 P1: toplu varlik sorgusu (IVdbBatchExists). Exists ile ayni
       semantik; kilit/own-set bir kez alinir. }
     procedure ExistsMany(const Keys: array of QWord;
@@ -2688,6 +2699,7 @@ begin
   SetLength(S.FlatValLen, 0);
   SetLength(S.FlatHintPage, 0);
   SetLength(S.FlatHintSlot, 0);
+  SetLength(S.FlatHintDir, 0);
 end;
 
 function TVdbBackendV3.CanStartFlat(S: TWriteSet): Boolean;
@@ -2716,7 +2728,7 @@ begin
   idx := S.FlatN;
   if (idx >= Length(S.FlatKeys)) or (idx >= Length(S.FlatValOff)) or
      (idx >= Length(S.FlatValLen)) or (idx >= Length(S.FlatHintPage)) or
-     (idx >= Length(S.FlatHintSlot)) then
+     (idx >= Length(S.FlatHintSlot)) or (idx >= Length(S.FlatHintDir)) then
   begin
     newCap := Length(S.FlatKeys) * 2;
     if newCap < 16 then newCap := 16;
@@ -2726,12 +2738,14 @@ begin
     SetLength(S.FlatValLen, newCap);
     SetLength(S.FlatHintPage, newCap);
     SetLength(S.FlatHintSlot, newCap);
+    SetLength(S.FlatHintDir, newCap);
   end;
   S.FlatKeys[idx] := Key;
   S.FlatValOff[idx] := S.ValLen;
   S.FlatValLen[idx] := DataLen;
   S.FlatHintPage[idx] := 0;
   S.FlatHintSlot[idx] := -1;
+  S.FlatHintDir[idx] := 0;
   if DataLen > 0 then
   begin
     if S.ValLen + DataLen > Length(S.ValBuf) then
@@ -3139,7 +3153,7 @@ var
     eksikti; tanı derlemesi (-dAPPLPROF) bu yuzden derlenmiyordu. Uretim
     derlemesinde hic yok. }
   {$IFDEF APPLPROF}
-  apt: Int64;
+  apt, apStart: Int64;
   {$ENDIF}
   { SKILL25: page-local toplu uygulama (yalniz hizli DML kumeleri). }
   fastGo, anyPutFail: Boolean;
@@ -3211,6 +3225,26 @@ var
       end;
   end;
 
+  { SKILL27 P3/OOM: toplu silme yarim kalirsa silinmis satirlari eski
+    degerleriyle motora geri koyar (delDone=True olanlar). }
+  procedure RevertFlatDeleteDone(ACount: Integer);
+  var
+    k: Integer;
+    off, len: Integer;
+  begin
+    for k := ACount - 1 downto 0 do
+      if delDone[k] then
+      try
+        off := delOldOffs[k];
+        len := delOldLens[k];
+        if (len > 0) and (off + len <= Length(applyOld)) then
+          FEng.Insert(s.FlatKeys[k], @applyOld[off], len)
+        else
+          FEng.Insert(s.FlatKeys[k], nil, 0);
+      except
+      end;
+  end;
+
   procedure UndoApplied;
   var
     k: Integer;
@@ -3266,6 +3300,9 @@ var
   end;
 
 begin
+{$IFDEF APPLPROF}
+  apStart := APQpc;
+{$ENDIF}
   s := OwnSet;
   if s = nil then Exit;
   if s.FlatActive then flatN := s.FlatN else flatN := s.Order.Count;
@@ -3307,6 +3344,7 @@ begin
         SetLength(s.FlatValLen, cnt);
         SetLength(s.FlatHintPage, cnt);
         SetLength(s.FlatHintSlot, cnt);
+        if Length(s.FlatHintDir) > cnt then SetLength(s.FlatHintDir, cnt);
       end;
       SetLength(putPtrs, cnt);
       SetLength(putLens, cnt);
@@ -3476,16 +3514,32 @@ begin
     end
     else
     begin
-      if cnt * 24 + 256 > Length(applyOld) then
-        SetLength(applyOld, cnt * 24 + 256);
+      if Length(s.FlatKeys) > cnt then
+      begin
+        SetLength(s.FlatKeys, cnt);
+        SetLength(s.FlatHintPage, cnt);
+        SetLength(s.FlatHintSlot, cnt);
+        SetLength(s.FlatHintDir, cnt);
+      end;
+      if cnt * 32 + 1024 > Length(applyOld) then
+        SetLength(applyOld, cnt * 32 + 1024);
       SetLength(delDone, cnt);
       SetLength(delOldOffs, cnt);
       SetLength(delOldLens, cnt);
 {$IFDEF APPLPROF}
       apt := APQpc;
 {$ENDIF}
-      FEng.BatchDeleteWithOld(s.FlatKeys, delDone, applyOld, applyOldUsed,
-        delOldOffs, delOldLens);
+      try
+        FEng.BatchDeleteWithOldHinted(s.FlatKeys, delDone, applyOld,
+          applyOldUsed, delOldOffs, delOldLens,
+          s.FlatHintPage, s.FlatHintSlot, s.FlatHintDir);
+      except
+        try
+          RevertFlatDeleteDone(cnt);
+        except
+        end;
+        raise;
+      end;
 {$IFDEF APPLPROF}
       APIns := APIns + (APQpc - apt);
       apt := APQpc;
@@ -3507,10 +3561,20 @@ begin
           oldLen := 0;
         end;
         oldTag := -1;
+        if (oldLen > 0) and Assigned(FRowTag) then
+          oldTag := FRowTag(oldPtr, oldLen);
+        { SKILL27 P3/OOM: geri alma kaydi etiket islemlerinden ONCE
+          yazilir; etiket tahsisi patlarsa satir yine geri alinir. }
+        if uUseHeap then u := @uHeap[uN] else u := @uInline[uN];
+        u^.Key := key;
+        u^.Kind := 2;
+        if tagOn then u^.OldTag := oldTag else u^.OldTag := -1;
+        u^.NewTag := -1;
+        u^.OldOff := oldOff;
+        u^.OldLen := oldLen;
+        Inc(uN);
         if oldLen > 0 then
         begin
-          if Assigned(FRowTag) then oldTag := FRowTag(oldPtr, oldLen)
-          else oldTag := -1;
           if (not haveScopeTag) or (oldTag <> lastScopeTag) then
           begin
             AddScopeTag(oldTag);
@@ -3523,39 +3587,30 @@ begin
               FApplyTagRunCnt := FApplyTagRunCnt - 1
             else
               TagAdd(oldTag, -1);
-          end
-          else
-            oldTag := -1;
+          end;
         end;
-        if uUseHeap then u := @uHeap[uN] else u := @uInline[uN];
-        u^.Key := key;
-        u^.Kind := 2;
-        u^.OldTag := oldTag;
-        u^.NewTag := -1;
-        u^.OldOff := oldOff;
-        u^.OldLen := oldLen;
-        Inc(uN);
       end;
 {$IFDEF APPLPROF}
       APTag := APTag + (APQpc - apt);
       APN := APN + cnt;
       apt := APQpc;
 {$ENDIF}
-      for i := 0 to cnt - 1 do
-      begin
-        if not delDone[i] then Continue;
-        key := s.FlatKeys[i];
-        oldOff := delOldOffs[i];
-        oldLen := delOldLens[i];
-        if (oldLen > 0) and (oldOff + oldLen <= Length(applyOld)) then
-          oldPtr := @applyOld[oldOff]
-        else
+      if (FLog <> nil) and FLog.Enabled and (not FLogSuspended) then
+        for i := 0 to cnt - 1 do
         begin
-          oldPtr := nil;
-          oldLen := 0;
+          if not delDone[i] then Continue;
+          key := s.FlatKeys[i];
+          oldOff := delOldOffs[i];
+          oldLen := delOldLens[i];
+          if (oldLen > 0) and (oldOff + oldLen <= Length(applyOld)) then
+            oldPtr := @applyOld[oldOff]
+          else
+          begin
+            oldPtr := nil;
+            oldLen := 0;
+          end;
+          LogDelPtr(key, oldPtr, oldLen);
         end;
-        LogDelPtr(key, oldPtr, oldLen);
-      end;
 {$IFDEF APPLPROF}
       APLog := APLog + (APQpc - apt);
 {$ENDIF}
@@ -3963,6 +4018,7 @@ begin
   s.FlatSetValid := False;
   SetLength(s.FlatHintPage, 0);
   SetLength(s.FlatHintSlot, 0);
+  SetLength(s.FlatHintDir, 0);
   s.ValLen := 0;   // P-38: ValBuf kapasitesi korunur, icerik bosaltildi
   FDirty := True;
 end;
@@ -4448,18 +4504,20 @@ end;
 
 procedure TVdbBackendV3.BatchDeleteImpl(const Keys: array of QWord;
   AllExist: Boolean; out ADeleted: Integer);
+begin
+  BatchDeleteImplHinted(Keys, AllExist, [], [], [], ADeleted);
+end;
+
+procedure TVdbBackendV3.BatchDeleteImplHinted(const Keys: array of QWord;
+  AllExist: Boolean; const HintPages: array of LongWord;
+  const HintSlots: array of Integer; const HintDirs: array of LongWord;
+  out ADeleted: Integer);
 var
   s: TWriteSet;
   i, oldIdx: Integer;
   rec: TBatchRec;
   had, doNote, mapEmpty: Boolean;
-{$IFDEF APPLPROF}
-  t0, t1, t2, t3: Int64;
-{$ENDIF}
 begin
-{$IFDEF APPLPROF}
-  t0 := APQpc;
-{$ENDIF}
   ADeleted := 0;
   RequireBatchWrite;
   s := OwnSet;
@@ -4473,9 +4531,53 @@ begin
   s.FastDml := True;
   if AllExist and (Length(Keys) > 0) and CanStartFlat(s) then
   begin
-    { SKILL25: saf toplu silme — Order/Recs/Map/ValBuf'a kopya yok. }
+    { SKILL25: saf toplu silme — Order/Recs/Map/ValBuf'a kopya yok.
+      SKILL27 P3: konum ipuclari (sayfa/slot/dizin) flat kumeye tasinir;
+      tutmayan ipuclari heap tarafinda normal aramaya duser. }
     SetLength(s.FlatKeys, Length(Keys));
     Move(Keys[0], s.FlatKeys[0], Length(Keys) * SizeOf(QWord));
+    if (Length(HintPages) >= Length(Keys)) or
+       (Length(HintSlots) >= Length(Keys)) or
+       (Length(HintDirs) >= Length(Keys)) then
+    begin
+      SetLength(s.FlatHintPage, Length(Keys));
+      SetLength(s.FlatHintSlot, Length(Keys));
+      SetLength(s.FlatHintDir, Length(Keys));
+      { SKILL27 P3: tam uzunlukta ipucu dizilerini Move ile tasi. }
+      if Length(HintPages) >= Length(Keys) then
+        Move(HintPages[0], s.FlatHintPage[0], Length(Keys) * SizeOf(LongWord))
+      else
+      begin
+        FillChar(s.FlatHintPage[0], Length(Keys) * SizeOf(LongWord), 0);
+        if Length(HintPages) > 0 then
+          Move(HintPages[0], s.FlatHintPage[0],
+            Length(HintPages) * SizeOf(LongWord));
+      end;
+      if Length(HintSlots) >= Length(Keys) then
+        Move(HintSlots[0], s.FlatHintSlot[0], Length(Keys) * SizeOf(Integer))
+      else
+      begin
+        FillChar(s.FlatHintSlot[0], Length(Keys) * SizeOf(Integer), $FF);
+        if Length(HintSlots) > 0 then
+          Move(HintSlots[0], s.FlatHintSlot[0],
+            Length(HintSlots) * SizeOf(Integer));
+      end;
+      if Length(HintDirs) >= Length(Keys) then
+        Move(HintDirs[0], s.FlatHintDir[0], Length(Keys) * SizeOf(LongWord))
+      else
+      begin
+        FillChar(s.FlatHintDir[0], Length(Keys) * SizeOf(LongWord), 0);
+        if Length(HintDirs) > 0 then
+          Move(HintDirs[0], s.FlatHintDir[0],
+            Length(HintDirs) * SizeOf(LongWord));
+      end;
+    end
+    else
+    begin
+      SetLength(s.FlatHintPage, 0);
+      SetLength(s.FlatHintSlot, 0);
+      SetLength(s.FlatHintDir, 0);
+    end;
     s.FlatPut := False;
     s.FlatN := Length(Keys);
     s.FlatActive := True;
@@ -4489,15 +4591,7 @@ begin
   if s.Recs.Capacity < s.Recs.Count + Length(Keys) then
     s.Recs.Capacity := s.Recs.Count + Length(Keys);
   s.Map.EnsureCapacity(s.Map.Count + Length(Keys));
-{$IFDEF APPLPROF}
-  if Length(Keys) > 1000 then
-    WriteLn(Format('BDI setup n=%d us=%.0f', [Length(Keys), (APQpc - t0) * 1000000 / APQpf]));
-  t0 := APQpc;
-{$ENDIF}
   FEngCs.Enter;
-{$IFDEF APPLPROF}
-  t1 := APQpc;
-{$ENDIF}
   try
     for i := 0 to High(Keys) do
     begin
@@ -4528,19 +4622,9 @@ begin
       end;
       if had then Inc(ADeleted);
     end;
-{$IFDEF APPLPROF}
-    t2 := APQpc;
-{$ENDIF}
   finally
     FEngCs.Leave;
   end;
-{$IFDEF APPLPROF}
-  t3 := APQpc;
-  if Length(Keys) > 1000 then
-    WriteLn(Format('BDI enter=%.0f loop=%.0f leave=%.0f total=%.0f us',
-      [(t1 - t0) * 1000000 / APQpf, (t2 - t1) * 1000000 / APQpf,
-       (t3 - t2) * 1000000 / APQpf, (t3 - t0) * 1000000 / APQpf]));
-{$ENDIF}
 end;
 
 procedure TVdbBackendV3.BatchDeleteKeys(const Keys: array of QWord;
@@ -4553,6 +4637,13 @@ procedure TVdbBackendV3.BatchDeleteExistingKeys(const Keys: array of QWord;
   out ADeleted: Integer);
 begin
   BatchDeleteImpl(Keys, True, ADeleted);
+end;
+
+procedure TVdbBackendV3.BatchDeleteExistingKeysHinted(const Keys: array of QWord;
+  const HintPages: array of LongWord; const HintSlots: array of Integer;
+  const HintDirs: array of LongWord; out ADeleted: Integer);
+begin
+  BatchDeleteImplHinted(Keys, True, HintPages, HintSlots, HintDirs, ADeleted);
 end;
 
 procedure TVdbBackendV3.BatchGetFlat(const Keys: array of QWord;
@@ -4699,6 +4790,7 @@ begin
       if i <= High(HintSlots) then s.FlatHintSlot[i] := HintSlots[i]
       else s.FlatHintSlot[i] := -1;
     end;
+    SetLength(s.FlatHintDir, 0);
     s.ValBuf := Buf;
     Buf := nil;
     s.ValLen := Length(s.ValBuf);
@@ -4844,6 +4936,7 @@ begin
       hintPages := nil;
       hintSlots := nil;
     end;
+    SetLength(s.FlatHintDir, 0);
     s.ValBuf := buf;
     buf := nil;
     s.ValLen := Length(s.ValBuf);
@@ -4873,6 +4966,26 @@ begin
   FEngCs.Enter;
   try
     FEng.BatchLocate(Keys, Pages, Slots);
+  finally
+    FEngCs.Leave;
+  end;
+end;
+
+procedure TVdbBackendV3.GetLocationsDir(const Keys: array of QWord;
+  out Pages: TLongWordArray; out Slots: TInt32Array;
+  out Dirs: TLongWordArray);
+var
+  n: Integer;
+begin
+  n := Length(Keys);
+  SetLength(Pages, n);
+  SetLength(Slots, n);
+  SetLength(Dirs, n);
+  if n = 0 then Exit;
+  EnsureEngineUsable;
+  FEngCs.Enter;
+  try
+    FEng.BatchLocateDir(Keys, Pages, Slots, Dirs);
   finally
     FEngCs.Leave;
   end;
@@ -6967,6 +7080,7 @@ begin
         SetLength(st.FlatValLen, 0);
         SetLength(st.FlatHintPage, 0);
         SetLength(st.FlatHintSlot, 0);
+        SetLength(st.FlatHintDir, 0);
         st.ValLen := 0;
       end
       else
@@ -6976,6 +7090,8 @@ begin
         SetLength(st.FlatValLen, sp.OrderLen);
         SetLength(st.FlatHintPage, sp.OrderLen);
         SetLength(st.FlatHintSlot, sp.OrderLen);
+        if Length(st.FlatHintDir) > sp.OrderLen then
+          SetLength(st.FlatHintDir, sp.OrderLen);
         st.FlatN := sp.OrderLen;
         st.ValLen := st.FlatValOff[st.FlatN - 1] + st.FlatValLen[st.FlatN - 1];
       end;
@@ -6993,6 +7109,7 @@ begin
       st.FlatSetValid := False;
       SetLength(st.FlatHintPage, 0);
       SetLength(st.FlatHintSlot, 0);
+      SetLength(st.FlatHintDir, 0);
       st.ValLen := 0;
     end;
   end;

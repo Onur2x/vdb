@@ -46,6 +46,9 @@ EXTRA_WORKLOADS = {
     'update_10k_autocommit': [100000],
     'update_indexed': [100000],
     'update_unindexed': [100000],
+    'range_delete_idx_500': [100000],
+    'range_delete_idx_10k': [100000],
+    'range_delete_idx_100k': [100000],
 }
 
 ALL_WORKLOADS = {}
@@ -69,6 +72,8 @@ def schema_kind(workload):
         return 'pkonly'
     if workload in ('bulk_idx', 'bulk_idx_1000', 'update_indexed', 'update_unindexed'):
         return 'idx'
+    if workload in ('range_delete_idx_500', 'range_delete_idx_10k', 'range_delete_idx_100k'):
+        return 'idxdel'
     return 'std'
 
 
@@ -104,6 +109,9 @@ def sqlite_setup(cur, kind):
         cur.execute('CREATE INDEX ix_bench_grp ON bench(grp)')
         cur.execute('CREATE INDEX ix_bench_val ON bench(val)')
         cur.execute('CREATE INDEX ix_bench_grp_val ON bench(grp, val)')
+    elif kind == 'idxdel':
+        cur.execute('CREATE INDEX ix_bench_grp ON bench(grp)')
+        cur.execute('CREATE INDEX ix_bench_val ON bench(val)')
 
 
 def sqlite_prefill(cur, kind, n):
@@ -190,13 +198,14 @@ def run_sqlite(db, workload, n, sync, kind):
             t1 = time.perf_counter()
             ops = 200
             tx = 1 if workload == 'point_delete_tx' else 200
-        elif workload in ('range_delete_500', 'range_delete_10k', 'range_delete_100k'):
+        elif workload in ('range_delete_500', 'range_delete_10k', 'range_delete_100k',
+                           'range_delete_idx_500', 'range_delete_idx_10k', 'range_delete_idx_100k'):
             sqlite_setup(cur, kind)
             sqlite_prefill(cur, kind, n)
             lo = n // 3
-            if workload == 'range_delete_500':
+            if workload in ('range_delete_500', 'range_delete_idx_500'):
                 ops = 500
-            elif workload == 'range_delete_10k':
+            elif workload in ('range_delete_10k', 'range_delete_idx_10k'):
                 ops = 10000
             else:
                 ops = 100000

@@ -345,10 +345,18 @@ type
       out Changed: Integer; out Ok: Boolean);
     procedure BatchLocate(const Keys: array of QWord;
       var Pages: array of LongWord; var Slots: array of Integer);
+    procedure BatchLocateDir(const Keys: array of QWord;
+      var Pages: array of LongWord; var Slots: array of Integer;
+      var Dirs: array of LongWord);
     procedure BatchDeleteWithOld(const Keys: array of QWord;
       var Deleted: array of Boolean; var OldBuf: TBytes;
       var OldUsed: Integer; var OldOffs: array of Integer;
       var OldLens: array of Integer);
+    procedure BatchDeleteWithOldHinted(const Keys: array of QWord;
+      var Deleted: array of Boolean; var OldBuf: TBytes;
+      var OldUsed: Integer; var OldOffs: array of Integer;
+      var OldLens: array of Integer; const HintPages: array of LongWord;
+      const HintSlots: array of Integer; const HintDirs: array of LongWord);
     procedure BatchPutWithOld(const Keys: array of QWord;
       const DataPtrs: array of PByte; const DataLens: array of Integer;
       var Done: array of Boolean; var Inserted: array of Boolean;
@@ -1616,6 +1624,14 @@ begin
   FHeap.BatchLocate(Keys, Pages, Slots);
 end;
 
+procedure TVdbPageEngine.BatchLocateDir(const Keys: array of QWord;
+  var Pages: array of LongWord; var Slots: array of Integer;
+  var Dirs: array of LongWord);
+begin
+  EnsureUsable;
+  FHeap.BatchLocateDir(Keys, Pages, Slots, Dirs);
+end;
+
 procedure TVdbPageEngine.BatchDeleteWithOld(const Keys: array of QWord;
   var Deleted: array of Boolean; var OldBuf: TBytes;
   var OldUsed: Integer; var OldOffs: array of Integer;
@@ -1626,6 +1642,28 @@ var
 begin
   RequireWritable;
   FHeap.BatchDeleteWithOld(Keys, Deleted, OldBuf, OldUsed, OldOffs, OldLens);
+  any := False;
+  for i := 0 to High(Deleted) do
+    if Deleted[i] then
+    begin
+      any := True;
+      Break;
+    end;
+  if any then SetInTxn(True);
+end;
+
+procedure TVdbPageEngine.BatchDeleteWithOldHinted(const Keys: array of QWord;
+  var Deleted: array of Boolean; var OldBuf: TBytes;
+  var OldUsed: Integer; var OldOffs: array of Integer;
+  var OldLens: array of Integer; const HintPages: array of LongWord;
+  const HintSlots: array of Integer; const HintDirs: array of LongWord);
+var
+  i: Integer;
+  any: Boolean;
+begin
+  RequireWritable;
+  FHeap.BatchDeleteWithOldHinted(Keys, Deleted, OldBuf, OldUsed, OldOffs,
+    OldLens, HintPages, HintSlots, HintDirs);
   any := False;
   for i := 0 to High(Deleted) do
     if Deleted[i] then
@@ -1902,6 +1940,7 @@ var
   walNeed: Int64;
   ct0, cw0: Int64;
   frBefore: Int64;
+  pn: Integer;
 begin
   Result := False;
   ASyncLsn := 0;
@@ -1941,26 +1980,30 @@ begin
 
     1) Bu islemde degisen YERLESIK sayfalar (en guncel imaj). }
   dirty := FStore.TxnPages;
+  pn := 0;
+  for i := 0 to FPendingCount - 1 do
+    if FPending[i].Mark = FStore.TxnId then
+      Inc(pn);
+  FWal.ReserveFrames(Length(dirty) + pn + 2);
   for i := 0 to High(dirty) do
-    if FStore.GetPage(dirty[i], P) then
-    begin
-      FWal.AppendFrame(dirty[i], P, LSN);
-      FStore.Release(dirty[i], False);
-    end
-    else
-      { P-184 (C-1): bu islemde kirletilmis bir sayfa havuzda bulunamazsa
-        cerceve SESSIZ atlanir ve onayli commit kaybiyla sonuclanirdi.
-        Olmasi imkânsiz bir durum; sessizlik yerine gürültülü hata. }
-      raise EVdbPageEngine.Create(Format(
-        'DoCommit: kirli sayfa %d havuzda bulunamadi', [dirty[i]]));
+  begin
+    { SKILL27 P3: TxnPages tam cerceve imajina isaretci dondurdu; commit
+      dongusunde sayfa basina FindFrame/pin/release aramasi yok. }
+    P := FStore.TxnPagePtr(i);
+    FWal.AppendFrame(dirty[i], P, LSN);
+  end;
 
+  pn := 0;
   { 2) Tahliye edilmis (yerlesik olmayan) ve BU islemde degisen sayfalar.
         Daha eski bir islemde yazilmis pending imajlari tekrar yazilmaz;
         sayfa okuma icin geri yuklendiginde OnMiss kaydi dusurur ve cerceve
         guncel islem isaretiyle kirli kalir, yani yukaridaki 1. adim kapsar. }
   for i := 0 to FPendingCount - 1 do
     if FPending[i].Mark = FStore.TxnId then
+    begin
       FWal.AppendFrame(FPending[i].PageNo, PVdbPage(FPending[i].Data), LSN);
+      Inc(pn);
+    end;
 
   { 3) Meta sayfa imaji. Yalnizca meta YAPISAL olarak degistiyse (sayfa
         sayisi / freelist). LSN commit kaydinda tasinir ve kurtarma FLSN'i

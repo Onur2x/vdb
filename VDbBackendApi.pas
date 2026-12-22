@@ -188,6 +188,25 @@ type
       out Pages: TLongWordArray; out Slots: TInt32Array);
   end;
 
+  { SKILL27 P3: konum ipuclarina dizin girdisi de ekler (Dirs = dirIdx+1;
+    0 => bilinmiyor). IVDbBackend'e metot eklenmez. }
+  IVdbBatchLocDir = interface
+    ['{4A9D6C13-F2B8-4E77-A1C5-8D3E0B62F914}']
+    procedure GetLocationsDir(const Keys: array of QWord;
+      out Pages: TLongWordArray; out Slots: TInt32Array;
+      out Dirs: TLongWordArray);
+  end;
+
+  { SKILL27 P3: PK sirali aralik silmede PkOrd onbellegindeki konum/dizin
+    ipuclarini motora tasir. Anahtarlar tekildir ve motorda var oldugu
+    garanti edilir (BatchDeleteExistingKeys ile ayni sozlesme). }
+  IVdbBatchDeleteHinted = interface
+    ['{B6E2F708-5C41-4A93-9D1E-3F7A2C80D6B5}']
+    procedure BatchDeleteExistingKeysHinted(const Keys: array of QWord;
+      const HintPages: array of LongWord; const HintSlots: array of Integer;
+      const HintDirs: array of LongWord; out ADeleted: Integer);
+  end;
+
   { Motorun SQL katmanina sundugu tam yuzey. VDbTable'in bugun TVDb
     uzerinden yaptigi cagrilarin tamami burada; boylece motor degisir,
     ust katman degismez. }

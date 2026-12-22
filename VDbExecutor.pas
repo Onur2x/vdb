@@ -22433,7 +22433,7 @@ begin
     // Genel yoldaki H29 hizli silme ile ayni gardlar: indeks/FK/cocuk FK
     // olmayan, tetikleyici/RLS/probe disi PK INT araligi.
     if Assigned(VdbDmlProbe) then Exit;
-    if not FT.CanFastPkRangeDelete(tbl) then Exit;
+    if not FT.CanFastPkRangeDelete(tbl, True) then Exit;
     ownBatch := not FT.Backend.InBatch;
     if ownBatch then FT.BeginBatch;
     try
@@ -23666,7 +23666,7 @@ begin
      (Length(FT.TriggersFor(Stmt.Table, Byte(ttBefore), Byte(teDelete))) = 0) and
      (Length(FT.TriggersFor(Stmt.Table, Byte(ttAfter), Byte(teDelete))) = 0) and
      (not FT.RlsApplies(Stmt.Table)) and
-     FT.CanFastPkRangeDelete(Stmt.Table) and
+     FT.CanFastPkRangeDelete(Stmt.Table, True) and
      ExtractPkBetweenRange(Stmt.WhereClause, td, fLo, fHi) and
      FT.FastDeletePkRange(Stmt.Table, fLo, fHi, fDel) then
   begin

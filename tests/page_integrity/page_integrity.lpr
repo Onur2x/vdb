@@ -319,6 +319,67 @@ begin
   Result := True;
 end;
 
+{ SKILL27 P3: CRC32 hizli yolu (Windows RtlComputeCrc32 + slice-by-16)
+  referans bayt-bayt yolla ve bilinen vektorlerle karsilastirilir. }
+procedure TestCrc32Gate;
+var
+  b: array[0..4103] of Byte;
+  i, off, len: Integer;
+  c1, c2: LongWord;
+  s: AnsiString;
+begin
+  s := '123456789';
+  Chk('CRC1 bilinen vektor 123456789',
+    VDbCrc32Of(s[1], Length(s)) = $CBF43926, '');
+  s := 'abc';
+  Chk('CRC2 bilinen vektor abc',
+    VDbCrc32Of(s[1], Length(s)) = $352441C2, '');
+  Chk('CRC3 bos girdi', VDbCrc32Of(b[0], 0) = 0, '');
+
+  for i := 0 to High(b) do
+    b[i] := Byte((i * 37 + 11) and $FF);
+  for off := 0 to 3 do
+    for len := 0 to 47 do
+    begin
+      if len = 0 then
+        c1 := $FFFFFFFF
+      else
+        c1 := VDbCrc32UpdatePtr($FFFFFFFF, @b[off], len);
+      if len = 0 then
+        c2 := $FFFFFFFF
+      else
+        c2 := VDbCrc32UpdatePtrSlow($FFFFFFFF, @b[off], len);
+      if c1 <> c2 then
+      begin
+        Chk('CRC4 uzunluk taramasi', False,
+          'off=' + IntToStr(off) + ' len=' + IntToStr(len));
+        Exit;
+      end;
+      if len > 0 then
+      begin
+        c1 := VDbCrc32Of(b[off], len);
+        c2 := VDbCrc32Update($FFFFFFFF, b[off], len) xor $FFFFFFFF;
+        if c1 <> c2 then
+        begin
+          Chk('CRC5 VDbCrc32Of referans esitligi', False,
+            'off=' + IntToStr(off) + ' len=' + IntToStr(len));
+          Exit;
+        end;
+      end;
+    end;
+  Chk('CRC4/5 0..47 hizli==referans (4 hizalama)', True, '');
+
+  c1 := VDbCrc32Of(b[0], 4096);
+  c2 := VDbCrc32Update($FFFFFFFF, b[0], 4096) xor $FFFFFFFF;
+  Chk('CRC6 4096 bayt Of==referans', c1 = c2, '');
+  c1 := VDbCrc32Of16(b[0]);
+  c2 := VDbCrc32Update($FFFFFFFF, b[0], 16) xor $FFFFFFFF;
+  Chk('CRC7 VDbCrc32Of16==referans', c1 = c2, '');
+  c1 := VDbCrc32UpdatePtr($FFFFFFFF, @b[1], 4100);
+  c2 := VDbCrc32UpdatePtrSlow($FFFFFFFF, @b[1], 4100);
+  Chk('CRC8 hizasiz 4100 bayt hizli==referans', c1 = c2, '');
+end;
+
 var
   MainDir, FreeDir: string;
   GoodImg, Work, FreeImg: string;
@@ -337,6 +398,8 @@ var
 begin
   GPass := 0;
   GFail := 0;
+
+  TestCrc32Gate;
 
   MainDir := FreshDir('main');
   FreeDir := FreshDir('free');

@@ -452,6 +452,11 @@ type
       ile hizali). HintPage=0 => bilinmiyor; dizin aramasina duser. }
     HintPage: array of LongWord;
     HintSlot: array of Integer;
+    { SKILL27 P3: dizin girdisi ipucu (dirIdx+1; 0 => bilinmiyor). }
+    HintDir: array of LongWord;
+    { SKILL27 P3: yeni eklenen satir(lar) henuz ipucu almadi; commit
+      sonrasi PkOrdFillHints yalniz bu bayrak acikken calisir. }
+    NeedHints: Boolean;
   end;
 
   TVTableDb = class
@@ -950,6 +955,12 @@ type
       const Pk: string; const OnlyPos: Integer);
     procedure IdxDelRow(const T: TTableDef; const Vals: TStrArray;
       const Pk: string; const OnlyPos: Integer);
+    { SKILL27 P3: ayni tablo icin toplu indis silme — FIdxCs bir kez alinir,
+      islemler IdxDelRow ile ayni sirada FIdxOps'a eklenir (undo korunur). }
+    procedure IdxDelRowsBatch(const T: TTableDef; const Pks: TStrArray;
+      const Rows: TStrMatrix);
+    procedure IdxDelRowLocked(const T: TTableDef; const Vals: TStrArray;
+      const Pk: string; const OnlyPos: Integer);
     // P-65: bu tabloda IdxAddRow'yi gereken is var mi? (T.Idx dolu veya
     // lazy PK indeksi kurulmus). Tek girdili onbellek — bakiniz FHasIdxWork*.
     function HasIdxWork(const T: TTableDef): Boolean;
@@ -1080,7 +1091,8 @@ type
     procedure PkOrdFillHints;
     function FastDeletePkRange(const Table: string; ALo, AHi: Int64;
       out ADeleted: Integer): Boolean;
-    function CanFastPkRangeDelete(const Table: string): Boolean;
+    function CanFastPkRangeDelete(const Table: string;
+      AllowIndexed: Boolean = False): Boolean;
     { H29b: PK BETWEEN araliginda tek INT kolonu basit SET (x = x op k
       veya x = k) icin indeks/kisit/FK'siz tabloda hizli guncelleme. }
     function FastUpdatePkRange(const Table: string; ALo, AHi: Int64;
@@ -1567,6 +1579,20 @@ implementation
 uses
   VDbMM, // P-110: ozel bellek yoneticisi (initialization'da kurulur)
   VDbSync, VDbParallel, VDbDecimal;
+
+{$IFDEF APPLPROF}
+var
+  GFDQpf: Int64 = 0;
+procedure FDQpc(var lp: Int64); stdcall; external 'kernel32' name 'QueryPerformanceCounter';
+function FDQpfFn(var lp: Int64): LongBool; stdcall; external 'kernel32' name 'QueryPerformanceFrequency';
+function FDNowUs: Int64;
+var c: Int64;
+begin
+  if GFDQpf = 0 then FDQpfFn(GFDQpf);
+  FDQpc(c);
+  Result := (c * 1000000) div GFDQpf;
+end;
+{$ENDIF}
 
 type
   { SKILL9 (Fix 9by): backend basina yasayan ertelenen-kisit kancasi.
@@ -10559,9 +10585,9 @@ begin
   end;
 end;
 
-procedure TVTableDb.IdxDelRow(const T: TTableDef; const Vals: TStrArray;
+procedure TVTableDb.IdxDelRowLocked(const T: TTableDef; const Vals: TStrArray;
   const Pk: string; const OnlyPos: Integer);
-// Satir indeksden TAMAMEN kalkiyor.
+// Satir indeksden TAMAMEN kalkiyor. Cagiran FIdxCs'i tutar.
 var
   j: Integer;
   k: Int64;
@@ -10571,8 +10597,7 @@ var
   key, s: string;
   pkK: Int64;
 begin
-  FIdxCs.Enter;   // B-02
-  try
+  begin
   // PK lazy index kirli isaretle
   if FPkIdx.ContainsKey(T.TableId) then
   begin
@@ -10631,6 +10656,30 @@ begin
       end;
     AddDirty(k);
   end;
+  end;
+end;
+
+procedure TVTableDb.IdxDelRow(const T: TTableDef; const Vals: TStrArray;
+  const Pk: string; const OnlyPos: Integer);
+begin
+  FIdxCs.Enter;   // B-02
+  try
+    IdxDelRowLocked(T, Vals, Pk, OnlyPos);
+  finally
+    FIdxCs.Leave;
+  end;
+end;
+
+procedure TVTableDb.IdxDelRowsBatch(const T: TTableDef; const Pks: TStrArray;
+  const Rows: TStrMatrix);
+var
+  i: Integer;
+begin
+  if Length(Pks) = 0 then Exit;
+  FIdxCs.Enter;
+  try
+    for i := 0 to High(Pks) do
+      IdxDelRowLocked(T, Rows[i], Pks[i], -1);
   finally
     FIdxCs.Leave;
   end;
@@ -10914,6 +10963,7 @@ begin
     SetLength(c.Alive, 0);
     SetLength(c.HintPage, 0);
     SetLength(c.HintSlot, 0);
+    SetLength(c.HintDir, 0);
     c.Count := 0;
     c.AliveCount := 0;
     Exit;
@@ -10926,14 +10976,17 @@ begin
     SetLength(c.Alive, n);
     SetLength(c.HintPage, n);
     SetLength(c.HintSlot, n);
+    SetLength(c.HintDir, n);
   end;
   c.Keys[c.Count] := V;
   c.Hashes[c.Count] := KeyHash;
   c.Alive[c.Count] := True;
   c.HintPage[c.Count] := 0;
   c.HintSlot[c.Count] := -1;
+  c.HintDir[c.Count] := 0;
   Inc(c.Count);
   Inc(c.AliveCount);
+  c.NeedHints := True;
 end;
 
 procedure TVTableDb.PkOrdInvalidate(TableId: Word);
@@ -10948,6 +11001,7 @@ begin
     SetLength(c.Alive, 0);
     SetLength(c.HintPage, 0);
     SetLength(c.HintSlot, 0);
+    SetLength(c.HintDir, 0);
     c.Count := 0;
     c.AliveCount := 0;
   end;
@@ -10966,43 +11020,88 @@ end;
 procedure TVTableDb.PkOrdFillHints;
 var
   loc: IVdbBatchLoc;
+  locD: IVdbBatchLocDir;
+  hasDir: Boolean;
   c: TPkOrdCache;
   i, j, n: Integer;
   keys: array of QWord;
   pages: TLongWordArray;
   slots: TInt32Array;
+  dirs: TLongWordArray;
+  need: Boolean;
 begin
   if (FPkOrd = nil) or (FPkOrd.Count = 0) then Exit;
-  if not Supports(FKvB, IVdbBatchLoc, loc) then Exit;
+  hasDir := Supports(FKvB, IVdbBatchLocDir, locD);
+  if not hasDir then
+  begin
+    if not Supports(FKvB, IVdbBatchLoc, loc) then Exit;
+  end;
   for c in FPkOrd.Values do
   begin
-    if (not c.Valid) or (c.Count = 0) then Continue;
+    if (not c.Valid) or (c.Count = 0) or (not c.NeedHints) then Continue;
     if Length(c.HintPage) < c.Count then
     begin
       SetLength(c.HintPage, c.Count);
       SetLength(c.HintSlot, c.Count);
     end;
+    if Length(c.HintDir) < c.Count then
+      SetLength(c.HintDir, c.Count);
     n := 0;
     for i := 0 to c.Count - 1 do
-      if c.Alive[i] and (c.HintPage[i] = 0) then Inc(n);
-    if n = 0 then Continue;
+    begin
+      if hasDir then
+        need := c.Alive[i] and ((c.HintPage[i] = 0) or (c.HintDir[i] = 0))
+      else
+        need := c.Alive[i] and (c.HintPage[i] = 0);
+      if need then Inc(n);
+    end;
+    if n = 0 then
+    begin
+      c.NeedHints := False;
+      Continue;
+    end;
     SetLength(keys, n);
     j := 0;
     for i := 0 to c.Count - 1 do
-      if c.Alive[i] and (c.HintPage[i] = 0) then
+    begin
+      if hasDir then
+        need := c.Alive[i] and ((c.HintPage[i] = 0) or (c.HintDir[i] = 0))
+      else
+        need := c.Alive[i] and (c.HintPage[i] = 0);
+      if need then
       begin
         keys[j] := c.Hashes[i];
         Inc(j);
       end;
-    loc.GetLocations(keys, pages, slots);
-    j := 0;
-    for i := 0 to c.Count - 1 do
-      if c.Alive[i] and (c.HintPage[i] = 0) then
-      begin
-        c.HintPage[i] := pages[j];
-        c.HintSlot[i] := slots[j];
-        Inc(j);
-      end;
+    end;
+    c.NeedHints := False;
+    if hasDir then
+    begin
+      locD.GetLocationsDir(keys, pages, slots, dirs);
+      j := 0;
+      for i := 0 to c.Count - 1 do
+        if c.Alive[i] and ((c.HintPage[i] = 0) or (c.HintDir[i] = 0)) then
+        begin
+          c.HintPage[i] := pages[j];
+          c.HintSlot[i] := slots[j];
+          c.HintDir[i] := dirs[j];
+          if (pages[j] = 0) or (dirs[j] = 0) then c.NeedHints := True;
+          Inc(j);
+        end;
+    end
+    else
+    begin
+      loc.GetLocations(keys, pages, slots);
+      j := 0;
+      for i := 0 to c.Count - 1 do
+        if c.Alive[i] and (c.HintPage[i] = 0) then
+        begin
+          c.HintPage[i] := pages[j];
+          c.HintSlot[i] := slots[j];
+          if pages[j] = 0 then c.NeedHints := True;
+          Inc(j);
+        end;
+    end;
   end;
 end;
 
@@ -11011,12 +11110,23 @@ function TVTableDb.FastDeletePkRange(const Table: string; ALo, AHi: Int64;
 var
   t: TTableDef;
   c: TPkOrdCache;
-  lo, hi, mid, i, n, delCnt, j, m, alive: Integer;
+  lo, hi, mid, i, n, delCnt, j, m, alive, keepHi, dirOld, dirLen: Integer;
   pk: string;
   keys: array of QWord;
   vals: array of Int64;
-  hadPkIdx: Boolean;
+  hintPages: array of LongWord;
+  hintSlots: array of Integer;
+  hintDirs: array of LongWord;
+  hadPkIdx, hinted, hasIdx: Boolean;
   bd: IVdbBatchDml;
+  bdh: IVdbBatchDeleteHinted;
+  rawBuf, raw: TBytes;
+  roffs, rlens, gsHint: array of Integer;
+  gpHint: array of LongWord;
+  rows: TStrMatrix;
+  pks: TStrArray;
+  pkStr: string;
+  tid: Word;
 begin
   Result := False;
   ADeleted := 0;
@@ -11026,6 +11136,8 @@ begin
      (t.Cols[t.PkIndex].Ctype <> VCT_INT) then Exit;
   if not FPkOrd.TryGetValue(t.TableId, c) then Exit;
   if not c.Valid then Exit;
+  hinted := Supports(FKvB, IVdbBatchDeleteHinted, bdh) and
+    Supports(FKvB, IVdbBatchDml, bd);
   // lower_bound(ALo)
   lo := 0; hi := c.Count;
   while lo < hi do
@@ -11049,14 +11161,87 @@ begin
   if alive = 0 then Exit(True);
   SetLength(keys, alive);
   SetLength(vals, alive);
-  m := 0;
-  for j := n to lo - 1 do
-    if c.Alive[j] then
+  if hinted then
+  begin
+    SetLength(hintPages, alive);
+    SetLength(hintSlots, alive);
+    SetLength(hintDirs, alive);
+  end;
+  if alive = lo - n then
+  begin
+    { SKILL27 P3: aralikta mezar tasi yoksa dizileri Move ile kopyala. }
+    Move(c.Keys[n], vals[0], alive * SizeOf(Int64));
+    Move(c.Hashes[n], keys[0], alive * SizeOf(QWord));
+    if hinted then
     begin
-      vals[m] := c.Keys[j];
-      keys[m] := c.Hashes[j];
-      Inc(m);
+      Move(c.HintPage[n], hintPages[0], alive * SizeOf(LongWord));
+      Move(c.HintSlot[n], hintSlots[0], alive * SizeOf(Integer));
+      if Length(c.HintDir) >= lo then
+        Move(c.HintDir[n], hintDirs[0], alive * SizeOf(LongWord))
+      else
+      begin
+        FillChar(hintDirs[0], alive * SizeOf(LongWord), 0);
+        if Length(c.HintDir) > n then
+          Move(c.HintDir[n], hintDirs[0],
+            (Length(c.HintDir) - n) * SizeOf(LongWord));
+      end;
     end;
+    m := alive;
+  end
+  else
+  begin
+    m := 0;
+    for j := n to lo - 1 do
+      if c.Alive[j] then
+      begin
+        vals[m] := c.Keys[j];
+        keys[m] := c.Hashes[j];
+        if hinted then
+        begin
+          hintPages[m] := c.HintPage[j];
+          hintSlots[m] := c.HintSlot[j];
+          if Length(c.HintDir) > j then hintDirs[m] := c.HintDir[j]
+          else hintDirs[m] := 0;
+        end;
+        Inc(m);
+      end;
+  end;
+  hasIdx := Length(t.Idx) > 0;
+  if hasIdx then
+  begin
+    { SKILL27 P3: ikincil indeks anahtarlarini hesaplamak icin eski satir
+      yukleri silmeden ONCE okunur; basarisizlik hizli yoldan cikar. }
+    SetLength(rows, m);
+    SetLength(pks, m);
+    if Supports(FKvB, IVdbBatchDml, bd) then
+    begin
+      SetLength(roffs, m);
+      SetLength(rlens, m);
+      SetLength(gpHint, m);
+      SetLength(gsHint, m);
+      rawBuf := nil;
+      bd.BatchGetFlat(keys, rawBuf, roffs, rlens, gpHint, gsHint);
+      for j := 0 to m - 1 do
+      begin
+        if (rlens[j] <= 0) or (roffs[j] < 0) or
+           (roffs[j] + rlens[j] > Length(rawBuf)) then Exit(False);
+        if not VDbDecodeRawRowP(@rawBuf[roffs[j]], rlens[j], tid,
+          pkStr, rows[j]) then Exit(False);
+        if tid <> t.TableId then Exit(False);
+        pks[j] := pkStr;
+      end;
+    end
+    else
+      for j := 0 to m - 1 do
+      begin
+        raw := nil;
+        if not FKvB.Get(keys[j], raw) then Exit(False);
+        if (Length(raw) <= 0) or not VDbDecodeRawRowP(@raw[0],
+          Length(raw), tid, pkStr, rows[j]) then Exit(False);
+        if tid <> t.TableId then Exit(False);
+        pks[j] := pkStr;
+      end;
+  end;
   FIdxCs.Enter;
   try
     hadPkIdx := FPkIdx.ContainsKey(t.TableId);
@@ -11065,11 +11250,22 @@ begin
     FIdxCs.Leave;
   end;
   delCnt := 0;
-  if Supports(FKvB, IVdbBatchDml, bd) then
+  if hinted then
+  begin
+    CheckRangeWritableInt(t.Name, vals, 0, m);
+    bdh.BatchDeleteExistingKeysHinted(keys, hintPages, hintSlots, hintDirs,
+      delCnt);
+    if hasIdx then IdxDelRowsBatch(t, pks, rows)
+    else if hadPkIdx then
+      for j := 0 to m - 1 do
+        IdxDelRow(t, nil, IntToStr(vals[j]), -1);
+  end
+  else if Supports(FKvB, IVdbBatchDml, bd) then
   begin
     CheckRangeWritableInt(t.Name, vals, 0, m);
     bd.BatchDeleteExistingKeys(keys, delCnt);
-    if hadPkIdx then
+    if hasIdx then IdxDelRowsBatch(t, pks, rows)
+    else if hadPkIdx then
       for j := 0 to m - 1 do
         IdxDelRow(t, nil, IntToStr(vals[j]), -1);
   end
@@ -11079,15 +11275,16 @@ begin
       pk := IntToStr(vals[j]);
       CheckRowWritable(t.Name, pk);
       if FKvB.Delete(keys[j]) then Inc(delCnt);
-      if hadPkIdx then IdxDelRow(t, nil, pk, -1);
+      if hasIdx then IdxDelRow(t, rows[j], pks[j], -1)
+      else if hadPkIdx then IdxDelRow(t, nil, pk, -1);
     end;
   // Silinen girdileri mezar tasiyla isaretle; diziyi kaydirmak yok.
   for j := n to lo - 1 do
     if c.Alive[j] then
     begin
+      { SKILL27 P3: olu girdinin ipuclari temizlenmez; tum okuyucular
+        Alive kontrol eder. }
       c.Alive[j] := False;
-      c.HintPage[j] := 0;
-      c.HintSlot[j] := -1;
       Dec(c.AliveCount);
     end;
   if c.AliveCount = 0 then
@@ -11098,27 +11295,44 @@ begin
     SetLength(c.Alive, 0);
     SetLength(c.HintPage, 0);
     SetLength(c.HintSlot, 0);
+    SetLength(c.HintDir, 0);
   end
   else if (c.Count - c.AliveCount) > (c.Count div 2) then
   begin
     // Orani yaridan fazla olu girdi birikince tek seferde sikistir.
-    m := 0;
-    for j := 0 to c.Count - 1 do
-      if c.Alive[j] then
-      begin
-        c.Keys[m] := c.Keys[j];
-        c.Hashes[m] := c.Hashes[j];
-        c.Alive[m] := True;
-        c.HintPage[m] := c.HintPage[j];
-        c.HintSlot[m] := c.HintSlot[j];
-        Inc(m);
-      end;
+    // SKILL27 P3: olu aralik [n, lo) tek parca oldugundan kalan iki
+    // dilimi Move ile birlestir (olu aralik disi girdiler korunur).
+    keepHi := c.Count - lo;
+    m := n + keepHi;
+    if Length(c.HintDir) < m then
+    begin
+      dirOld := Length(c.HintDir);
+      SetLength(c.HintDir, m);
+      if m > dirOld then
+        FillChar(c.HintDir[dirOld], (m - dirOld) * SizeOf(LongWord), 0);
+    end;
+    if keepHi > 0 then
+    begin
+      Move(c.Keys[lo], c.Keys[n], keepHi * SizeOf(Int64));
+      Move(c.Hashes[lo], c.Hashes[n], keepHi * SizeOf(QWord));
+      Move(c.Alive[lo], c.Alive[n], keepHi);
+      Move(c.HintPage[lo], c.HintPage[n], keepHi * SizeOf(LongWord));
+      Move(c.HintSlot[lo], c.HintSlot[n], keepHi * SizeOf(Integer));
+      dirLen := Length(c.HintDir) - lo;
+      if dirLen < 0 then dirLen := 0;
+      if dirLen > keepHi then dirLen := keepHi;
+      if dirLen > 0 then
+        Move(c.HintDir[lo], c.HintDir[n], dirLen * SizeOf(LongWord));
+      if dirLen < keepHi then
+        FillChar(c.HintDir[n + dirLen], (keepHi - dirLen) * SizeOf(LongWord), 0);
+    end;
     c.Count := m;
     SetLength(c.Keys, m);
     SetLength(c.Hashes, m);
     SetLength(c.Alive, m);
     SetLength(c.HintPage, m);
     SetLength(c.HintSlot, m);
+    SetLength(c.HintDir, m);
   end;
   ADeleted := delCnt;
   Result := True;
@@ -11838,7 +12052,8 @@ begin
   Result := True;
 end;
 
-function TVTableDb.CanFastPkRangeDelete(const Table: string): Boolean;
+function TVTableDb.CanFastPkRangeDelete(const Table: string;
+  AllowIndexed: Boolean): Boolean;
 var
   t: TTableDef;
   kv: TPair<string, TTableDef>;
@@ -11848,7 +12063,7 @@ begin
   t := GetTable(Table);
   if (t.PkIndex < 0) or (t.PkIndex > High(t.Cols)) or
      (t.Cols[t.PkIndex].Ctype <> VCT_INT) then Exit;
-  if Length(t.Idx) > 0 then Exit;
+  if (not AllowIndexed) and (Length(t.Idx) > 0) then Exit;
   if Length(t.Fks) > 0 then Exit;
   for kv in FTables do
     if kv.Value.Name <> t.Name then
@@ -13689,7 +13904,6 @@ var
   ue: TVDbSkipEntry;    // SKILL22 §2: silinecek girdinin on-goruntusu
   haveUe: Boolean;
   took: Boolean;        // SKILL22 P4: toplu insa kumesi tutucuya gecti mi
-
 begin
   took := False;  // SO5: FDiskIdx yoksa ApplyOpsToDisk hic cagrilmaz; ilk deger sart
   FIdxCs.Enter;   // B-02
@@ -16631,6 +16845,7 @@ begin
             SetLength(oc.Alive, 0);
             SetLength(oc.HintPage, 0);
             SetLength(oc.HintSlot, 0);
+            SetLength(oc.HintDir, 0);
             oc.Count := 0;
             oc.AliveCount := 0;
           end
@@ -16645,14 +16860,17 @@ begin
               SetLength(oc.Alive, ocN);
               SetLength(oc.HintPage, ocN);
               SetLength(oc.HintSlot, ocN);
+              SetLength(oc.HintDir, ocN);
             end;
             oc.Keys[oc.Count] := pkVals[ri];
             oc.Hashes[oc.Count] := keys[ri];
             oc.Alive[oc.Count] := True;
             oc.HintPage[oc.Count] := 0;
             oc.HintSlot[oc.Count] := -1;
+            oc.HintDir[oc.Count] := 0;
             Inc(oc.Count);
             Inc(oc.AliveCount);
+            oc.NeedHints := True;
           end;
         end;
       end;

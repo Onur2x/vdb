@@ -259,6 +259,7 @@ type
     procedure BufHashClear;
     procedure BufHashRawPut(PageNo: LongWord; Idx: Integer);
     procedure BufHashGrow;
+    procedure BufHashReserve(AFrames: Integer);
   public
     constructor Create(const APath: string);
     destructor Destroy; override;
@@ -306,6 +307,9 @@ type
     { Commit bekleyen cerceveyi ekler (bellekte). Ayni sayfa icin son
       ekleme kazanir. }
     procedure AppendFrame(PageNo: LongWord; P: PVdbPage; ALsn: LongWord);
+    { SKILL27 P3: commit oncesi tampon/dizin kapasitesini tek seferde ayirir;
+      cerceve ekleme kurallari (dedup, limit) degismez. }
+    procedure ReserveFrames(ACount: Integer);
 
     { Bekleyen cerceveleri diske yazar, commit kaydini ekler. DoSync=True
       ise fsync eder (P-DUR: commit fsync eder). }
@@ -1102,6 +1106,44 @@ begin
     BufHashRawPut(FFramePages[i], i);
 end;
 
+function WalBufHardLimit: Int64; forward;
+
+procedure TVdbPageWal.BufHashReserve(AFrames: Integer);
+var
+  ncap, i: Integer;
+begin
+  if AFrames <= 0 then Exit;
+  if (FBufHashCap > 0) and (AFrames * 4 < FBufHashCap * 3) then Exit;
+  ncap := FBufHashCap;
+  if ncap = 0 then ncap := 1024;
+  while AFrames * 4 >= ncap * 3 do ncap := ncap * 2;
+  SetLength(FBufHash, ncap);
+  SetLength(FBufHashIdx, ncap);
+  FillChar(FBufHash[0], PtrUInt(ncap) * SizeOf(LongWord), 0);
+  FBufHashCap := ncap;
+  for i := 0 to FBufferCount - 1 do
+    BufHashRawPut(FFramePages[i], i);
+end;
+
+procedure TVdbPageWal.ReserveFrames(ACount: Integer);
+var
+  payLen, needFrames: Integer;
+  need, limit: Int64;
+begin
+  if ACount <= 0 then Exit;
+  if FWalEncrypted then payLen := VDB_ENC_ENVELOPE
+  else payLen := VDB_PAGE_SIZE;
+  needFrames := FBufferCount + ACount;
+  need := Int64(needFrames) * (VDB_WAL_REC_HDR + payLen) + VDB_WAL_REC_HDR;
+  limit := WalBufHardLimit;
+  if need > limit then Exit;
+  if needFrames > Length(FFramePages) then
+    SetLength(FFramePages, needFrames + 64);
+  BufHashReserve(needFrames);
+  if Int64(Length(FOutBuf)) < need then
+    SetLength(FOutBuf, need + 8192);
+end;
+
 procedure TVdbPageWal.BufHashClear;
 begin
   { Cagiran FBufferCount'i sifirlarken cagirir; sira bagimliligi olmasin
@@ -1397,7 +1439,7 @@ begin
     { P-53: surum 2'de CRC yalniz baslik uzerinden — yuk butunlugu
       PageSeal'de. Surum 1'de eski bicim (baslik + yuk) korunur. }
     if FWalVer >= 2 then
-      crc := WalCrc(FOutBuf[off], 16, FOutBuf[off], 0)
+      crc := VDbCrc32Of16(FOutBuf[off])
     else
       crc := WalCrc(FOutBuf[off], 16, FOutBuf[off + VDB_WAL_REC_HDR], payLen);
     Move(crc, FOutBuf[off + 16], 4);
@@ -1409,7 +1451,7 @@ begin
   Move(FLSN, FOutBuf[off + 4], 4);
   Move(zero, FOutBuf[off + 8], 4);
   Move(zero, FOutBuf[off + 12], 4);
-  crc := WalCrc(FOutBuf[off], 16, FOutBuf[off], 0);
+  crc := VDbCrc32Of16(FOutBuf[off]);
   Move(crc, FOutBuf[off + 16], 4);
   Inc(off, VDB_WAL_REC_HDR);
   baseSet := False;

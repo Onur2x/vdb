@@ -205,6 +205,10 @@ type
           BU islemde degisen sayfalari WAL'e yazar (eskiden tum kirli sayfalar
           yaziliyordu => autocommit'te O(kirli sayfa) maliyet). }
         TxnMark: LongWord;
+        { SKILL27 P3: cercevenin FTxnDirty listesine bu islemde eklendigini
+          belirten islem kimligi (ayni idx tahliye/sonraki yuklemede ikinci
+          kez eklenmesin; aksi halde TxnPages ayni sayfayi tekrar dondurur). }
+        TxnListMark: LongWord;
         { Guncel surecte PageSeal ile muhurlenmis pending imajdan yuklendi:
           diskten gelmedi, bu yuzden GetPage* miss dogrulamasini atlar. }
         Trusted: Boolean;
@@ -220,6 +224,9 @@ type
         suzulur (TxnMark = FTxnId ve Dirty). }
       FTxnDirty: array of Integer;
       FTxnDirtyCount: Integer;
+      { SKILL27 P3: TxnPages sonucuna karsilik cerceve veri isaretcileri;
+        commit dongusu GetPage/Release hash aramasi ve pin almadan kullanir. }
+      FTxnPagePtrs: array of PVdbPage;
       FHashKey: array of LongWord;   // 0 = bos
       FHashVal: array of Integer;
       FHashMask: LongWord;
@@ -871,6 +878,9 @@ type
     { v3.1: YALNIZCA bu islemde kirletilmis (yerlesik) sayfalar. Commit bunlari
       WAL'e yazar; onceki islemlerde yazilmis sayfalari tekrar yazmaz. }
     function TxnPages: TVdbPageNoArray;
+    { TxnPages'in son cagrisindaki i. kirli sayfanin cerceve imajina
+      dogrudan isaretci (commit sirasinda gecerli; yeni TxnPages'e kadar). }
+    function TxnPagePtr(AIndex: Integer): PVdbPage;
     { v3.1: sayfanin cercevesindeki islem isareti (yerlesik degilse 0). }
     function TxnMarkOf(PageNo: LongWord): LongWord;
     { v3.1: islemi kapat: sonraki kirletmeler yeni islem kimligi alir. }
@@ -4273,6 +4283,7 @@ begin
       FFrames[idx].Pins := 0;
       FFrames[idx].Dirty := False;
       FFrames[idx].TxnMark := 0;
+      FFrames[idx].TxnListMark := 0;
       FFrames[idx].Trusted := False;
       FFrames[idx].Ref := False;
       raise;
@@ -4299,10 +4310,14 @@ begin
   begin
     FFrames[idx].TxnMark := FTxnId;
     { P-54: guncel islemden gelen pending imaji kirli listeye girer. }
-    if FTxnDirtyCount >= Length(FTxnDirty) then
-      SetLength(FTxnDirty, FTxnDirtyCount * 2 + 8);
-    FTxnDirty[FTxnDirtyCount] := idx;
-    Inc(FTxnDirtyCount);
+    if FFrames[idx].TxnListMark <> FTxnId then
+    begin
+      FFrames[idx].TxnListMark := FTxnId;
+      if FTxnDirtyCount >= Length(FTxnDirty) then
+        SetLength(FTxnDirty, FTxnDirtyCount * 2 + 8);
+      FTxnDirty[FTxnDirtyCount] := idx;
+      Inc(FTxnDirtyCount);
+    end;
   end
   else FFrames[idx].TxnMark := 0;
   { Pending imaj ayni surecte uretilmis surec ici tampondur; diskten gelen
@@ -4352,6 +4367,8 @@ begin
       HashDel(PageNo);
       FFrames[idx].PageNo := 0;
       FFrames[idx].Pins := 0;
+      FFrames[idx].TxnMark := 0;
+      FFrames[idx].TxnListMark := 0;
       raise EVdbPageStore.Create(Format('sayfa %d bozuk: %s', [PageNo, e]));
     end;
   end;
@@ -4405,6 +4422,8 @@ begin
       HashDel(PageNo);
       FFrames[Idx].PageNo := 0;
       FFrames[Idx].Pins := 0;
+      FFrames[Idx].TxnMark := 0;
+      FFrames[Idx].TxnListMark := 0;
       raise EVdbPageStore.Create(Format('sayfa %d bozuk: %s', [PageNo, e]));
     end;
   end;
@@ -4430,8 +4449,10 @@ begin
     if not IsTrunkImage(PVdbPage(@FFrames[Idx].Data)) then
       PageHdr(PVdbPage(@FFrames[Idx].Data))^.LSN := FLSN;
     if FFrames[Idx].TxnMark <> FTxnId then
-    begin
       FFrames[Idx].TxnMark := FTxnId;
+    if FFrames[Idx].TxnListMark <> FTxnId then
+    begin
+      FFrames[Idx].TxnListMark := FTxnId;
       if FTxnDirtyCount >= Length(FTxnDirty) then
         SetLength(FTxnDirty, FTxnDirtyCount * 2 + 8);
       FTxnDirty[FTxnDirtyCount] := Idx;
@@ -4611,6 +4632,8 @@ begin
       P-54: cerceve listeye yalnizca geciste eklenir (tekrar kirletmede
       zaten listededir). }
     if FFrames[idx].TxnMark <> FTxnId then
+      FFrames[idx].TxnMark := FTxnId;
+    if FFrames[idx].TxnListMark <> FTxnId then
     begin
       { v3.37 / SKILL3 §12: tek islemde degisen sayfa sayisi tavani.
         Butce disi dev bir islem WAL'i ve bellegi sinirsiz buyutemez;
@@ -4618,7 +4641,7 @@ begin
       if FTxnDirtyCount >= VDB_MAX_TXN_PAGES then
         raise EVDbException.CreateFmt(ecLimit,
           'islem boyu siniri asildi (%d sayfa)', [Int64(VDB_MAX_TXN_PAGES)]);
-      FFrames[idx].TxnMark := FTxnId;
+      FFrames[idx].TxnListMark := FTxnId;
       if FTxnDirtyCount >= Length(FTxnDirty) then
         SetLength(FTxnDirty, FTxnDirtyCount * 2 + 8);
       FTxnDirty[FTxnDirtyCount] := idx;
@@ -5631,8 +5654,11 @@ begin
       FFrames[i].Dirty := False;
       FFrames[i].Ref := False;
       FFrames[i].TxnMark := 0;
+      FFrames[i].TxnListMark := 0;
     end;
   FClock := 0;
+  { P3: tum cerceveler bosaltildi; kirli liste damgalari da gecersiz. }
+  FTxnDirtyCount := 0;
 end;
 
 procedure TVDbPageStore.DropCacheForFullRefresh;
@@ -5702,8 +5728,11 @@ begin
     FFrames[i].Dirty := False;
     FFrames[i].Ref := False;
     FFrames[i].TxnMark := 0;
+    FFrames[i].TxnListMark := 0;
   end;
   FClock := 0;
+  { P3: tum cerceveler bosaltildi; kirli liste damgalari da gecersiz. }
+  FTxnDirtyCount := 0;
 end;
 
 procedure TVdbPageStore.DiscardView;
@@ -5722,6 +5751,7 @@ begin
     FFrames[i].Dirty := False;
     FFrames[i].Ref := False;
     FFrames[i].TxnMark := 0;
+    FFrames[i].TxnListMark := 0;
   end;
   HashReset;
   FClock := 0;
@@ -5773,12 +5803,22 @@ begin
       begin
         if cap = 0 then cap := 8 else cap := cap * 2;
         SetLength(Result, cap);
+        SetLength(FTxnPagePtrs, cap);
       end;
       Result[n] := FFrames[idx].PageNo;
+      FTxnPagePtrs[n] := @FFrames[idx].Data;
       Inc(n);
     end;
   end;
   SetLength(Result, n);
+  SetLength(FTxnPagePtrs, n);
+end;
+
+function TVDbPageStore.TxnPagePtr(AIndex: Integer): PVdbPage;
+begin
+  if (AIndex < 0) or (AIndex >= Length(FTxnPagePtrs)) then
+    raise EVdbPageStore.Create(Format('TxnPagePtr: gecersiz indeks %d', [AIndex]));
+  Result := FTxnPagePtrs[AIndex];
 end;
 
 function TVDbPageStore.TxnMarkOf(PageNo: LongWord): LongWord;
@@ -6403,8 +6443,10 @@ begin
       FFrames[idx].Dirty := True;
       { P-54: kirli cerceve listesine ekle (yalniz geciste). }
       if FFrames[idx].TxnMark <> FTxnId then
-      begin
         FFrames[idx].TxnMark := FTxnId;
+      if FFrames[idx].TxnListMark <> FTxnId then
+      begin
+        FFrames[idx].TxnListMark := FTxnId;
         if FTxnDirtyCount >= Length(FTxnDirty) then
           SetLength(FTxnDirty, FTxnDirtyCount * 2 + 8);
         FTxnDirty[FTxnDirtyCount] := idx;

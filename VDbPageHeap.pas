@@ -164,16 +164,29 @@ type
       dizi; cagri basina tahsis yok). }
     FBatchMissIdx: array of Integer;
     FBatchOrderN: Integer;
-    { SKILL25: toplu silmede dizin mezar taslari (Used=2) arama sirasinda
-      (kova adresine gore artan) toplanir; hucre silme dongusu sayfa sirasina
-      gore karisik olsa da dizin guncellemesi ardisik bellek erisimiyle
-      yapilir. }
+    { SKILL27 P3: tam ipucu yolu FBatchItems'i dogrudan doldururken
+      sayfa/slot sirasini ve yinelenen (sayfa,slot) olup olmadigini
+      izler; BatchDeleteWithOldEx ayri tarama/siralama yapmaz. }
+    FBatchOrdered: Boolean;
+    FBatchHasDup: Boolean;
+    { SKILL27 P3: toplu silmede gercekten silinen hucrelerin dizin mezar
+      taslari (dirIdx + anahtar) hucre dongusunde toplanir; ayri caller
+      dizisi/rastgele Keys erisimi yok. Isaretleme dongusu siralamasiz
+      calisir ve FDir erisimlerini 28 oge ileriden prefetch eder. }
     FBatchMarkDir: array of LongWord;
-    FBatchMarkCaller: array of Integer;
-    FBatchMarkN: Integer;
+    FBatchMarkKey: array of QWord;
     procedure PrepareBatchOrder(const Keys: array of QWord);
     function BatchDirFind(const Keys: array of QWord;
       ARecordMarks: Boolean = False): Integer;
+    function BatchDirFindEx(const Keys: array of QWord;
+      ARecordMarks: Boolean; const HintPages: array of LongWord;
+      const HintSlots: array of Integer;
+      const HintDirs: array of LongWord): Integer;
+    procedure BatchDeleteWithOldEx(const Keys: array of QWord;
+      var Deleted: array of Boolean; var OldBuf: TBytes;
+      var OldUsed: Integer; var OldOffs: array of Integer;
+      var OldLens: array of Integer; const HintPages: array of LongWord;
+      const HintSlots: array of Integer; const HintDirs: array of LongWord);
     function DirHash(K: QWord): LongWord;
     function DirFind(K: QWord; out Idx: LongWord): Boolean;
     procedure DirGrow;
@@ -273,10 +286,18 @@ type
       bulunmayanlar Page=0/Slot=-1 kalir. }
     procedure BatchLocate(const Keys: array of QWord;
       var Pages: array of LongWord; var Slots: array of Integer);
+    procedure BatchLocateDir(const Keys: array of QWord;
+      var Pages: array of LongWord; var Slots: array of Integer;
+      var Dirs: array of LongWord);
     procedure BatchDeleteWithOld(const Keys: array of QWord;
       var Deleted: array of Boolean; var OldBuf: TBytes;
       var OldUsed: Integer; var OldOffs: array of Integer;
       var OldLens: array of Integer);
+    procedure BatchDeleteWithOldHinted(const Keys: array of QWord;
+      var Deleted: array of Boolean; var OldBuf: TBytes;
+      var OldUsed: Integer; var OldOffs: array of Integer;
+      var OldLens: array of Integer; const HintPages: array of LongWord;
+      const HintSlots: array of Integer; const HintDirs: array of LongWord);
     procedure BatchPutWithOld(const Keys: array of QWord;
       const DataPtrs: array of PByte; const DataLens: array of Integer;
       var Done: array of Boolean; var Inserted: array of Boolean;
@@ -318,6 +339,19 @@ type
 {$ENDIF}
 
 implementation
+
+{ SKILL27 P3: dizin mezar tasi isaretlemesi sirali indeksler uzerinde
+  seyrek FDir erisimi yapar; ilerideki girdileri onceden getirmek
+  bellek gecikmesini gizler. Talimat hatasi uretmez (destek yoksa NOP). }
+procedure PrefetchDirPtr(P: Pointer); inline;
+begin
+{$IF defined(CPUX86)}
+  asm
+    mov eax, P
+    prefetchnta [eax]
+  end;
+{$ENDIF}
+end;
 
 procedure SortBatchHeapItems(var A: array of TBatchHeapItem; ACount: Integer);
   function Less(const X, Y: TBatchHeapItem): Boolean; inline;
@@ -490,11 +524,20 @@ end;
 
 function TVdbHeap.BatchDirFind(const Keys: array of QWord;
   ARecordMarks: Boolean): Integer;
+begin
+  Result := BatchDirFindEx(Keys, ARecordMarks, [], [], []);
+end;
+
+function TVdbHeap.BatchDirFindEx(const Keys: array of QWord;
+  ARecordMarks: Boolean; const HintPages: array of LongWord;
+  const HintSlots: array of Integer;
+  const HintDirs: array of LongWord): Integer;
 const
   LANES = 32;
 var
   n, i, j, cnt, l, activeCount: Integer;
-  didx, h, guard: LongWord;
+  didx, h, guard, hdi: LongWord;
+  hintOK, hintHit: Boolean;
   k, hv: QWord;
   found: Boolean;
   laneCaller: array[0..LANES - 1] of Integer;
@@ -504,10 +547,84 @@ var
   laneDidx, lanePage: array[0..LANES - 1] of LongWord;
   laneSlot: array[0..LANES - 1] of Integer;
   laneEntry: array[0..LANES - 1] of TDirEntry;
+{$IFDEF APPLPROF}
+  pHintHit, pHintMiss, pProbe: Integer;
+{$ENDIF}
 begin
+{$IFDEF APPLPROF}
+  pHintHit := 0; pHintMiss := 0; pProbe := 0;
+{$ENDIF}
   n := Length(Keys);
-  FBatchMarkN := 0;
+  FBatchOrdered := False;
+  FBatchHasDup := False;
+  hintOK := (n > 0) and (Length(HintDirs) >= n) and
+    (Length(HintPages) >= n) and (Length(HintSlots) >= n);
   if Length(FBatchItems) < n then SetLength(FBatchItems, n);
+  { SKILL27 P3: TUM anahtarlar icin gecerli ipucu varsa radix siralama ve
+    32-seritli kova taramasi atlanir; dizi erisimleri sirali kalir.
+    Sayfa/hucre ve mezar tasi dogrulamasi silme sirasinda yapilir. }
+  if hintOK then
+  begin
+    hintHit := True;
+    if ARecordMarks then
+    begin
+      j := 0;
+      k := 0;
+      FBatchOrdered := True;
+      for i := 0 to n - 1 do
+      begin
+        didx := HintDirs[i];
+        if (didx = 0) or (didx - 1 >= FCap) or
+           (HintPages[i] = 0) or (HintSlots[i] < 0) then
+        begin
+          hintHit := False;
+          FBatchOrdered := False;
+          FBatchHasDup := False;
+          Break;
+        end;
+        if i > 0 then
+        begin
+          if (HintPages[i] < j) or
+             ((HintPages[i] = j) and (HintSlots[i] < k)) then
+            FBatchOrdered := False;
+          if (HintPages[i] = j) and (HintSlots[i] = k) then
+            FBatchHasDup := True;
+        end;
+        j := Integer(HintPages[i]);
+        k := HintSlots[i];
+        FBatchItems[i].DirIdx := didx - 1;
+        FBatchItems[i].FPage := HintPages[i];
+        FBatchItems[i].Slot := HintSlots[i];
+        FBatchItems[i].CallerIdx := i;
+      end;
+      if hintHit then Exit(n);
+    end
+    else
+    begin
+      hintHit := True;
+      for i := 0 to n - 1 do
+        if (HintDirs[i] = 0) or (HintDirs[i] - 1 >= FCap) or
+           (HintPages[i] = 0) or (HintSlots[i] < 0) then
+        begin
+          hintHit := False;
+          Break;
+        end;
+      if hintHit then
+      begin
+        if Length(FBatchHit) < n then SetLength(FBatchHit, n);
+        for i := 0 to n - 1 do
+        begin
+          FBatchHit[i] := ((QWord(HintPages[i]) shl 16) or
+            QWord(HintSlots[i] and $FFFF)) + 1;
+          FBatchItems[i].DirIdx := 0;
+          FBatchItems[i].FPage := HintPages[i];
+          FBatchItems[i].Slot := HintSlots[i];
+          FBatchItems[i].CallerIdx := i;
+        end;
+        Exit(n);
+      end;
+    end;
+  end;
   PrepareBatchOrder(Keys);
   if ARecordMarks then
   begin
@@ -544,8 +661,31 @@ begin
           laneCaller[l] := i;
           k := Keys[i];
           laneKey[l] := k;
-          if FCap <> 0 then
+          hintHit := False;
+          { SKILL27 P3: PkOrd ipucu dogruysa FDir rastgele okumasi
+            yapilmaz; sayfa/hucre anahtar dogrulamasi silme dongusunde,
+            mezar tasi anahtar dogrulamasi isaretleme dongusunde yapilir.
+            Tutmayan ipucu silme dongusunde anahtar aramasiyla kurtarilir. }
+          if hintOK and (HintDirs[i] <> 0) then
           begin
+            hdi := HintDirs[i] - 1;
+            if (hdi < FCap) and (HintPages[i] <> 0) and (HintSlots[i] >= 0) then
+            begin
+              hintHit := True;
+              laneFound[l] := 1;
+              laneDidx[l] := hdi;
+              lanePage[l] := HintPages[i];
+              laneSlot[l] := HintSlots[i];
+            end;
+{$IFDEF APPLPROF}
+            if hintHit then Inc(pHintHit) else Inc(pHintMiss);
+{$ENDIF}
+          end;
+          if (not hintHit) and (FCap <> 0) then
+          begin
+{$IFDEF APPLPROF}
+            Inc(pProbe);
+{$ENDIF}
             h := FBatchHash[i];
             laneH[l] := h and (FCap - 1);
             laneGuard[l] := 0;
@@ -601,14 +741,6 @@ begin
             FBatchDir[i] := laneDidx[l];
             FBatchPage[i] := lanePage[l];
             FBatchSlot[i] := laneSlot[l];
-            if FBatchMarkN >= Length(FBatchMarkDir) then
-            begin
-              SetLength(FBatchMarkDir, FBatchMarkN * 2 + 64);
-              SetLength(FBatchMarkCaller, FBatchMarkN * 2 + 64);
-            end;
-            FBatchMarkDir[FBatchMarkN] := laneDidx[l];
-            FBatchMarkCaller[FBatchMarkN] := i;
-            Inc(FBatchMarkN);
           end
           else
             FBatchHit[i] := ((QWord(lanePage[l]) shl 16) or
@@ -653,7 +785,16 @@ begin
     k := Keys[i];
     found := False;
     didx := 0;
-    if FCap <> 0 then
+    if hintOK and (HintDirs[i] <> 0) then
+    begin
+      hdi := HintDirs[i] - 1;
+      if (hdi < FCap) and (HintPages[i] <> 0) and (HintSlots[i] >= 0) then
+      begin
+        didx := hdi;
+        found := True;
+      end;
+    end;
+    if (not found) and (FCap <> 0) then
     begin
       h := LongWord((k xor (k shr 32)) and $FFFFFFFF) * LongWord(2654435761);
       h := h and (FCap - 1);
@@ -688,14 +829,6 @@ begin
         FBatchDir[i] := didx;
         FBatchPage[i] := FDir[didx].Loc.PageNo;
         FBatchSlot[i] := FDir[didx].Loc.Slot;
-        if FBatchMarkN >= Length(FBatchMarkDir) then
-        begin
-          SetLength(FBatchMarkDir, FBatchMarkN * 2 + 64);
-          SetLength(FBatchMarkCaller, FBatchMarkN * 2 + 64);
-        end;
-        FBatchMarkDir[FBatchMarkN] := didx;
-        FBatchMarkCaller[FBatchMarkN] := i;
-        Inc(FBatchMarkN);
       end;
     end;
   end;
@@ -721,6 +854,31 @@ begin
     begin
       if i <= High(Pages) then Pages[i] := FBatchPage[i];
       if i <= High(Slots) then Slots[i] := Integer(FBatchSlot[i]);
+    end;
+end;
+
+procedure TVdbHeap.BatchLocateDir(const Keys: array of QWord;
+  var Pages: array of LongWord; var Slots: array of Integer;
+  var Dirs: array of LongWord);
+var
+  n, i, cnt: Integer;
+begin
+  n := Length(Keys);
+  for i := 0 to n - 1 do
+  begin
+    if i <= High(Pages) then Pages[i] := 0;
+    if i <= High(Slots) then Slots[i] := -1;
+    if i <= High(Dirs) then Dirs[i] := 0;
+  end;
+  if n = 0 then Exit;
+  cnt := BatchDirFind(Keys, True);
+  if cnt = 0 then Exit;
+  for i := 0 to n - 1 do
+    if FBatchFound[i] then
+    begin
+      if i <= High(Pages) then Pages[i] := FBatchPage[i];
+      if i <= High(Slots) then Slots[i] := Integer(FBatchSlot[i]);
+      if i <= High(Dirs) then Dirs[i] := FBatchDir[i] + 1;
     end;
 end;
 
@@ -2615,18 +2773,42 @@ procedure TVdbHeap.BatchDeleteWithOld(const Keys: array of QWord;
   var Deleted: array of Boolean; var OldBuf: TBytes;
   var OldUsed: Integer; var OldOffs: array of Integer;
   var OldLens: array of Integer);
+begin
+  BatchDeleteWithOldEx(Keys, Deleted, OldBuf, OldUsed, OldOffs, OldLens,
+    [], [], []);
+end;
+
+procedure TVdbHeap.BatchDeleteWithOldHinted(const Keys: array of QWord;
+  var Deleted: array of Boolean; var OldBuf: TBytes;
+  var OldUsed: Integer; var OldOffs: array of Integer;
+  var OldLens: array of Integer; const HintPages: array of LongWord;
+  const HintSlots: array of Integer; const HintDirs: array of LongWord);
+begin
+  BatchDeleteWithOldEx(Keys, Deleted, OldBuf, OldUsed, OldOffs, OldLens,
+    HintPages, HintSlots, HintDirs);
+end;
+
+procedure TVdbHeap.BatchDeleteWithOldEx(const Keys: array of QWord;
+  var Deleted: array of Boolean; var OldBuf: TBytes;
+  var OldUsed: Integer; var OldOffs: array of Integer;
+  var OldLens: array of Integer; const HintPages: array of LongWord;
+  const HintSlots: array of Integer; const HintDirs: array of LongWord);
 var
   n, i, j, m, k, cnt, dl, ci, ovfN, fidx, off, total: Integer;
+  markN, alen, oldOffLocal, maxDel, maxOffs, maxLens, slotCnt: Integer;
   didx: LongWord;
   P: PVdbPage;
-  d: PByte;
+  PH: PVdbPageHdr;
+  PS: PVdbPageSlot;
+  d, slotBase: PByte;
   ck, hk: QWord;
   len, pno: LongWord;
+  bi: TBatchHeapItem;
   ovfCaller: array of Integer;
 {$IFDEF APPLPROF}
   qInit, qFind, qSort: Int64;
 {$ENDIF}
-  anyDel, empty, freed, dup: Boolean;
+  anyDel, empty, freed, dup, useHint, hasHintDirs: Boolean;
   v: TBytes;
   hKeys: array of QWord;
   hUsed: array of Byte;
@@ -2637,26 +2819,57 @@ var
   t0, t1, t2, t3: Int64;
   nInline, nOvf, nDup: Integer;
   q0, q1, qg, accCell, accLoad, accDir, accAfter, accClear, accFree: Int64;
+  accDirKeys, accMark, accMarkSort, accMarkLoop: Int64;
+  nMarkFallback: Integer;
 {$ENDIF}
 
+  procedure ReserveOld(ALen: Integer);
+  begin
+    if ALen <= 0 then Exit;
+    if OldUsed + ALen > Length(OldBuf) then
+    begin
+      total := Length(OldBuf) + (Length(OldBuf) shr 3);
+      if total < OldUsed + ALen then total := OldUsed + ALen;
+      Inc(total, 256);
+      SetLength(OldBuf, total);
+    end;
+  end;
+
   procedure AppendOld(ACi: Integer; ASrc: PByte; ALen: Integer);
-  var
-    p: Integer;
   begin
     if ACi <= High(OldLens) then OldLens[ACi] := ALen else ALen := 0;
     if ACi > High(OldOffs) then Exit;
     off := OldUsed;
     OldOffs[ACi] := off;
     if ALen <= 0 then Exit;
-    Inc(OldUsed, ALen);
-    if OldUsed > Length(OldBuf) then
-    begin
-      total := Length(OldBuf) + (Length(OldBuf) shr 3);
-      if total < OldUsed then total := OldUsed;
-      Inc(total, 256);
-      SetLength(OldBuf, total);
-    end;
+    { SKILL27 P3: P2'deki OOM guvenli desen: boyut kontrolu ve buyutme
+      Move'dan once; OldUsed yalniz Move basarili olunca artar. }
+    ReserveOld(ALen);
     Move(ASrc^, OldBuf[off], ALen);
+    Inc(OldUsed, ALen);
+  end;
+
+  procedure AppendDeletedOrRestore(ACi: Integer; const V: TBytes);
+  begin
+    try
+      if Length(V) > 0 then AppendOld(ACi, @V[0], Length(V))
+      else AppendOld(ACi, nil, 0);
+    except
+      try
+        if Length(V) > 0 then Insert(Keys[ACi], @V[0], Length(V))
+        else Insert(Keys[ACi], nil, 0);
+      except
+      end;
+      raise;
+    end;
+  end;
+
+  procedure AddRetryCaller(ACaller: Integer);
+  begin
+    if ovfN >= Length(ovfCaller) then
+      SetLength(ovfCaller, ovfN + 16);
+    ovfCaller[ovfN] := ACaller;
+    Inc(ovfN);
   end;
 
   procedure HashSetInit(ACount: Integer);
@@ -2720,12 +2933,18 @@ begin
 {$IFDEF APPLPROF}
   qInit := HPQpc;
 {$ENDIF}
-  cnt := BatchDirFind(Keys, True);
+  cnt := BatchDirFindEx(Keys, True, HintPages, HintSlots, HintDirs);
 {$IFDEF APPLPROF}
   qFind := HPQpc;
 {$ENDIF}
   dup := False;
-  if cnt > 1 then
+  if FBatchOrdered then
+  begin
+    { SKILL27 P3: tam ipucu yolu sayfa/slot sirasini ve yinelenmeyi
+      BatchDirFindEx sirasinda izledi; ayri siralama/tarama yok. }
+    dup := FBatchHasDup;
+  end
+  else if cnt > 1 then
   begin
     i := 1;
     while (i < cnt) and
@@ -2749,8 +2968,7 @@ begin
     for i := 0 to n - 1 do
       if DeleteWithOld(Keys[i], v) then
       begin
-        if Length(v) > 0 then AppendOld(i, @v[0], Length(v))
-        else AppendOld(i, nil, 0);
+        AppendDeletedOrRestore(i, v);
         if i <= High(Deleted) then Deleted[i] := True;
       end;
     Exit;
@@ -2761,20 +2979,31 @@ begin
     ci := FBatchItems[0].CallerIdx;
     if DeleteWithOld(Keys[ci], v) then
     begin
-      if Length(v) > 0 then AppendOld(ci, @v[0], Length(v)) else AppendOld(ci, nil, 0);
+      AppendDeletedOrRestore(ci, v);
       if ci <= High(Deleted) then Deleted[ci] := True;
     end;
     Exit;
   end;
+  if Length(FBatchMarkDir) < n then
+  begin
+    SetLength(FBatchMarkDir, n);
+    SetLength(FBatchMarkKey, n);
+  end;
   ovfN := 0;
   ovfCaller := nil;
+  markN := 0;
+  hasHintDirs := Length(HintDirs) >= n;
+  maxDel := High(Deleted);
+  maxOffs := High(OldOffs);
+  maxLens := High(OldLens);
 {$IFDEF APPLPROF}
   t1 := HPQpc;
   nInline := 0;
   nOvf := 0;
   nDup := 0;
   accCell := 0; accDir := 0; accAfter := 0; accClear := 0; accFree := 0;
-  accLoad := 0;
+  accLoad := 0; accDirKeys := 0; accMark := 0;
+  accMarkSort := 0; accMarkLoop := 0; nMarkFallback := 0;
 {$ENDIF}
   emptyN := 0;
   i := 0;
@@ -2792,26 +3021,84 @@ begin
       qg := HPQpc; accLoad := accLoad + (qg - q0);
 {$ENDIF}
       anyDel := False;
+      PH := PageHdr(P);
+      slotBase := PByte(P) + VDB_PAGE_HDR;
+      slotCnt := PH^.SlotCount;
       for m := i to k - 1 do
       begin
-        ci := FBatchItems[m].CallerIdx;
-        if not PageGetCell(P, FBatchItems[m].Slot, d, dl) then Continue;
-        if dl < VDB_CELL_HDR then Continue;
+        { SKILL27 P3: oge kaydini yerel kopyaya al; PS/PH uzerinden yapilan
+          yazimlarin FBatchItems ile takma adli olmadigini derleyici
+          bilemez, her erisimde bellekten yeniden okunurdu. }
+        bi := FBatchItems[m];
+        ci := bi.CallerIdx;
+        useHint := hasHintDirs and (HintDirs[ci] <> 0);
+        if (bi.Slot >= slotCnt) then
+        begin
+          if useHint then AddRetryCaller(ci);
+          Continue;
+        end;
+        PS := PVdbPageSlot(slotBase +
+          Integer(bi.Slot) * SizeOf(TVDbPageSlot));
+        if PS^.Off = 0 then
+        begin
+          if useHint then AddRetryCaller(ci);
+          Continue;
+        end;
+        d := PByte(P) + PS^.Off;
+        dl := PS^.Len;
+        if dl < VDB_CELL_HDR then
+        begin
+          if useHint then AddRetryCaller(ci);
+          Continue;
+        end;
         Move(d^, ck, 8);
-        if ck <> Keys[ci] then Continue;
+        if ck <> Keys[ci] then
+        begin
+          if useHint then AddRetryCaller(ci);
+          Continue;
+        end;
         Move((d + 8)^, len, 4);
         if (len and VDB_OVF_FLAG) <> 0 then
         begin
-          if ovfN >= Length(ovfCaller) then
-            SetLength(ovfCaller, ovfN + 16);
-          ovfCaller[ovfN] := ci;
-          Inc(ovfN);
+          AddRetryCaller(ci);
           Continue;
         end;
         if len > LongWord(dl - VDB_CELL_HDR) then Continue;
-        if not PageDeleteCell(P, FBatchItems[m].Slot) then Continue;
-        AppendOld(ci, d + VDB_CELL_HDR, Integer(len));
-        if ci <= High(Deleted) then Deleted[ci] := True;
+        { SKILL27 P3/OOM: eski veri yeri hucre silinmeden ONCE ayrilir;
+          SetLength basarisiz olursa sayfa degismeden istisna yukselir.
+          ReserveOld cagrisi iceri alindi (sicak dongude cagri maliyeti). }
+        alen := Integer(len);
+        if (alen > 0) and (OldUsed + alen > Length(OldBuf)) then
+        begin
+          total := Length(OldBuf) + (Length(OldBuf) shr 3);
+          if total < OldUsed + alen then total := OldUsed + alen;
+          Inc(total, 256);
+          SetLength(OldBuf, total);
+        end;
+        { SKILL27 P3: sayfa icindeki tum silmeler tek seferde uygulanir;
+          slot kaydirma/FreeSpace guncellemesi dongu sonunda yapilir. }
+        Inc(PH^.FragBytes, PS^.Len);
+        PS^.Off := 0;
+        PS^.Len := 0;
+        { SKILL27 P3/OOM: ReserveOld yukarida ayrildi; kopyalama burada
+          yapilir. Mezar tasi isi icin dirIdx + dogrulanmis anahtar toplanir;
+          boylece isaretleme dongusu Keys/Deleted uzerinde rastgele okuma
+          yapmaz. }
+        if ci <= maxLens then OldLens[ci] := alen else alen := 0;
+        if ci <= maxOffs then
+        begin
+          oldOffLocal := OldUsed;
+          OldOffs[ci] := oldOffLocal;
+          if alen > 0 then
+          begin
+            Move((d + VDB_CELL_HDR)^, OldBuf[oldOffLocal], alen);
+            Inc(OldUsed, alen);
+          end;
+        end;
+        FBatchMarkDir[markN] := bi.DirIdx;
+        FBatchMarkKey[markN] := ck;
+        Inc(markN);
+        if ci <= maxDel then Deleted[ci] := True;
         anyDel := True;
 {$IFDEF APPLPROF}
         Inc(nInline);
@@ -2819,7 +3106,15 @@ begin
       end;
       if anyDel then
       begin
-        empty := PageLiveCount(P) = 0;
+        while (PH^.SlotCount > 0) and
+              (PVdbPageSlot(PByte(P) + VDB_PAGE_HDR +
+                (PH^.SlotCount - 1) * SizeOf(TVDbPageSlot))^.Off = 0) do
+          Dec(PH^.SlotCount);
+        PH^.FreeSpace := PH^.ContentOff -
+          (VDB_PAGE_HDR + PH^.SlotCount * SizeOf(TVDbPageSlot));
+        { Son slot silindiyse SlotCount 0'a indi; >0 ise son slot canli
+          oldugundan sayfa bos degildir (PageLiveCount taramasi gerekmez). }
+        empty := PH^.SlotCount = 0;
         FStore.ReleaseIdx(fidx, True);
       end
       else
@@ -2874,6 +3169,7 @@ begin
         end;
 {$IFDEF APPLPROF}
         q1 := HPQpc; accDir := accDir + (q1 - q0);
+        accDirKeys := accDirKeys + (q1 - q0);
         q0 := HPQpc;
 {$ENDIF}
         if empty then
@@ -2898,27 +3194,61 @@ begin
     end;
     i := k;
   end;
+  { Ipucu tutmayan/ovf anahtarlar normal silme ile tamamlanir; mezar tasi
+    isaretlemeden ONCE yapilir ki Deleted=True dogru girsi kapsasin. }
+  for i := 0 to ovfN - 1 do
+  begin
+    ci := ovfCaller[i];
+    v := nil;
+{$IFDEF APPLPROF}
+    Inc(nOvf);
+{$ENDIF}
+    if DeleteWithOld(Keys[ci], v) then
+    begin
+      AppendDeletedOrRestore(ci, v);
+      if ci <= High(Deleted) then Deleted[ci] := True;
+    end;
+  end;
   { Dizin mezar taslari: BatchDirFind'in kaydettigi kova sirasiyla (artan
     adres) isaretlenir; hucre silme sirasindan bagimsiz. Yalnizca gercekten
     silinen anahtarlarin girdileri (Deleted=True) tombstona cevrilir. }
 {$IFDEF APPLPROF}
   q0 := HPQpc;
 {$ENDIF}
-  for m := 0 to FBatchMarkN - 1 do
+  { SKILL27 P3: siralama yok (radix siralamasi 10K'da ~113us, 100K'da
+    ~740us suruyordu); FDir mezar tasi yazimlari 28 oge ileriden
+    prefetch ile gizlenir, siralamanin kazanci olcumde asildi. }
+{$IFDEF APPLPROF}
+  q1 := HPQpc; accMarkSort := accMarkSort + (q1 - q0);
+  q0 := HPQpc;
+{$ENDIF}
+  for m := 0 to markN - 1 do
   begin
-    ci := FBatchMarkCaller[m];
-    if (ci <= High(Deleted)) and Deleted[ci] then
+    if m + 28 < markN then
+      PrefetchDirPtr(@FDir[FBatchMarkDir[m + 28]]);
+    di := FBatchMarkDir[m];
+    hk := FBatchMarkKey[m];
+    if (di < FCap) and (FDir[di].Used = 1) and
+       (FDir[di].Key = hk) then
     begin
-      di := FBatchMarkDir[m];
-      if (di < FCap) and (FDir[di].Used = 1) then
-      begin
-        FDir[di].Used := 2;
-        Dec(FCount);
-      end;
+      FDir[di].Used := 2;
+      Dec(FCount);
+    end
+    else if DirFind(hk, didx) then
+    begin
+      { SKILL27 P3: ipucu bayatlamis olabilir (or. baska oturumun
+        buyumesi dizin yuvalarini tasidi); gercek girdi aranir. }
+      FDir[didx].Used := 2;
+      Dec(FCount);
+{$IFDEF APPLPROF}
+      Inc(nMarkFallback);
+{$ENDIF}
     end;
   end;
 {$IFDEF APPLPROF}
   q1 := HPQpc; accDir := accDir + (q1 - q0);
+  accMark := accMark + (q1 - q0);
+  accMarkLoop := accMarkLoop + (q1 - q0);
 {$ENDIF}
   if emptyN > 0 then
   begin
@@ -2941,27 +3271,15 @@ begin
   end;
 {$IFDEF APPLPROF}
   t2 := HPQpc;
-{$ENDIF}
-  for i := 0 to ovfN - 1 do
-  begin
-    ci := ovfCaller[i];
-    v := nil;
-{$IFDEF APPLPROF}
-    Inc(nOvf);
-{$ENDIF}
-    if DeleteWithOld(Keys[ci], v) then
-    begin
-      if Length(v) > 0 then AppendOld(ci, @v[0], Length(v)) else AppendOld(ci, nil, 0);
-      if ci <= High(Deleted) then Deleted[ci] := True;
-    end;
-  end;
-{$IFDEF APPLPROF}
   t3 := HPQpc;
   if HPQpf = 0 then QueryPerformanceFrequency(HPQpf);
   WriteLn('DBGDEL n=', n, ' cnt=', cnt, ' init=', Round((qInit-t0)*1000000/HPQpf),
     ' find=', Round((qFind-qInit)*1000000/HPQpf), ' sort=', Round((qSort-qFind)*1000000/HPQpf),
     ' load=', Round(accLoad*1000000/HPQpf), ' cell=', Round(accCell*1000000/HPQpf),
-    ' dir=', Round(accDir*1000000/HPQpf), ' after=', Round(accAfter*1000000/HPQpf),
+    ' dir=', Round(accDir*1000000/HPQpf), ' dirkeys=', Round(accDirKeys*1000000/HPQpf),
+    ' mark=', Round(accMark*1000000/HPQpf), ' msort=', Round(accMarkSort*1000000/HPQpf),
+    ' mloop=', Round(accMarkLoop*1000000/HPQpf), ' mfall=', nMarkFallback,
+    ' after=', Round(accAfter*1000000/HPQpf),
     ' clear=', Round(accClear*1000000/HPQpf), ' free=', Round(accFree*1000000/HPQpf),
     ' ovf=', Round((t3-t2)*1000000/HPQpf));
 {$ENDIF}

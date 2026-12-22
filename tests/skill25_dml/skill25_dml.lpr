@@ -312,6 +312,8 @@ begin
     sql := 'UPDATE c SET val = val + 1 WHERE id BETWEEN 25 AND 74';
   Run(E, 'BEGIN');
   Run(E, sql);
+  if AMode = 'del' then
+    Run(E, 'DELETE FROM ci WHERE id BETWEEN 25 AND 74');
   Run(E, 'COMMIT');
   WriteLn('CHILD SURVIVED ', AMode);
   Flush(Output);
@@ -348,6 +350,14 @@ begin
   Run(E, 'CREATE TABLE c (id INTEGER PRIMARY KEY, val INTEGER)');
   for i := 0 to 99 do
     Run(E, Format('INSERT INTO c (id, val) VALUES (%d,%d)', [i, i]));
+  Run(E, 'CREATE TABLE ci (id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER)');
+  Run(E, 'CREATE INDEX ix_ci_grp ON ci(grp)');
+  Run(E, 'CREATE INDEX ix_ci_val ON ci(val)');
+  Run(E, 'BEGIN');
+  for i := 0 to 99 do
+    Run(E, Format('INSERT INTO ci (id, grp, val) VALUES (%d,%d,%d)',
+      [i, i mod 10, i]));
+  Run(E, 'COMMIT');
   CloseEnv(E);
 end;
 
@@ -372,8 +382,27 @@ begin
     Chk('C3 delete crash range gone', Qi(E, 'SELECT COUNT(*) FROM c WHERE id BETWEEN 25 AND 74') = 0, '')
   else
     Chk('C3 delete crash range intact', Qi(E, 'SELECT COUNT(*) FROM c WHERE id BETWEEN 25 AND 74') = 50, '');
+  { SKILL27 P3: indeksli tablo da ayni islemde atomik olmali; kirilma
+    sonrasi ikincil indeks sorgulari satirlarla tutarli olmali. }
+  Chk('C2b indexed delete crash atomic count',
+    Qi(E, 'SELECT COUNT(*) FROM ci') = cnt,
+    'ci=' + IntToStr(Qi(E, 'SELECT COUNT(*) FROM ci')) + ' c=' + IntToStr(cnt));
+  if cnt = 50 then
+    Chk('C3b indexed delete crash index consistent',
+      (Qi(E, 'SELECT COUNT(*) FROM ci WHERE grp = 0') = 5) and
+      (Qi(E, 'SELECT val FROM ci WHERE val = 50') = -1),
+      'g0=' + IntToStr(Qi(E, 'SELECT COUNT(*) FROM ci WHERE grp = 0')))
+  else
+    Chk('C3b indexed delete crash index intact',
+      (Qi(E, 'SELECT COUNT(*) FROM ci WHERE grp = 0') = 10) and
+      (Qi(E, 'SELECT val FROM ci WHERE val = 50') = 50),
+      'g0=' + IntToStr(Qi(E, 'SELECT COUNT(*) FROM ci WHERE grp = 0')));
   Run(E, 'DELETE FROM c WHERE id = 99');
   Chk('C4 delete crash writable', Qi(E, 'SELECT COUNT(*) FROM c') = cnt - 1, '');
+  Run(E, 'DELETE FROM ci WHERE id = 99');
+  Chk('C4b indexed delete crash writable',
+    (Qi(E, 'SELECT COUNT(*) FROM ci') = cnt - 1) and
+    (Qi(E, 'SELECT val FROM ci WHERE val = 99') = -1), '');
   CloseEnv(E);
 
   { Commit sirasinda UPDATE cokmesi: tum satirlar eski ya da yeni degerde. }
@@ -775,6 +804,94 @@ begin
   Chk('I4 unindexed col update', Qi(E, 'SELECT COUNT(*) FROM iu WHERE grp = 3 AND txt = ''upd''') = 100, '');
   Run(E, 'ROLLBACK');
   Chk('I4b unindexed col rollback', Qi(E, 'SELECT COUNT(*) FROM iu WHERE txt = ''upd''') = 0, '');
+
+  { SKILL27 P3 §3: indeksli tabloda aralik DELETE (hizli PK yol + toplu
+    ikincil indeks silme): 500 / 10K / 100K, ROLLBACK, SAVEPOINT, tekrar. }
+  Run(E, 'CREATE TABLE idel (id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER, txt TEXT)');
+  Run(E, 'CREATE INDEX ix_idel_grp ON idel(grp)');
+  Run(E, 'CREATE INDEX ix_idel_val ON idel(val)');
+  Prefill(E, 'idel', 20000);
+  Chk('D1 indexed delete baseline', Qi(E, 'SELECT COUNT(*) FROM idel') = 20000, '');
+  Run(E, 'DELETE FROM idel WHERE id BETWEEN 5000 AND 5499');
+  Chk('D2 indexed delete 500 count', Qi(E, 'SELECT COUNT(*) FROM idel') = 19500, '');
+  Chk('D2b indexed delete 500 grp index',
+    (Qi(E, 'SELECT COUNT(*) FROM idel WHERE grp = 3') = 1950) and
+    (Qi(E, 'SELECT COUNT(*) FROM idel WHERE grp = 0') = 1950), '');
+  Chk('D2c indexed delete 500 val index',
+    (Qi(E, 'SELECT val FROM idel WHERE val = 5000') = -1) and
+    (Qi(E, 'SELECT val FROM idel WHERE val = 4999') = 4999) and
+    (Qi(E, 'SELECT val FROM idel WHERE val = 5500') = 5500), '');
+  beforeHash := Checksum(E, 'idel');
+  Run(E, 'BEGIN');
+  Run(E, 'DELETE FROM idel WHERE id BETWEEN 10000 AND 19999');
+  Chk('D3 indexed delete 10k tx count', Qi(E, 'SELECT COUNT(*) FROM idel') = 9500, '');
+  Chk('D3b indexed delete 10k tx index',
+    (Qi(E, 'SELECT val FROM idel WHERE val = 12000') = -1) and
+    (Qi(E, 'SELECT COUNT(*) FROM idel WHERE grp = 0') = 950), '');
+  Run(E, 'ROLLBACK');
+  Chk('D4 indexed delete rollback hash', Checksum(E, 'idel') = beforeHash, '');
+  Chk('D4b indexed delete rollback index',
+    (Qi(E, 'SELECT COUNT(*) FROM idel') = 19500) and
+    (Qi(E, 'SELECT val FROM idel WHERE val = 12000') = 12000) and
+    (Qi(E, 'SELECT COUNT(*) FROM idel WHERE grp = 0') = 1950), '');
+  Run(E, 'BEGIN');
+  Run(E, 'SAVEPOINT dsp');
+  Run(E, 'DELETE FROM idel WHERE id BETWEEN 10000 AND 14999');
+  Chk('D5 indexed delete savepoint visible',
+    (Qi(E, 'SELECT COUNT(*) FROM idel') = 14500) and
+    (Qi(E, 'SELECT val FROM idel WHERE val = 12000') = -1), '');
+  Run(E, 'ROLLBACK TO SAVEPOINT dsp');
+  Chk('D5b indexed delete savepoint rollback',
+    (Qi(E, 'SELECT COUNT(*) FROM idel') = 19500) and
+    (Qi(E, 'SELECT val FROM idel WHERE val = 12000') = 12000) and
+    (Checksum(E, 'idel') = beforeHash), '');
+  Run(E, 'COMMIT');
+  r := E.Sq.Exec('DELETE FROM idel WHERE id BETWEEN 5000 AND 5499');
+  Chk('D6 repeated indexed delete zero affected',
+    (r.Affected = 0) and (Qi(E, 'SELECT COUNT(*) FROM idel') = 19500), '');
+  r := E.Sq.Exec('DELETE FROM idel WHERE id BETWEEN 10000 AND 19999');
+  Chk('D6b indexed delete 10k affected', r.Affected = 10000, '');
+  Chk('D6c indexed delete 10k index final',
+    (Qi(E, 'SELECT COUNT(*) FROM idel') = 9500) and
+    (Qi(E, 'SELECT COUNT(*) FROM idel WHERE grp = 0') = 950) and
+    (Qi(E, 'SELECT COUNT(*) FROM idel WHERE grp = 3') = 950) and
+    (Qi(E, 'SELECT val FROM idel WHERE val = 15000') = -1) and
+    (Qi(E, 'SELECT val FROM idel WHERE val = 6000') = 6000), '');
+
+  { Tekil (UNIQUE) ikincil indekste silme + geri alma + tekrar kullanim. }
+  Run(E, 'CREATE TABLE uid (id INTEGER PRIMARY KEY, u INTEGER UNIQUE)');
+  Run(E, 'BEGIN');
+  for i := 0 to 99 do
+    Run(E, Format('INSERT INTO uid (id,u) VALUES (%d,%d)', [i, i]));
+  Run(E, 'COMMIT');
+  Run(E, 'BEGIN');
+  Run(E, 'DELETE FROM uid WHERE id BETWEEN 0 AND 9');
+  Run(E, 'ROLLBACK');
+  ok := ExpectErr(E, 'INSERT INTO uid (id,u) VALUES (1000,0)', err);
+  Chk('D7 unique index delete rollback restores owner', ok, err);
+  Chk('D7b unique index delete rollback count', Qi(E, 'SELECT COUNT(*) FROM uid') = 100, '');
+  Run(E, 'DELETE FROM uid WHERE id BETWEEN 25 AND 74');
+  Chk('D8 unique index delete count', Qi(E, 'SELECT COUNT(*) FROM uid') = 50, '');
+  Chk('D8b unique index deleted key absent',
+    (Qi(E, 'SELECT id FROM uid WHERE u = 50') = -1) and
+    (Qi(E, 'SELECT COUNT(*) FROM uid WHERE u = 50') = 0), '');
+  Run(E, 'INSERT INTO uid (id,u) VALUES (1001,50)');
+  Chk('D8c unique key reusable after delete', Qi(E, 'SELECT id FROM uid WHERE u = 50') = 1001, '');
+
+  Run(E, 'CREATE TABLE idel100k (id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER, txt TEXT)');
+  Run(E, 'CREATE INDEX ix_idel100k_grp ON idel100k(grp)');
+  Run(E, 'CREATE INDEX ix_idel100k_val ON idel100k(val)');
+  Prefill(E, 'idel100k', 100000);
+  Run(E, 'DELETE FROM idel100k WHERE id BETWEEN 0 AND 99999');
+  Chk('D9 indexed delete 100k count', Qi(E, 'SELECT COUNT(*) FROM idel100k') = 0, '');
+  Chk('D9b indexed delete 100k indexes empty',
+    (Qi(E, 'SELECT COUNT(*) FROM idel100k WHERE grp = 0') = 0) and
+    (Qi(E, 'SELECT COUNT(*) FROM idel100k WHERE val = 50000') = 0), '');
+  Run(E, 'INSERT INTO idel100k (id,grp,val,txt) VALUES (42,7,42,''reuse'')');
+  Chk('D9c indexed delete 100k reuse',
+    (Qi(E, 'SELECT COUNT(*) FROM idel100k') = 1) and
+    (Qi(E, 'SELECT COUNT(*) FROM idel100k WHERE grp = 7') = 1) and
+    (Qi(E, 'SELECT COUNT(*) FROM idel100k WHERE val = 42') = 1), '');
 
   { Kapat/ac: kalicilik + checksum + ornek PK }
   CloseEnv(E);
