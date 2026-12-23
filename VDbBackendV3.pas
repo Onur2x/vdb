@@ -1165,8 +1165,6 @@ var
 
 implementation
 
-
-
 {$IFDEF APPLPROF}
 { P-72 arastirma: ApplyBatch icindeki ucisan yollarin (Insert/Tag/Log)
   QPC tabanli alt zamanlarindan paylarini gormek icin olcum birimi.
@@ -1281,8 +1279,11 @@ begin
   FCheckpointBytes := VDB_V3_CHECKPOINT_BYTES;
   { v3.44 / SKILL3 §6.3: WAL sert tavani varsayilan ACIK (64 MB). }
   FWalMaxBytes := VDB_WAL_MAX_BYTES;
-  { P-178: arka plan checkpoint varsayilan KAPALI. }
-  FCheckpointBg := False;
+  { SKILL28 P1: arka plan checkpoint varsayilan ACIK. WAL commit'i
+    durabil olduktan sonra checkpoint I/O'su commit kritik bolumunu
+    bekletmez; sert WAL tavani yaklasinca MaybeCheckpoint yine senkron
+    checkpoint yapar. Parcacik ilk esik asiminda tembel baslatilir. }
+  FCheckpointBg := True;
   FBgCkThread := nil;
   FBgCkRuns := 0;
   FBgCkErr := '';
@@ -2919,8 +2920,10 @@ begin
     if FEng.Wal.Bytes < FCheckpointBytes then Exit;
     { P-178: arka plan modunda commit yalnizca is parcacigini uyandirir;
       checkpoint I/O'su commit'in kritik bolumunde beklemez. }
-    if FCheckpointBg and (FBgCkThread <> nil) then
+    if FCheckpointBg then
     begin
+      if FBgCkThread = nil then
+        FBgCkThread := TVdbCheckpointThread.Create(Self);
       InterlockedExchange(FBgCkPending, 1);
       FBgCkThread.Signal;
       Exit;
@@ -3170,16 +3173,23 @@ var
   putOldOffs, putOldLens, delOldOffs, delOldLens: array of Integer;
   rowOldOff, rowOldLen: array of Integer;
   rowIns, rowDone: array of Boolean;
+  { SKILL28 P0/Q5: hangi toplu motor cagrisinin uygulandigi; hata yolunda
+    UndoApplied yerine ilgili tam geri alma yordami secilir. }
+  flatPutTried, flatDelTried: Boolean;
+  fastGoPutTried, fastGoDelTried, fastGoTried: Boolean;
+  flatPutCnt, flatDelCnt: Integer;
 
   procedure AppendSlowOld(const AVal: TBytes; out AOff, ALen: Integer);
   begin
     AOff := applyOldUsed;
     ALen := Length(AVal);
     if ALen <= 0 then Exit;
-    Inc(applyOldUsed, ALen);
-    if applyOldUsed > Length(applyOld) then
-      SetLength(applyOld, applyOldUsed * 2 + 256);
+    { SKILL28 P0/Q5: applyOldUsed ancak SetLength+Move basarili olunca
+      ilerler; tahsis hatasi yarim dilim birakmaz. }
+    if applyOldUsed + ALen > Length(applyOld) then
+      SetLength(applyOld, (applyOldUsed + ALen) * 2 + 256);
     Move(AVal[0], applyOld[AOff], ALen);
+    Inc(applyOldUsed, ALen);
   end;
 
   procedure AddScopeTag(T: Integer);
@@ -3210,17 +3220,64 @@ var
     sirada geri alinir; ikincil hatalar yutulur (asil hata maskelenmez). }
   procedure RevertFlatPutDone(ACount: Integer);
   var
-    k: Integer;
+    k, off, len: Integer;
   begin
+    if Length(putDone) < ACount then ACount := Length(putDone);
     for k := ACount - 1 downto 0 do
       if putDone[k] then
       try
         if putIns[k] then FEng.Delete(s.FlatKeys[k])
-        else if putOldLens[k] > 0 then
-          FEng.Update(s.FlatKeys[k], @applyOld[putOldOffs[k]],
-            putOldLens[k])
         else
-          FEng.Update(s.FlatKeys[k], nil, 0);
+        begin
+          off := putOldOffs[k];
+          len := putOldLens[k];
+          if (len > 0) and (off >= 0) and (off + len <= Length(applyOld)) then
+            FEng.Update(s.FlatKeys[k], @applyOld[off], len)
+          else
+            FEng.Update(s.FlatKeys[k], nil, 0);
+        end;
+      except
+      end;
+  end;
+
+  { SKILL28 P0/Q5: fastGo yolunda uygulanmis tum put/sil islemlerini geri al.
+    Undo kayitlari henuz yazilmamis olsa bile eski imaj applyOld'da durur. }
+  procedure RevertFastPutDone(ACount: Integer);
+  var
+    k, off, len: Integer;
+  begin
+    if Length(putDone) < ACount then ACount := Length(putDone);
+    for k := ACount - 1 downto 0 do
+      if putDone[k] then
+      try
+        if putIns[k] then FEng.Delete(putKeys[k])
+        else
+        begin
+          off := putOldOffs[k];
+          len := putOldLens[k];
+          if (len > 0) and (off >= 0) and (off + len <= Length(applyOld)) then
+            FEng.Update(putKeys[k], @applyOld[off], len)
+          else
+            FEng.Update(putKeys[k], nil, 0);
+        end;
+      except
+      end;
+  end;
+
+  procedure RevertFastDeleteDone(ACount: Integer);
+  var
+    k, off, len: Integer;
+  begin
+    if Length(delDone) < ACount then ACount := Length(delDone);
+    for k := ACount - 1 downto 0 do
+      if delDone[k] then
+      try
+        off := delOldOffs[k];
+        len := delOldLens[k];
+        if (len > 0) and (off >= 0) and (off + len <= Length(applyOld)) then
+          FEng.Insert(delKeys[k], @applyOld[off], len)
+        else
+          FEng.Insert(delKeys[k], nil, 0);
       except
       end;
   end;
@@ -3327,6 +3384,13 @@ begin
   haveLastScopeTag := False;
   lastAddedScopeTag := -1;
   applyOldUsed := 0;
+  flatPutTried := False;
+  flatDelTried := False;
+  fastGoPutTried := False;
+  fastGoDelTried := False;
+  fastGoTried := False;
+  flatPutCnt := 0;
+  flatDelCnt := 0;
   try
   fastGo := (not s.FlatActive) and s.FastDml and (s.Order.Count >= 2) and
     (FDebugApplyFaultAfter <= 0);
@@ -3366,20 +3430,14 @@ begin
       end;
       if oldNeed + (oldNeed shr 2) + 4096 > Length(applyOld) then
         SetLength(applyOld, oldNeed + (oldNeed shr 2) + 4096);
+      flatPutCnt := cnt;
+      flatPutTried := True;
 {$IFDEF APPLPROF}
       apt := APQpc;
 {$ENDIF}
-      try
-        FEng.BatchPutWithOld(s.FlatKeys, putPtrs, putLens, putDone, putIns,
-          applyOld, applyOldUsed, putOldOffs, putOldLens,
-          s.FlatHintPage, s.FlatHintSlot);
-      except
-        try
-          RevertFlatPutDone(cnt);
-        except
-        end;
-        raise;
-      end;
+      FEng.BatchPutWithOld(s.FlatKeys, putPtrs, putLens, putDone, putIns,
+        applyOld, applyOldUsed, putOldOffs, putOldLens,
+        s.FlatHintPage, s.FlatHintSlot);
 {$IFDEF APPLPROF}
       APIns := APIns + (APQpc - apt);
 {$ENDIF}
@@ -3391,11 +3449,8 @@ begin
           Break;
         end;
       if anyPutFail then
-      begin
-        RevertFlatPutDone(cnt);
         raise EVdbBackendV3.Create(
           'toplu yazim basarisiz: page-local guncelleme');
-      end;
 {$IFDEF APPLPROF}
       apt := APQpc;
 {$ENDIF}
@@ -3526,20 +3581,14 @@ begin
       SetLength(delDone, cnt);
       SetLength(delOldOffs, cnt);
       SetLength(delOldLens, cnt);
+      flatDelCnt := cnt;
+      flatDelTried := True;
 {$IFDEF APPLPROF}
       apt := APQpc;
 {$ENDIF}
-      try
-        FEng.BatchDeleteWithOldHinted(s.FlatKeys, delDone, applyOld,
-          applyOldUsed, delOldOffs, delOldLens,
-          s.FlatHintPage, s.FlatHintSlot, s.FlatHintDir);
-      except
-        try
-          RevertFlatDeleteDone(cnt);
-        except
-        end;
-        raise;
-      end;
+      FEng.BatchDeleteWithOldHinted(s.FlatKeys, delDone, applyOld,
+        applyOldUsed, delOldOffs, delOldLens,
+        s.FlatHintPage, s.FlatHintSlot, s.FlatHintDir);
 {$IFDEF APPLPROF}
       APIns := APIns + (APQpc - apt);
       apt := APQpc;
@@ -3618,6 +3667,7 @@ begin
   end
   else if fastGo then
   begin
+    fastGoTried := True;
     cnt := s.Order.Count;
     SetLength(rowOldOff, cnt);
     SetLength(rowOldLen, cnt);
@@ -3666,6 +3716,7 @@ begin
       SetLength(putIns, putN);
       SetLength(putOldOffs, putN);
       SetLength(putOldLens, putN);
+      fastGoPutTried := True;
 {$IFDEF APPLPROF}
       apt := APQpc;
 {$ENDIF}
@@ -3683,21 +3734,8 @@ begin
           Break;
         end;
       if anyPutFail then
-      begin
-        for fj := putN - 1 downto 0 do
-          if putDone[fj] then
-          begin
-            if putIns[fj] then
-              FEng.Delete(putKeys[fj])
-            else if putOldLens[fj] > 0 then
-              FEng.Update(putKeys[fj], @applyOld[putOldOffs[fj]],
-                putOldLens[fj])
-            else
-              FEng.Update(putKeys[fj], nil, 0);
-          end;
         raise EVdbBackendV3.Create(
           'toplu yazim basarisiz: page-local guncelleme');
-      end;
       for fj := 0 to putN - 1 do
       begin
         rowDone[putMap[fj]] := True;
@@ -3713,6 +3751,7 @@ begin
       SetLength(delDone, delN);
       SetLength(delOldOffs, delN);
       SetLength(delOldLens, delN);
+      fastGoDelTried := True;
 {$IFDEF APPLPROF}
       apt := APQpc;
 {$ENDIF}
@@ -3753,13 +3792,10 @@ begin
         if vlen > 0 then vptr := @s.ValBuf[rec.ValOff] else vptr := nil;
         if rowIns[i] then
         begin
+          { SKILL28 P0/Q5: geri alma kaydi etiket tahsislerinden ONCE yazilir;
+            OOM'da satir yine geri alinir. }
           newTag := -1;
-          if vlen > 0 then
-          begin
-            newTag := TagOf(vptr, vlen);
-            AddScopeTag(newTag);
-            TagAdd(newTag, 1);
-          end;
+          if vlen > 0 then newTag := TagOf(vptr, vlen);
           if uUseHeap then u := @uHeap[uN] else u := @uInline[uN];
           u^.Key := key;
           u^.Kind := 0;
@@ -3768,25 +3804,19 @@ begin
           u^.OldOff := 0;
           u^.OldLen := 0;
           Inc(uN);
+          if vlen > 0 then
+          begin
+            AddScopeTag(newTag);
+            TagAdd(newTag, 1);
+          end;
         end
         else
         begin
           oldTag := -2;
           if (vlen > 0) and (oldLen > 0) then
             oldTag := TagOf(oldPtr, oldLen);
-          AddScopeTag(oldTag);
           newTag := -1;
-          if vlen > 0 then
-          begin
-            newTag := TagOf(vptr, vlen);
-            AddScopeTag(newTag);
-            if oldTag = -2 then TagAdd(newTag, 1)
-            else if oldTag <> newTag then
-            begin
-              TagAdd(oldTag, -1);
-              TagAdd(newTag, 1);
-            end;
-          end;
+          if vlen > 0 then newTag := TagOf(vptr, vlen);
           if uUseHeap then u := @uHeap[uN] else u := @uInline[uN];
           u^.Key := key;
           u^.Kind := 1;
@@ -3795,17 +3825,23 @@ begin
           u^.OldOff := oldOff;
           u^.OldLen := oldLen;
           Inc(uN);
+          AddScopeTag(oldTag);
+          if vlen > 0 then
+          begin
+            AddScopeTag(newTag);
+            if oldTag = -2 then TagAdd(newTag, 1)
+            else if oldTag <> newTag then
+            begin
+              TagAdd(oldTag, -1);
+              TagAdd(newTag, 1);
+            end;
+          end;
         end;
       end
       else
       begin
         oldTag := -1;
-        if oldLen > 0 then
-        begin
-          oldTag := TagOf(oldPtr, oldLen);
-          AddScopeTag(oldTag);
-          TagAdd(oldTag, -1);
-        end;
+        if oldLen > 0 then oldTag := TagOf(oldPtr, oldLen);
         if uUseHeap then u := @uHeap[uN] else u := @uInline[uN];
         u^.Key := key;
         u^.Kind := 2;
@@ -3814,6 +3850,11 @@ begin
         u^.OldOff := oldOff;
         u^.OldLen := oldLen;
         Inc(uN);
+        if oldLen > 0 then
+        begin
+          AddScopeTag(oldTag);
+          TagAdd(oldTag, -1);
+        end;
       end;
     end;
 { Faz 2b: degisim gunlugu satir sirasiyla (hata olursa UndoApplied
@@ -3881,19 +3922,10 @@ begin
           'toplu yazim basarisiz: anahtar $%.16x', [key]));
       if wasInserted then
       begin
-        { v3.1: yeni satir -> etiket sayaci +1 }
-{$IFDEF APPLPROF}
-        apt := APQpc;
-{$ENDIF}
-        if vlen > 0 then
-        begin
-          newTag := TagOf(vptr, vlen);
-          AddScopeTag(newTag);
-          TagAdd(newTag, 1);
-        end
-        else
-          newTag := -1;
-        { B-4: geri alma kaydi — eklenen anahtar silinir, etiket geri alinir. }
+        { v3.1: yeni satir -> etiket sayaci +1; SKILL28 P0/Q5: geri alma
+          kaydi etiket/gunluk tahsislerinden once yazilir. }
+        newTag := -1;
+        if vlen > 0 then newTag := TagOf(vptr, vlen);
         if uUseHeap then u := @uHeap[uN] else u := @uInline[uN];
         u^.Key := key;
         u^.Kind := 0;
@@ -3902,6 +3934,14 @@ begin
         u^.OldOff := 0;
         u^.OldLen := 0;
         Inc(uN);
+{$IFDEF APPLPROF}
+        apt := APQpc;
+{$ENDIF}
+        if vlen > 0 then
+        begin
+          AddScopeTag(newTag);
+          TagAdd(newTag, 1);
+        end;
 {$IFDEF APPLPROF}
         APTag := APTag + (APQpc - apt);
         apt := APQpc;
@@ -3915,15 +3955,36 @@ begin
       else
       begin
         { Var olan anahtar: PutWithOld eski degeri zaten dondurdu; yeniden
-          okuma/arama yok. }
+          okuma/arama yok. SKILL28 P0/Q5: eski imaj once applyOld'a alinir;
+          tahsis patlarsa yarim kalan satir hemen eski haline dondurulur. }
+        try
+          AppendSlowOld(oldVal, slowOff, slowLen);
+        except
+          try
+            if Length(oldVal) > 0 then
+              FEng.Update(key, @oldVal[0], Length(oldVal))
+            else
+              FEng.Update(key, nil, 0);
+          except
+          end;
+          raise;
+        end;
         oldTag := -2;
-        if vlen > 0 then
-          if Length(oldVal) > 0 then
-            oldTag := TagOf(@oldVal[0], Length(oldVal));
+        if (vlen > 0) and (Length(oldVal) > 0) then
+          oldTag := TagOf(@oldVal[0], Length(oldVal));
+        newTag := -1;
+        if vlen > 0 then newTag := TagOf(vptr, vlen);
+        if uUseHeap then u := @uHeap[uN] else u := @uInline[uN];
+        u^.Key := key;
+        u^.Kind := 1;
+        u^.OldTag := oldTag;
+        u^.NewTag := newTag;
+        u^.OldOff := slowOff;
+        u^.OldLen := slowLen;
+        Inc(uN);
         AddScopeTag(oldTag);
         if vlen > 0 then
         begin
-          newTag := TagOf(vptr, vlen);
           AddScopeTag(newTag);
           if oldTag = -2 then TagAdd(newTag, 1)
           else if oldTag <> newTag then
@@ -3931,20 +3992,7 @@ begin
             TagAdd(oldTag, -1);
             TagAdd(newTag, 1);
           end;
-        end
-        else
-          newTag := -1;
-        { B-4: geri alma kaydi — eski deger (oldVal zaten okunmustu,
-          kopya yok) ve etiket gecisi saklanir. }
-        if uUseHeap then u := @uHeap[uN] else u := @uInline[uN];
-        u^.Key := key;
-        u^.Kind := 1;
-        u^.OldTag := oldTag;
-        u^.NewTag := newTag;
-        AppendSlowOld(oldVal, slowOff, slowLen);
-        u^.OldOff := slowOff;
-        u^.OldLen := slowLen;
-        Inc(uN);
+        end;
         LogPut(key, oldVal, vptr, vlen);
       end;
     end
@@ -3956,24 +4004,37 @@ begin
       oldVal := nil;
       if FEng.DeleteWithOld(key, oldVal) then
       begin
+        { SKILL28 P0/Q5: eski imaj once applyOld'a alinir; tahsis patlarsa
+          silinen satir hemen geri yazilir. }
+        try
+          AppendSlowOld(oldVal, slowOff, slowLen);
+        except
+          try
+            if Length(oldVal) > 0 then
+              FEng.Insert(key, @oldVal[0], Length(oldVal))
+            else
+              FEng.Insert(key, nil, 0);
+          except
+          end;
+          raise;
+        end;
         if Length(oldVal) > 0 then
-        begin
-          oldTag := TagOf(@oldVal[0], Length(oldVal));
-          AddScopeTag(oldTag);
-          TagAdd(oldTag, -1);
-        end
+          oldTag := TagOf(@oldVal[0], Length(oldVal))
         else
           oldTag := -1;
-        { B-4: geri alma kaydi — silinen deger aynen geri yazilir. }
         if uUseHeap then u := @uHeap[uN] else u := @uInline[uN];
         u^.Key := key;
         u^.Kind := 2;
         u^.OldTag := oldTag;
         u^.NewTag := -1;
-        AppendSlowOld(oldVal, slowOff, slowLen);
         u^.OldOff := slowOff;
         u^.OldLen := slowLen;
         Inc(uN);
+        if Length(oldVal) > 0 then
+        begin
+          AddScopeTag(oldTag);
+          TagAdd(oldTag, -1);
+        end;
         LogDel(key, oldVal);
       end;
     end;
@@ -3999,10 +4060,24 @@ begin
       SKILL27 P2/OOM: flat yolda etiket guncellemesi satir geri alimiyla
       ic ice yurudugunden, hata sonrasi turetilmis sayac gecersiz kilinir;
       sonraki COUNT gercek icerikten yeniden kurar (hayalet sayim yok). }
-    if s.FlatActive then
-      FTagCountsValid := False;
+    { SKILL28 P0/Q5: etiket sayaclari her hata yolunda gecersiz kilinir;
+      UndoApplied icindeki TagAdd artik no-op'tur (dagarcik tahsisi
+      yapmaz) ve sayim sonraki istekte gercek icerikten yeniden kurulur.
+      Uygulanmis motor yazimlari yolun kendi geri alma yordamiyla
+      dondurulur; fastGo'da undo kayitlari henuz yazilmamis olabilir. }
+    FTagCountsValid := False;
     try
-      UndoApplied;
+      if flatPutTried then
+        RevertFlatPutDone(flatPutCnt)
+      else if flatDelTried then
+        RevertFlatDeleteDone(flatDelCnt)
+      else if fastGoTried then
+      begin
+        if fastGoDelTried then RevertFastDeleteDone(delN);
+        if fastGoPutTried then RevertFastPutDone(putN);
+      end
+      else
+        UndoApplied;
     except
     end;
     LogAbort;

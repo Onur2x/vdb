@@ -354,49 +354,106 @@ begin
 end;
 
 procedure SortBatchHeapItems(var A: array of TBatchHeapItem; ACount: Integer);
-  function Less(const X, Y: TBatchHeapItem): Boolean; inline;
-  begin
-    if X.FPage <> Y.FPage then Exit(X.FPage < Y.FPage);
-    if X.Slot <> Y.Slot then Exit(X.Slot < Y.Slot);
-    Result := X.CallerIdx < Y.CallerIdx;
-  end;
+{ SKILL28 P1: eski karsilastirmali QSort 100K ogede ~15 ms tutuyordu ve
+  BatchPatchGetFlat + BatchPutWithOld icinde iki kez calisiyordu. Kararli
+  radix (16-bit basamaklar, anahtar = (FPage shl 16) or Slot): O(n), ayri
+  bir karsilastirma yok; esit (sayfa, slot) icin CallerIdx sirasi korunur.
+  Kucuk N'de (ornek 10K tabloda 1000 satir) 65536'lik sayim dizisini 3 kez
+  sifirlamak QSort'tan pahali; esik altinda karsilastirmali QSort kalir. }
   procedure QSort(L, R: Integer);
   var
-    i, j: Integer;
-    p, t: TBatchHeapItem;
+    qi, qj: Integer;
+    qp, qt: TBatchHeapItem;
+    function Less(const X, Y: TBatchHeapItem): Boolean; inline;
+    begin
+      if X.FPage <> Y.FPage then Exit(X.FPage < Y.FPage);
+      if X.Slot <> Y.Slot then Exit(X.Slot < Y.Slot);
+      Result := X.CallerIdx < Y.CallerIdx;
+    end;
   begin
     while L < R do
     begin
-      i := L;
-      j := R;
-      p := A[(L + R) shr 1];
+      qi := L;
+      qj := R;
+      qp := A[(L + R) shr 1];
       repeat
-        while Less(A[i], p) do Inc(i);
-        while Less(p, A[j]) do Dec(j);
-        if i <= j then
+        while Less(A[qi], qp) do Inc(qi);
+        while Less(qp, A[qj]) do Dec(qj);
+        if qi <= qj then
         begin
-          t := A[i];
-          A[i] := A[j];
-          A[j] := t;
-          Inc(i);
-          Dec(j);
+          qt := A[qi];
+          A[qi] := A[qj];
+          A[qj] := qt;
+          Inc(qi);
+          Dec(qj);
         end;
-      until i > j;
-      if j - L < R - i then
+      until qi > qj;
+      if qj - L < R - qi then
       begin
-        if L < j then QSort(L, j);
-        L := i;
+        if L < qj then QSort(L, qj);
+        L := qi;
       end
       else
       begin
-        if i < R then QSort(i, R);
-        R := j;
+        if qi < R then QSort(qi, R);
+        R := qj;
       end;
     end;
   end;
+var
+  tmp: array of TBatchHeapItem;
+  cnt: array of Integer;
+  i, pass, b, sum, c: Integer;
+  key: QWord;
 begin
   if ACount > Length(A) then ACount := Length(A);
-  if ACount > 1 then QSort(0, ACount - 1);
+  if ACount <= 1 then Exit;
+  if ACount < 8192 then
+  begin
+    QSort(0, ACount - 1);
+    Exit;
+  end;
+  SetLength(tmp, ACount);
+  SetLength(cnt, 65536);
+  for pass := 0 to 2 do
+  begin
+    for i := 0 to 65535 do cnt[i] := 0;
+    for i := 0 to ACount - 1 do
+    begin
+      key := (QWord(A[i].FPage) shl 16) or QWord(A[i].Slot);
+      b := Integer((key shr (pass * 16)) and $FFFF);
+      Inc(cnt[b]);
+    end;
+    sum := 0;
+    for i := 0 to 65535 do
+    begin
+      c := cnt[i];
+      cnt[i] := sum;
+      Inc(sum, c);
+    end;
+    if (pass and 1) = 0 then
+    begin
+      for i := 0 to ACount - 1 do
+      begin
+        key := (QWord(A[i].FPage) shl 16) or QWord(A[i].Slot);
+        b := Integer((key shr (pass * 16)) and $FFFF);
+        tmp[cnt[b]] := A[i];
+        Inc(cnt[b]);
+      end;
+    end
+    else
+    begin
+      for i := 0 to ACount - 1 do
+      begin
+        key := (QWord(tmp[i].FPage) shl 16) or QWord(tmp[i].Slot);
+        b := Integer((key shr (pass * 16)) and $FFFF);
+        A[cnt[b]] := tmp[i];
+        Inc(cnt[b]);
+      end;
+    end;
+  end;
+  { pass 2 (cift) sonucu tmp'de: A'ya geri kopyala }
+  Move(tmp[0], A[0], ACount * SizeOf(TBatchHeapItem));
 end;
 
 {$IFDEF APPLPROF}
@@ -1224,14 +1281,19 @@ begin
         O(n^2) yeniden ayirmayi onler); Len'i asla asma. }
       if got + take > Length(Value) then
       begin
-        if Length(Value) = 0 then
-          SetLength(Value, got + take)
-        else
-        begin
-          cap := Length(Value) * 2;
-          if cap < got + take then cap := got + take;
-          if cap > Len then cap := Len;
-          SetLength(Value, cap);
+        try
+          if Length(Value) = 0 then
+            SetLength(Value, got + take)
+          else
+          begin
+            cap := Length(Value) * 2;
+            if cap < got + take then cap := got + take;
+            if cap > Len then cap := Len;
+            SetLength(Value, cap);
+          end;
+        except
+          FStore.Release(pageNo, False);
+          raise;
         end;
       end;
       Move((d + 4)^, Value[got], take);
@@ -1443,12 +1505,17 @@ begin
     end;
     if not FStore.AllocPage(VDB_PAGE_HEAP, pageNo, P) then
       raise EVdbHeap.Create('heap sayfasi ayrilamadi');
-    Inc(FHeapPages);
-    if pageNo >= LongWord(Length(FPageType)) then
-      SetLength(FPageType, pageNo + 64);
-    FPageType[pageNo] := 1;
-    FWritePage := pageNo;
-    FStore.Release(pageNo, True);
+    { SKILL28 P0/Q5: AllocPage P'yi pinli dondurur; SetLength(FPageType)
+      OOM'unda pin sizmamali (checkpoint pinli sayfada patliyordu). }
+    try
+      Inc(FHeapPages);
+      if pageNo >= LongWord(Length(FPageType)) then
+        SetLength(FPageType, pageNo + 64);
+      FPageType[pageNo] := 1;
+      FWritePage := pageNo;
+    finally
+      FStore.Release(pageNo, True);
+    end;
   end;
 end;
 
@@ -1526,12 +1593,15 @@ begin
     end;
     if not FStore.AllocPage(VDB_PAGE_HEAP, pageNo, P) then
       raise EVdbHeap.Create('heap sayfasi ayrilamadi');
-    Inc(FHeapPages);
-    if pageNo >= LongWord(Length(FPageType)) then
-      SetLength(FPageType, pageNo + 64);
-    FPageType[pageNo] := 1;
-    FWritePage := pageNo;
-    FStore.Release(pageNo, True);
+    try
+      Inc(FHeapPages);
+      if pageNo >= LongWord(Length(FPageType)) then
+        SetLength(FPageType, pageNo + 64);
+      FPageType[pageNo] := 1;
+      FWritePage := pageNo;
+    finally
+      FStore.Release(pageNo, True);
+    end;
   end;
 {$IFDEF APPLPROF}
   HPPlace := HPPlace + (HPQpc - apt);
@@ -1585,7 +1655,12 @@ begin
     FStore.Release(L.PageNo, False);
     Exit;
   end;
-  SetLength(Value, len);
+  try
+    SetLength(Value, len);
+  except
+    FStore.Release(L.PageNo, False);
+    raise;
+  end;
   if len > 0 then
     Move((d + VDB_CELL_HDR)^, Value[0], len);
   FStore.Release(L.PageNo, False);
@@ -2285,27 +2360,31 @@ begin
       if FStore.GetPage(L.PageNo, P) then
       begin
         inPlace := False;
-        if PageGetCell(P, L.Slot, d, dl) and (dl >= VDB_CELL_HDR) then
-        begin
-          Move((d + 8)^, len, 4);
-          if ((len and VDB_OVF_FLAG) = 0) and
-             (Integer(len) <= dl - VDB_CELL_HDR) and
-             (DataLen <= dl - VDB_CELL_HDR) then
+        { SKILL28 P0/Q5: SetLength(OldValue) OOM'unda sayfa pinli kalmamali. }
+        try
+          if PageGetCell(P, L.Slot, d, dl) and (dl >= VDB_CELL_HDR) then
           begin
-            oldLen := Integer(len);
-            if oldLen > 0 then
+            Move((d + 8)^, len, 4);
+            if ((len and VDB_OVF_FLAG) = 0) and
+               (Integer(len) <= dl - VDB_CELL_HDR) and
+               (DataLen <= dl - VDB_CELL_HDR) then
             begin
-              SetLength(OldValue, oldLen);
-              Move((d + VDB_CELL_HDR)^, OldValue[0], oldLen);
+              oldLen := Integer(len);
+              if oldLen > 0 then
+              begin
+                SetLength(OldValue, oldLen);
+                Move((d + VDB_CELL_HDR)^, OldValue[0], oldLen);
+              end;
+              if DataLen > 0 then
+                Move(Data^, (d + VDB_CELL_HDR)^, DataLen);
+              newLenField := LongWord(DataLen);
+              Move(newLenField, (d + 8)^, 4);
+              inPlace := True;
             end;
-            if DataLen > 0 then
-              Move(Data^, (d + VDB_CELL_HDR)^, DataLen);
-            newLenField := LongWord(DataLen);
-            Move(newLenField, (d + 8)^, 4);
-            inPlace := True;
           end;
+        finally
+          FStore.Release(L.PageNo, inPlace);
         end;
-        FStore.Release(L.PageNo, inPlace);
         if inPlace then Exit(True);
       end;
       if not ReadCellAt(L, Key, OldValue) then Exit;
@@ -2428,7 +2507,12 @@ begin
     FStore.Release(L.PageNo, False);
     Exit;
   end;
-  SetLength(Value, len);
+  try
+    SetLength(Value, len);
+  except
+    FStore.Release(L.PageNo, False);
+    raise;
+  end;
   if len > 0 then
     Move((d + VDB_CELL_HDR)^, Value[0], len);
   if not PageDeleteCell(P, L.Slot) then
@@ -2492,45 +2576,50 @@ begin
     while (k < cnt) and (FBatchItems[k].FPage = pno) do Inc(k);
     if FStore.GetPageIdx(pno, P, fidx) then
     begin
-      for m := i to k - 1 do
-      begin
-        ci := FBatchItems[m].CallerIdx;
-        if not PageGetCell(P, FBatchItems[m].Slot, d, dl) then Continue;
-        if dl < VDB_CELL_HDR then Continue;
-        Move(d^, ck, 8);
-        if ck <> Keys[ci] then Continue;
-        Move((d + 8)^, len, 4);
-        if ci <= High(HintPages) then HintPages[ci] := pno;
-        if ci <= High(HintSlots) then HintSlots[ci] := FBatchItems[m].Slot;
-        if (len and VDB_OVF_FLAG) <> 0 then
+      { SKILL28 P0/Q5: Buf/ovf dizilerinin SetLength'i OOM firlatirsa
+        sayfa pinli kalmamali (checkpoint sonra pinli sayfada patlar). }
+      try
+        for m := i to k - 1 do
         begin
-          if (dl >= VDB_CELL_HDR + 4) and (ci <= High(Offs)) and
-             (ci <= High(Lens)) then
+          ci := FBatchItems[m].CallerIdx;
+          if not PageGetCell(P, FBatchItems[m].Slot, d, dl) then Continue;
+          if dl < VDB_CELL_HDR then Continue;
+          Move(d^, ck, 8);
+          if ck <> Keys[ci] then Continue;
+          Move((d + 8)^, len, 4);
+          if ci <= High(HintPages) then HintPages[ci] := pno;
+          if ci <= High(HintSlots) then HintSlots[ci] := FBatchItems[m].Slot;
+          if (len and VDB_OVF_FLAG) <> 0 then
           begin
-            Move((d + VDB_CELL_HDR)^, first, 4);
-            if ovfN >= Length(ovfFirst) then
+            if (dl >= VDB_CELL_HDR + 4) and (ci <= High(Offs)) and
+               (ci <= High(Lens)) then
             begin
-              SetLength(ovfFirst, ovfN + 16);
-              SetLength(ovfLen, ovfN + 16);
-              SetLength(ovfCaller, ovfN + 16);
+              Move((d + VDB_CELL_HDR)^, first, 4);
+              if ovfN >= Length(ovfFirst) then
+              begin
+                SetLength(ovfFirst, ovfN + 16);
+                SetLength(ovfLen, ovfN + 16);
+                SetLength(ovfCaller, ovfN + 16);
+              end;
+              ovfFirst[ovfN] := first;
+              ovfLen[ovfN] := Integer(len and VDB_LEN_MASK);
+              ovfCaller[ovfN] := ci;
+              Inc(ovfN);
             end;
-            ovfFirst[ovfN] := first;
-            ovfLen[ovfN] := Integer(len and VDB_LEN_MASK);
-            ovfCaller[ovfN] := ci;
-            Inc(ovfN);
+            Continue;
           end;
-          Continue;
+          if len > LongWord(dl - VDB_CELL_HDR) then Continue;
+          ln := Integer(len);
+          if total + ln > Length(Buf) then
+            SetLength(Buf, (total + ln) + ((total + ln) shr 3) + 256);
+          if ci <= High(Offs) then Offs[ci] := total;
+          if ci <= High(Lens) then Lens[ci] := ln;
+          if ln > 0 then Move((d + VDB_CELL_HDR)^, Buf[total], ln);
+          Inc(total, ln);
         end;
-        if len > LongWord(dl - VDB_CELL_HDR) then Continue;
-        ln := Integer(len);
-        if total + ln > Length(Buf) then
-          SetLength(Buf, (total + ln) + ((total + ln) shr 3) + 256);
-        if ci <= High(Offs) then Offs[ci] := total;
-        if ci <= High(Lens) then Lens[ci] := ln;
-        if ln > 0 then Move((d + VDB_CELL_HDR)^, Buf[total], ln);
-        Inc(total, ln);
+      finally
+        FStore.ReleaseIdx(fidx, False);
       end;
-      FStore.ReleaseIdx(fidx, False);
     end;
     i := k;
   end;
@@ -2641,86 +2730,89 @@ begin
       while (k < cnt) and (FBatchItems[k].FPage = pno) do Inc(k);
       if FStore.GetPageIdx(pno, P, fidx) then
       begin
-        for m := i to k - 1 do
-        begin
-          ci := FBatchItems[m].CallerIdx;
-          if (not PageGetCell(P, FBatchItems[m].Slot, d, dl)) or
-             (dl < VDB_CELL_HDR) then
+        { SKILL28 P0/Q5: Buf/ovf SetLength OOM'unda sayfa pinli kalmamali. }
+        try
+          for m := i to k - 1 do
           begin
-            if fromHint then
+            ci := FBatchItems[m].CallerIdx;
+            if (not PageGetCell(P, FBatchItems[m].Slot, d, dl)) or
+               (dl < VDB_CELL_HDR) then
             begin
-              FBatchMissIdx[missN] := ci;
-              Inc(missN);
-            end;
-            Continue;
-          end;
-          Move(d^, ck, 8);
-          if ck <> Keys[ci] then
-          begin
-            if fromHint then
-            begin
-              FBatchMissIdx[missN] := ci;
-              Inc(missN);
-            end;
-            Continue;
-          end;
-          Move((d + 8)^, len, 4);
-          if ci <= High(HintPages) then HintPages[ci] := pno;
-          if ci <= High(HintSlots) then HintSlots[ci] := FBatchItems[m].Slot;
-          if (len and VDB_OVF_FLAG) <> 0 then
-          begin
-            if (dl >= VDB_CELL_HDR + 4) and (ci <= High(Offs)) and
-               (ci <= High(Lens)) then
-            begin
-              Move((d + VDB_CELL_HDR)^, first, 4);
-              if ovfN >= Length(ovfFirst) then
+              if fromHint then
               begin
-                SetLength(ovfFirst, ovfN + 16);
-                SetLength(ovfLen, ovfN + 16);
-                SetLength(ovfCaller, ovfN + 16);
+                FBatchMissIdx[missN] := ci;
+                Inc(missN);
               end;
-              ovfFirst[ovfN] := first;
-              ovfLen[ovfN] := Integer(len and VDB_LEN_MASK);
-              ovfCaller[ovfN] := ci;
-              Inc(ovfN);
+              Continue;
             end;
-            Continue;
-          end;
-          if len > LongWord(dl - VDB_CELL_HDR) then
-          begin
-            if fromHint then
+            Move(d^, ck, 8);
+            if ck <> Keys[ci] then
             begin
-              FBatchMissIdx[missN] := ci;
-              Inc(missN);
+              if fromHint then
+              begin
+                FBatchMissIdx[missN] := ci;
+                Inc(missN);
+              end;
+              Continue;
             end;
-            Continue;
+            Move((d + 8)^, len, 4);
+            if ci <= High(HintPages) then HintPages[ci] := pno;
+            if ci <= High(HintSlots) then HintSlots[ci] := FBatchItems[m].Slot;
+            if (len and VDB_OVF_FLAG) <> 0 then
+            begin
+              if (dl >= VDB_CELL_HDR + 4) and (ci <= High(Offs)) and
+                 (ci <= High(Lens)) then
+              begin
+                Move((d + VDB_CELL_HDR)^, first, 4);
+                if ovfN >= Length(ovfFirst) then
+                begin
+                  SetLength(ovfFirst, ovfN + 16);
+                  SetLength(ovfLen, ovfN + 16);
+                  SetLength(ovfCaller, ovfN + 16);
+                end;
+                ovfFirst[ovfN] := first;
+                ovfLen[ovfN] := Integer(len and VDB_LEN_MASK);
+                ovfCaller[ovfN] := ci;
+                Inc(ovfN);
+              end;
+              Continue;
+            end;
+            if len > LongWord(dl - VDB_CELL_HDR) then
+            begin
+              if fromHint then
+              begin
+                FBatchMissIdx[missN] := ci;
+                Inc(missN);
+              end;
+              Continue;
+            end;
+            ln := Integer(len);
+            need := total + ln + 64;
+            if need > Length(Buf) then
+            begin
+              if Length(Buf) * 2 >= need then
+                SetLength(Buf, Length(Buf) * 2)
+              else
+                SetLength(Buf, need + (need shr 2) + 256);
+            end;
+            oldPtr := @d[VDB_CELL_HDR];
+            if not PatchFn(oldPtr, ln, ColIdx, SetMode, Op, Operand,
+              @Buf[total], Length(Buf) - total, newLen, unchanged) then
+            begin
+              Ok := False;
+              Exit;
+            end;
+            if not unchanged then
+            begin
+              if ci <= High(Offs) then Offs[ci] := total;
+              if ci <= High(Lens) then Lens[ci] := newLen;
+              Inc(total, newLen);
+              Inc(Changed);
+            end;
           end;
-          ln := Integer(len);
-          need := total + ln + 64;
-          if need > Length(Buf) then
-          begin
-            if Length(Buf) * 2 >= need then
-              SetLength(Buf, Length(Buf) * 2)
-            else
-              SetLength(Buf, need + (need shr 2) + 256);
-          end;
-          oldPtr := @d[VDB_CELL_HDR];
-          if not PatchFn(oldPtr, ln, ColIdx, SetMode, Op, Operand,
-            @Buf[total], Length(Buf) - total, newLen, unchanged) then
-          begin
-            Ok := False;
-            FStore.ReleaseIdx(fidx, False);
-            Exit;
-          end;
-          if not unchanged then
-          begin
-            if ci <= High(Offs) then Offs[ci] := total;
-            if ci <= High(Lens) then Lens[ci] := newLen;
-            Inc(total, newLen);
-            Inc(Changed);
-          end;
+        finally
+          FStore.ReleaseIdx(fidx, False);
         end;
-        FStore.ReleaseIdx(fidx, False);
       end
       else if fromHint then
       begin
@@ -3021,106 +3113,107 @@ begin
       qg := HPQpc; accLoad := accLoad + (qg - q0);
 {$ENDIF}
       anyDel := False;
-      PH := PageHdr(P);
-      slotBase := PByte(P) + VDB_PAGE_HDR;
-      slotCnt := PH^.SlotCount;
-      for m := i to k - 1 do
-      begin
-        { SKILL27 P3: oge kaydini yerel kopyaya al; PS/PH uzerinden yapilan
-          yazimlarin FBatchItems ile takma adli olmadigini derleyici
-          bilemez, her erisimde bellekten yeniden okunurdu. }
-        bi := FBatchItems[m];
-        ci := bi.CallerIdx;
-        useHint := hasHintDirs and (HintDirs[ci] <> 0);
-        if (bi.Slot >= slotCnt) then
+      empty := False;
+      { SKILL28 P0/Q5: dongu icindeki SetLength/AddRetryCaller OOM'unda
+        sayfa pinli kalmamali; anyDel True ise kismi silme kirli birakilir. }
+      try
+        PH := PageHdr(P);
+        slotBase := PByte(P) + VDB_PAGE_HDR;
+        slotCnt := PH^.SlotCount;
+        for m := i to k - 1 do
         begin
-          if useHint then AddRetryCaller(ci);
-          Continue;
-        end;
-        PS := PVdbPageSlot(slotBase +
-          Integer(bi.Slot) * SizeOf(TVDbPageSlot));
-        if PS^.Off = 0 then
-        begin
-          if useHint then AddRetryCaller(ci);
-          Continue;
-        end;
-        d := PByte(P) + PS^.Off;
-        dl := PS^.Len;
-        if dl < VDB_CELL_HDR then
-        begin
-          if useHint then AddRetryCaller(ci);
-          Continue;
-        end;
-        Move(d^, ck, 8);
-        if ck <> Keys[ci] then
-        begin
-          if useHint then AddRetryCaller(ci);
-          Continue;
-        end;
-        Move((d + 8)^, len, 4);
-        if (len and VDB_OVF_FLAG) <> 0 then
-        begin
-          AddRetryCaller(ci);
-          Continue;
-        end;
-        if len > LongWord(dl - VDB_CELL_HDR) then Continue;
-        { SKILL27 P3/OOM: eski veri yeri hucre silinmeden ONCE ayrilir;
-          SetLength basarisiz olursa sayfa degismeden istisna yukselir.
-          ReserveOld cagrisi iceri alindi (sicak dongude cagri maliyeti). }
-        alen := Integer(len);
-        if (alen > 0) and (OldUsed + alen > Length(OldBuf)) then
-        begin
-          total := Length(OldBuf) + (Length(OldBuf) shr 3);
-          if total < OldUsed + alen then total := OldUsed + alen;
-          Inc(total, 256);
-          SetLength(OldBuf, total);
-        end;
-        { SKILL27 P3: sayfa icindeki tum silmeler tek seferde uygulanir;
-          slot kaydirma/FreeSpace guncellemesi dongu sonunda yapilir. }
-        Inc(PH^.FragBytes, PS^.Len);
-        PS^.Off := 0;
-        PS^.Len := 0;
-        { SKILL27 P3/OOM: ReserveOld yukarida ayrildi; kopyalama burada
-          yapilir. Mezar tasi isi icin dirIdx + dogrulanmis anahtar toplanir;
-          boylece isaretleme dongusu Keys/Deleted uzerinde rastgele okuma
-          yapmaz. }
-        if ci <= maxLens then OldLens[ci] := alen else alen := 0;
-        if ci <= maxOffs then
-        begin
-          oldOffLocal := OldUsed;
-          OldOffs[ci] := oldOffLocal;
-          if alen > 0 then
+          { SKILL27 P3: oge kaydini yerel kopyaya al; PS/PH uzerinden yapilan
+            yazimlarin FBatchItems ile takma adli olmadigini derleyici
+            bilemez, her erisimde bellekten yeniden okunurdu. }
+          bi := FBatchItems[m];
+          ci := bi.CallerIdx;
+          useHint := hasHintDirs and (HintDirs[ci] <> 0);
+          if (bi.Slot >= slotCnt) then
           begin
-            Move((d + VDB_CELL_HDR)^, OldBuf[oldOffLocal], alen);
-            Inc(OldUsed, alen);
+            if useHint then AddRetryCaller(ci);
+            Continue;
           end;
-        end;
-        FBatchMarkDir[markN] := bi.DirIdx;
-        FBatchMarkKey[markN] := ck;
-        Inc(markN);
-        if ci <= maxDel then Deleted[ci] := True;
-        anyDel := True;
+          PS := PVdbPageSlot(slotBase +
+            Integer(bi.Slot) * SizeOf(TVDbPageSlot));
+          if PS^.Off = 0 then
+          begin
+            if useHint then AddRetryCaller(ci);
+            Continue;
+          end;
+          d := PByte(P) + PS^.Off;
+          dl := PS^.Len;
+          if dl < VDB_CELL_HDR then
+          begin
+            if useHint then AddRetryCaller(ci);
+            Continue;
+          end;
+          Move(d^, ck, 8);
+          if ck <> Keys[ci] then
+          begin
+            if useHint then AddRetryCaller(ci);
+            Continue;
+          end;
+          Move((d + 8)^, len, 4);
+          if (len and VDB_OVF_FLAG) <> 0 then
+          begin
+            AddRetryCaller(ci);
+            Continue;
+          end;
+          if len > LongWord(dl - VDB_CELL_HDR) then Continue;
+          { SKILL27 P3/OOM: eski veri yeri hucre silinmeden ONCE ayrilir;
+            SetLength basarisiz olursa sayfa degismeden istisna yukselir.
+            ReserveOld cagrisi iceri alindi (sicak dongude cagri maliyeti). }
+          alen := Integer(len);
+          if (alen > 0) and (OldUsed + alen > Length(OldBuf)) then
+          begin
+            total := Length(OldBuf) + (Length(OldBuf) shr 3);
+            if total < OldUsed + alen then total := OldUsed + alen;
+            Inc(total, 256);
+            SetLength(OldBuf, total);
+          end;
+          { SKILL27 P3: sayfa icindeki tum silmeler tek seferde uygulanir;
+            slot kaydirma/FreeSpace guncellemesi dongu sonunda yapilir. }
+          Inc(PH^.FragBytes, PS^.Len);
+          PS^.Off := 0;
+          PS^.Len := 0;
+          { SKILL27 P3/OOM: ReserveOld yukarida ayrildi; kopyalama burada
+            yapilir. Mezar tasi isi icin dirIdx + dogrulanmis anahtar toplanir;
+            boylece isaretleme dongusu Keys/Deleted uzerinde rastgele okuma
+            yapmaz. }
+          if ci <= maxLens then OldLens[ci] := alen else alen := 0;
+          if ci <= maxOffs then
+          begin
+            oldOffLocal := OldUsed;
+            OldOffs[ci] := oldOffLocal;
+            if alen > 0 then
+            begin
+              Move((d + VDB_CELL_HDR)^, OldBuf[oldOffLocal], alen);
+              Inc(OldUsed, alen);
+            end;
+          end;
+          FBatchMarkDir[markN] := bi.DirIdx;
+          FBatchMarkKey[markN] := ck;
+          Inc(markN);
+          if ci <= maxDel then Deleted[ci] := True;
+          anyDel := True;
 {$IFDEF APPLPROF}
-        Inc(nInline);
+          Inc(nInline);
 {$ENDIF}
-      end;
-      if anyDel then
-      begin
-        while (PH^.SlotCount > 0) and
-              (PVdbPageSlot(PByte(P) + VDB_PAGE_HDR +
-                (PH^.SlotCount - 1) * SizeOf(TVDbPageSlot))^.Off = 0) do
-          Dec(PH^.SlotCount);
-        PH^.FreeSpace := PH^.ContentOff -
-          (VDB_PAGE_HDR + PH^.SlotCount * SizeOf(TVDbPageSlot));
-        { Son slot silindiyse SlotCount 0'a indi; >0 ise son slot canli
-          oldugundan sayfa bos degildir (PageLiveCount taramasi gerekmez). }
-        empty := PH^.SlotCount = 0;
-        FStore.ReleaseIdx(fidx, True);
-      end
-      else
-      begin
-        empty := False;
-        FStore.ReleaseIdx(fidx, False);
+        end;
+        if anyDel then
+        begin
+          while (PH^.SlotCount > 0) and
+                (PVdbPageSlot(PByte(P) + VDB_PAGE_HDR +
+                  (PH^.SlotCount - 1) * SizeOf(TVDbPageSlot))^.Off = 0) do
+            Dec(PH^.SlotCount);
+          PH^.FreeSpace := PH^.ContentOff -
+            (VDB_PAGE_HDR + PH^.SlotCount * SizeOf(TVDbPageSlot));
+          { Son slot silindiyse SlotCount 0'a indi; >0 ise son slot canli
+            oldugundan sayfa bos degildir (PageLiveCount taramasi gerekmez). }
+          empty := PH^.SlotCount = 0;
+        end;
+      finally
+        FStore.ReleaseIdx(fidx, anyDel);
       end;
 {$IFDEF APPLPROF}
       q1 := HPQpc; accCell := accCell + (q1 - qg);
@@ -3436,20 +3529,14 @@ begin
       if FStore.GetPageIdx(pno, P, fidx) then
       begin
         anyCh := False;
-        for m := i to k - 1 do
-        begin
-          ci := FBatchItems[m].CallerIdx;
-          ln := DataLens[ci];
-          if not (PageGetCell(P, FBatchItems[m].Slot, d, dl) and (dl >= VDB_CELL_HDR)) then
+        { SKILL28 P0/Q5: OldBuf SetLength OOM'unda sayfa pinli kalmamali;
+          anyCh True ise sayfa kirli birakilir. }
+        try
+          for m := i to k - 1 do
           begin
-{$IFDEF APPLPROF}
-            Inc(cNoCell);
-{$ENDIF}
-          end
-          else
-          begin
-            Move(d^, ck, 8);
-            if ck <> Keys[ci] then
+            ci := FBatchItems[m].CallerIdx;
+            ln := DataLens[ci];
+            if not (PageGetCell(P, FBatchItems[m].Slot, d, dl) and (dl >= VDB_CELL_HDR)) then
             begin
 {$IFDEF APPLPROF}
               Inc(cNoCell);
@@ -3457,50 +3544,61 @@ begin
             end
             else
             begin
-              Move((d + 8)^, len, 4);
-{$IFDEF APPLPROF}
-              if (len and VDB_OVF_FLAG) <> 0 then Inc(cOvf)
-              else if ln > dl - VDB_CELL_HDR then Inc(cCapFail);
-{$ENDIF}
-              if ((len and VDB_OVF_FLAG) = 0) and (ln >= 0) and
-                 (Integer(len) <= dl - VDB_CELL_HDR) and
-                 (ln <= dl - VDB_CELL_HDR) then
+              Move(d^, ck, 8);
+              if ck <> Keys[ci] then
               begin
-                oldLen := Integer(len);
-                if ci <= High(OldLens) then OldLens[ci] := oldLen;
-                if ci <= High(OldOffs) then
-                begin
-                  off := OldUsed;
-                  OldOffs[ci] := off;
-                  if oldLen > 0 then
-                  begin
-                    Inc(OldUsed, oldLen);
-                    if OldUsed > Length(OldBuf) then
-                    begin
-                      total := Length(OldBuf) + (Length(OldBuf) shr 3);
-                      if total < OldUsed then total := OldUsed;
-                      Inc(total, 256);
-                      SetLength(OldBuf, total);
-                    end;
-                    Move((d + VDB_CELL_HDR)^, OldBuf[off], oldLen);
-                  end;
-                end
-                else
-                  oldLen := 0;
-                if ln > 0 then
-                  Move(DataPtrs[ci]^, (d + VDB_CELL_HDR)^, ln);
-                newLenField := LongWord(ln);
-                Move(newLenField, (d + 8)^, 4);
-                if ci <= High(Done) then Done[ci] := True;
-                anyCh := True;
 {$IFDEF APPLPROF}
-                Inc(nInline);
+                Inc(cNoCell);
 {$ENDIF}
+              end
+              else
+              begin
+                Move((d + 8)^, len, 4);
+{$IFDEF APPLPROF}
+                if (len and VDB_OVF_FLAG) <> 0 then Inc(cOvf)
+                else if ln > dl - VDB_CELL_HDR then Inc(cCapFail);
+{$ENDIF}
+                if ((len and VDB_OVF_FLAG) = 0) and (ln >= 0) and
+                   (Integer(len) <= dl - VDB_CELL_HDR) and
+                   (ln <= dl - VDB_CELL_HDR) then
+                begin
+                  oldLen := Integer(len);
+                  if ci <= High(OldLens) then OldLens[ci] := oldLen;
+                  if ci <= High(OldOffs) then
+                  begin
+                    off := OldUsed;
+                    OldOffs[ci] := off;
+                    if oldLen > 0 then
+                    begin
+                      if OldUsed + oldLen > Length(OldBuf) then
+                      begin
+                        total := Length(OldBuf) + (Length(OldBuf) shr 3);
+                        if total < OldUsed + oldLen then total := OldUsed + oldLen;
+                        Inc(total, 256);
+                        SetLength(OldBuf, total);
+                      end;
+                      Move((d + VDB_CELL_HDR)^, OldBuf[off], oldLen);
+                      Inc(OldUsed, oldLen);
+                    end;
+                  end
+                  else
+                    oldLen := 0;
+                  if ln > 0 then
+                    Move(DataPtrs[ci]^, (d + VDB_CELL_HDR)^, ln);
+                  newLenField := LongWord(ln);
+                  Move(newLenField, (d + 8)^, 4);
+                  if ci <= High(Done) then Done[ci] := True;
+                  anyCh := True;
+{$IFDEF APPLPROF}
+                  Inc(nInline);
+{$ENDIF}
+                end;
               end;
             end;
           end;
+        finally
+          FStore.ReleaseIdx(fidx, anyCh);
         end;
-        FStore.ReleaseIdx(fidx, anyCh);
       end;
       i := k;
     end;
@@ -3602,7 +3700,12 @@ begin
     FStore.Release(FDir[idx].Loc.PageNo, False);
     Exit;
   end;
-  SetLength(Value, len);
+  try
+    SetLength(Value, len);
+  except
+    FStore.Release(FDir[idx].Loc.PageNo, False);
+    raise;
+  end;
   if len > 0 then
     Move((d + VDB_CELL_HDR)^, Value[0], len);
   FStore.Release(FDir[idx].Loc.PageNo, False);

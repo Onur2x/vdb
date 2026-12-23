@@ -255,6 +255,7 @@ begin
     if (GWork = 'bulk_pkonly') then kind := 'pkonly';
     if (GWork = 'bulk_idx') or (GWork = 'bulk_idx_1000') or
        (GWork = 'update_indexed') or (GWork = 'update_unindexed') or
+       (GWork = 'update_indexed_100k') or (GWork = 'update_unindexed_100k') or
        (GWork = 'range_delete_idx_500') or (GWork = 'range_delete_idx_10k') or
        (GWork = 'range_delete_idx_100k') then kind := 'idx';
 
@@ -416,7 +417,8 @@ begin
       end;
       if GWork <> 'update_10k_autocommit' then t1 := NowUs;
     end
-    else if (GWork = 'update_indexed') or (GWork = 'update_unindexed') then
+    else if (GWork = 'update_indexed') or (GWork = 'update_unindexed') or
+            (GWork = 'update_indexed_100k') or (GWork = 'update_unindexed_100k') then
     begin
       SetupSchema(Sq, 'idx');
       Prefill(Sq, 'idx', GN);
@@ -425,11 +427,18 @@ begin
       Exec1(Sq, 'BEGIN');
       if GWork = 'update_indexed' then
         Exec1(Sq, 'UPDATE bench SET grp = grp + 1 WHERE grp = 3')
+      else if GWork = 'update_indexed_100k' then
+        Exec1(Sq, 'UPDATE bench SET grp = grp + 1 WHERE grp >= 0')
+      else if GWork = 'update_unindexed' then
+        Exec1(Sq, 'UPDATE bench SET txt = ''upd'' WHERE grp = 3')
       else
-        Exec1(Sq, 'UPDATE bench SET txt = ''upd'' WHERE grp = 3');
+        Exec1(Sq, 'UPDATE bench SET txt = ''upd'' WHERE grp >= 0');
       Exec1(Sq, 'COMMIT');
       t1 := NowUs;
-      ops := GN div 10;
+      if (GWork = 'update_indexed_100k') or (GWork = 'update_unindexed_100k') then
+        ops := GN
+      else
+        ops := GN div 10;
       txCount := 1;
     end
     else

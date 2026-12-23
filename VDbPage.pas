@@ -411,6 +411,7 @@ end;
 function PageCompact(P: PVdbPage): Boolean;
 var
   H: PVdbPageHdr;
+  tmpBuf: TVDbPageBuf;
   tmp: PVdbPage;
   i, n, dst: Integer;
   s, sNew: PVdbPageSlot;
@@ -423,39 +424,38 @@ begin
     Result := True;   // sikistirilacak bir sey yok
     Exit;
   end;
-  GetMem(tmp, VDB_PAGE_SIZE);
-  try
-    FillChar(tmp^, VDB_PAGE_SIZE, 0);
-    Move(H^, PageHdr(tmp)^, VDB_PAGE_HDR);
-    dst := VDB_PAGE_BODY_END;
-    { DIKKAT: slot indeksleri KARARLIDIR. Sikistirma yalnizca govdeyi
-      yeniden paketler; slot i her zaman ayni hucreyi gosterir. Ust
-      katman (heap) slot indeksi tutabilir. }
-    n := H^.SlotCount;
-    for i := 0 to n - 1 do
+  { SKILL28 P0/Q5: GetMem(4096) OOM firlatabiliyordu ve cagiran (or.
+    PlaceCell) sayfayi pinli tutarken istisna cikiyordu -> pin sizmasi.
+    Yigin tamponu tahsis yapmaz. }
+  tmp := @tmpBuf;
+  FillChar(tmp^, VDB_PAGE_SIZE, 0);
+  Move(H^, PageHdr(tmp)^, VDB_PAGE_HDR);
+  dst := VDB_PAGE_BODY_END;
+  { DIKKAT: slot indeksleri KARARLIDIR. Sikistirma yalnizca govdeyi
+    yeniden paketler; slot i her zaman ayni hucreyi gosterir. Ust
+    katman (heap) slot indeksi tutabilir. }
+  n := H^.SlotCount;
+  for i := 0 to n - 1 do
+  begin
+    s := PageSlotPtr(P, i);
+    sNew := PageSlotPtr(tmp, i);
+    if s^.Off = 0 then
     begin
-      s := PageSlotPtr(P, i);
-      sNew := PageSlotPtr(tmp, i);
-      if s^.Off = 0 then
-      begin
-        sNew^.Off := 0;
-        sNew^.Len := 0;
-        Continue;
-      end;
-      Dec(dst, s^.Len);
-      Move((PByte(P) + s^.Off)^, (PByte(tmp) + dst)^, s^.Len);
-      sNew^.Off := dst;
-      sNew^.Len := s^.Len;
+      sNew^.Off := 0;
+      sNew^.Len := 0;
+      Continue;
     end;
-    PageHdr(tmp)^.ContentOff := dst;
-    PageHdr(tmp)^.FragBytes := 0;
-    PageHdr(tmp)^.FreeSpace := dst - (VDB_PAGE_HDR + n * SLOT_SIZE);
-    { Govdeyi ve basligi geri yaz (CRC haric; PageSeal tazeler). }
-    Move(tmp^, P^, VDB_PAGE_BODY_END);
-    Result := PageSeal(P);
-  finally
-    FreeMem(tmp);
+    Dec(dst, s^.Len);
+    Move((PByte(P) + s^.Off)^, (PByte(tmp) + dst)^, s^.Len);
+    sNew^.Off := dst;
+    sNew^.Len := s^.Len;
   end;
+  PageHdr(tmp)^.ContentOff := dst;
+  PageHdr(tmp)^.FragBytes := 0;
+  PageHdr(tmp)^.FreeSpace := dst - (VDB_PAGE_HDR + n * SLOT_SIZE);
+  { Govdeyi ve basligi geri yaz (CRC haric; PageSeal tazeler). }
+  Move(tmp^, P^, VDB_PAGE_BODY_END);
+  Result := PageSeal(P);
 end;
 
 function PageInsertCell(P: PVdbPage; const Data; Len: Integer;

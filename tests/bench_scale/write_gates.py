@@ -46,6 +46,8 @@ EXTRA_WORKLOADS = {
     'update_10k_autocommit': [100000],
     'update_indexed': [100000],
     'update_unindexed': [100000],
+    'update_indexed_100k': [100000],
+    'update_unindexed_100k': [100000],
     'range_delete_idx_500': [100000],
     'range_delete_idx_10k': [100000],
     'range_delete_idx_100k': [100000],
@@ -70,7 +72,8 @@ def pct(vals, p):
 def schema_kind(workload):
     if workload == 'bulk_pkonly':
         return 'pkonly'
-    if workload in ('bulk_idx', 'bulk_idx_1000', 'update_indexed', 'update_unindexed'):
+    if workload in ('bulk_idx', 'bulk_idx_1000', 'update_indexed', 'update_unindexed',
+                    'update_indexed_100k', 'update_unindexed_100k'):
         return 'idx'
     if workload in ('range_delete_idx_500', 'range_delete_idx_10k', 'range_delete_idx_100k'):
         return 'idxdel'
@@ -106,9 +109,10 @@ def sqlite_setup(cur, kind):
     else:
         cur.execute('CREATE TABLE bench (id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER, txt TEXT)')
     if kind == 'idx':
+        # VDB indeks anahtari ilk kolona gore uretilir; ayni ilk kolona ikinci
+        # indeks kurulamaz. Iki motor icin esdeger sema: grp + val indeksleri.
         cur.execute('CREATE INDEX ix_bench_grp ON bench(grp)')
         cur.execute('CREATE INDEX ix_bench_val ON bench(val)')
-        cur.execute('CREATE INDEX ix_bench_grp_val ON bench(grp, val)')
     elif kind == 'idxdel':
         cur.execute('CREATE INDEX ix_bench_grp ON bench(grp)')
         cur.execute('CREATE INDEX ix_bench_val ON bench(val)')
@@ -236,19 +240,24 @@ def run_sqlite(db, workload, n, sync, kind):
                     cur.execute(s)
                 t1 = time.perf_counter()
                 tx = 10000
-        elif workload in ('update_indexed', 'update_unindexed'):
+        elif workload in ('update_indexed', 'update_unindexed',
+                          'update_indexed_100k', 'update_unindexed_100k'):
             sqlite_setup(cur, 'idx')
             sqlite_prefill(cur, 'idx', n)
             if workload == 'update_indexed':
                 sql = 'UPDATE bench SET grp = grp + 1 WHERE grp = 3'
-            else:
+            elif workload == 'update_indexed_100k':
+                sql = 'UPDATE bench SET grp = grp + 1 WHERE grp >= 0'
+            elif workload == 'update_unindexed':
                 sql = "UPDATE bench SET txt = 'upd' WHERE grp = 3"
+            else:
+                sql = "UPDATE bench SET txt = 'upd' WHERE grp >= 0"
             t0 = time.perf_counter()
             cur.execute('BEGIN')
             cur.execute(sql)
             cur.execute('COMMIT')
             t1 = time.perf_counter()
-            ops = n // 10
+            ops = n if workload.endswith('_100k') else n // 10
             tx = 1
         else:
             raise RuntimeError('bilinmeyen workload: ' + workload)

@@ -22812,13 +22812,20 @@ function ExtractPkBetweenRange(const WhereClause: TSqlExprNode;
 function ExtractSimpleUpdate(Stmt: TSqlUpdateStmt; const Td: TTableDef;
   out ColIdx: Integer; out SetMode: Boolean; out Op: Char;
   out Operand: Int64): Boolean; forward;
+function ExtractSimpleTextUpdate(Stmt: TSqlUpdateStmt; const Td: TTableDef;
+  out ColIdx: Integer; out TextVal: string): Boolean; forward;
+function ExtractIndexPredicate(WhereClause: TSqlExprNode; const Td: TTableDef;
+  out PredCol: Integer; out PredOp: string; out PredVal: Int64): Boolean; forward;
 
 procedure TVSqlExecutor.ExecUpdate(Stmt: TSqlUpdateStmt; out Res: TSqlResult);
 var
   fLo, fHi, fOper: Int64;
   fCol, fUpd: Integer;
-  fSet: Boolean;
+  fSet, fIsText, fHit: Boolean;
   fOp: Char;
+  fPredCol: Integer;
+  fPredOp, fTextVal: string;
+  fPredVal: Int64;
   td: TTableDef;
   pks: TStrArray;
   allRows: TStrMatrix;
@@ -23118,20 +23125,49 @@ begin
      (viewColMap = nil) and (Stmt.FromTable = '') and (Stmt.FromSelect = nil) and
      (Length(FT.TriggersFor(Stmt.Table, Byte(ttBefore), Byte(teUpdate))) = 0) and
      (Length(FT.TriggersFor(Stmt.Table, Byte(ttAfter), Byte(teUpdate))) = 0) and
-     (not FT.RlsApplies(Stmt.Table)) and
-     FT.CanFastPkRangeDelete(Stmt.Table) and
-     ExtractSimpleUpdate(Stmt, td, fCol, fSet, fOp, fOper) and
-     ExtractPkBetweenRange(Stmt.WhereClause, td, fLo, fHi) and
-     FT.FastUpdatePkRange(Stmt.Table, fLo, fHi, fCol, fSet, fOp, fOper, fUpd) then
+     (not FT.RlsApplies(Stmt.Table)) then
   begin
-    if ownBatch then
+    if FT.CanFastPkRangeDelete(Stmt.Table) and
+       ExtractSimpleUpdate(Stmt, td, fCol, fSet, fOp, fOper) and
+       ExtractPkBetweenRange(Stmt.WhereClause, td, fLo, fHi) and
+       FT.FastUpdatePkRange(Stmt.Table, fLo, fHi, fCol, fSet, fOp, fOper, fUpd) then
     begin
-      if fUpd > 0 then FT.CommitBatch else FT.AbortBatch;
+      if ownBatch then
+      begin
+        if fUpd > 0 then FT.CommitBatch else FT.AbortBatch;
+      end;
+      Res.Affected := fUpd;
+      Res.LastTable := Stmt.Table;
+      Res.Msg := 'OK';
+      Exit;
     end;
-    Res.Affected := fUpd;
-    Res.LastTable := Stmt.Table;
-    Res.Msg := 'OK';
-    Exit;
+    { SKILL28 P1: indeksli WHERE esitlik/aralik + hedef kolonu indekste
+      olmayan basit UPDATE. Kosullar (trigger/RLS/RETURNING/FK vb.) aynen
+      genel yolla korunur; yalniz satir-basi hizli yama denenir. }
+    fHit := False;
+    if FT.CanFastPkRangeDelete(Stmt.Table, True) and
+       ExtractIndexPredicate(Stmt.WhereClause, td, fPredCol, fPredOp, fPredVal) then
+    begin
+      fIsText := False;
+      fTextVal := '';
+      if ExtractSimpleUpdate(Stmt, td, fCol, fSet, fOp, fOper) then
+        fHit := FT.FastUpdateByIndexRange(Stmt.Table, fPredCol, fPredOp,
+          fPredVal, fCol, False, fSet, fOp, fOper, '', fUpd)
+      else if ExtractSimpleTextUpdate(Stmt, td, fCol, fTextVal) then
+        fHit := FT.FastUpdateByIndexRange(Stmt.Table, fPredCol, fPredOp,
+          fPredVal, fCol, True, False, 'S', 0, fTextVal, fUpd);
+      if fHit then
+      begin
+        if ownBatch then
+        begin
+          if fUpd > 0 then FT.CommitBatch else FT.AbortBatch;
+        end;
+        Res.Affected := fUpd;
+        Res.LastTable := Stmt.Table;
+        Res.Msg := 'OK';
+        Exit;
+      end;
+    end;
   end;
   if Assigned(VdbDmlProbe) then VdbDmlProbe(VDB_DML_PROBE_BEFORE);
   isExact := False;
@@ -23563,6 +23599,96 @@ begin
   lit := TSqlLiteralNode(bin.Right);
   if lit.LitType <> sltInt then Exit;
   Operand := lit.IntVal;
+  Result := True;
+end;
+
+function ExtractSimpleTextUpdate(Stmt: TSqlUpdateStmt; const Td: TTableDef;
+  out ColIdx: Integer; out TextVal: string): Boolean;
+var
+  n: Integer;
+  lit: TSqlLiteralNode;
+begin
+  Result := False;
+  ColIdx := -1;
+  TextVal := '';
+  if Stmt.Assignments.Count <> 1 then Exit;
+  for n := 0 to High(Td.Cols) do
+    if VDbNorm(Td.Cols[n].Name) = VDbNorm(Stmt.Assignments[0].ColName) then
+    begin
+      ColIdx := n;
+      Break;
+    end;
+  if (ColIdx < 0) or (ColIdx = Td.PkIndex) then Exit;
+  if Td.Cols[ColIdx].Ctype <> VCT_STR then Exit;
+  if not (Stmt.Assignments[0].Expr is TSqlLiteralNode) then Exit;
+  lit := TSqlLiteralNode(Stmt.Assignments[0].Expr);
+  if lit.LitType <> sltString then Exit;
+  if lit.ParamIdx >= 0 then Exit;
+  TextVal := lit.StrVal;
+  Result := True;
+end;
+
+function ExtractIndexPredicate(WhereClause: TSqlExprNode; const Td: TTableDef;
+  out PredCol: Integer; out PredOp: string; out PredVal: Int64): Boolean;
+var
+  bin: TSqlBinaryOpNode;
+  cr: TSqlColumnRefNode;
+  lit: TSqlLiteralNode;
+  op: TSqlBinaryOp;
+  swap: Boolean;
+  n: Integer;
+begin
+  Result := False;
+  PredCol := -1;
+  PredOp := '';
+  PredVal := 0;
+  if not (WhereClause is TSqlBinaryOpNode) then Exit;
+  bin := TSqlBinaryOpNode(WhereClause);
+  case bin.Op of
+    sboEq, sboLt, sboLte, sboGt, sboGte: op := bin.Op;
+  else
+    Exit;
+  end;
+  if (bin.Left is TSqlColumnRefNode) and (bin.Right is TSqlLiteralNode) then
+  begin
+    cr := TSqlColumnRefNode(bin.Left);
+    lit := TSqlLiteralNode(bin.Right);
+    swap := False;
+  end
+  else if (bin.Left is TSqlLiteralNode) and (bin.Right is TSqlColumnRefNode) then
+  begin
+    lit := TSqlLiteralNode(bin.Left);
+    cr := TSqlColumnRefNode(bin.Right);
+    swap := True;
+  end
+  else
+    Exit;
+  if cr.TableQualifier <> '' then Exit;
+  if lit.LitType <> sltInt then Exit;
+  if lit.ParamIdx >= 0 then Exit;
+  for n := 0 to High(Td.Cols) do
+    if VDbNorm(Td.Cols[n].Name) = VDbNorm(cr.ColumnName) then
+    begin
+      PredCol := n;
+      Break;
+    end;
+  if PredCol < 0 then Exit;
+  if Td.Cols[PredCol].Ctype <> VCT_INT then Exit;
+  if swap then
+    case op of
+      sboLt: op := sboGt;
+      sboLte: op := sboGte;
+      sboGt: op := sboLt;
+      sboGte: op := sboLte;
+    end;
+  case op of
+    sboEq: PredOp := '=';
+    sboLt: PredOp := '<';
+    sboLte: PredOp := '<=';
+    sboGt: PredOp := '>';
+    sboGte: PredOp := '>=';
+  end;
+  PredVal := lit.IntVal;
   Result := True;
 end;
 

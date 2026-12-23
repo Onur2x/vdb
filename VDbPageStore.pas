@@ -950,6 +950,12 @@ type
     procedure InstallPage(PageNo: LongWord; P: PVdbPage;
       AViewOnly: Boolean = False);
 
+    { SKILL28 P1: checkpoint (yazma kilidi altinda) kurtarma imaji. Sayfa
+      onbellekteyse InstallPage(AViewOnly=True) davranisi; degilse kucuk
+      onbellege yukleyip tahliye/pending uretmek yerine dogrudan diske yazar.
+      WAL truncate'i yalnizca sonraki Flush(DoSync) basarili olursa yapilir. }
+    procedure InstallPageCheckpoint(PageNo: LongWord; P: PVdbPage);
+
     { Sayfa onbellekte mi? (Yukleme/tahliye tetiklemez.) }
     function IsResident(PageNo: LongWord): Boolean;
 
@@ -4440,6 +4446,9 @@ begin
     raise EVdbPageStore.Create(Format('ReleaseIdx: gecersiz cerceve %d', [Idx]));
   if FFrames[Idx].Pins <= 0 then
     raise EVdbPageStore.Create(Format('ReleaseIdx: cerceve %d pinli degil', [Idx]));
+  { SKILL28 P0/Q5: pin once birakilir; asagidaki SetLength/ecLimit
+    istisnasi pin sizmamali (checkpoint pinli sayfada patliyordu). }
+  Dec(FFrames[Idx].Pins);
   if Dirty then
   begin
     FFrames[Idx].Dirty := True;
@@ -4459,7 +4468,6 @@ begin
       Inc(FTxnDirtyCount);
     end;
   end;
-  Dec(FFrames[Idx].Pins);
 end;
 
 function TVDbPageStore.GetRawPage(PageNo: LongWord; out P: PVdbPage): Boolean;
@@ -4621,6 +4629,9 @@ begin
     raise EVdbPageStore.Create(Format('Release: sayfa %d onbellekte degil', [PageNo]));
   if FFrames[idx].Pins <= 0 then
     raise EVdbPageStore.Create(Format('Release: sayfa %d pinli degil', [PageNo]));
+  { SKILL28 P0/Q5: pin once birakilir; asagidaki SetLength/ecLimit
+    istisnasi pin sizmamali. }
+  Dec(FFrames[idx].Pins);
   if Dirty then
   begin
     FFrames[idx].Dirty := True;
@@ -4648,7 +4659,6 @@ begin
       Inc(FTxnDirtyCount);
     end;
   end;
-  Dec(FFrames[idx].Pins);
 end;
 
 procedure TVDbPageStore.ExtendFile(out NewPageNo: LongWord);
@@ -6569,6 +6579,47 @@ begin
   end;
   { Pending imajlar surec ici tampondur ve AddPending'de muhurlenmez;
     dogrudan diske yazmadan once CRC burada tazelenmelidir. }
+  PageSeal(P);
+  if not StaleOnDisk(PageNo, P) then
+    WritePageAt(PageNo, P);
+end;
+
+procedure TVDbPageStore.InstallPageCheckpoint(PageNo: LongWord; P: PVdbPage);
+var
+  isNew: Boolean;
+begin
+  if FStream = nil then
+    raise EVdbPageStore.Create('depolama acik degil (InstallPageCheckpoint)');
+  if FReadOnly then
+  begin
+    InstallPage(PageNo, P, True);
+    Exit;
+  end;
+  if FindFrame(PageNo) >= 0 then
+  begin
+    InstallPage(PageNo, P, True);
+    Exit;
+  end;
+  if PageNo = VDB_HDR_PAGE then
+  begin
+    { Meta dogrudan yazilmaz: Flush once veri sayfalarini yazip sonra
+      SaveMeta cagirir. Aksi halde meta LSN'i veri sayfalarindan once
+      ilerler ve arada cokme WAL kurtarmasinda cerceveleri atlatabilir. }
+    InstallPage(PageNo, P, True);
+    Exit;
+  end;
+  isNew := PageNo >= FPageCount;
+  if isNew then
+  begin
+    if PageNo >= VDB_MAX_PAGES then
+      raise EVDbException.CreateFmt(ecLimit,
+        'sayfa siniri asildi (%d >= %d)',
+        [Int64(PageNo), Int64(VDB_MAX_PAGES)]);
+    GrowTo(RequiredFileSize(PageNo + 1));
+    FPageCount := PageNo + 1;
+    FMetaDirty := True;
+    FStructDirty := True;
+  end;
   PageSeal(P);
   if not StaleOnDisk(PageNo, P) then
     WritePageAt(PageNo, P);

@@ -804,6 +804,30 @@ begin
   Chk('I4 unindexed col update', Qi(E, 'SELECT COUNT(*) FROM iu WHERE grp = 3 AND txt = ''upd''') = 100, '');
   Run(E, 'ROLLBACK');
   Chk('I4b unindexed col rollback', Qi(E, 'SELECT COUNT(*) FROM iu WHERE txt = ''upd''') = 0, '');
+  { SKILL28 P1: UPDATE + SAVEPOINT ve commit'li indeksli kolon guncellemesi }
+  Run(E, 'BEGIN');
+  Run(E, 'SAVEPOINT isp');
+  Run(E, 'UPDATE iu SET val = val + 5 WHERE id BETWEEN 0 AND 49');
+  Run(E, 'SAVEPOINT isp2');
+  Run(E, 'UPDATE iu SET grp = grp + 2 WHERE id BETWEEN 0 AND 24');
+  Run(E, 'ROLLBACK TO SAVEPOINT isp2');
+  Chk('I5 indexed update inner savepoint',
+    (Qi(E, 'SELECT val FROM iu WHERE id = 10') = 15) and
+    (Qi(E, 'SELECT grp FROM iu WHERE id = 10') = 0) and
+    (Qi(E, 'SELECT COUNT(*) FROM iu WHERE val = 15') = 1), '');
+  Run(E, 'ROLLBACK TO SAVEPOINT isp');
+  Chk('I5b indexed update outer savepoint hash', Checksum(E, 'iu') = hash1, '');
+  Run(E, 'COMMIT');
+  Run(E, 'UPDATE iu SET grp = grp + 5 WHERE id BETWEEN 300 AND 399');
+  Chk('I6 committed indexed col update',
+    (Qi(E, 'SELECT grp FROM iu WHERE id = 350') = 5) and
+    (Qi(E, 'SELECT COUNT(*) FROM iu WHERE grp = 3') = 90) and
+    (Qi(E, 'SELECT COUNT(*) FROM iu WHERE grp = 8') = 100) and
+    (Qi(E, 'SELECT COUNT(*) FROM iu WHERE grp = 5') = 100) and
+    (Qi(E, 'SELECT COUNT(*) FROM iu WHERE grp = 13') = 10),
+    'g350=' + Q(E, 'SELECT grp FROM iu WHERE id = 350') +
+    ' c3=' + Q(E, 'SELECT COUNT(*) FROM iu WHERE grp = 3') +
+    ' c8=' + Q(E, 'SELECT COUNT(*) FROM iu WHERE grp = 8'));
 
   { SKILL27 P3 §3: indeksli tabloda aralik DELETE (hizli PK yol + toplu
     ikincil indeks silme): 500 / 10K / 100K, ROLLBACK, SAVEPOINT, tekrar. }
@@ -903,6 +927,14 @@ begin
   Chk('R5 reopen ov', (Qi(E, 'SELECT COUNT(*) FROM ov') = 200) and
     (Q(E, 'SELECT txt FROM ov WHERE id = 15') = long2), '');
   Chk('R6 reopen txn', Qi(E, 'SELECT val FROM txn WHERE id = 8') = 800, '');
+  { SKILL28 P1: yeniden acilis sonrasi indeksli UPDATE kalicilik + indeks }
+  Chk('R7 reopen iu indexed update',
+    (Qi(E, 'SELECT COUNT(*) FROM iu') = 1000) and
+    (Qi(E, 'SELECT val FROM iu WHERE id = 150') = 151) and
+    (Qi(E, 'SELECT COUNT(*) FROM iu WHERE val = 151') = 1) and
+    (Qi(E, 'SELECT grp FROM iu WHERE id = 350') = 5) and
+    (Qi(E, 'SELECT COUNT(*) FROM iu WHERE grp = 3') = 90) and
+    (Qi(E, 'SELECT COUNT(*) FROM iu WHERE grp = 8') = 100), '');
 
   { Iki yazar / bayat nesil: B acikken A commit eder, B tazelenir ve tersi. }
   dir2 := IncludeTrailingPathDelimiter(GDir) + 'mw';

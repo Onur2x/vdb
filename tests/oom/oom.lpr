@@ -39,6 +39,7 @@ const
   BASE_ROWS = 200;
   TXN_ROWS = 10;
   SWEEPS = 8;          { her yonde 8 enjeksiyon noktasi denenir }
+  FAST_SWEEPS = 40;    { SKILL28 P0/Q5: fastGo toplu put/delete OOM taramasi }
   { Deger boyu bilincli olarak BUYUK: tek bir deger/arabellek tahsisi
     4096 bayti asar, yani enjeksiyon gercekten buyuk bloklari vurur. }
   VAL_LEN = 6000;
@@ -196,7 +197,8 @@ var
   Tb: TVTableDb;
   Sq: TVSql;
   i, skip, rc, readFaults, writeFaults: Integer;
-  expected: Int64;
+  putFaults, badPut, delFaults, badDel: Integer;
+  expected, curN, curN1, expectedT4: Int64;
   detail, rep, msg: string;
   raised: Boolean;
   r: TSqlResult;
@@ -319,6 +321,145 @@ begin
         QInt(Sq, 'SELECT COUNT(*) FROM t') = expected,
         'satir=' + IntToStr(QInt(Sq, 'SELECT COUNT(*) FROM t')) +
         ' beklenen=' + IntToStr(expected));
+
+      { --- OM8: SKILL28 P0/Q5. fastGo toplu put (BatchPutWithOld).
+        Ilk UPDATE flat kumeyi baslatir; ikinci UPDATE'in PatchIntRows'u
+        flat kumeyi materialize ettigi icin BatchPutFlat flat baslatamaz
+        ve kume Map/Order + FastDml ile commit'te fastGo yolundan uygulanir.
+        COMMIT'te OOM: satirlarin hicbiri (yarim bile) uygulanmis kalmamali. }
+      Sq.Exec('CREATE TABLE t3 (id INTEGER PRIMARY KEY, n INTEGER, v TEXT)');
+      Sq.Exec('BEGIN');
+      for i := 1 to 100 do
+        Sq.Exec('INSERT INTO t3 (id, n, v) VALUES (' + IntToStr(i) +
+          ', 0, ''' + ValOf(i) + ''')');
+      Sq.Exec('COMMIT');
+
+      curN := 0;
+      putFaults := 0;
+      badPut := 0;
+      for skip := 0 to FAST_SWEEPS - 1 do
+      begin
+        raised := False;
+        msg := '';
+        Sq.Exec('BEGIN');
+        Sq.Exec('UPDATE t3 SET n = n + 1 WHERE id = 1');
+        Sq.Exec('UPDATE t3 SET n = n + 1 WHERE id BETWEEN 2 AND 61');
+        MMInjectFault(FAULT_MIN, skip);
+        try
+          try
+            Sq.Exec('COMMIT');
+          except
+            on E: Exception do
+            begin
+              raised := True;
+              msg := E.ClassName + ': ' + E.Message;
+            end;
+          end;
+        finally
+          MMInjectClear;
+        end;
+        if MMInjectHits > 0 then Inc(putFaults);
+        if raised then
+        begin
+          WriteLn('BILGI OM8 enjeksiyon skip=', skip, ' -> ', msg);
+          Sq.Exec('ROLLBACK');
+          if QInt(Sq, 'SELECT COUNT(*) FROM t3 WHERE id BETWEEN 1 AND 61 ' +
+             'AND n = ' + IntToStr(curN)) <> 61 then
+            Inc(badPut);
+          if QInt(Sq, 'SELECT COUNT(*) FROM t3 WHERE id BETWEEN 62 AND 100 ' +
+             'AND n = 0') <> 39 then
+            Inc(badPut);
+        end
+        else
+        begin
+          Inc(curN);
+          if QInt(Sq, 'SELECT COUNT(*) FROM t3 WHERE id BETWEEN 1 AND 61 ' +
+             'AND n = ' + IntToStr(curN)) <> 61 then
+            Inc(badPut);
+        end;
+      end;
+      Chk('OM8a fastGo put yolunda OOM enjeksiyonu tetiklendi',
+        putFaults > 0, 'enjeksiyon=' + IntToStr(putFaults) + '/' +
+        IntToStr(FAST_SWEEPS));
+      Chk('OM8b fastGo put OOM yarim guncelleme birakmadi (hayalet yok)',
+        badPut = 0, 'hatali=' + IntToStr(badPut));
+      Chk('OM8c fastGo put OOM sonrasi checkpoint basarili',
+        BeC.Engine.Checkpoint(True), 'pin sizmasi yok');
+
+      { --- OM9: SKILL28 P0/Q5. fastGo toplu silme (BatchDeleteWithOld).
+        Ayni sekilde ilk UPDATE flat kumeyi materialize eder; PK aralikli
+        DELETE kumesi Map/Order + FastDml yoluyla commit'te fastGo'da
+        uygulanir. OOM'da ne UPDATE ne DELETE kismi kalmamali. }
+      Sq.Exec('CREATE TABLE t4 (id INTEGER PRIMARY KEY, n INTEGER, v TEXT)');
+      Sq.Exec('BEGIN');
+      for i := 1 to 100 do
+        Sq.Exec('INSERT INTO t4 (id, n, v) VALUES (' + IntToStr(i) +
+          ', 0, ''' + ValOf(i) + ''')');
+      Sq.Exec('COMMIT');
+
+      curN1 := 0;
+      expectedT4 := 100;
+      delFaults := 0;
+      badDel := 0;
+      for skip := 0 to FAST_SWEEPS - 1 do
+      begin
+        raised := False;
+        msg := '';
+        Sq.Exec('BEGIN');
+        Sq.Exec('UPDATE t4 SET n = n + 1 WHERE id = 1');
+        Sq.Exec('DELETE FROM t4 WHERE id BETWEEN 2 AND 41');
+        MMInjectFault(FAULT_MIN, skip);
+        try
+          try
+            Sq.Exec('COMMIT');
+          except
+            on E: Exception do
+            begin
+              raised := True;
+              msg := E.ClassName + ': ' + E.Message;
+            end;
+          end;
+        finally
+          MMInjectClear;
+        end;
+        if MMInjectHits > 0 then Inc(delFaults);
+        if raised then
+        begin
+          WriteLn('BILGI OM9 enjeksiyon skip=', skip, ' -> ', msg);
+          Sq.Exec('ROLLBACK');
+          if QInt(Sq, 'SELECT COUNT(*) FROM t4') <> expectedT4 then
+            Inc(badDel);
+          if QInt(Sq, 'SELECT COUNT(*) FROM t4 WHERE id = 1 AND n = ' +
+             IntToStr(curN1)) <> 1 then
+            Inc(badDel);
+          if QInt(Sq, 'SELECT COUNT(*) FROM t4 WHERE id BETWEEN 2 AND 41') <> 40 then
+            Inc(badDel);
+        end
+        else
+        begin
+          Inc(curN1);
+          if QInt(Sq, 'SELECT COUNT(*) FROM t4') <> (expectedT4 - 40) then
+            Inc(badDel);
+          if QInt(Sq, 'SELECT COUNT(*) FROM t4 WHERE id = 1 AND n = ' +
+             IntToStr(curN1)) <> 1 then
+            Inc(badDel);
+          if QInt(Sq, 'SELECT COUNT(*) FROM t4 WHERE id BETWEEN 2 AND 41') <> 0 then
+            Inc(badDel);
+          { Silinen 40 satiri eski haline getir (sonraki deneme icin). }
+          Sq.Exec('BEGIN');
+          for i := 2 to 41 do
+            Sq.Exec('INSERT INTO t4 (id, n, v) VALUES (' + IntToStr(i) +
+              ', 0, ''' + ValOf(i) + ''')');
+          Sq.Exec('COMMIT');
+        end;
+      end;
+      Chk('OM9a fastGo delete yolunda OOM enjeksiyonu tetiklendi',
+        delFaults > 0, 'enjeksiyon=' + IntToStr(delFaults) + '/' +
+        IntToStr(FAST_SWEEPS));
+      Chk('OM9b fastGo delete OOM yarim silme birakmadi (hayalet yok)',
+        badDel = 0, 'hatali=' + IntToStr(badDel));
+      Chk('OM9c fastGo delete OOM sonrasi checkpoint basarili',
+        BeC.Engine.Checkpoint(True), 'pin sizmasi yok');
 
       { --- OM6: hata yollarindan sonra normal calisma devam eder. }
       Sq.Exec('BEGIN');

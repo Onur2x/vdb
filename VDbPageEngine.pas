@@ -250,6 +250,7 @@ type
     procedure DropSideFiles(ACheckpointOk: Boolean);
     procedure ApplyRecovered(PageNo: LongWord; P: PVdbPage);
     procedure ApplyRecoveredView(PageNo: LongWord; P: PVdbPage);
+    procedure ApplyCheckpoint(PageNo: LongWord; P: PVdbPage);
     procedure ApplyReadOnly(PageNo: LongWord; P: PVdbPage);
     { v3.16: sayfa deposu "baska surec commit etti" dediginde WAL
       gorunumunu tazele. }
@@ -1527,6 +1528,11 @@ begin
   FStore.InstallPage(PageNo, P, True);
 end;
 
+procedure TVdbPageEngine.ApplyCheckpoint(PageNo: LongWord; P: PVdbPage);
+begin
+  FStore.InstallPageCheckpoint(PageNo, P);
+end;
+
 { v3.2 salt-okunur: WAL cercevesini DISKE YAZMADAN bellek katmanina alir. }
 procedure TVdbPageEngine.ApplyReadOnly(PageNo: LongWord; P: PVdbPage);
 begin
@@ -2330,7 +2336,7 @@ begin
       st.Commits := 0;
       if FWal.HasContent then
       begin
-        FWal.Recover(ApplyRecoveredView, st, 0, cpBase, True);
+        FWal.Recover(ApplyCheckpoint, st, 0, cpBase, True);
         if st.Commits > 0 then
         begin
           if st.AppliedLsn > FStore.LSN then

@@ -190,6 +190,9 @@ type
     function CountByOp(const Op, Val: string): Int64;
     function RangeBounds(const LoVal, HiVal: string;
       HasLo, HasHi, LoInc, HiInc: Boolean; out Entries: TIdxEntries): Integer;
+    function CollectRangeVisit(const LoVal, HiVal: string;
+      HasLo, HasHi, LoInc, HiInc: Boolean; Data: Pointer;
+      Visit: TVDbSkipVisitFunc): Integer;
     function CountBounds(const LoVal, HiVal: string;
       HasLo, HasHi, LoInc, HiInc: Boolean): Int64;
     function RangeExact(const Key: string; ExactString: Boolean;
@@ -923,6 +926,11 @@ type
     procedure RebuildDiskIdxBulk(const k: Int64; Holder: TDixHolder;
       AStamp: Int64);
     procedure DropDiskIdx(const k: Int64);
+    { SKILL28 P1: hedef kolonu iceren ikincil indekslerin oturum ici
+      kopyalarini ve bekleyen islemlerini gecersiz kilar. Sonraki okuma
+      indeksi heap'ten yeniden kurar; commit'te disk agaci yeniden
+      yazilmaz. Geri alma tam yeniden insa yolunu kullanir. }
+    procedure InvalidateColIdxCache(TableId: Word; ColIdx: Integer);
     procedure FlushDiskIdxOnCommit;
     procedure InvalidateDiskIdx;
     procedure FreeDiskIdx;
@@ -1097,6 +1105,14 @@ type
       veya x = k) icin indeks/kisit/FK'siz tabloda hizli guncelleme. }
     function FastUpdatePkRange(const Table: string; ALo, AHi: Int64;
       ColIdx: Integer; SetMode: Boolean; Op: Char; Operand: Int64;
+      out AUpdated: Integer): Boolean;
+    { SKILL28 P1: basit indeksli esitlik/aralik WHERE'li, hedef kolonu
+      indekssiz (veya metin) UPDATE icin satir-basi hizli yama. Indeksli
+      tabloda hedef kolon indekste degilse ikincil indekslere dokunmaz;
+      semantik kosullar cagiran tarafindan dogrulanir. }
+    function FastUpdateByIndexRange(const Table: string; PredCol: Integer;
+      const PredOp: string; PredVal: Int64; ColIdx: Integer; IsText: Boolean;
+      SetMode: Boolean; Op: Char; Operand: Int64; const TextVal: string;
       out AUpdated: Integer): Boolean;
     function DeleteWhere(const Table: string; const Groups: TWhereGroups): Integer;
     function ReadRow(const Table: string; const Pk: string; out Vals: TStrArray): Boolean;
@@ -4396,6 +4412,28 @@ begin
     Entries[i].Pk := a[i].Value;
     Entries[i].Cov := a[i].Cov;
   end;
+end;
+
+function TIdxSkip.CollectRangeVisit(const LoVal, HiVal: string;
+  HasLo, HasHi, LoInc, HiInc: Boolean; Data: Pointer;
+  Visit: TVDbSkipVisitFunc): Integer;
+var
+  loKey, hiKey: string;
+begin
+  if not HasLo then LoInc := True;
+  if not HasHi then HiInc := True;
+  if Cmp.IsMulti then
+  begin
+    loKey := VDbIdxProbe1(LoVal);
+    hiKey := VDbIdxProbe1(HiVal);
+  end
+  else
+  begin
+    loKey := LoVal;
+    hiKey := HiVal;
+  end;
+  Result := List.CollectRangeVisit(loKey, hiKey, HasLo, HasHi, LoInc, HiInc,
+    Cmp.LeadCompare, Data, Visit);
 end;
 
 function TIdxSkip.CountBounds(const LoVal, HiVal: string;
@@ -11340,6 +11378,465 @@ end;
 
 function VdbPatchIntRow(OldData: PByte; OldLen: Integer; ColIdx: Integer;
   SetMode: Boolean; Op: Char; Operand: Int64; NewBuf: PByte; NewCap: Integer;
+  out NewLen: Integer; out Unchanged: Boolean): Boolean; forward;
+
+threadvar
+  { SKILL28 P1: metin sabit SET hizli yolunda yeni deger (ayni is parcacigi,
+    motor kilidi altinda; cagri boyunca yasar). }
+  GPatchTextValue: string;
+
+function VdbPatchTextConstRow(OldData: PByte; OldLen: Integer; ColIdx: Integer;
+  SetMode: Boolean; Op: Char; Operand: Int64; NewBuf: PByte; NewCap: Integer;
+  out NewLen: Integer; out Unchanged: Boolean): Boolean;
+var
+  hdr: TVdbRowHdr;
+  p, codeStart, payStart, vl, j, rest, newL: Integer;
+  ct: Byte;
+  fastOk: Boolean;
+begin
+  Result := False;
+  NewLen := 0;
+  Unchanged := False;
+  if (OldData = nil) or (OldLen <= 0) or (ColIdx < 0) then Exit;
+  codeStart := -1;
+  payStart := -1;
+  vl := -1;
+  ct := 0;
+  fastOk := False;
+  if (OldLen >= 7) and (OldData[0] = $FF) and (OldData[1] = $FF) and
+     (OldData[4] = 0) and (OldData[5] < $80) and (OldData[6] < $80) and
+     (Integer(OldData[6]) > ColIdx) then
+  begin
+    p := 7;
+    fastOk := True;
+    for j := 0 to ColIdx do
+    begin
+      if p + 1 >= OldLen then
+      begin
+        fastOk := False;
+        Break;
+      end;
+      ct := OldData[p];
+      codeStart := p;
+      Inc(p);
+      if (OldData[p] and $80) <> 0 then
+      begin
+        fastOk := False;
+        Break;
+      end;
+      vl := Integer(OldData[p]) - 1;
+      Inc(p);
+      if j = ColIdx then
+      begin
+        payStart := p;
+        Break;
+      end;
+      if vl >= 0 then
+      begin
+        if p + vl > OldLen then
+        begin
+          fastOk := False;
+          Break;
+        end;
+        Inc(p, vl);
+      end;
+    end;
+  end;
+  if not fastOk then
+  begin
+    if not VdbRowHdrOf(OldData, OldLen, hdr) then Exit;
+    if not hdr.Ext then Exit;
+    if (ColIdx >= hdr.ColCount) or (hdr.ColOff < 0) then Exit;
+    p := hdr.ColOff;
+    for j := 0 to ColIdx do
+    begin
+      if p >= OldLen then Exit;
+      ct := OldData[p];
+      codeStart := p;
+      Inc(p);
+      if not VdbRowColLen(OldData, OldLen, p, hdr.Ext, vl) then Exit;
+      if j = ColIdx then
+      begin
+        payStart := p;
+        Break;
+      end;
+      if vl < 0 then Continue;
+      if p + vl > OldLen then Exit;
+      Inc(p, vl);
+    end;
+  end;
+  if ct <> VCT_STR then Exit;
+  { SKILL28 P0/Q7: hedef kolonun yuku satir sinirinda olmali; kesik/bozuk
+    satirda tasan okuma veya negatif rest ile tasan yazma olmasin. }
+  if (payStart < 0) or (payStart > OldLen) then Exit;
+  if (vl > 0) and (payStart + vl > OldLen) then Exit;
+  newL := Length(GPatchTextValue);
+  { Tek bayt uzunluk kodu: yeni uzunluk <= 126. Daha uzunu genel yola duser.
+    ASCII disi metin UTF-8'e cevrilerek farkli uzunlukta yazilabilir; guvenli
+    tarafta genel yola birakilir. }
+  if newL > 126 then Exit;
+  for j := 1 to newL do
+    if GPatchTextValue[j] >= #128 then Exit;
+  if (vl = newL) and ((newL = 0) or
+     ((payStart + newL <= OldLen) and
+      (CompareByte(OldData[payStart], GPatchTextValue[1], newL) = 0))) then
+  begin
+    Unchanged := True;
+    Result := True;
+    Exit;
+  end;
+  if vl > 0 then rest := OldLen - (payStart + vl)
+  else rest := OldLen - payStart;
+  NewLen := codeStart + 1 + 1 + newL + rest;
+  if NewLen > NewCap then Exit;
+  if codeStart > 0 then Move(OldData^, NewBuf^, codeStart);
+  NewBuf[codeStart] := ct;
+  NewBuf[codeStart + 1] := Byte(newL + 1);
+  if newL > 0 then Move(GPatchTextValue[1], NewBuf[codeStart + 2], newL);
+  if rest > 0 then
+  begin
+    if vl > 0 then
+      Move(PByte(OldData + payStart + vl)^, NewBuf[codeStart + 2 + newL], rest)
+    else
+      Move(PByte(OldData + payStart)^, NewBuf[codeStart + 2 + newL], rest);
+  end;
+  Result := True;
+end;
+
+{ SKILL28 P1: aralik taramasindan PK/hint dizilerini ara TIdxEntries
+  kopyasi olmadan doldurur; Pk metni yalnizca parse edilir, kopyalanmaz. }
+type
+  TP1PkCollect = record
+    Cache: TPkOrdCache;
+    Dense: Boolean;
+    PkBase: Int64;
+    Keys: array of QWord;
+    HintPages: array of LongWord;
+    HintSlots: array of Integer;
+    Count: Integer;
+    Failed: Boolean;
+  end;
+  PP1PkCollect = ^TP1PkCollect;
+
+function P1PkVisit(Data: Pointer; const E: TVDbSkipEntry): Boolean;
+var
+  st: PP1PkCollect;
+  c: TPkOrdCache;
+  iv: Int64;
+  lo, hi, mid, pos: Integer;
+begin
+  Result := False;
+  st := PP1PkCollect(Data);
+  c := st^.Cache;
+  if not VDbParseInt(E.Value, iv) then
+  begin
+    st^.Failed := True;
+    Exit;
+  end;
+  if st^.Dense then
+  begin
+    if (iv < st^.PkBase) or (QWord(iv - st^.PkBase) >= QWord(c.Count)) then
+    begin
+      st^.Failed := True;
+      Exit;
+    end;
+    pos := Integer(iv - st^.PkBase);
+    if (c.Keys[pos] <> iv) or (not c.Alive[pos]) then
+    begin
+      st^.Failed := True;
+      Exit;
+    end;
+  end
+  else
+  begin
+    lo := 0;
+    hi := c.Count;
+    while lo < hi do
+    begin
+      mid := (lo + hi) shr 1;
+      if c.Keys[mid] < iv then lo := mid + 1 else hi := mid;
+    end;
+    pos := lo;
+    if (pos >= c.Count) or (c.Keys[pos] <> iv) or (not c.Alive[pos]) then
+    begin
+      st^.Failed := True;
+      Exit;
+    end;
+  end;
+  if st^.Count >= Length(st^.Keys) then
+  begin
+    st^.Failed := True;
+    Exit;
+  end;
+  st^.Keys[st^.Count] := c.Hashes[pos];
+  if (Length(c.HintPage) > pos) and (Length(c.HintSlot) > pos) then
+  begin
+    st^.HintPages[st^.Count] := c.HintPage[pos];
+    st^.HintSlots[st^.Count] := c.HintSlot[pos];
+  end
+  else
+  begin
+    st^.HintPages[st^.Count] := 0;
+    st^.HintSlots[st^.Count] := -1;
+  end;
+  Inc(st^.Count);
+  Result := True;
+end;
+
+function TVTableDb.FastUpdateByIndexRange(const Table: string; PredCol: Integer;
+  const PredOp: string; PredVal: Int64; ColIdx: Integer; IsText: Boolean;
+  SetMode: Boolean; Op: Char; Operand: Int64; const TextVal: string;
+  out AUpdated: Integer): Boolean;
+var
+  t: TTableDef;
+  c: TPkOrdCache;
+  src: TIdxSource;
+  entries: TIdxEntries;
+  keys: array of QWord;
+  hintPages: array of LongWord;
+  hintSlots: array of Integer;
+  i, j, n, lo, hi, mid, pos, updCnt: Integer;
+  iv: Int64;
+  opS, pv, loVal, hiVal: string;
+  hasLo, hasHi, loInc, hiInc: Boolean;
+  st: TP1PkCollect;
+  ok: Boolean;
+  hasPredIdx: Boolean;
+  ip: IVdbBatchIntPatch;
+  lockBusy: Boolean;
+begin
+  Result := False;
+  AUpdated := 0;
+  t := GetTable(Table);
+  if not CanFastPkRangeDelete(t.Name, True) then Exit;
+  if (ColIdx < 0) or (ColIdx > High(t.Cols)) or (ColIdx = t.PkIndex) then Exit;
+  if (PredCol < 0) or (PredCol > High(t.Cols)) then Exit;
+  if Length(t.Checks) > 0 then Exit;
+  if IsText then
+  begin
+    if t.Cols[ColIdx].Ctype <> VCT_STR then Exit;
+  end
+  else
+  begin
+    if t.Cols[ColIdx].Ctype <> VCT_INT then Exit;
+  end;
+  for j := 0 to High(t.Cols) do
+    if t.Cols[j].Generated or (t.Cols[j].Identity <> 0) or t.Cols[j].Unique then Exit;
+  { Ifade/kosul ve UNIQUE indeksleri guvenli tarafta birakilir (genel yol).
+    Hedef kolonu iceren normal indeksler hizli yamadan sonra gecersiz
+    kilinir; sonraki okuma heap'ten yeniden kurar. }
+  if Length(FIdxPersistPending) > 0 then Exit;
+  hasPredIdx := False;
+  for j := 0 to High(t.Idx) do
+  begin
+    if (t.Idx[j].ExprText <> '') or (t.Idx[j].Predicate <> '') then Exit;
+    if t.Idx[j].Uniq then Exit;
+    if (not t.Idx[j].Invalid) and (t.Idx[j].Col = PredCol) and
+       (Length(t.Idx[j].Cols) <= 1) then hasPredIdx := True;
+  end;
+  if not hasPredIdx then Exit;
+  if not FPkOrd.TryGetValue(t.TableId, c) then Exit;
+  if (not c.Valid) or (c.Count = 0) then Exit;
+  if not TryGetIdxSource(t.TableId, PredCol, src) then Exit;
+  if (PredOp <> '=') and (PredOp <> '>') and (PredOp <> '>=') and
+     (PredOp <> '<') and (PredOp <> '<=') then Exit;
+  opS := PredOp;
+  pv := IntToStr(PredVal);
+  if src.Skip <> nil then
+  begin
+    { SKILL28 P1: skiplist araligini ara TIdxEntries kopyasi olmadan
+      gez; yalniz PK'yi parse edip ordinal onbellekte konumu bul. }
+    if opS = '=' then
+    begin
+      loVal := pv; hiVal := pv;
+      hasLo := True; hasHi := True; loInc := True; hiInc := True;
+    end
+    else if opS = '>' then
+    begin
+      loVal := pv; hiVal := '';
+      hasLo := True; hasHi := False; loInc := False; hiInc := True;
+    end
+    else if opS = '>=' then
+    begin
+      loVal := pv; hiVal := '';
+      hasLo := True; hasHi := False; loInc := True; hiInc := True;
+    end
+    else if opS = '<' then
+    begin
+      loVal := ''; hiVal := pv;
+      hasLo := False; hasHi := True; loInc := True; hiInc := False;
+    end
+    else
+    begin
+      loVal := ''; hiVal := pv;
+      hasLo := False; hasHi := True; loInc := True; hiInc := True;
+    end;
+    n := src.Skip.CountBounds(loVal, hiVal, hasLo, hasHi, loInc, hiInc);
+    if n <= 0 then
+    begin
+      AUpdated := 0;
+      Result := True;
+      Exit;
+    end;
+    st.Cache := c;
+    st.Dense := (c.Count > 0) and
+      (QWord(c.Keys[c.Count - 1] - c.Keys[0]) = QWord(c.Count - 1));
+    st.PkBase := c.Keys[0];
+    st.Count := 0;
+    st.Failed := False;
+    SetLength(st.Keys, n);
+    SetLength(st.HintPages, n);
+    SetLength(st.HintSlots, n);
+    if src.Skip.CollectRangeVisit(loVal, hiVal, hasLo, hasHi, loInc, hiInc,
+      @st, @P1PkVisit) <> n then Exit;
+    if st.Failed or (st.Count <> n) then Exit;
+    keys := st.Keys;
+    hintPages := st.HintPages;
+    hintSlots := st.HintSlots;
+  end
+  else
+  begin
+    n := IdxSourceRange(src, opS, pv, entries);
+    if n <= 0 then
+    begin
+      AUpdated := 0;
+      Result := True;
+      Exit;
+    end;
+    SetLength(keys, n);
+    SetLength(hintPages, n);
+    SetLength(hintSlots, n);
+    for i := 0 to n - 1 do
+    begin
+      if not VDbParseInt(entries[i].Pk, iv) then Exit;
+      lo := 0; hi := c.Count;
+      while lo < hi do
+      begin
+        mid := (lo + hi) shr 1;
+        if c.Keys[mid] < iv then lo := mid + 1 else hi := mid;
+      end;
+      pos := lo;
+      if (pos >= c.Count) or (c.Keys[pos] <> iv) or (not c.Alive[pos]) then Exit;
+      keys[i] := c.Hashes[pos];
+      if (Length(c.HintPage) > pos) and (Length(c.HintSlot) > pos) then
+      begin
+        hintPages[i] := c.HintPage[pos];
+        hintSlots[i] := c.HintSlot[pos];
+      end
+      else
+      begin
+        hintPages[i] := 0;
+        hintSlots[i] := -1;
+      end;
+    end;
+  end;
+  { Satir kilitleri varsa genel yol (kilit kurallari) uygulanir. }
+  if VdbGetWriteSession <> 0 then
+  begin
+    lockBusy := False;
+    FRowLockCs.Enter;
+    try
+      lockBusy := FRowLocks.Count > 0;
+    finally
+      FRowLockCs.Leave;
+    end;
+    if lockBusy then Exit;
+  end;
+  if not Supports(FKvB, IVdbBatchIntPatch, ip) then Exit;
+  if IsText then
+  begin
+    GPatchTextValue := TextVal;
+    ok := ip.PatchIntRows(keys, hintPages, hintSlots, @VdbPatchTextConstRow,
+      ColIdx, True, 'S', 0, updCnt);
+  end
+  else
+    ok := ip.PatchIntRows(keys, hintPages, hintSlots, @VdbPatchIntRow,
+      ColIdx, SetMode, Op, Operand, updCnt);
+  if not ok then Exit;
+  AUpdated := updCnt;
+  if updCnt > 0 then
+  begin
+    { Hedef kolonu iceren indekslerin oturum ici kopyalari artik heap ile
+      tutarsiz; gecersiz kil. Commit'te disk indeksi yeniden insa edilmez. }
+    InvalidateColIdxCache(t.TableId, ColIdx);
+    if FKvB.InBatch then
+      IdxUndoInvalidate;
+  end;
+  Result := True;
+end;
+
+procedure TVTableDb.InvalidateColIdxCache(TableId: Word; ColIdx: Integer);
+var
+  t: TTableDef;
+  nm: string;
+  j, i: Integer;
+  k: Int64;
+  keys: array of Int64;
+  hit: Boolean;
+  l: TList<TIdxOp>;
+  sk: TIdxSkip;
+  um: TDictionary<string, string>;
+begin
+  if not FById.TryGetValue(TableId, nm) then Exit;
+  t := GetTable(nm);
+  SetLength(keys, 0);
+  for j := 0 to High(t.Idx) do
+  begin
+    if t.Idx[j].Invalid then Continue;
+    hit := (t.Idx[j].Col = ColIdx);
+    if not hit then
+      for i := 0 to High(t.Idx[j].Cols) do
+        if t.Idx[j].Cols[i] = ColIdx then
+        begin
+          hit := True;
+          Break;
+        end;
+    if not hit then
+      for i := 0 to High(t.Idx[j].Incl) do
+        if t.Idx[j].Incl[i] = ColIdx then
+        begin
+          hit := True;
+          Break;
+        end;
+    if hit then
+    begin
+      SetLength(keys, Length(keys) + 1);
+      keys[High(keys)] := IdxKeyPos(t, j);
+    end;
+  end;
+  for i := 0 to High(keys) do
+  begin
+    k := keys[i];
+    FIdxCs.Enter;
+    try
+      if FIdxOps.TryGetValue(k, l) then
+      begin
+        l.Free;
+        FIdxOps.Remove(k);
+      end;
+      if FSkipIdx.TryGetValue(k, sk) then
+      begin
+        sk._Release;
+        FSkipIdx.Remove(k);
+      end;
+      FMemIdx.Remove(k);
+      FIdxCtype.Remove(k);
+      if FIdxUniq.TryGetValue(k, um) then
+      begin
+        um.Free;
+        FIdxUniq.Remove(k);
+      end;
+      if FMemStamp <> nil then FMemStamp.Remove(k);
+      RemoveDirty(k);
+    finally
+      FIdxCs.Leave;
+    end;
+    DropDiskIdx(k);
+  end;
+end;
+
+function VdbPatchIntRow(OldData: PByte; OldLen: Integer; ColIdx: Integer;
+  SetMode: Boolean; Op: Char; Operand: Int64; NewBuf: PByte; NewCap: Integer;
   out NewLen: Integer; out Unchanged: Boolean): Boolean;
 var
   hdr: TVdbRowHdr;
@@ -11437,6 +11934,9 @@ begin
   end
   else
   begin
+    { SKILL28 P0/Q7: INT yuku en fazla 8 bayt (9=8 bayt ham); 0 veya >8
+      bozuk/uyumsuz uzunlukta 32-bit kaydirma tasmasini engelle. }
+    if (vl < 1) or (vl > 8) then Exit;
     if payStart + vl > OldLen then Exit;
     if vl = 8 then
       Move(OldData[payStart], iv, 8)
@@ -11787,7 +12287,8 @@ begin
         end;
         Inc(j);
       end;
-      if fastOk and (ct = VCT_INT) and (vl > 0) and (payStart + vl <= rawLen) then
+      if fastOk and (ct = VCT_INT) and (vl >= 1) and (vl <= 8) and
+         (payStart + vl <= rawLen) then
       begin
         if vl = 8 then
           Move(PByte(rb + payStart)^, iv, 8)

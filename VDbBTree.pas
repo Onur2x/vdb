@@ -47,6 +47,10 @@ type
     SubCount: Int64;                    // alt agactaki girdi sayisi
   end;
 
+  { SKILL28 P1: genis aralikta ara dizi kopyalamadan girdileri sirayla
+    ziyaret eder. Visit False donerse tarama durur. }
+  TVDbSkipVisitFunc = function(Data: Pointer; const E: TVDbSkipEntry): Boolean;
+
   TVDbBTree = class
   private
     FRoot: TVDbBTreeNode;
@@ -107,6 +111,9 @@ type
     function CollectRange(const LoKey, HiKey: string;
       HasLo, HasHi, LoInc, HiInc: Boolean; ACompare: TVDbSkipKeyCompare;
       out Arr: TVDbSkipEntryArray): Integer;
+    function CollectRangeVisit(const LoKey, HiKey: string;
+      HasLo, HasHi, LoInc, HiInc: Boolean; ACompare: TVDbSkipKeyCompare;
+      Data: Pointer; Visit: TVDbSkipVisitFunc): Integer;
     function CountRange(const LoKey, HiKey: string;
       HasLo, HasHi, LoInc, HiInc: Boolean;
       ACompare: TVDbSkipKeyCompare): Int64;
@@ -939,6 +946,46 @@ begin
     n := n.Next;
   end;
   SetLength(Arr, Result);
+end;
+
+function TVDbBTree.CollectRangeVisit(const LoKey, HiKey: string;
+  HasLo, HasHi, LoInc, HiInc: Boolean; ACompare: TVDbSkipKeyCompare;
+  Data: Pointer; Visit: TVDbSkipVisitFunc): Integer;
+var
+  n: TVDbBTreeNode;
+  i, pos: Integer;
+  remaining, total: Int64;
+begin
+  Result := 0;
+  if FRoot = nil then Exit;
+  if HasHi then
+  begin
+    total := CountRange(LoKey, HiKey, HasLo, HasHi, LoInc, HiInc, ACompare);
+    if total <= 0 then Exit;
+  end
+  else
+    total := -1;
+  if HasLo then
+    n := SeekLeafAt(LoKey, ACompare, LoInc, pos)
+  else
+  begin
+    n := LeftmostLeaf;
+    pos := 0;
+  end;
+  remaining := total;
+  while n <> nil do
+  begin
+    for i := pos to High(n.Entries) do
+    begin
+      if remaining = 0 then Break;
+      if not Visit(Data, n.Entries[i]) then Exit;
+      Inc(Result);
+      if remaining > 0 then Dec(remaining);
+    end;
+    pos := 0;
+    if remaining = 0 then Break;
+    n := n.Next;
+  end;
 end;
 
 function TVDbBTree.RankBefore(const Key: string;
