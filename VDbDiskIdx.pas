@@ -199,7 +199,6 @@ type
     function Insert(const AKey, AVal, ACov: string): Boolean;
     function Remove(const AKey, AVal: string): Boolean;
     function DeleteBatch(const D: TVDbDixEntries): Integer;
-    function DeleteUnsorted(const D: TVDbDixEntries): Integer;
     function CollectRange(const ALo, AHi: string; AHasLo, AHasHi, ALoInc, AHiInc: Boolean;
       out AEntries: TVDbDixEntries): Integer;
     function CountRange(const ALo, AHi: string; AHasLo, AHasHi, ALoInc, AHiInc: Boolean): Int64;
@@ -1998,6 +1997,8 @@ var
   childEmptied, childMinChanged: Boolean;
   childMinKey, childMinVal: string;
   changed, firstSet: Boolean;
+  firstE, lastE: TVDbDixEntry;
+  nk, fj: Integer;
 begin
   Result := 0;
   AOutNo := ANo;
@@ -2010,6 +2011,51 @@ begin
   LoadBuf(ANo, P);
   if Hd(P)^.Kind = DIX_LEAF then
   begin
+    { SKILL29 P0: yaprakin TAMAMI silme kumesindeyse girisleri cozup
+      yeniden kodlamadan sayfayi topluca dusur. D tekil (Key,Val)'dir;
+      ilk/son hucre D[fj..fj+nk) ile tam ortusuyorsa tum yaprak silinir. }
+    nk := Hd(P)^.NKeys;
+    if nk = 0 then Exit;
+    if (DR - DL) >= nk then
+    begin
+      ReadLeafCell(P, Slt(P, 0)^.Off, firstE);
+      bLo := DL;
+      bHi := DR;
+      while bLo < bHi do
+      begin
+        bMid := (bLo + bHi) shr 1;
+        if FCmp.CompareEntries(D[bMid].Key, D[bMid].Val,
+             firstE.Key, firstE.Val) < 0 then
+          bLo := bMid + 1
+        else
+          bHi := bMid;
+      end;
+      fj := bLo;
+      if (fj + nk <= DR) and
+         (FCmp.CompareEntries(D[fj].Key, D[fj].Val, firstE.Key, firstE.Val) = 0) then
+      begin
+        ReadLeafCell(P, Slt(P, nk - 1)^.Off, lastE);
+        if FCmp.CompareEntries(D[fj + nk - 1].Key, D[fj + nk - 1].Val,
+             lastE.Key, lastE.Val) = 0 then
+        begin
+          Result := nk;
+          if AIsRoot then
+          begin
+            SetLength(E, 0);
+            lvlB := Hd(P)^.Level;
+            EncodeLeaf(NP, lvlB, E, 0);
+            AOutNo := StoreCOWPage(ANo, NP);
+          end
+          else
+          begin
+            ReleasePage(ANo);
+            AOutNo := 0;
+            AEmptied := True;
+          end;
+          Exit;
+        end;
+      end;
+    end;
     DecodeLeaf(P, E);
     n := Length(E);
     if n = 0 then Exit;
@@ -2227,325 +2273,6 @@ begin
   { Toplu silme ONCE heap commit'inden sonra FlushDiskIdxOnCommit icinde
     yazilir. Burada Commit cagrilamaz: eski damga ile diske inen agac
     cokme sonrasinda gecerli gorunur ama silinmis satirlari hala tasir. }
-  Inc(FTxnOps, removed);
-end;
-
-function TVDbDiskIdx.DeleteUnsorted(const D: TVDbDixEntries): Integer;
-// SKILL28 P1: SIRALANMAMIS buyuk silme kumesi. Karsilastirma/yeniden siralama
-// yerine (Key,Val) ciftleri acik adresli bir hash kumesine yazilir; agac TEK
-// geciste ham yaprak hucreleri uzerinden filtrelenir. Boylece 100k kayitli
-// indekste 10k-66k silme O(n log n) metin karsilastirmasi yerine O(n) olur.
-type
-  TDelNodeOut = record
-    OutNo: LongWord;
-    Emptied: Boolean;
-    MinChanged: Boolean;
-    MinKey: string;
-    MinVal: string;
-  end;
-var
-  hKeys, hVals: array of string;
-  hUsed: array of Byte;
-  mask: LongWord;
-  nD, i, removed, lvl, n: Integer;
-  P: TDixPageBuf;
-  S: TDixSepArray;
-  outNo: LongWord;
-  emptied, minChanged: Boolean;
-  minKey, minVal: string;
-  oldRoot: LongWord;
-
-  function PairHash(const AKey, AVal: string): LongWord;
-  var
-    j: Integer;
-    h: LongWord;
-  begin
-    h := LongWord(2166136261);
-    for j := 1 to Length(AKey) do
-    begin
-      h := h xor LongWord(Ord(AKey[j]));
-      h := LongWord(QWord(h) * 16777619);
-    end;
-    h := h xor LongWord(31);
-    h := LongWord(QWord(h) * 16777619);
-    for j := 1 to Length(AVal) do
-    begin
-      h := h xor LongWord(Ord(AVal[j]));
-      h := LongWord(QWord(h) * 16777619);
-    end;
-    Result := h;
-  end;
-
-  function RawPresent(const Pg: TDixPageBuf; AOff: Integer;
-    AKLen, AVLen: Word): Boolean;
-  var
-    j, n2: Integer;
-    h: LongWord;
-    pos: LongWord;
-    kl, vl: Integer;
-    match: Boolean;
-  begin
-    Result := False;
-    h := LongWord(2166136261);
-    for j := 0 to AKLen - 1 do
-    begin
-      h := h xor LongWord(Pg[AOff + 8 + j]);
-      h := LongWord(QWord(h) * 16777619);
-    end;
-    h := h xor LongWord(31);
-    h := LongWord(QWord(h) * 16777619);
-    for j := 0 to AVLen - 1 do
-    begin
-      h := h xor LongWord(Pg[AOff + 8 + AKLen + j]);
-      h := LongWord(QWord(h) * 16777619);
-    end;
-    pos := h and mask;
-    n2 := Length(hUsed);
-    while hUsed[pos] <> 0 do
-    begin
-      kl := Length(hKeys[pos]);
-      vl := Length(hVals[pos]);
-      match := (kl = AKLen) and (vl = AVLen);
-      if match and (AKLen > 0) then
-        for j := 0 to AKLen - 1 do
-          if Pg[AOff + 8 + j] <> Ord(hKeys[pos][j + 1]) then
-          begin
-            match := False;
-            Break;
-          end;
-      if match and (AVLen > 0) then
-        for j := 0 to AVLen - 1 do
-          if Pg[AOff + 8 + AKLen + j] <> Ord(hVals[pos][j + 1]) then
-          begin
-            match := False;
-            Break;
-          end;
-      if match then
-      begin
-        Result := True;
-        Exit;
-      end;
-      pos := (pos + 1) and mask;
-      if n2 <= 1 then Break;
-    end;
-  end;
-
-  function DelNode(ANo: LongWord; AIsRoot: Boolean; out O: TDelNodeOut): Integer;
-  var
-    Pg, NP: TDixPageBuf;
-    St, newS: TDixSepArray;
-    E: TVDbDixEntries;
-    lv, cnt, k, dataEnd, len, pos, j, c, childRemoved, removed: Integer;
-    kl, vl: Word;
-    off: Integer;
-    newNo: LongWord;
-    childO: TDelNodeOut;
-    changed, firstSet, firstDel: Boolean;
-    tmpE: TVDbDixEntry;
-  begin
-    Result := 0;
-    O.OutNo := ANo;
-    O.Emptied := False;
-    O.MinChanged := False;
-    O.MinKey := '';
-    O.MinVal := '';
-
-    LoadBuf(ANo, Pg);
-    if Hd(Pg)^.Kind = DIX_LEAF then
-    begin
-      cnt := Hd(Pg)^.NKeys;
-      if cnt = 0 then Exit;
-      InitPage(NP, DIX_LEAF, Hd(Pg)^.Level);
-      dataEnd := DIX_PAGE_SIZE;
-      k := 0;
-      removed := 0;
-      firstDel := False;
-      for j := 0 to cnt - 1 do
-      begin
-        off := Slt(Pg, j)^.Off;
-        len := Slt(Pg, j)^.Len;
-        kl := PWord(@Pg[off])^;
-        vl := PWord(@Pg[off + 2])^;
-        if RawPresent(Pg, off, kl, vl) then
-        begin
-          Inc(removed);
-          if j = 0 then firstDel := True;
-        end
-        else
-        begin
-          Dec(dataEnd, len);
-          Move(Pg[off], NP[dataEnd], len);
-          Slt(NP, k)^.Off := Word(dataEnd);
-          Slt(NP, k)^.Len := Word(len);
-          Inc(k);
-        end;
-      end;
-      if removed = 0 then Exit;
-      Hd(NP)^.NKeys := Word(k);
-      Result := removed;
-      if k = 0 then
-      begin
-        if AIsRoot then
-        begin
-          O.OutNo := StoreCOWPage(ANo, NP);
-        end
-        else
-        begin
-          ReleasePage(ANo);
-          O.OutNo := 0;
-          O.Emptied := True;
-        end;
-      end
-      else
-      begin
-        O.OutNo := StoreCOWPage(ANo, NP);
-        if firstDel then
-        begin
-          O.MinChanged := True;
-          ReadLeafCell(NP, Slt(NP, 0)^.Off, tmpE);
-          O.MinKey := tmpE.Key;
-          O.MinVal := tmpE.Val;
-        end;
-      end;
-      Exit;
-    end;
-
-    DecodeInt(Pg, St, lv);
-    cnt := Length(St);
-    if cnt = 0 then Exit;
-    SetLength(newS, cnt);
-    pos := 0;
-    removed := 0;
-    changed := False;
-    firstSet := False;
-    for c := 0 to cnt - 1 do
-    begin
-      childRemoved := DelNode(St[c].Child, False, childO);
-      if childRemoved > 0 then changed := True;
-      Inc(removed, childRemoved);
-      if childO.Emptied then Continue;
-      newS[pos] := St[c];
-      newS[pos].Child := childO.OutNo;
-      if (c > 0) and childO.MinChanged then
-      begin
-        newS[pos].Key := childO.MinKey;
-        newS[pos].Val := childO.MinVal;
-      end;
-      if not firstSet then
-      begin
-        firstSet := True;
-        if pos = 0 then
-        begin
-          if c > 0 then
-          begin
-            O.MinKey := newS[pos].Key;
-            O.MinVal := newS[pos].Val;
-          end
-          else if (childRemoved > 0) and childO.MinChanged then
-          begin
-            O.MinKey := childO.MinKey;
-            O.MinVal := childO.MinVal;
-          end;
-          O.MinChanged := (removed > 0) and
-            ((c > 0) or ((childRemoved > 0) and childO.MinChanged));
-        end;
-      end;
-      if pos = 0 then
-      begin
-        newS[pos].Key := '';
-        newS[pos].Val := '';
-      end;
-      Inc(pos);
-    end;
-    if not changed then Exit;
-    Result := removed;
-    if pos = 0 then
-    begin
-      if AIsRoot then
-      begin
-        ReleasePage(ANo);
-        newNo := NewPage(DIX_LEAF, 1);
-        SetLength(E, 0);
-        SetLeaf(newNo, 1, E);
-        O.OutNo := newNo;
-        FHeight := 1;
-        O.MinChanged := False;
-      end
-      else
-      begin
-        ReleasePage(ANo);
-        O.OutNo := 0;
-        O.Emptied := True;
-      end;
-      Exit;
-    end;
-    SetLength(newS, pos);
-    EncodeInt(NP, lv, newS, pos);
-    O.OutNo := StoreCOWPage(ANo, NP);
-  end;
-
-var
-  Q: TDelNodeOut;
-  h: LongWord;
-  dup: Boolean;
-begin
-  EnsureWritable;
-  Result := 0;
-  nD := Length(D);
-  if (FRoot = 0) or (nD = 0) then Exit;
-  mask := 7;
-  while mask + 1 < LongWord(nD) * 2 do
-    mask := (mask shl 1) or 1;
-  SetLength(hKeys, mask + 1);
-  SetLength(hVals, mask + 1);
-  SetLength(hUsed, mask + 1);
-  for i := 0 to nD - 1 do
-  begin
-    h := PairHash(D[i].Key, D[i].Val);
-    h := h and mask;
-    dup := False;
-    while hUsed[h] <> 0 do
-    begin
-      if (hKeys[h] = D[i].Key) and (hVals[h] = D[i].Val) then
-      begin
-        dup := True;
-        Break;
-      end;
-      h := (h + 1) and mask;
-    end;
-    if not dup then
-    begin
-      hUsed[h] := 1;
-      hKeys[h] := D[i].Key;
-      hVals[h] := D[i].Val;
-    end;
-  end;
-  removed := DelNode(FRoot, True, Q);
-  if removed = 0 then Exit;
-  Result := removed;
-  Dec(FNKeys, removed);
-  FModified := True;
-  if Q.OutNo <> 0 then
-    FRoot := Q.OutNo;
-  while FRoot <> 0 do
-  begin
-    LoadBuf(FRoot, P);
-    if Hd(P)^.Kind <> DIX_INTERNAL then
-      Break;
-    DecodeInt(P, S, lvl);
-    n := Length(S);
-    if n > 1 then
-      Break;
-    if n = 0 then
-      Break;
-    oldRoot := FRoot;
-    FRoot := S[0].Child;
-    ReleasePage(oldRoot);
-    Dec(FHeight);
-    if FHeight < 1 then
-      FHeight := 1;
-  end;
-  { Bkz. DeleteBatch: disk agacina yazim yalniz heap commit'inden sonra. }
   Inc(FTxnOps, removed);
 end;
 

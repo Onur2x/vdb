@@ -10,6 +10,7 @@
 # bu ic sayaclari aciklamaz; ilgili alanlar -1 (NA) olarak isaretlenir.
 import argparse
 import csv
+import hashlib
 import json
 import os
 import platform
@@ -353,6 +354,38 @@ def run_vdb(exe, db, workload, n, durable):
     }
 
 
+def source_sha256(path):
+    try:
+        with open(path, 'rb') as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except Exception:
+        return 'unknown'
+
+
+def system_metadata():
+    out = {
+        'cpu_model': platform.processor() or 'unknown',
+        'cpu_count': os.cpu_count() or 0,
+        'os': platform.platform(),
+        'machine': platform.machine() or 'unknown',
+    }
+    try:
+        if os.name == 'nt':
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                r'HARDWARE\DESCRIPTION\System\CentralProcessor\0') as k:
+                out['cpu_model'] = str(winreg.QueryValueEx(k, 'ProcessorNameString')[0]).strip()
+    except Exception:
+        pass
+    try:
+        du = shutil.disk_usage(os.path.abspath('.'))
+        out['disk_total_bytes'] = du.total
+        out['disk_free_bytes'] = du.free
+    except Exception:
+        pass
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--profile', choices=['A', 'B'], default='A')
@@ -366,6 +399,8 @@ def main():
     ap.add_argument('--compiler', default='FPC 3.2.4 i386')
     ap.add_argument('--vdb-platform', default='win32/i386')
     ap.add_argument('--tag', default='')
+    ap.add_argument('--order', choices=['alternating', 'fixed'], default='alternating',
+                    help='SKILL29 §5: eslestirilmis tekrarlarda motor sirasi dönüsümlü (varsayilan) veya sabit')
     args = ap.parse_args()
 
     durable = 1 if args.profile == 'A' else 0
@@ -395,13 +430,27 @@ def main():
     os.makedirs(workroot, exist_ok=True)
     py_platform = '%s;python=%s;sqlite=%s;vdb=%s' % (platform.system(), platform.python_version(), sqlite3.sqlite_version, args.vdb_platform)
     vdb_exe = os.path.abspath(args.vdb_exe)
+    meta = system_metadata()
+    here = os.path.dirname(os.path.abspath(__file__))
+    bench_sha = {
+        'write_gates.py': source_sha256(os.path.join(here, 'write_gates.py')),
+        'write_gates.lpr': source_sha256(os.path.join(here, 'write_gates.lpr')),
+    }
 
     records = []
     errors = []
     for (workload, n) in matrix:
         kind = schema_kind(workload)
-        for engine in ('vdb', 'sqlite'):
-            for rep in range(args.warmup + args.reps):
+        measured_counts = {'vdb': 0, 'sqlite': 0}
+        for rep in range(args.warmup + args.reps):
+            # SKILL29 §5: eslestirilmis tekrarlar; motor sirasi her tekrarda
+            # dönüsümlü (warmup dahil), boylece sicaklik/sira sistematik
+            # olarak tek motora yanli olmaz.
+            if args.order == 'alternating' and (rep % 2 == 1):
+                order = ('sqlite', 'vdb')
+            else:
+                order = ('vdb', 'sqlite')
+            for engine in order:
                 tdir = tempfile.mkdtemp(prefix='wg_', dir=workroot)
                 try:
                     dbpath = os.path.join(tdir, 'db.odb' if engine == 'vdb' else 'db.sqlite')
@@ -418,6 +467,8 @@ def main():
                 if res is None:
                     continue
                 measured = rep >= args.warmup
+                if measured:
+                    measured_counts[engine] += 1
                 elapsed = res['elapsed_us']
                 rps = (res['ops'] / (elapsed / 1e6)) if elapsed > 0 else 0.0
                 tps = (res['tx'] / (elapsed / 1e6)) if elapsed > 0 else 0.0
@@ -428,6 +479,7 @@ def main():
                     'size': n,
                     'rep': rep - args.warmup,
                     'measured': 1 if measured else 0,
+                    'run_order': 'first' if order[0] == engine else 'second',
                     'elapsed_us': elapsed,
                     'ops': res['ops'],
                     'tx': res['tx'],
@@ -488,9 +540,14 @@ def main():
                 if sig(r) != base_s:
                     errors.append('VERIFY %s N=%d sqlite rep=%d data drift %r' % (workload, n, r['rep'], sig(r)))
                     break
+        # SKILL29 §5: eksik tekrar performans sonucunu gecersiz kilar.
+        if measured_counts['vdb'] != args.reps or measured_counts['sqlite'] != args.reps:
+            errors.append('INCOMPLETE %s N=%d vdb=%d/%d sqlite=%d/%d' % (
+                workload, n, measured_counts['vdb'], args.reps,
+                measured_counts['sqlite'], args.reps))
 
     # CSV
-    cols = ['profile', 'engine', 'workload', 'size', 'rep', 'measured', 'elapsed_us', 'ops', 'tx',
+    cols = ['profile', 'engine', 'workload', 'size', 'rep', 'measured', 'run_order', 'elapsed_us', 'ops', 'tx',
             'rows_per_sec', 'tx_per_sec', 'count', 'sum', 'sum_grp', 'min_val', 'max_val',
             'min_id', 'max_id', 'checksum', 'probe', 'db_bytes', 'wal_bytes',
             'wal_bytes_written', 'wal_frames_written', 'fsync_count', 'fsync_us',
@@ -541,9 +598,11 @@ def main():
                 'head': head, 'compiler': args.compiler, 'platform': py_platform,
                 'durability': durability, 'transaction': vals[0]['transaction'],
                 'ratio_vdb_over_sqlite_p50': '',
+                'ratio_vdb_over_sqlite_p95': '',
+                'ratio_vdb_over_sqlite_p99': '',
                 'gate_3x': '',
             })
-    # oranlar
+    # oranlar (p50/p95/p99; aykiri deger silinmez)
     for row in summary:
         if row['engine'] != 'vdb':
             continue
@@ -552,6 +611,10 @@ def main():
         if base and base[0]['p50_us'] > 0:
             ratio = row['p50_us'] / float(base[0]['p50_us'])
             row['ratio_vdb_over_sqlite_p50'] = round(ratio, 3)
+            if base[0]['p95_us'] > 0:
+                row['ratio_vdb_over_sqlite_p95'] = round(row['p95_us'] / float(base[0]['p95_us']), 3)
+            if base[0]['p99_us'] > 0:
+                row['ratio_vdb_over_sqlite_p99'] = round(row['p99_us'] / float(base[0]['p99_us']), 3)
             row['gate_3x'] = 'PASS' if ratio <= 3.0 else 'FAIL'
     if summary:
         with open(os.path.join(args.out, 'write_gates_summary.csv'), 'w', newline='', encoding='utf-8') as f:
@@ -575,6 +638,15 @@ def main():
         'HEAD_SHA=' + head,
         'COMPILER=' + args.compiler,
         'PLATFORM=' + py_platform,
+        'ORDER=' + args.order,
+        'CPU_MODEL=' + str(meta.get('cpu_model', 'unknown')),
+        'CPU_COUNT=' + str(meta.get('cpu_count', 0)),
+        'OS=' + str(meta.get('os', 'unknown')),
+        'MACHINE=' + str(meta.get('machine', 'unknown')),
+        'DISK_TOTAL_BYTES=' + str(meta.get('disk_total_bytes', -1)),
+        'DISK_FREE_BYTES=' + str(meta.get('disk_free_bytes', -1)),
+        'BENCH_SHA256_PY=' + bench_sha['write_gates.py'],
+        'BENCH_SHA256_LPR=' + bench_sha['write_gates.lpr'],
         'TAG=' + args.tag,
         'SQLITE_INTERNAL_METRICS=NA(-1): stdlib sqlite3 fsync/dirty/checkpoint counters sunmaz',
         'ERRORS=' + str(len(errors)),
@@ -587,6 +659,12 @@ def main():
         out_lines.append('ERROR=' + e)
     with open(os.path.join(args.out, 'write_gates.out'), 'w', encoding='utf-8') as f:
         f.write('\n'.join(out_lines) + '\n')
+    with open(os.path.join(args.out, 'write_gates_meta.json'), 'w', encoding='utf-8') as f:
+        json.dump({
+            'head': head, 'compiler': args.compiler, 'platform': py_platform,
+            'order': args.order, 'profile': args.profile, 'durability': durability,
+            'bench_sha256': bench_sha, 'system': meta,
+        }, f, indent=1)
 
     if errors:
         print('HATALAR:', len(errors), file=sys.stderr)
