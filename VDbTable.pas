@@ -166,6 +166,7 @@ type
     Ctypes: TByteArray;
     IsMulti: Boolean;
     function FullCompare(const A, B: TVDbSkipEntry): Integer;
+    function FullCompareRaw(const AKey, AValue, BKey, BValue: string): Integer;
     function LeadCompare(const AKey, BKey: string): Integer;
     function ExactCompare(const AKey, BKey: string): Integer;
   end;
@@ -490,6 +491,7 @@ type
     FById: TDictionary<Word, string>;
     FMemIdx: TDictionary<Int64, TIdxEntries>; // IdxKey -> SIRALI girisler (cache)
     FSkipIdx: TDictionary<Int64, TIdxSkip>;   // H3: kanonik skiplist indeksleri
+    FRetiredSkips: TList<TIdxSkip>;   // SKILL28 P1: geciktirilmis skip serbest birakma
     // P5: oturum ici bellek indeksi HANGI heap durumuna ait? Deger, indeks
     // kuruldugunda okunan `.gen` kapsam damgasidir. Yabanci bir commit bu
     // damgayi artirir; okuma yolunda karsilastirilir ve bayat girdi atilir.
@@ -922,6 +924,7 @@ type
       lastOp: TDictionary<string, TIdxOp>;
       oldKeys: TDictionary<string, string>;
       var ATook: Boolean);
+    procedure ApplyDeleteOpsToDisk(Holder: TDixHolder; ops: TList<TIdxOp>);
     procedure SortDixEntries(var A: TVDbDixEntries; ACmp: TDixCmpAdapter);
     procedure RebuildDiskIdxBulk(const k: Int64; Holder: TDixHolder;
       AStamp: Int64);
@@ -936,6 +939,7 @@ type
     procedure FreeDiskIdx;
     procedure PruneDiskIdxFiles;
     procedure FreeIdxSkips;
+    procedure FlushRetiredSkips;
     function IdxTDefByKey(const k: Int64; out ColIdx: Integer): TTableDef;
     function IdxNPartsByKey(const k: Int64): Integer;
     function IdxCtypesByKey(const k: Int64): TByteArray;
@@ -1595,6 +1599,7 @@ implementation
 uses
   VDbMM, // P-110: ozel bellek yoneticisi (initialization'da kurulur)
   VDbSync, VDbParallel, VDbDecimal;
+
 
 {$IFDEF APPLPROF}
 var
@@ -4305,14 +4310,19 @@ end;
 
 { ================= H3: SKIPLIST INDEKS SARMALAYICISI ================= }
 
-function TIdxSkipCmp.FullCompare(const A, B: TVDbSkipEntry): Integer;
+function TIdxSkipCmp.FullCompareRaw(const AKey, AValue, BKey, BValue: string): Integer;
 begin
   if IsMulti then
-    Result := VDbIdxMultiCmp(A.Key, B.Key, Ctypes)
+    Result := VDbIdxMultiCmp(AKey, BKey, Ctypes)
   else
-    Result := VDbIdxCmp(A.Key, B.Key, Ctype);
+    Result := VDbIdxCmp(AKey, BKey, Ctype);
   if Result = 0 then
-    Result := CompareStr(A.Value, B.Value);
+    Result := CompareStr(AValue, BValue);
+end;
+
+function TIdxSkipCmp.FullCompare(const A, B: TVDbSkipEntry): Integer;
+begin
+  Result := FullCompareRaw(A.Key, A.Value, B.Key, B.Value);
 end;
 
 function TIdxSkipCmp.LeadCompare(const AKey, BKey: string): Integer;
@@ -6817,6 +6827,7 @@ begin
   FById := TDictionary<Word, string>.Create;
   FMemIdx := TDictionary<Int64, TIdxEntries>.Create;
   FSkipIdx := TDictionary<Int64, TIdxSkip>.Create;
+  FRetiredSkips := TList<TIdxSkip>.Create;
   FMemStamp := TDictionary<Int64, Int64>.Create;
   FFunctions := TDictionary<string, TFunctionDef>.Create;
   FProcedures := TDictionary<string, TFunctionDef>.Create;
@@ -6921,6 +6932,11 @@ begin
   FProcedures.Free;
   FTriggers.Free;
   FreeIdxSkips;
+  if FRetiredSkips <> nil then
+  begin
+    for i := 0 to FRetiredSkips.Count - 1 do FRetiredSkips[i]._Release;
+    FRetiredSkips.Free;
+  end;
   FSkipIdx.Free;    // B-2: sozluk nesnesi de serbest birakilir
   FreeDiskIdx;      // SKILL12: acik disk agaclari birakilir (commit ETMEZ)
   FDiskIdx.Free;    // SKILL12: sozluk nesnesi
@@ -8796,6 +8812,7 @@ begin
   // F-36: tetikleyici govdeleri AST nesnesidir; Close ile serbest
   // birakilmazsa yeniden acilan oturumda ayni AST'ye erisilir.
   ClearTriggers;
+  FlushRetiredSkips;
 end;
 
 function TVTableDb.FindCol(const T: TTableDef; const Col: string): Integer;
@@ -10052,6 +10069,12 @@ begin
       Exit('');
     Exit(v);
   end;
+  { SKILL28 P1: tek kolonlu indekste IdxColsOf her satirda gecici
+    TIntArray kopyasi uretiyordu; dogrudan kolon degerini kullan. }
+  if Length(T.Idx[IdxPos].Cols) = 0 then
+    Exit(Vals[T.Idx[IdxPos].Col]);
+  if Length(T.Idx[IdxPos].Cols) = 1 then
+    Exit(Vals[T.Idx[IdxPos].Cols[0]]);
   Result := VDbIdxJoin(Vals, IdxColsOf(T, IdxPos));
 end;
 
@@ -10710,14 +10733,90 @@ end;
 
 procedure TVTableDb.IdxDelRowsBatch(const T: TTableDef; const Pks: TStrArray;
   const Rows: TStrMatrix);
+// SKILL28 P1: toplu silmede indeks basina dongu disina cikarilir; sozluk
+// arama, ctype/uniq haritasi ve AddDirty her satir icin tekrarlanmaz.
 var
-  i: Integer;
+  i, j: Integer;
+  k: Int64;
+  l: TList<TIdxOp>;
+  op: TIdxOp;
+  m: TDictionary<string, string>;
+  key, s: string;
+  pkK: Int64;
+  added: Boolean;
+  pred: string;
 begin
   if Length(Pks) = 0 then Exit;
   FIdxCs.Enter;
   try
-    for i := 0 to High(Pks) do
-      IdxDelRowLocked(T, Rows[i], Pks[i], -1);
+    // PK lazy index kirli isaretle (eski IdxDelRowLocked davranisiyla ayni)
+    if FPkIdx.ContainsKey(T.TableId) then
+    begin
+      FPkIdxDirty.AddOrSetValue(T.TableId, True);
+      if (T.PkIndex >= 0) and (T.PkIndex <= High(T.Cols)) then
+      begin
+        pkK := IdxKey(T.TableId, T.PkIndex);
+        if FSkipIdx.ContainsKey(pkK) then
+        begin
+          if not FIdxOps.TryGetValue(pkK, l) then
+          begin
+            l := TList<TIdxOp>.Create;
+            FIdxOps.AddOrSetValue(pkK, l);
+          end;
+          for i := 0 to High(Pks) do
+          begin
+            op.Key := Pks[i];
+            op.Pk := Pks[i];
+            op.Cov := '';
+            op.IsDel := True;
+            l.Add(op);
+          end;
+          FIdxCtype.AddOrSetValue(pkK, T.Cols[T.PkIndex].Ctype);
+          AddDirty(pkK);
+        end;
+      end;
+    end;
+
+    for j := 0 to High(T.Idx) do
+    begin
+      pred := T.Idx[j].Predicate;
+      k := IdxKeyPos(T, j);
+      l := nil;
+      added := False;
+      m := nil;
+      FIdxUniq.TryGetValue(k, m);
+      for i := 0 to High(Pks) do
+      begin
+        if (pred <> '') and (not VDbPredOK(pred, Rows[i], T.Cols)) then Continue;
+        key := IdxKeyOfRow(T, j, Rows[i]);
+        if (T.Idx[j].ExprText <> '') and (key = '') then Continue;
+        if l = nil then
+        begin
+          if not FIdxOps.TryGetValue(k, l) then
+          begin
+            l := TList<TIdxOp>.Create;
+            FIdxOps.AddOrSetValue(k, l);
+          end;
+          if T.Idx[j].ExprText <> '' then
+            FIdxCtype.AddOrSetValue(k, IdxCtypeOfPos(T, j))
+          else
+            FIdxCtype.AddOrSetValue(k, T.Cols[T.Idx[j].Col].Ctype);
+        end;
+        op.Key := key;
+        op.Pk := Pks[i];
+        op.Cov := '';
+        op.IsDel := True;
+        l.Add(op);
+        if (m <> nil) and m.TryGetValue(key, s) and (s = Pks[i]) then
+        begin
+          IdxUndoAdd(2, k, key, '', '', s, True);
+          m.Remove(key);
+        end;
+        added := True;
+      end;
+      if added then
+        AddDirty(k);
+    end;
   finally
     FIdxCs.Leave;
   end;
@@ -11143,6 +11242,7 @@ begin
   end;
 end;
 
+
 function TVTableDb.FastDeletePkRange(const Table: string; ALo, AHi: Int64;
   out ADeleted: Integer): Boolean;
 var
@@ -11293,7 +11393,10 @@ begin
     CheckRangeWritableInt(t.Name, vals, 0, m);
     bdh.BatchDeleteExistingKeysHinted(keys, hintPages, hintSlots, hintDirs,
       delCnt);
-    if hasIdx then IdxDelRowsBatch(t, pks, rows)
+    if hasIdx then
+    begin
+      IdxDelRowsBatch(t, pks, rows);
+    end
     else if hadPkIdx then
       for j := 0 to m - 1 do
         IdxDelRow(t, nil, IntToStr(vals[j]), -1);
@@ -14389,9 +14492,13 @@ procedure TVTableDb.FlushIdxPending(const k: Int64);
 // (a) islem sirasi ve (b) eski degerin dogru bilinmesi onemsizdir ve her
 // satir icin TAM OLARAK BIR girdi garanti edilir -> indeks veriden
 // bagimsiz olarak kendini tutarli tutar (mukerrer/eksik girdi imkansiz).
+const
+  SKIP_DROP_MIN = 256;
+  SKIP_RETIRE_MAX = 4;
 var
   ops: TList<TIdxOp>;
   e: TIdxEntries;
+  oldSkip: TIdxSkip;
   lastOp: TDictionary<string, TIdxOp>;    // pk -> son durum
   oldKeys: TDictionary<string, string>;   // pk -> committed eski anahtar
   sk: TIdxSkip;
@@ -14405,6 +14512,7 @@ var
   ue: TVDbSkipEntry;    // SKILL22 §2: silinecek girdinin on-goruntusu
   haveUe: Boolean;
   took: Boolean;        // SKILL22 P4: toplu insa kumesi tutucuya gecti mi
+  allDel: Boolean;
 begin
   took := False;  // SO5: FDiskIdx yoksa ApplyOpsToDisk hic cagrilmaz; ilk deger sart
   FIdxCs.Enter;   // B-02
@@ -14418,15 +14526,32 @@ begin
   end;
 
   // 1) her satir icin son durumu belirle
-  lastOp := TDictionary<string, TIdxOp>.Create;
-  oldKeys := TDictionary<string, string>.Create;
+  allDel := True;
   for i := 0 to ops.Count - 1 do
+    if not ops[i].IsDel then
+    begin
+      allDel := False;
+      Break;
+    end;
+  if allDel then
   begin
-    lastOp.AddOrSetValue(ops[i].Pk, ops[i]);
-    // Ilk silme isleminin anahtari COMMITLENMIS girdinin anahtaridir.
-    // Ayni batch icinde ikinci bir update gelse bile eski anahtar budur.
-    if ops[i].IsDel and (not oldKeys.ContainsKey(ops[i].Pk)) then
-      oldKeys.Add(ops[i].Pk, ops[i].Key);
+    // SKILL28 P1: yalniz silme kumesinde pk->son durum ve eski anahtar
+    // sozlukleri gereksizdir; op.Key zaten commitlenmis eski anahtardir.
+    lastOp := nil;
+    oldKeys := nil;
+  end
+  else
+  begin
+    lastOp := TDictionary<string, TIdxOp>.Create;
+    oldKeys := TDictionary<string, string>.Create;
+    for i := 0 to ops.Count - 1 do
+    begin
+      lastOp.AddOrSetValue(ops[i].Pk, ops[i]);
+      // Ilk silme isleminin anahtari COMMITLENMIS girdinin anahtaridir.
+      // Ayni batch icinde ikinci bir update gelse bile eski anahtar budur.
+      if ops[i].IsDel and (not oldKeys.ContainsKey(ops[i].Pk)) then
+        oldKeys.Add(ops[i].Pk, ops[i].Key);
+    end;
   end;
 
   // H3: kanonik indeks skiplist ise bekleyen islemleri O(log N) uygula.
@@ -14450,28 +14575,64 @@ begin
   end;
   if FSkipIdx.TryGetValue(k, sk) then
   begin
-    for p in lastOp do
+    if allDel then
     begin
-      op := p.Value;
-      if oldKeys.TryGetValue(op.Pk, oldKey) then
+      // SKILL28 P1: buyuk silme kumesinde skip listesi satir satir
+      // guncellenmez; bellek-ici hizli yol gecersiz kilinir (ilk okuma
+      // disk agacindan ya da veriden tembel kurar). Eski agac hemen
+      // serbest birakilmaz, sinirli bir kuyrukta (en fazla SKIP_RETIRE_MAX)
+      // bir sonraki indeks okumasinda birakilir; boylece commit suresi
+      // buyuk agacin string yikim maliyetinden etkilenmez.
+      if ops.Count >= SKIP_DROP_MIN then
       begin
-        { SKILL22 §2 (P1-A): silinecek girdinin TAM kopyasi (Cov dahil)
-          silme ile AYNI gecise alinir (FindEntry + Remove iki tam agac
-          gecisiydi); gercekten silindiyse undo gunlugune yazilir. Boylece
-          ROLLBACK ayni girdiyi aynen geri koyar. }
-        haveUe := sk.RemoveEntry(oldKey, op.Pk, ue);
-        if haveUe then
-          IdxUndoAdd(1, k, ue.Key, ue.Value, ue.Cov, '', False);
+        FSkipIdx.Remove(k);
+        if FRetiredSkips.Count >= SKIP_RETIRE_MAX then
+        begin
+          oldSkip := FRetiredSkips[0];
+          FRetiredSkips.Delete(0);
+          oldSkip._Release;
+        end;
+        FRetiredSkips.Add(sk);
+        sk := nil;
+        if FKvB.InBatch then
+          IdxUndoInvalidate;
+      end
+      else
+        for i := 0 to ops.Count - 1 do
+        begin
+          haveUe := sk.RemoveEntry(ops[i].Key, ops[i].Pk, ue);
+          if haveUe then
+            IdxUndoAdd(1, k, ue.Key, ue.Value, ue.Cov, '', False);
+        end;
+    end
+    else
+      for p in lastOp do
+      begin
+        op := p.Value;
+        if oldKeys.TryGetValue(op.Pk, oldKey) then
+        begin
+          { SKILL22 §2 (P1-A): silinecek girdinin TAM kopyasi (Cov dahil)
+            silme ile AYNI gecise alinir (FindEntry + Remove iki tam agac
+            gecisiydi); gercekten silindiyse undo gunlugune yazilir. Boylece
+            ROLLBACK ayni girdiyi aynen geri koyar. }
+          haveUe := sk.RemoveEntry(oldKey, op.Pk, ue);
+          if haveUe then
+            IdxUndoAdd(1, k, ue.Key, ue.Value, ue.Cov, '', False);
+        end;
+        if not op.IsDel then
+          if sk.Add(op.Key, op.Pk, op.Cov) then
+            IdxUndoAdd(0, k, op.Key, op.Pk, op.Cov, '', False);
       end;
-      if not op.IsDel then
-        if sk.Add(op.Key, op.Pk, op.Cov) then
-          IdxUndoAdd(0, k, op.Key, op.Pk, op.Cov, '', False);
-    end;
     // SKILL12: acik disk agaci varsa AYNI islem kumesi ona da uygulanir.
     // Agac commit'te yazilir (bkz. FlushDiskIdxOnCommit); commit'ten once
     // dosyaya hicbir sey gitmedigi icin yarim kalan islem kalici olmaz.
     if FDiskIdx.TryGetValue(k, dh) then
-      ApplyOpsToDisk(k, dh, lastOp, oldKeys, took);
+    begin
+      if allDel then
+        ApplyDeleteOpsToDisk(dh, ops)
+      else
+        ApplyOpsToDisk(k, dh, lastOp, oldKeys, took);
+    end;
     FMemIdx.Remove(k);   // dizi (entries) kopyasi bayat
     { P5: SKIPLIST TAM GUNCEL — bekleyen islemler yukarida bu anahtara
       uygulandi. Yalniz dizi kopyasi atilir; DAMGA KORUNUR. Once burada
@@ -14496,7 +14657,12 @@ begin
   // uygulanir. Aksi halde agac "damgasi guncel" gorunurken bu satirlari
   // icermez ve aralik taramasi SESSIZCE eksik satir dondururdu.
   if FDiskIdx.TryGetValue(k, dh) then
-    ApplyOpsToDisk(k, dh, lastOp, oldKeys, took);
+  begin
+    if allDel then
+      ApplyDeleteOpsToDisk(dh, ops)
+    else
+      ApplyOpsToDisk(k, dh, lastOp, oldKeys, took);
+  end;
   if not took then
   begin
     lastOp.Free;
@@ -14601,12 +14767,10 @@ begin
 end;
 
 function TDixCmpAdapter.CompareEntries(const AKey1, AVal1, AKey2, AVal2: string): Integer;
-var
-  a, b: TVDbSkipEntry;
 begin
-  a.Key := AKey1; a.Value := AVal1; a.Cov := '';
-  b.Key := AKey2; b.Value := AVal2; b.Cov := '';
-  Result := C.FullCompare(a, b);
+  { SKILL28 P1: her karsilastirmada iki gecici kayit kurup string
+    referans sayaclarini artirip azaltmak (milyonlarca kez) bosa gidiyordu. }
+  Result := C.FullCompareRaw(AKey1, AVal1, AKey2, AVal2);
 end;
 
 function TDixCmpAdapter.CompareKeyBound(const AKey, ABound: string): Integer;
@@ -15029,15 +15193,198 @@ begin
   end;
 end;
 
+procedure TVTableDb.ApplyDeleteOpsToDisk(Holder: TDixHolder; ops: TList<TIdxOp>);
+// SKILL28 P1: yalnizca SILME islemlerinden olusan kume. Disk agacina satir
+// satir Remove yerine SIRALI TEK GECISLE (DeleteBatch) uygulanir. Bekleyen
+// toplu guncelleme varsa (BulkOps) ayni sozluge birlesir; boylece son-durum
+// semantigi korunur.
+const
+  UNSORTED_MIN = 30000;
+var
+  D: TVDbDixEntries;
+  i: Integer;
+  removed: Integer;
+begin
+  if Holder.BulkOps <> nil then
+  begin
+    for i := 0 to ops.Count - 1 do
+    begin
+      if not Holder.BulkOld.ContainsKey(ops[i].Pk) then
+        Holder.BulkOld.Add(ops[i].Pk, ops[i].Key);
+      Holder.BulkOps.AddOrSetValue(ops[i].Pk, ops[i]);
+    end;
+    Holder.Mutated := True;
+    Exit;
+  end;
+  SetLength(D, ops.Count);
+  for i := 0 to ops.Count - 1 do
+  begin
+    D[i].Key := ops[i].Key;
+    D[i].Val := ops[i].Pk;
+    D[i].Cov := '';
+  end;
+  if ops.Count >= UNSORTED_MIN then
+  begin
+    Holder.Lock.Enter;
+    try
+      removed := Holder.Tree.DeleteUnsorted(D);
+      Holder.Mutated := True;
+    finally
+      Holder.Lock.Leave;
+    end;
+  end
+  else
+  begin
+    SortDixEntries(D, Holder.Cmp);
+    Holder.Lock.Enter;
+    try
+      removed := Holder.Tree.DeleteBatch(D);
+      Holder.Mutated := True;
+    finally
+      Holder.Lock.Leave;
+    end;
+  end;
+end;
+
 procedure TVTableDb.SortDixEntries(var A: TVDbDixEntries; ACmp: TDixCmpAdapter);
 // SKILL22 P4: yalniz YENI girdiler siralanir (kucuk kume). Yerlesik
 // girdiler zaten agac sirasindadir; birlestirme O(N).
+// SKILL28 P1: tek kolonlu INT/BOOL indeksinde anahtarlar bir kez Int64'e
+// ayristirilir; karsilastirma sirasinda VDbIdxCmp/VDbIdxCanonInt'in her
+// seferinde metin taramasi (milyonlarca kez) yapilmasi onlenir. Kural
+// VDbIdxCmp ile birebir aynidir: '' NULL en basta, iki taraf da
+// ayristirilabiliyorsa sayisal sira, esitlikte Val CompareStr. Herhangi bir
+// anahtar ayristirilamazsa eski genel karsilastiriciya dusulur.
+type
+  TIntKey = record
+    V: Int64;
+    IsNull: Boolean;
+  end;
 var
   buf, sw: TVDbDixEntries;
   n, w, lo, mid, hi, i, j, k: Integer;
+  ikeys: array of TIntKey;
+  idx, ibuf, isw: array of Integer;
+  fast: Boolean;
+  v: Int64;
 begin
   n := Length(A);
   if n < 2 then Exit;
+  fast := (not ACmp.C.IsMulti) and
+    ((ACmp.C.Ctype = VCT_INT) or (ACmp.C.Ctype = VCT_BOOL));
+  if fast then
+  begin
+    SetLength(ikeys, n);
+    for i := 0 to n - 1 do
+    begin
+      if A[i].Key = '' then
+      begin
+        ikeys[i].V := 0;
+        ikeys[i].IsNull := True;
+      end
+      else if VDbParseInt(A[i].Key, v) then
+      begin
+        ikeys[i].V := v;
+        ikeys[i].IsNull := False;
+      end
+      else
+      begin
+        fast := False;
+        Break;
+      end;
+    end;
+  end;
+  if fast then
+  begin
+    { Zaten sirali kume (ornek: PK araligindan gelen tekil val indeksi):
+      birlestirme siralamasi yapmadan cik. }
+    i := 1;
+    while i < n do
+    begin
+      if ikeys[i - 1].IsNull <> ikeys[i].IsNull then
+        k := Ord(ikeys[i - 1].IsNull) - Ord(ikeys[i].IsNull)
+      else if (not ikeys[i].IsNull) and (ikeys[i - 1].V <> ikeys[i].V) then
+      begin
+        if ikeys[i - 1].V < ikeys[i].V then k := -1 else k := 1;
+      end
+      else
+        k := CompareStr(A[i - 1].Val, A[i].Val);
+      if k > 0 then Break;
+      Inc(i);
+    end;
+    if i >= n then Exit;
+    SetLength(idx, n);
+    SetLength(ibuf, n);
+    for i := 0 to n - 1 do idx[i] := i;
+    w := 1;
+    while w < n do
+    begin
+      lo := 0;
+      while lo < n do
+      begin
+        mid := lo + w;
+        if mid > n then mid := n;
+        hi := lo + 2 * w;
+        if hi > n then hi := n;
+        i := lo;
+        j := mid;
+        k := lo;
+        while (i < mid) and (j < hi) do
+        begin
+          if ikeys[idx[i]].IsNull <> ikeys[idx[j]].IsNull then
+          begin
+            if ikeys[idx[i]].IsNull then
+              ibuf[k] := idx[i]
+            else
+              ibuf[k] := idx[j];
+            if ikeys[idx[i]].IsNull then Inc(i) else Inc(j);
+          end
+          else if (not ikeys[idx[i]].IsNull) and
+                  (ikeys[idx[i]].V <> ikeys[idx[j]].V) then
+          begin
+            if ikeys[idx[i]].V < ikeys[idx[j]].V then
+              ibuf[k] := idx[i]
+            else
+              ibuf[k] := idx[j];
+            if ikeys[idx[i]].V < ikeys[idx[j]].V then Inc(i) else Inc(j);
+          end
+          else if CompareStr(A[idx[i]].Val, A[idx[j]].Val) <= 0 then
+          begin
+            ibuf[k] := idx[i];
+            Inc(i);
+          end
+          else
+          begin
+            ibuf[k] := idx[j];
+            Inc(j);
+          end;
+          Inc(k);
+        end;
+        while i < mid do
+        begin
+          ibuf[k] := idx[i];
+          Inc(i);
+          Inc(k);
+        end;
+        while j < hi do
+        begin
+          ibuf[k] := idx[j];
+          Inc(j);
+          Inc(k);
+        end;
+        lo := hi;
+      end;
+      isw := idx;
+      idx := ibuf;
+      ibuf := isw;
+      w := w * 2;
+    end;
+    SetLength(buf, n);
+    for k := 0 to n - 1 do
+      buf[k] := A[idx[k]];
+    A := buf;
+    Exit;
+  end;
   SetLength(buf, n);
   w := 1;
   while w < n do
@@ -15180,7 +15527,15 @@ begin
   FIdxCs.Enter;
   try
     for kv in FDiskIdx do
+    begin
+      // SKILL28 P1: geri alinan islemde bellege uygulanmis disk agaci
+      // degisiklikleri HIC commit edilmedi. Tutucu birakilirken
+      // TVDbDiskIdx.Destroy'in CommitOnClose ile bunlari dosyaya yazmasi
+      // veri butunlugu hatasi olurdu (rollback sonrasi kalici eksik satir).
+      kv.Value.Tree.CommitOnClose := False;
+      kv.Value.Mutated := False;
       lst.Add(kv.Value);
+    end;
     FDiskIdx.Clear;
   finally
     FIdxCs.Leave;
@@ -15297,6 +15652,27 @@ begin
     FSkipIdx.Clear;
   finally
     FIdxCs.Leave;
+  end;
+end;
+
+procedure TVTableDb.FlushRetiredSkips;
+var
+  lst: TList<TIdxSkip>;
+  i: Integer;
+begin
+  if FRetiredSkips = nil then Exit;
+  FIdxCs.Enter;
+  try
+    if FRetiredSkips.Count = 0 then Exit;
+    lst := FRetiredSkips;
+    FRetiredSkips := TList<TIdxSkip>.Create;
+  finally
+    FIdxCs.Leave;
+  end;
+  try
+    for i := 0 to lst.Count - 1 do lst[i]._Release;
+  finally
+    lst.Free;
   end;
 end;
 
@@ -15444,6 +15820,7 @@ begin
   Src.Disk := nil;   // SKILL12
   Src.Holder := nil; // SKILL12
   SetLength(Src.Arr, 0);
+  FlushRetiredSkips;
   k := IdxKey(TableId, ColIdx);
   if FById.TryGetValue(TableId, nm) then
   begin
