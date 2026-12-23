@@ -82,9 +82,21 @@ Windows: `build/s9/p1del_gates_win.sh` → `build/s9/p1del_gates_win.log`; WSL: 
 - Windows: **GATES_RC=0** — `PASS_COUNT=107`, `FAIL_COUNT=0`, `SKIP_COUNT=5` (5 SKIP: `fixtures_openssl`, `selftest_openssl`, `tls_client`, `repl_tls` — `VDB_CRYPTO_DLL`/OpenSSL DLL yok; `pg_client_matrix` — gerçek PostgreSQL istemcisi yok).
 - WSL: **GATES_RC=0** — `PASS_COUNT=108`, `FAIL_COUNT=0`, `SKIP_COUNT=4` (`fixtures_openssl`, `selftest_openssl` — `VDB_CRYPTO_DLL` yok; `pg_client_matrix` — gerçek istemci yok; `interop_external` — `pyarrow` modülü yok). WSL'de `tls_client` (10/0) ve `repl_tls` (12/0) PASS.
 
+### 3.3 1M hızlı doğrulama (tek tekrar, ısınma yok)
+
+`build/s9/p1del_1m.sh` → `build/s9/p1del_1m.log` (Profil A, `--sizes 1000000`, `--warmup 0 --reps 1`). Bu bir performans kabul ölçümü değildir; yalnız 1M satırda doğruluk ve kaba süre gözlemidir.
+
+| İş yükü | VDB µs | SQLite µs | Oran | Checksum |
+|---|---:|---:|---:|---|
+| `range_delete_idx_500` | 8833 | 1651 | 5.35× | eşit |
+| `range_delete_idx_10k` | 25743 | 7640 | 3.37× | eşit |
+| `range_delete_idx_100k` (100K satır siler) | 508000 | 68676 | 7.40× | eşit |
+
+1M'de 500 ve 100K silme <5× hedefinin dışındadır (100K silmede ~7,4×); bunun nedeni rapor kapsamındaki toplu silme yolunun büyük tabloda hâlâ satır/indeks yaprak taraması ağırlıklı olmasıdır. Bu sonuçlar tek tekrardır ve 30 tekrarlı güven aralığı sunmaz; kabul hedefi tablosu 100K satırlı tablo içindir.
+
 ## 4. Sınırlar
 
 - Uzun vadeli **<2×** hedefine ulaşılmadı; ölçülen oranlar p50/p95/p99'da 2,86–3,72× aralığındadır.
-- 1M/10M indexed Range DELETE, soak, ARM/macOS/32-bit/big-endian ölçümleri yapılmadı; bu rapor yalnız Windows x86 32-bit ölçümlerini ve WSL regresyonunu kapsar. VDB V3 production-ready ilan edilmez.
+- 10M indexed Range DELETE, soak, ARM/macOS/32-bit/big-endian ölçümleri yapılmadı; 1M için yalnız §3.3'teki tek tekrarlı hızlı doğrulama vardır (100K silmede ~7,4×). Bu rapor yalnız Windows x86 32-bit ölçümlerini ve WSL regresyonunu kapsar. VDB V3 production-ready ilan edilmez.
 - P3–P7 (1M/10M bulk INSERT, checkpoint, autocommit/group commit, FastLiteralInsert, WAL `WalNowUs`) bu raporun dışındadır; bunlar için performans iddia edilmez.
 - Gerçek PostgreSQL istemcisi ve OpenSSL DLL/fixture ortamı olmadığı için ilgili 112-kapı testleri SKIP'tir; PASS sayılmadı.
