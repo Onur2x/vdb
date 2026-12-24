@@ -148,7 +148,12 @@ type
     FSyncCount: Int64;
     FPagesWritten: Int64;
     FPagesRead: Int64;
+    FPreStart: LongWord;
+    FPreCount: Integer;
+    FPreBuf: array of Byte;
+    FPreValid: Boolean;
   private
+    procedure InvalidatePrefetch;
     procedure ResetStorage;
     procedure LoadMeta;
     procedure MarkReachable;
@@ -194,7 +199,8 @@ type
       out AEmptied, AMinChanged: Boolean;
       out AMinKey, AMinVal: string): Integer;
     function DeletePkRangeNode(ANo: LongWord; ALo, AHi: Int64;
-      AIsRoot: Boolean; out AOutNo: LongWord;
+      AIsRoot, APruneKey: Boolean; const ALoKey, AHiKey: string;
+      out AOutNo: LongWord;
       out AEmptied, AMinChanged: Boolean;
       out AMinKey, AMinVal: string): Integer;
   public
@@ -207,6 +213,9 @@ type
     function Remove(const AKey, AVal: string): Boolean;
     function DeleteBatch(const D: TVDbDixEntries): Integer;
     function DeleteByPkRange(ALo, AHi: Int64): Integer;
+    { SKILL29: indeks anahtari PK kolonuysa (key = pk) ust dugum
+      ayiricilarina gore aralik disi alt agaclari ziyaret etmeden siler. }
+    function DeleteByPkRangeKeyed(ALo, AHi: Int64): Integer;
     function CollectRange(const ALo, AHi: string; AHasLo, AHasHi, ALoInc, AHiInc: Boolean;
       out AEntries: TVDbDixEntries): Integer;
     function CollectRangeVisit(const ALo, AHi: string; AHasLo, AHasHi, ALoInc, AHiInc: Boolean;
@@ -621,6 +630,7 @@ begin
   FCache.Clear;
   FCacheQ := nil;
   FCacheN := 0;
+  InvalidatePrefetch;
   FFree := nil;
   FFreeCount := 0;
   FFreeCap := 0;
@@ -803,9 +813,17 @@ begin
     ReadPage(ANo, P);
 end;
 
+procedure TVDbDiskIdx.InvalidatePrefetch;
+begin
+  FPreValid := False;
+  FPreStart := 0;
+  FPreCount := 0;
+end;
+
 procedure TVDbDiskIdx.ReadPage(ANo: LongWord; out P: TDixPageBuf);
 var
-  idx: Integer;
+  idx, maxP, got, avail: Integer;
+  fsz: Int64;
 begin
   idx := BufIdx(ANo);
   if idx >= 0 then
@@ -815,11 +833,34 @@ begin
   end;
   if ANo >= FPageCount then
     raise EDixError.CreateFmt('sayfa numarasi aralik disi: %d', [ANo]);
-  if FStream.Size < Int64(ANo + 1) * DIX_PAGE_SIZE then
+  fsz := FStream.Size;
+  if fsz < Int64(ANo + 1) * DIX_PAGE_SIZE then
     raise EDixError.CreateFmt('dosya kesik, sayfa %d yok', [ANo]);
-  FStream.Position := Int64(ANo) * DIX_PAGE_SIZE;
-  if FStream.Read(P, DIX_PAGE_SIZE) <> DIX_PAGE_SIZE then
-    raise EDixError.CreateFmt('sayfa %d okunamadi', [ANo]);
+  if FPreValid and (ANo >= FPreStart) and
+     (ANo < FPreStart + LongWord(FPreCount)) then
+  begin
+    Move(FPreBuf[(ANo - FPreStart) * DIX_PAGE_SIZE], P[0], DIX_PAGE_SIZE);
+  end
+  else
+  begin
+    maxP := 64;
+    avail := Integer(FPageCount - ANo);
+    if avail < maxP then maxP := avail;
+    if maxP < 1 then maxP := 1;
+    if Int64(ANo + LongWord(maxP)) * DIX_PAGE_SIZE > fsz then
+      maxP := Integer(fsz div DIX_PAGE_SIZE - Int64(ANo));
+    if maxP < 1 then
+      raise EDixError.CreateFmt('dosya kesik, sayfa %d yok', [ANo]);
+    SetLength(FPreBuf, maxP * DIX_PAGE_SIZE);
+    FStream.Position := Int64(ANo) * DIX_PAGE_SIZE;
+    got := FStream.Read(FPreBuf[0], maxP * DIX_PAGE_SIZE);
+    if got < DIX_PAGE_SIZE then
+      raise EDixError.CreateFmt('sayfa %d okunamadi', [ANo]);
+    FPreStart := ANo;
+    FPreCount := got div DIX_PAGE_SIZE;
+    FPreValid := True;
+    Move(FPreBuf[0], P[0], DIX_PAGE_SIZE);
+  end;
   if Hd(P)^.PageNo <> ANo then
     raise EDixError.CreateFmt('sayfa %d kimlik uyusmuyor', [ANo]);
   if not CrcOk(P) then
@@ -834,6 +875,7 @@ begin
   FCache.Clear;
   FCacheQ := nil;
   FCacheN := 0;
+  InvalidatePrefetch;
 end;
 
 procedure TVDbDiskIdx.ReadPageCached(ANo: LongWord; out P: TDixPageBuf);
@@ -1081,37 +1123,84 @@ begin
   end;
 end;
 
+procedure DixSortPages(var A: array of LongWord; L, R: Integer);
+var
+  i, j, gap: Integer;
+  t: LongWord;
+begin
+  gap := (R - L + 1) div 2;
+  while gap > 0 do
+  begin
+    for i := L + gap to R do
+    begin
+      t := A[i];
+      j := i;
+      while (j >= L + gap) and (A[j - gap] > t) do
+      begin
+        A[j] := A[j - gap];
+        Dec(j, gap);
+      end;
+      A[j] := t;
+    end;
+    gap := gap div 2;
+  end;
+end;
+
 procedure TVDbDiskIdx.Commit;
 var
-  i: Integer;
+  i, k, runStart, runLen, cnt, pi: Integer;
   P: TDixPageBuf;
   written, midDone: Boolean;
+  nos: array of LongWord;
+  buf: array of Byte;
 begin
   if FReadOnly then
     Exit;
+  InvalidatePrefetch;
   { Cokme matrisi: sayfa yazimi oncesi (hicbir sey yazilmadi). }
   CrashPoint(DIX_CRASH_PRE_PAGE);
   written := False;
   midDone := False;
+  SetLength(nos, FPageBufN);
+  cnt := 0;
   for i := 0 to FPageBufN - 1 do
+    if FPageNo[i] <> 0 then
+    begin
+      nos[cnt] := FPageNo[i];
+      Inc(cnt);
+    end;
+  if cnt > 0 then
   begin
-    if FPageNo[i] = 0 then
-      Continue;
-    P := FPages[i];
-    Hd(P)^.PageNo := FPageNo[i];
-    Hd(P)^.Crc := 0;
-    Hd(P)^.Crc := PageCrc(P);
-    FStream.Position := Int64(FPageNo[i]) * DIX_PAGE_SIZE;
-    FStream.WriteBuffer(P, DIX_PAGE_SIZE);
+    SetLength(nos, cnt);
+    DixSortPages(nos, 0, cnt - 1);
+    SetLength(buf, cnt * DIX_PAGE_SIZE);
+    for k := 0 to cnt - 1 do
+    begin
+      pi := BufIdx(nos[k]);
+      P := FPages[pi];
+      Hd(P)^.PageNo := nos[k];
+      Hd(P)^.Crc := 0;
+      Hd(P)^.Crc := PageCrc(P);
+      Move(P[0], buf[k * DIX_PAGE_SIZE], DIX_PAGE_SIZE);
+    end;
+    { Ilk sayfa tek basina yazilir; cokme matrisi eski davranisi korur. }
+    FStream.Position := Int64(nos[0]) * DIX_PAGE_SIZE;
+    FStream.WriteBuffer(buf[0], DIX_PAGE_SIZE);
     Inc(FPagesWritten);
     written := True;
-    { Cokme matrisi: coklu sayfa yaziminin ORTASI. Yazilan sayfa cekirdege
-      gecti, kalanlar inmedi, fsync yok, meta eski. Eski meta hala eski
-      agaci gosterir; yeni sayfa serbest listeye ait oldugu icin erisilemez. }
-    if not midDone then
+    CrashPoint(DIX_CRASH_MID_PAGES);
+    midDone := True;
+    k := 1;
+    while k < cnt do
     begin
-      midDone := True;
-      CrashPoint(DIX_CRASH_MID_PAGES);
+      runStart := k;
+      runLen := 1;
+      while (k + runLen < cnt) and (nos[k + runLen] = nos[k + runLen - 1] + 1) do
+        Inc(runLen);
+      FStream.Position := Int64(nos[runStart]) * DIX_PAGE_SIZE;
+      FStream.WriteBuffer(buf[runStart * DIX_PAGE_SIZE], runLen * DIX_PAGE_SIZE);
+      Inc(FPagesWritten, runLen);
+      Inc(k, runLen);
     end;
   end;
   if written then
@@ -1520,6 +1609,7 @@ var
 
 begin
   EnsureWritable;
+  InvalidatePrefetch;
   ResetStorage;
   midDone := False;
   FStamp := AStamp;
@@ -2332,13 +2422,15 @@ begin
 end;
 
 function TVDbDiskIdx.DeletePkRangeNode(ANo: LongWord; ALo, AHi: Int64;
-  AIsRoot: Boolean; out AOutNo: LongWord;
+  AIsRoot, APruneKey: Boolean; const ALoKey, AHiKey: string;
+  out AOutNo: LongWord;
   out AEmptied, AMinChanged: Boolean; out AMinKey, AMinVal: string): Integer;
 var
   P, NP: TDixPageBuf;
   E: TVDbDixEntries;
   S, newS: TDixSepArray;
   lvl, n, i, pos, removed, childRemoved, k, dataEnd, clen: Integer;
+  skipChild: Boolean;
   lvlB: Byte;
   newNo: LongWord;
   childEmptied, childMinChanged: Boolean;
@@ -2431,8 +2523,28 @@ begin
   firstSet := False;
   for i := 0 to n - 1 do
   begin
-    childRemoved := DeletePkRangeNode(S[i].Child, ALo, AHi, False,
-      newNo, childEmptied, childMinChanged, childMinKey, childMinVal);
+    skipChild := False;
+    if APruneKey then
+    begin
+      if (i > 0) and (FCmp.CompareKeyBound(S[i].Key, AHiKey) > 0) then
+        skipChild := True
+      else if (i < n - 1) and
+              (FCmp.CompareKeyBound(S[i + 1].Key, ALoKey) <= 0) then
+        skipChild := True;
+    end;
+    if skipChild then
+    begin
+      childRemoved := 0;
+      newNo := S[i].Child;
+      childEmptied := False;
+      childMinChanged := False;
+      childMinKey := '';
+      childMinVal := '';
+    end
+    else
+      childRemoved := DeletePkRangeNode(S[i].Child, ALo, AHi, False,
+        APruneKey, ALoKey, AHiKey,
+        newNo, childEmptied, childMinChanged, childMinKey, childMinVal);
     if childRemoved > 0 then
       changed := True;
     if childEmptied then
@@ -2509,7 +2621,51 @@ begin
   EnsureWritable;
   Result := 0;
   if (FRoot = 0) or (ALo > AHi) then Exit;
-  removed := DeletePkRangeNode(FRoot, ALo, AHi, True,
+  removed := DeletePkRangeNode(FRoot, ALo, AHi, True, False, '', '',
+    outNo, emptied, minChanged, minKey, minVal);
+  if removed = 0 then Exit;
+  Result := removed;
+  Dec(FNKeys, removed);
+  FModified := True;
+  if outNo <> 0 then
+    FRoot := outNo;
+  while FRoot <> 0 do
+  begin
+    LoadBuf(FRoot, P);
+    if Hd(P)^.Kind <> DIX_INTERNAL then
+      Break;
+    DecodeInt(P, S, lvl);
+    n := Length(S);
+    if n > 1 then
+      Break;
+    if n = 0 then
+      Break;
+    oldRoot := FRoot;
+    FRoot := S[0].Child;
+    ReleasePage(oldRoot);
+    Dec(FHeight);
+    if FHeight < 1 then
+      FHeight := 1;
+  end;
+  Inc(FTxnOps, removed);
+end;
+
+function TVDbDiskIdx.DeleteByPkRangeKeyed(ALo, AHi: Int64): Integer;
+var
+  outNo: LongWord;
+  emptied, minChanged: Boolean;
+  minKey, minVal, loKey, hiKey: string;
+  removed, lvl, n: Integer;
+  P: TDixPageBuf;
+  S: TDixSepArray;
+  oldRoot: LongWord;
+begin
+  EnsureWritable;
+  Result := 0;
+  if (FRoot = 0) or (ALo > AHi) then Exit;
+  loKey := IntToStr(ALo);
+  hiKey := IntToStr(AHi);
+  removed := DeletePkRangeNode(FRoot, ALo, AHi, True, True, loKey, hiKey,
     outNo, emptied, minChanged, minKey, minVal);
   if removed = 0 then Exit;
   Result := removed;

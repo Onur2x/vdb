@@ -10994,7 +10994,7 @@ var
   j: Integer;
   k, pkK: Int64;
   dh: TDixHolder;
-  hadPk, hasPkKey: Boolean;
+  hadPk, hasPkKey, keyIsPk: Boolean;
 begin
   hasPkKey := False;
   pkK := 0;
@@ -11009,9 +11009,24 @@ begin
       if (FKvB <> nil) and FKvB.InBatch then IdxUndoInvalidate;
       if FDiskIdx.TryGetValue(k, dh) then
       begin
+        keyIsPk := (T.Idx[j].ExprText = '') and
+          (T.Idx[j].Predicate = '') and (Length(T.Idx[j].Incl) = 0) and
+          (T.PkIndex >= 0) and (T.PkIndex <= High(T.Cols));
+        if keyIsPk then
+        begin
+          if Length(T.Idx[j].Cols) = 0 then
+            keyIsPk := T.Idx[j].Col = T.PkIndex
+          else if Length(T.Idx[j].Cols) = 1 then
+            keyIsPk := T.Idx[j].Cols[0] = T.PkIndex
+          else
+            keyIsPk := False;
+        end;
         dh.Lock.Enter;
         try
-          dh.Tree.DeleteByPkRange(ALoP, AHiP);
+          if keyIsPk then
+            dh.Tree.DeleteByPkRangeKeyed(ALoP, AHiP)
+          else
+            dh.Tree.DeleteByPkRange(ALoP, AHiP);
           dh.Mutated := True;
         finally
           dh.Lock.Leave;
