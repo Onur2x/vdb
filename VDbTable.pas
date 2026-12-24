@@ -464,6 +464,10 @@ type
     { SKILL27 P3: yeni eklenen satir(lar) henuz ipucu almadi; commit
       sonrasi PkOrdFillHints yalniz bu bayrak acikken calisir. }
     NeedHints: Boolean;
+    { SKILL29: ipucu eksik olabilecek ILK girdi. Onundeki girdiler cozulmus
+      kabul edilir; commit basina tum diziyi taramak (O(n^2)) yerine yalniz
+      buradan sonrasi taranir. }
+    HintFrom: Integer;
   end;
 
   TVTableDb = class
@@ -11149,7 +11153,7 @@ end;
 procedure TVTableDb.PkOrdAdd(TableId: Word; V: Int64; KeyHash: QWord);
 var
   c: TPkOrdCache;
-  n: Integer;
+  n, oldCount: Integer;
 begin
   if not FPkOrd.TryGetValue(TableId, c) then
   begin
@@ -11160,6 +11164,8 @@ begin
     c.Valid := False;
     c.Count := 0;
     c.AliveCount := 0;
+    c.NeedHints := False;
+    c.HintFrom := 0;
     FPkOrd.AddOrSetValue(TableId, c);
   end;
   if not c.Valid then Exit;
@@ -11174,8 +11180,11 @@ begin
     SetLength(c.HintDir, 0);
     c.Count := 0;
     c.AliveCount := 0;
+    c.NeedHints := False;
+    c.HintFrom := 0;
     Exit;
   end;
+  oldCount := c.Count;
   if c.Count >= Length(c.Keys) then
   begin
     if Length(c.Keys) = 0 then n := 64 else n := Length(c.Keys) * 2;
@@ -11194,6 +11203,8 @@ begin
   c.HintDir[c.Count] := 0;
   Inc(c.Count);
   Inc(c.AliveCount);
+  if (not c.NeedHints) or (c.HintFrom > oldCount) then
+    c.HintFrom := oldCount;
   c.NeedHints := True;
 end;
 
@@ -11212,6 +11223,8 @@ begin
     SetLength(c.HintDir, 0);
     c.Count := 0;
     c.AliveCount := 0;
+    c.NeedHints := False;
+    c.HintFrom := 0;
   end;
 end;
 
@@ -11232,7 +11245,7 @@ var
   locH: IVdbBatchInsertHints;
   hasDir, hintOk: Boolean;
   c: TPkOrdCache;
-  i, j, n, k, hn, base: Integer;
+  i, j, n, k, hn, base, start, newFrom: Integer;
   keys: array of QWord;
   pages: TLongWordArray;
   slots: TInt32Array;
@@ -11294,8 +11307,11 @@ begin
         end;
       end;
     end;
+    start := c.HintFrom;
+    if start < 0 then start := 0;
+    if start > c.Count then start := c.Count;
     n := 0;
-    for i := 0 to c.Count - 1 do
+    for i := start to c.Count - 1 do
     begin
       if hasDir then
         need := c.Alive[i] and ((c.HintPage[i] = 0) or (c.HintDir[i] = 0))
@@ -11306,11 +11322,12 @@ begin
     if n = 0 then
     begin
       c.NeedHints := False;
+      c.HintFrom := c.Count;
       Continue;
     end;
     SetLength(keys, n);
     j := 0;
-    for i := 0 to c.Count - 1 do
+    for i := start to c.Count - 1 do
     begin
       if hasDir then
         need := c.Alive[i] and ((c.HintPage[i] = 0) or (c.HintDir[i] = 0))
@@ -11322,18 +11339,19 @@ begin
         Inc(j);
       end;
     end;
-    c.NeedHints := False;
+    newFrom := c.Count;
     if hasDir then
     begin
       locD.GetLocationsDir(keys, pages, slots, dirs);
       j := 0;
-      for i := 0 to c.Count - 1 do
+      for i := start to c.Count - 1 do
         if c.Alive[i] and ((c.HintPage[i] = 0) or (c.HintDir[i] = 0)) then
         begin
           c.HintPage[i] := pages[j];
           c.HintSlot[i] := slots[j];
           c.HintDir[i] := dirs[j];
-          if (pages[j] = 0) or (dirs[j] = 0) then c.NeedHints := True;
+          if ((pages[j] = 0) or (dirs[j] = 0)) and (newFrom > i) then
+            newFrom := i;
           Inc(j);
         end;
     end
@@ -11341,15 +11359,17 @@ begin
     begin
       loc.GetLocations(keys, pages, slots);
       j := 0;
-      for i := 0 to c.Count - 1 do
+      for i := start to c.Count - 1 do
         if c.Alive[i] and (c.HintPage[i] = 0) then
         begin
           c.HintPage[i] := pages[j];
           c.HintSlot[i] := slots[j];
-          if pages[j] = 0 then c.NeedHints := True;
+          if (pages[j] = 0) and (newFrom > i) then newFrom := i;
           Inc(j);
         end;
     end;
+    c.HintFrom := newFrom;
+    c.NeedHints := newFrom < c.Count;
   end;
 end;
 
@@ -11360,6 +11380,7 @@ var
   t: TTableDef;
   c: TPkOrdCache;
   lo, hi, mid, i, n, delCnt, j, m, alive, keepHi, dirOld, dirLen: Integer;
+  oldHintFrom, newFrom: Integer;
   pk: string;
   keys: array of QWord;
   vals: array of Int64;
@@ -11567,6 +11588,7 @@ begin
       else if hadPkIdx then IdxDelRow(t, nil, pk, -1);
     end;
   // Silinen girdileri mezar tasiyla isaretle; diziyi kaydirmak yok.
+    oldHintFrom := c.HintFrom;
     for j := n to lo - 1 do
     if c.Alive[j] then
     begin
@@ -11584,6 +11606,8 @@ begin
     SetLength(c.HintPage, 0);
     SetLength(c.HintSlot, 0);
     SetLength(c.HintDir, 0);
+    c.NeedHints := False;
+    c.HintFrom := 0;
   end
   else if (c.Count - c.AliveCount) > (c.Count div 2) then
   begin
@@ -11614,6 +11638,17 @@ begin
       if dirLen < keepHi then
         FillChar(c.HintDir[n + dirLen], (keepHi - dirLen) * SizeOf(LongWord), 0);
     end;
+    if (not c.NeedHints) or (oldHintFrom >= c.Count) then
+      newFrom := m
+    else if oldHintFrom <= n then
+      newFrom := oldHintFrom
+    else if oldHintFrom < lo then
+      newFrom := n
+    else
+      newFrom := n + (oldHintFrom - lo);
+    if newFrom > m then newFrom := m;
+    c.HintFrom := newFrom;
+    if newFrom >= m then c.NeedHints := False;
     c.Count := m;
     SetLength(c.Keys, m);
     SetLength(c.Hashes, m);
@@ -11621,6 +11656,11 @@ begin
     SetLength(c.HintPage, m);
     SetLength(c.HintSlot, m);
     SetLength(c.HintDir, m);
+  end
+  else if c.HintFrom >= c.Count then
+  begin
+    c.HintFrom := c.Count;
+    c.NeedHints := False;
   end;
   ADeleted := delCnt;
   Result := True;
@@ -17731,7 +17771,7 @@ var
   existsFlags: array of Boolean;
   dupIdx: array of Integer;
   dupSlots: array of Integer;
-  dupSize, slot, probe, dupAt, ocN: Integer;
+  dupSize, slot, probe, dupAt, ocN, ocOld: Integer;
   hMix: QWord;
   oc: TPkOrdCache;
   aiVal: Int64;
@@ -18157,6 +18197,7 @@ begin
             end;
         if pkMono then
         begin
+          ocOld := oc.Count;
           ocNeed := oc.Count + nrows;
           if ocNeed > Length(oc.Keys) then
           begin
@@ -18181,6 +18222,8 @@ begin
             Inc(oc.Count);
           end;
           Inc(oc.AliveCount, nrows);
+          if (not oc.NeedHints) or (oc.HintFrom > ocOld) then
+            oc.HintFrom := ocOld;
           oc.NeedHints := True;
         end
         else
@@ -18198,6 +18241,8 @@ begin
               SetLength(oc.HintDir, 0);
               oc.Count := 0;
               oc.AliveCount := 0;
+              oc.NeedHints := False;
+              oc.HintFrom := 0;
               Break;
             end;
             if oc.Count >= Length(oc.Keys) then
@@ -18211,6 +18256,7 @@ begin
               SetLength(oc.HintSlot, ocN);
               SetLength(oc.HintDir, ocN);
             end;
+            ocOld := oc.Count;
             oc.Keys[oc.Count] := pkVals[ri];
             oc.Hashes[oc.Count] := keys[ri];
             oc.Alive[oc.Count] := True;
@@ -18219,6 +18265,8 @@ begin
             oc.HintDir[oc.Count] := 0;
             Inc(oc.Count);
             Inc(oc.AliveCount);
+            if (not oc.NeedHints) or (oc.HintFrom > ocOld) then
+              oc.HintFrom := ocOld;
             oc.NeedHints := True;
           end;
         end;
