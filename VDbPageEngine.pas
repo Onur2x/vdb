@@ -1334,8 +1334,14 @@ begin
   if FWal.HasContent then
   begin
     FWal.Recover(ApplyRecoveredView, st, 0, 0, False);
-    if st.Commits > 0 then
-      FStore.SetLSN(FWal.WrittenLsn);
+    { SKILL29: FWrittenLsn fsync hatasindan sonra bilerek geri cekilmez
+      (eszamanli bekleyen AwaitDurable erken cikmasin). Ama burada uygulanan
+      gorunumun LSN'i GERCEKTEN uygulanan commit'lerin en buyugudur; WrittenLsn
+      yazilmamis/geri kirpilmis bir commit'i gosterirse Store.LSN ve disk
+      sayfalari 203 ile damgalanip meta 202'de kalir; yeniden acilista
+      EVdbPageStale (disk LSN > gorunum LSN) olusur (olculen: WSL S29-4). }
+    if (st.Commits > 0) and (st.AppliedLsn > FStore.LSN) then
+      FStore.SetLSN(st.AppliedLsn);
   end;
   FStore.SetViewLsn(FStore.LSN);
   { 3) Heap dizini bellekte eski (hayalet) satirlari tasiyordu; durabil

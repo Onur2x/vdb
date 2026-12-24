@@ -5770,7 +5770,13 @@ begin
   FStructDirty := False;
   FFreshPage := 0;
   { Yapisal alanlar (sayfa sayisi/freelist/LSN) diskteki durabil meta
-    sayfadan gelir. }
+    sayfadan gelir. SKILL29: FLSN once sifirlanir; LoadMeta monoton kurali
+    diskLsn < FLSN oldugunda disk degerlerini (ve LSN'i) benimsemez. Basarisiz
+    commit'in LSN'i (or. 203) burada birakilirsa WAL kurtarmasinda tahliye
+    edilen imajlara/pending kopyalarina 203 damgasi vurulur, disk sayfalari
+    203 olurken meta 202'de kalir ve yeniden acilista EVdbPageStale olusur
+    (olculen: WSL S29-4). Durable tabana donus icin LSN de diskten alinir. }
+  FLSN := 0;
   LoadMeta;
   FMetaDirty := False;
   FStructDirty := False;

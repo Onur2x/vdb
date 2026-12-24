@@ -403,6 +403,9 @@ build_gate decimal_numeric "$ROOT/tests/decimal_numeric/decimal_numeric.lpr"
 # yuklenir; iki motorun 13 kontrol toplami karsilastirilir. Python sqlite3
 # (stdlib) yoksa kapi 77 ile SKIP verir ve PASS sayilmaz.
 build_gate bench_scale "$ROOT/tests/bench_scale/bench_scale.lpr"
+# SKILL29 §8: 1M olcek + ariza enjeksiyonu yeni kapilari.
+build_gate s29_scale    "$ROOT/tests/s29_scale_durability/s29_scale.lpr"
+build_gate s29_faults   "$ROOT/tests/s29_faults/s29_faults.lpr"
 
 # SKILL17: gercek PostgreSQL istemci matrisi (psql, libpq, psycopg, JDBC,
 # Npgsql) + saf Python protokol bacagi. Makinede GERCEK istemci yoksa kapi
@@ -603,6 +606,10 @@ if [ -n "${VDB_USER_SSL_DLL:-}" ] || [ -z "$EXE" ]; then
 else
   run_gate repl_tls "$WORK/repl_tls" repl_tls
 fi
+
+# SKILL29 §8: yeni 1M olcek/dayaniklilik ve ariza/yaris kapilari.
+run_gate s29_scale "$WORK/s29_scale" s29_scale
+run_gate s29_faults "$WORK/s29_faults" s29_faults
 
 echo "---"
 echo "KOSAN KAPI: $RUN"

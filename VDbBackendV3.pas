@@ -6527,9 +6527,12 @@ begin
     s.StartStoreGenOk := FEng.Store.TryReadGen(s.StartStoreGen);
     { SKILL9 (Fix 9o): rezervasyon BEGIN'de alinabildiyse islem boyunca
       bizde kalir; alinamadiysa COMMIT aninda bloklayarak alinir. Iyimser
-      mod ve before-image yolu KULLANILMAZ. }
+      mod KULLANILMAZ. SKILL29: rezervasyon BEGIN'de alinamadiysa (baska
+      yazar etkin) bu kume icin before-image ZORUNLUDUR; aksi halde baska
+      surecin ayni PK'yi commit etmesi COMMIT'te gorulmez ve sessizce
+      ezilir (olculen: ayni PK yarisinda 4/4 basarili, tek satir). }
     s.Optimistic := False;
-    s.NeedBefore := False;
+    s.NeedBefore := not gotReserve;
     s.Reserved := gotReserve;
     FSets.AddOrSetValue(sid, s);
     { P-22: onbellek - sonraki OwnSet/GetBatchOpen cagrilari kilitsiz.
