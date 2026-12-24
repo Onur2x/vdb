@@ -932,6 +932,13 @@ type
       oldKeys: TDictionary<string, string>;
       var ATook: Boolean);
     procedure ApplyDeleteOpsToDisk(Holder: TDixHolder; ops: TList<TIdxOp>);
+    { SKILL29: basit tek kolonlu INT indeksler icin PK araligi silmeyi
+      bekleyen islem listesi olusturmadan dogrudan disk agacina uygular. }
+    procedure RetireIdxSkipLocked(const k: Int64);
+    function CanDirectIdxRangeDelete(const T: TTableDef;
+      ACount: Integer): Boolean;
+    procedure ApplyDirectIdxRangeDelete(const T: TTableDef;
+      ALoP, AHiP: Int64);
     procedure SortDixEntries(var A: TVDbDixEntries; ACmp: TDixCmpAdapter);
     procedure RebuildDiskIdxBulk(const k: Int64; Holder: TDixHolder;
       AStamp: Int64);
@@ -978,6 +985,8 @@ type
       islemler IdxDelRow ile ayni sirada FIdxOps'a eklenir (undo korunur). }
     procedure IdxDelRowsBatch(const T: TTableDef; const Pks: TStrArray;
       const Rows: TStrMatrix);
+    procedure IdxDelRowsKeyedBatch(const T: TTableDef; const Pks: TStrArray;
+      const IdxKeys: array of TStrArray);
     procedure IdxDelRowLocked(const T: TTableDef; const Vals: TStrArray;
       const Pk: string; const OnlyPos: Integer);
     // P-65: bu tabloda IdxAddRow'yi gereken is var mi? (T.Idx dolu veya
@@ -1607,20 +1616,6 @@ uses
   VDbMM, // P-110: ozel bellek yoneticisi (initialization'da kurulur)
   VDbSync, VDbParallel, VDbDecimal;
 
-
-{$IFDEF APPLPROF}
-var
-  GFDQpf: Int64 = 0;
-procedure FDQpc(var lp: Int64); stdcall; external 'kernel32' name 'QueryPerformanceCounter';
-function FDQpfFn(var lp: Int64): LongBool; stdcall; external 'kernel32' name 'QueryPerformanceFrequency';
-function FDNowUs: Int64;
-var c: Int64;
-begin
-  if GFDQpf = 0 then FDQpfFn(GFDQpf);
-  FDQpc(c);
-  Result := (c * 1000000) div GFDQpf;
-end;
-{$ENDIF}
 
 type
   { SKILL9 (Fix 9by): backend basina yasayan ertelenen-kisit kancasi.
@@ -6301,6 +6296,48 @@ begin
   Result := True;
 end;
 
+function VDbDecodeRawIntColsP(B: PByte; Len: Integer;
+  const Need: array of Boolean; out TableId: Word;
+  var ColVals: array of Int64): Boolean;
+// SKILL29: yalniz gerekli INT kolonlarini string uretmeden Int64'e cozer.
+// Gerekli kolonda NULL/INT disi tip veya satir bicimi uyusmazligi -> False
+// (cagiran genel cozucu yoluna duser).
+var
+  H: TVdbRowHdr;
+  p, cc, i: Integer;
+  ct: Byte;
+  vl: LongInt;
+  iv: Int64;
+begin
+  Result := False;
+  if B = nil then Exit;
+  if not VdbRowHdrOf(B, Len, H) then Exit;
+  TableId := H.TableId;
+  cc := H.ColCount;
+  if cc <> Length(Need) then Exit;
+  p := H.ColOff;
+  for i := 0 to cc - 1 do
+  begin
+    if p >= Len then Exit;
+    ct := B[p]; Inc(p);
+    if not VdbRowColLen(B, Len, p, H.Ext, vl) then Exit;
+    if vl = -1 then
+    begin
+      if Need[i] then Exit;
+      Continue;
+    end;
+    if (vl < 0) or (p + vl > Len) then Exit;
+    if Need[i] then
+    begin
+      if ct <> VCT_INT then Exit;
+      if not VDbIntFromPayload(@B[p], vl, iv) then Exit;
+      ColVals[i] := iv;
+    end;
+    Inc(p, vl);
+  end;
+  Result := True;
+end;
+
 function VDbDecodeRawRowSelP(B: PByte; Len: Integer;
   const Need: array of Boolean; out TableId: Word; out Pk: string;
   out Vals: TStrArray): Boolean;
@@ -10806,6 +10843,198 @@ begin
   end;
 end;
 
+procedure TVTableDb.IdxDelRowsKeyedBatch(const T: TTableDef; const Pks: TStrArray;
+  const IdxKeys: array of TStrArray);
+// SKILL29: basit tek-kolonlu (ifade/kosul/Incl yok) indeksler icin anahtar
+// metinleri cagiranda onceden uretilmis toplu silme. Genel IdxDelRowsBatch
+// ile ayni sozluk/kirlilik/undo davranisi; satir matrisi cozulmez.
+var
+  i, j: Integer;
+  pkK: Int64;
+  l: TList<TIdxOp>;
+  op: TIdxOp;
+  m: TDictionary<string, string>;
+  key, s, pk: string;
+  added: Boolean;
+begin
+  if Length(Pks) = 0 then Exit;
+  FIdxCs.Enter;
+  try
+    if FPkIdx.ContainsKey(T.TableId) then
+    begin
+      FPkIdxDirty.AddOrSetValue(T.TableId, True);
+      if (T.PkIndex >= 0) and (T.PkIndex <= High(T.Cols)) then
+      begin
+        pkK := IdxKey(T.TableId, T.PkIndex);
+        if FSkipIdx.ContainsKey(pkK) then
+        begin
+          if not FIdxOps.TryGetValue(pkK, l) then
+          begin
+            l := TList<TIdxOp>.Create;
+            FIdxOps.AddOrSetValue(pkK, l);
+          end;
+          for i := 0 to High(Pks) do
+          begin
+            op.Key := Pks[i];
+            op.Pk := Pks[i];
+            op.Cov := '';
+            op.IsDel := True;
+            l.Add(op);
+          end;
+          FIdxCtype.AddOrSetValue(pkK, T.Cols[T.PkIndex].Ctype);
+          AddDirty(pkK);
+        end;
+      end;
+    end;
+
+    for j := 0 to High(T.Idx) do
+    begin
+      if j > High(IdxKeys) then Break;
+      key := '';
+      l := nil;
+      added := False;
+      m := nil;
+      FIdxUniq.TryGetValue(IdxKeyPos(T, j), m);
+      for i := 0 to High(Pks) do
+      begin
+        key := IdxKeys[j][i];
+        pk := Pks[i];
+        if l = nil then
+        begin
+          if not FIdxOps.TryGetValue(IdxKeyPos(T, j), l) then
+          begin
+            l := TList<TIdxOp>.Create;
+            FIdxOps.AddOrSetValue(IdxKeyPos(T, j), l);
+          end;
+          FIdxCtype.AddOrSetValue(IdxKeyPos(T, j),
+            T.Cols[T.Idx[j].Col].Ctype);
+        end;
+        op.Key := key;
+        op.Pk := pk;
+        op.Cov := '';
+        op.IsDel := True;
+        l.Add(op);
+        if (m <> nil) and m.TryGetValue(key, s) and (s = pk) then
+        begin
+          IdxUndoAdd(2, IdxKeyPos(T, j), key, '', '', s, True);
+          m.Remove(key);
+        end;
+        added := True;
+      end;
+      if added then
+        AddDirty(IdxKeyPos(T, j));
+    end;
+  finally
+    FIdxCs.Leave;
+  end;
+end;
+
+procedure TVTableDb.RetireIdxSkipLocked(const k: Int64);
+const
+  SKIP_RETIRE_MAX = 4;
+var
+  sk, oldSkip: TIdxSkip;
+begin
+  if FSkipIdx.TryGetValue(k, sk) then
+  begin
+    FSkipIdx.Remove(k);
+    if FRetiredSkips.Count >= SKIP_RETIRE_MAX then
+    begin
+      oldSkip := FRetiredSkips[0];
+      FRetiredSkips.Delete(0);
+      oldSkip._Release;
+    end;
+    FRetiredSkips.Add(sk);
+    sk := nil;
+    if (FKvB <> nil) and FKvB.InBatch then
+      IdxUndoInvalidate;
+  end;
+end;
+
+function TVTableDb.CanDirectIdxRangeDelete(const T: TTableDef;
+  ACount: Integer): Boolean;
+var
+  j: Integer;
+  k, pkK: Int64;
+  dh: TDixHolder;
+begin
+  Result := False;
+  if ACount < 256 then Exit;
+  FIdxCs.Enter;
+  try
+    if Length(FIdxPersistPending) > 0 then Exit;
+    for j := 0 to High(T.Idx) do
+    begin
+      if T.Idx[j].Invalid then Exit;
+      k := IdxKeyPos(T, j);
+      if FIdxUniq.ContainsKey(k) then Exit;
+      if FIdxOps.ContainsKey(k) then Exit;
+      if FIdxDirty.IndexOf(k) >= 0 then Exit;
+      if FDiskIdx.TryGetValue(k, dh) then
+        if (dh.BulkOps <> nil) or (dh.BulkList <> nil) then Exit;
+    end;
+    if FPkIdx.ContainsKey(T.TableId) and (T.PkIndex >= 0) and
+       (T.PkIndex <= High(T.Cols)) then
+    begin
+      pkK := IdxKey(T.TableId, T.PkIndex);
+      if FIdxOps.ContainsKey(pkK) then Exit;
+      if FIdxDirty.IndexOf(pkK) >= 0 then Exit;
+      if FDiskIdx.TryGetValue(pkK, dh) then
+        if (dh.BulkOps <> nil) or (dh.BulkList <> nil) then Exit;
+    end;
+    Result := True;
+  finally
+    FIdxCs.Leave;
+  end;
+end;
+
+procedure TVTableDb.ApplyDirectIdxRangeDelete(const T: TTableDef;
+  ALoP, AHiP: Int64);
+var
+  j: Integer;
+  k, pkK: Int64;
+  dh: TDixHolder;
+  hadPk, hasPkKey: Boolean;
+begin
+  hasPkKey := False;
+  pkK := 0;
+  FIdxCs.Enter;
+  try
+    hadPk := FPkIdx.ContainsKey(T.TableId);
+    for j := 0 to High(T.Idx) do
+    begin
+      k := IdxKeyPos(T, j);
+      RetireIdxSkipLocked(k);
+      FMemIdx.Remove(k);
+      if (FKvB <> nil) and FKvB.InBatch then IdxUndoInvalidate;
+      if FDiskIdx.TryGetValue(k, dh) then
+      begin
+        dh.Lock.Enter;
+        try
+          dh.Tree.DeleteByPkRange(ALoP, AHiP);
+          dh.Mutated := True;
+        finally
+          dh.Lock.Leave;
+        end;
+      end;
+    end;
+    if hadPk and (T.PkIndex >= 0) and (T.PkIndex <= High(T.Cols)) then
+    begin
+      pkK := IdxKey(T.TableId, T.PkIndex);
+      hasPkKey := True;
+      RetireIdxSkipLocked(pkK);
+      FMemIdx.Remove(pkK);
+      if (FKvB <> nil) and FKvB.InBatch then IdxUndoInvalidate;
+    end;
+  finally
+    FIdxCs.Leave;
+  end;
+  for j := 0 to High(T.Idx) do
+    NoteMemIdxStamp(IdxKeyPos(T, j));
+  if hasPkKey then
+    NoteMemIdxStamp(pkK);
+end;
+
 procedure TVTableDb.IdxDelRowsBatch(const T: TTableDef; const Pks: TStrArray;
   const Rows: TStrMatrix);
 // SKILL28 P1: toplu silmede indeks basina dongu disina cikarilir; sozluk
@@ -11397,9 +11626,15 @@ var
   pks: TStrArray;
   pkStr: string;
   tid: Word;
-  selOk: Boolean;
+  selOk, simpleIdx, directIdx: Boolean;
   need: array of Boolean;
-  ii, jj: Integer;
+  ii, jj, kk, cidx: Integer;
+  idxCols: array of Integer;
+  colVals: array of Int64;
+  idxKeys: array of TStrArray;
+  intCache: array[0..1023] of string;
+  ivKey: Int64;
+  cached: Boolean;
 begin
   Result := False;
   ADeleted := 0;
@@ -11480,20 +11715,23 @@ begin
       end;
   end;
   hasIdx := Length(t.Idx) > 0;
+  directIdx := False;
   if hasIdx then
   begin
     { SKILL27 P3: ikincil indeks anahtarlarini hesaplamak icin eski satir
       yukleri silmeden ONCE okunur; basarisizlik hizli yoldan cikar. }
-    SetLength(rows, m);
-    SetLength(pks, m);
     selOk := True;
     SetLength(need, Length(t.Cols));
+    simpleIdx := hinted and Supports(FKvB, IVdbBatchDml, bd);
+    SetLength(idxCols, Length(t.Idx));
     for jj := 0 to High(t.Idx) do
     begin
+      idxCols[jj] := -1;
       if (t.Idx[jj].ExprText <> '') or (t.Idx[jj].Predicate <> '') or
          (Length(t.Idx[jj].Incl) > 0) then
       begin
         selOk := False;
+        simpleIdx := False;
         Break;
       end;
       if Length(t.Idx[jj].Cols) = 0 then
@@ -11503,50 +11741,112 @@ begin
         else selOk := False;
       end
       else
+      begin
+        if Length(t.Idx[jj].Cols) <> 1 then simpleIdx := False;
         for ii in t.Idx[jj].Cols do
           if (ii >= 0) and (ii < Length(need)) then need[ii] := True
           else selOk := False;
+      end;
+      if selOk then
+      begin
+        if Length(t.Idx[jj].Cols) = 0 then idxCols[jj] := t.Idx[jj].Col
+        else
+        begin
+          if Length(t.Idx[jj].Cols) = 1 then
+            idxCols[jj] := t.Idx[jj].Cols[0];
+        end;
+        if (idxCols[jj] < 0) or (idxCols[jj] > High(t.Cols)) or
+           (t.Cols[idxCols[jj]].Ctype <> VCT_INT) then simpleIdx := False;
+      end;
       if not selOk then Break;
     end;
-    if Supports(FKvB, IVdbBatchDml, bd) then
+    { SKILL29: basit tek kolonlu INT indekslerde ve silinen PK kumesi tam
+      bir araliksa satirlari cozup islem nesneleri uretmeden dogrudan disk
+      agacina PK araligi silmesi uygulanir. Once tum indeksler icin guvenlik
+      kosullari kontrol edilir; uymayan varsa eski yol kullanilir. }
+    if simpleIdx and selOk and hinted and (m >= 256) and
+       (vals[m - 1] >= vals[0]) and
+       (QWord(vals[m - 1]) - QWord(vals[0]) + 1 = QWord(m)) then
+      directIdx := CanDirectIdxRangeDelete(t, m);
+    if not directIdx then
     begin
-      SetLength(roffs, m);
-      SetLength(rlens, m);
-      SetLength(gpHint, m);
-      SetLength(gsHint, m);
-      rawBuf := nil;
-            bd.BatchGetFlat(keys, rawBuf, roffs, rlens, gpHint, gsHint);
-            for j := 0 to m - 1 do
+      SetLength(rows, m);
+      SetLength(pks, m);
+      if Supports(FKvB, IVdbBatchDml, bd) then
       begin
-        if (rlens[j] <= 0) or (roffs[j] < 0) or
-           (roffs[j] + rlens[j] > Length(rawBuf)) then Exit(False);
-        if selOk then
+        SetLength(roffs, m);
+        SetLength(rlens, m);
+        SetLength(gpHint, m);
+        SetLength(gsHint, m);
+        rawBuf := nil;
+        bd.BatchGetFlat(keys, rawBuf, roffs, rlens, gpHint, gsHint);
+        if simpleIdx and selOk then
         begin
-          if not VDbDecodeRawRowSelP(@rawBuf[roffs[j]], rlens[j], need,
-            tid, pkStr, rows[j]) then Exit(False);
+          SetLength(colVals, Length(t.Cols));
+          SetLength(idxKeys, Length(t.Idx));
+          for kk := 0 to High(t.Idx) do
+            SetLength(idxKeys[kk], m);
+          for j := 0 to m - 1 do
+          begin
+            if (rlens[j] <= 0) or (roffs[j] < 0) or
+               (roffs[j] + rlens[j] > Length(rawBuf)) then Exit(False);
+            if not VDbDecodeRawIntColsP(@rawBuf[roffs[j]], rlens[j], need,
+              tid, colVals) then Exit(False);
+            if tid <> t.TableId then Exit(False);
+            pks[j] := IntToStr(vals[j]);
+            for kk := 0 to High(t.Idx) do
+            begin
+              ivKey := colVals[idxCols[kk]];
+              if ivKey = vals[j] then
+                idxKeys[kk][j] := pks[j]
+              else
+              begin
+                cached := (ivKey >= 0) and (ivKey < 1024);
+                if cached then
+                begin
+                  if intCache[Integer(ivKey)] = '' then
+                    intCache[Integer(ivKey)] := IntToStr(ivKey);
+                  idxKeys[kk][j] := intCache[Integer(ivKey)];
+                end
+                else
+                  idxKeys[kk][j] := IntToStr(ivKey);
+              end;
+            end;
+          end;
         end
         else
-          if not VDbDecodeRawRowP(@rawBuf[roffs[j]], rlens[j], tid,
-            pkStr, rows[j]) then Exit(False);
-        if tid <> t.TableId then Exit(False);
-        pks[j] := pkStr;
-      end;
-          end
-    else
-      for j := 0 to m - 1 do
-      begin
-        raw := nil;
-        if not FKvB.Get(keys[j], raw) then Exit(False);
-        if (Length(raw) > 0) and selOk then
+          for j := 0 to m - 1 do
+          begin
+            if (rlens[j] <= 0) or (roffs[j] < 0) or
+               (roffs[j] + rlens[j] > Length(rawBuf)) then Exit(False);
+            if selOk then
+            begin
+              if not VDbDecodeRawRowSelP(@rawBuf[roffs[j]], rlens[j], need,
+                tid, pkStr, rows[j]) then Exit(False);
+            end
+            else
+              if not VDbDecodeRawRowP(@rawBuf[roffs[j]], rlens[j], tid,
+                pkStr, rows[j]) then Exit(False);
+            if tid <> t.TableId then Exit(False);
+            pks[j] := pkStr;
+          end;
+      end
+      else
+        for j := 0 to m - 1 do
         begin
-          if not VDbDecodeRawRowSelP(@raw[0], Length(raw), need, tid,
-            pkStr, rows[j]) then Exit(False);
-        end
-        else if (Length(raw) <= 0) or not VDbDecodeRawRowP(@raw[0],
-          Length(raw), tid, pkStr, rows[j]) then Exit(False);
-        if tid <> t.TableId then Exit(False);
-        pks[j] := pkStr;
-      end;
+          raw := nil;
+          if not FKvB.Get(keys[j], raw) then Exit(False);
+          if (Length(raw) > 0) and selOk then
+          begin
+            if not VDbDecodeRawRowSelP(@raw[0], Length(raw), need, tid,
+              pkStr, rows[j]) then Exit(False);
+          end
+          else if (Length(raw) <= 0) or not VDbDecodeRawRowP(@raw[0],
+            Length(raw), tid, pkStr, rows[j]) then Exit(False);
+          if tid <> t.TableId then Exit(False);
+          pks[j] := pkStr;
+        end;
+    end;
   end;
   FIdxCs.Enter;
   try
@@ -11559,12 +11859,17 @@ begin
   if hinted then
   begin
     CheckRangeWritableInt(t.Name, vals, 0, m);
-        bdh.BatchDeleteExistingKeysHinted(keys, hintPages, hintSlots, hintDirs,
+    bdh.BatchDeleteExistingKeysHinted(keys, hintPages, hintSlots, hintDirs,
       delCnt);
-        if hasIdx then
+    if hasIdx then
     begin
-      IdxDelRowsBatch(t, pks, rows);
-          end
+      if directIdx then
+        ApplyDirectIdxRangeDelete(t, vals[0], vals[m - 1])
+      else if simpleIdx and selOk and (Length(idxKeys) = Length(t.Idx)) then
+        IdxDelRowsKeyedBatch(t, pks, idxKeys)
+      else
+        IdxDelRowsBatch(t, pks, rows);
+    end
     else if hadPkIdx then
       for j := 0 to m - 1 do
         IdxDelRow(t, nil, IntToStr(vals[j]), -1);
@@ -11808,30 +12113,69 @@ type
   end;
   PP1PkCollect = ^TP1PkCollect;
 
-function P1PkVisit(Data: Pointer; const E: TVDbSkipEntry): Boolean;
+procedure InitPkCollect(var st: TP1PkCollect; const c: TPkOrdCache; ACap: Integer);
+begin
+  st.Cache := c;
+  st.Dense := (c.Count > 0) and
+    (QWord(c.Keys[c.Count - 1] - c.Keys[0]) = QWord(c.Count - 1));
+  st.PkBase := c.Keys[0];
+  st.Count := 0;
+  st.Failed := False;
+  SetLength(st.Keys, ACap);
+  SetLength(st.HintPages, ACap);
+  SetLength(st.HintSlots, ACap);
+end;
+
+function P1PkValueVisit(Data: Pointer; const PkV: string): Boolean;
 var
   st: PP1PkCollect;
-  c: TPkOrdCache;
+  c: ^TPkOrdCache;
   iv: Int64;
-  lo, hi, mid, pos: Integer;
+  lo, hi, mid, pos, newCap: Integer;
+  s: string;
+  k, sl: Integer;
+  uq: QWord;
 begin
   Result := False;
   st := PP1PkCollect(Data);
-  c := st^.Cache;
-  if not VDbParseInt(E.Value, iv) then
+  { Yerel kayit kopyasi (yol gostericileri) her ziyarette refcount
+    islemi yapiyordu; dogrudan onbellek alanini oku. }
+  c := @st^.Cache;
+  { Hizli tam-sayi cozumu: indeks degerleri en cok 18 haneli pozitif
+    ondalik PK metinleridir; genel cozucu yedek kalir. }
+  s := PkV;
+  sl := Length(s);
+  if (sl > 0) and (sl <= 18) and (s[1] in ['0'..'9']) then
+  begin
+    uq := 0;
+    k := 1;
+    while (k <= sl) and (s[k] in ['0'..'9']) do
+    begin
+      uq := uq * 10 + QWord(Ord(s[k]) - 48);
+      Inc(k);
+    end;
+    if k > sl then
+      iv := Int64(uq)
+    else if not VDbParseInt(s, iv) then
+    begin
+      st^.Failed := True;
+      Exit;
+    end;
+  end
+  else if not VDbParseInt(s, iv) then
   begin
     st^.Failed := True;
     Exit;
   end;
   if st^.Dense then
   begin
-    if (iv < st^.PkBase) or (QWord(iv - st^.PkBase) >= QWord(c.Count)) then
+    if (iv < st^.PkBase) or (QWord(iv - st^.PkBase) >= QWord(c^.Count)) then
     begin
       st^.Failed := True;
       Exit;
     end;
     pos := Integer(iv - st^.PkBase);
-    if (c.Keys[pos] <> iv) or (not c.Alive[pos]) then
+    if (c^.Keys[pos] <> iv) or (not c^.Alive[pos]) then
     begin
       st^.Failed := True;
       Exit;
@@ -11840,14 +12184,14 @@ begin
   else
   begin
     lo := 0;
-    hi := c.Count;
+    hi := c^.Count;
     while lo < hi do
     begin
       mid := (lo + hi) shr 1;
-      if c.Keys[mid] < iv then lo := mid + 1 else hi := mid;
+      if c^.Keys[mid] < iv then lo := mid + 1 else hi := mid;
     end;
     pos := lo;
-    if (pos >= c.Count) or (c.Keys[pos] <> iv) or (not c.Alive[pos]) then
+    if (pos >= c^.Count) or (c^.Keys[pos] <> iv) or (not c^.Alive[pos]) then
     begin
       st^.Failed := True;
       Exit;
@@ -11855,14 +12199,18 @@ begin
   end;
   if st^.Count >= Length(st^.Keys) then
   begin
-    st^.Failed := True;
-    Exit;
+    { Disk kaynaginda aralik uzunlugu onceden bilinmez; dizi büyür. }
+    newCap := Length(st^.Keys);
+    if newCap < 64 then newCap := 64 else newCap := newCap * 2;
+    SetLength(st^.Keys, newCap);
+    SetLength(st^.HintPages, newCap);
+    SetLength(st^.HintSlots, newCap);
   end;
-  st^.Keys[st^.Count] := c.Hashes[pos];
-  if (Length(c.HintPage) > pos) and (Length(c.HintSlot) > pos) then
+  st^.Keys[st^.Count] := c^.Hashes[pos];
+  if (Length(c^.HintPage) > pos) and (Length(c^.HintSlot) > pos) then
   begin
-    st^.HintPages[st^.Count] := c.HintPage[pos];
-    st^.HintSlots[st^.Count] := c.HintSlot[pos];
+    st^.HintPages[st^.Count] := c^.HintPage[pos];
+    st^.HintSlots[st^.Count] := c^.HintSlot[pos];
   end
   else
   begin
@@ -11871,6 +12219,16 @@ begin
   end;
   Inc(st^.Count);
   Result := True;
+end;
+
+function P1PkVisit(Data: Pointer; const E: TVDbSkipEntry): Boolean;
+begin
+  Result := P1PkValueVisit(Data, E.Value);
+end;
+
+function P1PkVisitDix(Data: Pointer; const E: TVDbDixEntry): Boolean;
+begin
+  Result := P1PkValueVisit(Data, E.Val);
 end;
 
 function TVTableDb.FastUpdateByIndexRange(const Table: string; PredCol: Integer;
@@ -11887,7 +12245,7 @@ var
   hintSlots: array of Integer;
   i, j, n, lo, hi, mid, pos, updCnt: Integer;
   iv: Int64;
-  opS, pv, loVal, hiVal: string;
+  opS, pv, loVal, hiVal, lk, hk: string;
   hasLo, hasHi, loInc, hiInc: Boolean;
   st: TP1PkCollect;
   ok: Boolean;
@@ -11932,35 +12290,35 @@ begin
      (PredOp <> '<') and (PredOp <> '<=') then Exit;
   opS := PredOp;
   pv := IntToStr(PredVal);
+  if opS = '=' then
+  begin
+    loVal := pv; hiVal := pv;
+    hasLo := True; hasHi := True; loInc := True; hiInc := True;
+  end
+  else if opS = '>' then
+  begin
+    loVal := pv; hiVal := '';
+    hasLo := True; hasHi := False; loInc := False; hiInc := True;
+  end
+  else if opS = '>=' then
+  begin
+    loVal := pv; hiVal := '';
+    hasLo := True; hasHi := False; loInc := True; hiInc := True;
+  end
+  else if opS = '<' then
+  begin
+    loVal := ''; hiVal := pv;
+    hasLo := False; hasHi := True; loInc := True; hiInc := False;
+  end
+  else
+  begin
+    loVal := ''; hiVal := pv;
+    hasLo := False; hasHi := True; loInc := True; hiInc := True;
+  end;
   if src.Skip <> nil then
   begin
     { SKILL28 P1: skiplist araligini ara TIdxEntries kopyasi olmadan
       gez; yalniz PK'yi parse edip ordinal onbellekte konumu bul. }
-    if opS = '=' then
-    begin
-      loVal := pv; hiVal := pv;
-      hasLo := True; hasHi := True; loInc := True; hiInc := True;
-    end
-    else if opS = '>' then
-    begin
-      loVal := pv; hiVal := '';
-      hasLo := True; hasHi := False; loInc := False; hiInc := True;
-    end
-    else if opS = '>=' then
-    begin
-      loVal := pv; hiVal := '';
-      hasLo := True; hasHi := False; loInc := True; hiInc := True;
-    end
-    else if opS = '<' then
-    begin
-      loVal := ''; hiVal := pv;
-      hasLo := False; hasHi := True; loInc := True; hiInc := False;
-    end
-    else
-    begin
-      loVal := ''; hiVal := pv;
-      hasLo := False; hasHi := True; loInc := True; hiInc := True;
-    end;
     n := src.Skip.CountBounds(loVal, hiVal, hasLo, hasHi, loInc, hiInc);
     if n <= 0 then
     begin
@@ -11968,18 +12326,37 @@ begin
       Result := True;
       Exit;
     end;
-    st.Cache := c;
-    st.Dense := (c.Count > 0) and
-      (QWord(c.Keys[c.Count - 1] - c.Keys[0]) = QWord(c.Count - 1));
-    st.PkBase := c.Keys[0];
-    st.Count := 0;
-    st.Failed := False;
-    SetLength(st.Keys, n);
-    SetLength(st.HintPages, n);
-    SetLength(st.HintSlots, n);
+    InitPkCollect(st, c, n);
     if src.Skip.CollectRangeVisit(loVal, hiVal, hasLo, hasHi, loInc, hiInc,
       @st, @P1PkVisit) <> n then Exit;
     if st.Failed or (st.Count <> n) then Exit;
+    keys := st.Keys;
+    hintPages := st.HintPages;
+    hintSlots := st.HintSlots;
+  end
+  else if src.Disk <> nil then
+  begin
+    { SKILL29: disk agaci araligini TIdxEntries dizisine kopyalamadan
+      dogrudan gez; her PK ordinal onbellekte O(1)/ikili aramayla cozulur. }
+    InitPkCollect(st, c, 0);
+    IdxDiskBounds(src, loVal, hiVal, hasLo, hasHi, loInc, hiInc, lk, hk);
+    IdxDiskEnter(src);
+    try
+      n := src.Disk.CollectRangeVisit(lk, hk, hasLo, hasHi, loInc, hiInc,
+        @st, @P1PkVisitDix);
+    finally
+      IdxDiskLeave(src);
+    end;
+    if n <= 0 then
+    begin
+      AUpdated := 0;
+      Result := True;
+      Exit;
+    end;
+    if st.Failed or (st.Count <> n) then Exit;
+    SetLength(st.Keys, n);
+    SetLength(st.HintPages, n);
+    SetLength(st.HintSlots, n);
     keys := st.Keys;
     hintPages := st.HintPages;
     hintSlots := st.HintSlots;
@@ -15433,6 +15810,8 @@ var
   D: TVDbDixEntries;
   i: Integer;
   removed: Integer;
+  pkV, loP, hiP: Int64;
+  spanOk: Boolean;
 begin
   if Holder.BulkOps <> nil then
   begin
@@ -15444,6 +15823,45 @@ begin
     end;
     Holder.Mutated := True;
     Exit;
+  end;
+  { SKILL29: tek kolonlu INT indeksinde disk girdilerinin Val alani PK'dir.
+    Silme kumesi tam bir tamsayi PK araligiysa (ops.Count == max-min+1),
+    D kopyasi + siralama + DeleteBatch yerine yapraklari PK araligina gore
+    tek gecisde suz. Kume aralik degilse eski yol aynen calisir. }
+  if (not Holder.Cmp.C.IsMulti) and (Holder.Cmp.C.Ctype = VCT_INT) and
+     (ops.Count >= 512) then
+  begin
+    spanOk := True;
+    loP := 0; hiP := 0;
+    for i := 0 to ops.Count - 1 do
+    begin
+      if not VDbParseInt(ops[i].Pk, pkV) then
+      begin
+        spanOk := False;
+        Break;
+      end;
+      if i = 0 then
+      begin
+        loP := pkV; hiP := pkV;
+      end
+      else
+      begin
+        if pkV < loP then loP := pkV;
+        if pkV > hiP then hiP := pkV;
+      end;
+    end;
+    if spanOk and (hiP >= loP) and
+       (QWord(hiP) - QWord(loP) + 1 = QWord(ops.Count)) then
+    begin
+      Holder.Lock.Enter;
+      try
+        removed := Holder.Tree.DeleteByPkRange(loP, hiP);
+        Holder.Mutated := True;
+      finally
+        Holder.Lock.Leave;
+      end;
+      Exit;
+    end;
   end;
   SetLength(D, ops.Count);
   for i := 0 to ops.Count - 1 do

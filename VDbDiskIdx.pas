@@ -70,6 +70,7 @@ type
     Cov: string;
   end;
   TVDbDixEntries = array of TVDbDixEntry;
+  TVDbDixVisitFunc = function(Data: Pointer; const E: TVDbDixEntry): Boolean;
 
   TDixSep = record
     { Ayirici = sag alt agacin ILK girisinin TAM anahtari (Key + Val).
@@ -192,6 +193,10 @@ type
       DL, DR: Integer; AIsRoot: Boolean; out AOutNo: LongWord;
       out AEmptied, AMinChanged: Boolean;
       out AMinKey, AMinVal: string): Integer;
+    function DeletePkRangeNode(ANo: LongWord; ALo, AHi: Int64;
+      AIsRoot: Boolean; out AOutNo: LongWord;
+      out AEmptied, AMinChanged: Boolean;
+      out AMinKey, AMinVal: string): Integer;
   public
     class function TryOpen(const AFileName: string; ACmp: TVDbDixCmp; AReadOnly: Boolean;
       out ATree: TVDbDiskIdx; out AReason: string): Boolean;
@@ -201,8 +206,11 @@ type
     function Insert(const AKey, AVal, ACov: string): Boolean;
     function Remove(const AKey, AVal: string): Boolean;
     function DeleteBatch(const D: TVDbDixEntries): Integer;
+    function DeleteByPkRange(ALo, AHi: Int64): Integer;
     function CollectRange(const ALo, AHi: string; AHasLo, AHasHi, ALoInc, AHiInc: Boolean;
       out AEntries: TVDbDixEntries): Integer;
+    function CollectRangeVisit(const ALo, AHi: string; AHasLo, AHasHi, ALoInc, AHiInc: Boolean;
+      Data: Pointer; Visit: TVDbDixVisitFunc): Integer;
     function CountRange(const ALo, AHi: string; AHasLo, AHasHi, ALoInc, AHiInc: Boolean): Int64;
     function All(out AEntries: TVDbDixEntries): Integer;
     function Find(const AKey, AVal: string; out ACov: string): Boolean;
@@ -2244,6 +2252,292 @@ begin
   AOutNo := StoreCOWPage(ANo, NP);
 end;
 
+function DixPkInRange(const S: string; ALo, AHi: Int64): Boolean;
+var
+  i, sl, dStart: Integer;
+  neg: Boolean;
+  q, lim: QWord;
+begin
+  Result := False;
+  sl := Length(S);
+  if sl = 0 then Exit;
+  neg := False;
+  dStart := 1;
+  if S[1] = '-' then
+  begin
+    neg := True;
+    dStart := 2;
+    if sl = 1 then Exit;
+  end;
+  if sl - dStart + 1 > 19 then Exit;
+  q := 0;
+  for i := dStart to sl do
+  begin
+    if (S[i] < '0') or (S[i] > '9') then Exit;
+    q := q * 10 + QWord(Ord(S[i]) - 48);
+  end;
+  if neg then
+  begin
+    lim := QWord(9223372036854775807) + 1;
+    if q > lim then Exit;
+    if q = lim then
+      Result := (ALo <= Low(Int64)) and (Low(Int64) <= AHi)
+    else
+      Result := (ALo <= -Int64(q)) and (-Int64(q) <= AHi);
+  end
+  else
+  begin
+    if q > QWord(High(Int64)) then Exit;
+    Result := (ALo <= Int64(q)) and (Int64(q) <= AHi);
+  end;
+end;
+
+function DixPkBytesInRange(P: PByte; Len: Integer; ALo, AHi: Int64): Boolean;
+var
+  i, dStart: Integer;
+  neg: Boolean;
+  q, lim: QWord;
+begin
+  Result := False;
+  if Len <= 0 then Exit;
+  neg := False;
+  dStart := 0;
+  if P[0] = Ord('-') then
+  begin
+    neg := True;
+    dStart := 1;
+    if Len = 1 then Exit;
+  end;
+  if Len - dStart > 19 then Exit;
+  q := 0;
+  for i := dStart to Len - 1 do
+  begin
+    if (P[i] < Ord('0')) or (P[i] > Ord('9')) then Exit;
+    q := q * 10 + QWord(P[i] - Ord('0'));
+  end;
+  if neg then
+  begin
+    lim := QWord(9223372036854775807) + 1;
+    if q > lim then Exit;
+    if q = lim then
+      Result := (ALo <= Low(Int64)) and (Low(Int64) <= AHi)
+    else
+      Result := (ALo <= -Int64(q)) and (-Int64(q) <= AHi);
+  end
+  else
+  begin
+    if q > QWord(High(Int64)) then Exit;
+    Result := (ALo <= Int64(q)) and (Int64(q) <= AHi);
+  end;
+end;
+
+function TVDbDiskIdx.DeletePkRangeNode(ANo: LongWord; ALo, AHi: Int64;
+  AIsRoot: Boolean; out AOutNo: LongWord;
+  out AEmptied, AMinChanged: Boolean; out AMinKey, AMinVal: string): Integer;
+var
+  P, NP: TDixPageBuf;
+  E: TVDbDixEntries;
+  S, newS: TDixSepArray;
+  lvl, n, i, pos, removed, childRemoved, k, dataEnd, clen: Integer;
+  lvlB: Byte;
+  newNo: LongWord;
+  childEmptied, childMinChanged: Boolean;
+  childMinKey, childMinVal: string;
+  changed, firstSet: Boolean;
+  keepOffs, keepLens: array[0..1023] of Word;
+  off, voff: Integer;
+  firstE: TVDbDixEntry;
+begin
+  Result := 0;
+  AOutNo := ANo;
+  AEmptied := False;
+  AMinChanged := False;
+  AMinKey := '';
+  AMinVal := '';
+  if ANo = 0 then Exit;
+
+  LoadBuf(ANo, P);
+  if Hd(P)^.Kind = DIX_LEAF then
+  begin
+    { SKILL29: yaprak hücrelerini cozup yeniden kodlamak yerine ham hucre
+      baytlarini PK araligina gore suz; korunanlar oldugu gibi kopyalanir. }
+    n := Hd(P)^.NKeys;
+    if n = 0 then Exit;
+    pos := 0;
+    removed := 0;
+    for i := 0 to n - 1 do
+    begin
+      off := Slt(P, i)^.Off;
+      clen := Slt(P, i)^.Len;
+      voff := off + 8 + PWord(@P[off])^;
+      if DixPkBytesInRange(@P[voff], PWord(@P[off + 2])^, ALo, AHi) then
+        Inc(removed)
+      else
+      begin
+        keepOffs[pos] := Word(off);
+        keepLens[pos] := Word(clen);
+        Inc(pos);
+      end;
+    end;
+    if removed = 0 then Exit;
+    Result := removed;
+    lvlB := Hd(P)^.Level;
+    if pos = 0 then
+    begin
+      if AIsRoot then
+      begin
+        FillChar(NP, DIX_PAGE_SIZE, 0);
+        InitPage(NP, DIX_LEAF, lvlB);
+        Hd(NP)^.NKeys := 0;
+        AOutNo := StoreCOWPage(ANo, NP);
+      end
+      else
+      begin
+        ReleasePage(ANo);
+        AOutNo := 0;
+        AEmptied := True;
+      end;
+    end
+    else
+    begin
+      FillChar(NP, DIX_PAGE_SIZE, 0);
+      InitPage(NP, DIX_LEAF, lvlB);
+      Hd(NP)^.NKeys := Word(pos);
+      dataEnd := DIX_PAGE_SIZE;
+      for i := pos - 1 downto 0 do
+      begin
+        clen := keepLens[i];
+        Dec(dataEnd, clen);
+        Move(P[keepOffs[i]], NP[dataEnd], clen);
+        Slt(NP, i)^.Off := Word(dataEnd);
+        Slt(NP, i)^.Len := Word(clen);
+      end;
+      AOutNo := StoreCOWPage(ANo, NP);
+      AMinChanged := False;
+      ReadLeafCell(P, keepOffs[0], firstE);
+      AMinKey := firstE.Key;
+      AMinVal := firstE.Val;
+    end;
+    Exit;
+  end;
+
+  DecodeInt(P, S, lvl);
+  n := Length(S);
+  if n = 0 then Exit;
+  SetLength(newS, n);
+  pos := 0;
+  removed := 0;
+  changed := False;
+  firstSet := False;
+  for i := 0 to n - 1 do
+  begin
+    childRemoved := DeletePkRangeNode(S[i].Child, ALo, AHi, False,
+      newNo, childEmptied, childMinChanged, childMinKey, childMinVal);
+    if childRemoved > 0 then
+      changed := True;
+    if childEmptied then
+    begin
+      Inc(removed, childRemoved);
+      Continue;
+    end;
+    Inc(removed, childRemoved);
+    newS[pos] := S[i];
+    newS[pos].Child := newNo;
+    if not firstSet then
+    begin
+      firstSet := True;
+      if pos = 0 then
+      begin
+        if i > 0 then
+        begin
+          AMinKey := newS[pos].Key;
+          AMinVal := newS[pos].Val;
+        end
+        else if (childRemoved > 0) and childMinChanged then
+        begin
+          AMinKey := childMinKey;
+          AMinVal := childMinVal;
+        end;
+        AMinChanged := False;
+      end;
+    end;
+    if pos = 0 then
+    begin
+      newS[pos].Key := '';
+      newS[pos].Val := '';
+    end;
+    Inc(pos);
+  end;
+
+  if not changed then Exit;
+  Result := removed;
+  if pos = 0 then
+  begin
+    if AIsRoot then
+    begin
+      ReleasePage(ANo);
+      newNo := NewPage(DIX_LEAF, 1);
+      SetLength(E, 0);
+      SetLeaf(newNo, 1, E);
+      AOutNo := newNo;
+      FHeight := 1;
+      AMinChanged := False;
+    end
+    else
+    begin
+      ReleasePage(ANo);
+      AOutNo := 0;
+      AEmptied := True;
+    end;
+    Exit;
+  end;
+  SetLength(newS, pos);
+  EncodeInt(NP, lvl, newS, pos);
+  AOutNo := StoreCOWPage(ANo, NP);
+end;
+
+function TVDbDiskIdx.DeleteByPkRange(ALo, AHi: Int64): Integer;
+var
+  outNo: LongWord;
+  emptied, minChanged: Boolean;
+  minKey, minVal: string;
+  removed, lvl, n: Integer;
+  P: TDixPageBuf;
+  S: TDixSepArray;
+  oldRoot: LongWord;
+begin
+  EnsureWritable;
+  Result := 0;
+  if (FRoot = 0) or (ALo > AHi) then Exit;
+  removed := DeletePkRangeNode(FRoot, ALo, AHi, True,
+    outNo, emptied, minChanged, minKey, minVal);
+  if removed = 0 then Exit;
+  Result := removed;
+  Dec(FNKeys, removed);
+  FModified := True;
+  if outNo <> 0 then
+    FRoot := outNo;
+  while FRoot <> 0 do
+  begin
+    LoadBuf(FRoot, P);
+    if Hd(P)^.Kind <> DIX_INTERNAL then
+      Break;
+    DecodeInt(P, S, lvl);
+    n := Length(S);
+    if n > 1 then
+      Break;
+    if n = 0 then
+      Break;
+    oldRoot := FRoot;
+    FRoot := S[0].Child;
+    ReleasePage(oldRoot);
+    Dec(FHeight);
+    if FHeight < 1 then
+      FHeight := 1;
+  end;
+  Inc(FTxnOps, removed);
+end;
+
 function TVDbDiskIdx.DeleteBatch(const D: TVDbDixEntries): Integer;
 var
   outNo: LongWord;
@@ -2319,6 +2613,33 @@ begin
   end;
   SetLength(AEntries, cnt);
   Result := cnt;
+end;
+
+function TVDbDiskIdx.CollectRangeVisit(const ALo, AHi: string; AHasLo, AHasHi,
+  ALoInc, AHiInc: Boolean; Data: Pointer; Visit: TVDbDixVisitFunc): Integer;
+var
+  Cur: TDixCursor;
+  ok: Boolean;
+  c: Integer;
+begin
+  Result := 0;
+  if AHasLo then
+    ok := CursorSeekKey(Cur, ALo, ALoInc)
+  else
+    ok := CursorFirst(Cur);
+  while ok do
+  begin
+    if AHasHi then
+    begin
+      c := FCmp.CompareKeyBound(Cur.Leaf[Cur.Pos].Key, AHi);
+      if (c > 0) or ((c = 0) and (not AHiInc)) then
+        Break;
+    end;
+    if not Visit(Data, Cur.Leaf[Cur.Pos]) then
+      Break;
+    Inc(Result);
+    ok := CursorNext(Cur);
+  end;
 end;
 
 function TVDbDiskIdx.CountRange(const ALo, AHi: string; AHasLo, AHasHi,
