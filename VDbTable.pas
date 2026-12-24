@@ -243,6 +243,9 @@ type
       BulkOld: pk -> COMMITLENMIS anahtar (silinecek girdiyi bulmak icin). }
     BulkOps: TDictionary<string, TIdxOp>;
     BulkOld: TDictionary<string, string>;
+    { S29: salt-INSERT buyuk kumede sozluk kopyasi yerine op listesi
+      dogrudan tutucuya devredilir. Tum op'lar insert; replikasyon yok. }
+    BulkList: TList<TIdxOp>;
     constructor Create(ATree: TVDbDiskIdx; ACmp: TDixCmpAdapter);
     destructor Destroy; override;
   end;
@@ -895,7 +898,7 @@ type
     procedure DropIdxPend(const k: Int64);
     procedure FreeIdxUniqMaps;
     procedure FreeIdxPend;
-    procedure FlushIdxPending(const k: Int64);
+    procedure FlushIdxPending(const k: Int64; ACommit: Boolean = False);
     procedure SetIdxSkipFromEntries(const k: Int64; const E: TIdxEntries);
     // P5: oturum ici indeks kopyasini guncel `.gen` damgasina baglar.
     // Yabanci commit damgayi artirinca TryGetIdxSource kopyayi atar.
@@ -11226,16 +11229,24 @@ procedure TVTableDb.PkOrdFillHints;
 var
   loc: IVdbBatchLoc;
   locD: IVdbBatchLocDir;
-  hasDir: Boolean;
+  locH: IVdbBatchInsertHints;
+  hasDir, hintOk: Boolean;
   c: TPkOrdCache;
-  i, j, n: Integer;
+  i, j, n, k, hn, base: Integer;
   keys: array of QWord;
   pages: TLongWordArray;
   slots: TInt32Array;
   dirs: TLongWordArray;
+  hKeys: TQWordArray;
+  hPages: TLongWordArray;
+  hSlots: TInt32Array;
+  hDirs: TLongWordArray;
   need: Boolean;
 begin
   if (FPkOrd = nil) or (FPkOrd.Count = 0) then Exit;
+  hintOk := False;
+  if Supports(FKvB, IVdbBatchInsertHints, locH) then
+    hintOk := locH.TakeInsertHints(hKeys, hPages, hSlots, hDirs);
   hasDir := Supports(FKvB, IVdbBatchLocDir, locD);
   if not hasDir then
   begin
@@ -11251,6 +11262,38 @@ begin
     end;
     if Length(c.HintDir) < c.Count then
       SetLength(c.HintDir, c.Count);
+    { SKILL29: bu commit'te heap'e eklenen son satirlarin konum ipuclari
+      motordan geldiyse GetLocationsDir ikinci aramasini atla. Anahtarlar
+      PkOrd kuyrugunun sonuyla birebir ayniysa dogrudan yazilir; tutmazsa
+      asagidaki toplu sorgu yedegi kullanilir. }
+    if hintOk then
+    begin
+      hn := Length(hKeys);
+      if (hn > 0) and (c.Count >= hn) then
+      begin
+        base := c.Count - hn;
+        for k := 0 to hn - 1 do
+          if c.Hashes[base + k] <> hKeys[k] then
+          begin
+            base := -1;
+            Break;
+          end;
+        if (base >= 0) and (hPages <> nil) and (hSlots <> nil) and (hDirs <> nil) then
+        begin
+          for k := 0 to hn - 1 do
+          begin
+            i := base + k;
+            if c.Alive[i] then
+            begin
+              c.HintPage[i] := hPages[k];
+              c.HintSlot[i] := hSlots[k];
+              c.HintDir[i] := hDirs[k];
+            end;
+          end;
+          hintOk := False;
+        end;
+      end;
+    end;
     n := 0;
     for i := 0 to c.Count - 1 do
     begin
@@ -14585,7 +14628,7 @@ begin
   SetLength(FIdxUndo, 0);
 end;
 
-procedure TVTableDb.FlushIdxPending(const k: Int64);
+procedure TVTableDb.FlushIdxPending(const k: Int64; ACommit: Boolean);
 // Bekleyen islemleri TEK seferde uygular: filtrele, ekle, sirala.
 //
 // KURGU: tampon bir "fark listesi" DEGIL, satir basina GUNCEL DURUM
@@ -14617,6 +14660,8 @@ var
   haveUe: Boolean;
   took: Boolean;        // SKILL22 P4: toplu insa kumesi tutucuya gecti mi
   allDel: Boolean;
+  allIns: Boolean;
+  fastIns: Boolean;
 begin
   took := False;  // SO5: FDiskIdx yoksa ApplyOpsToDisk hic cagrilmaz; ilk deger sart
   FIdxCs.Enter;   // B-02
@@ -14631,12 +14676,48 @@ begin
 
   // 1) her satir icin son durumu belirle
   allDel := True;
+  allIns := True;
   for i := 0 to ops.Count - 1 do
-    if not ops[i].IsDel then
-    begin
+  begin
+    if ops[i].IsDel then
+      allIns := False
+    else
       allDel := False;
+    if (not allDel) and (not allIns) then
       Break;
+  end;
+  { S29: COMMIT hazirliginda buyuk salt-INSERT kumesi. Sozluk kurmak ve
+    bos skiplist'e 1M satir eklemek yerine op listesi dogrudan disk
+    tutucusuna devredilir; agac commit'ten sonra tek gecisle kurulur.
+    Yalniz disk tutucusu varsa ve toplu alani bossa calisir. Diger tum
+    durumlar (UPDATE/DELETE/kucuk kume/okuma aninda flush) eski yolda. }
+  fastIns := ACommit and allIns and (ops.Count >= 4096) and
+             FDiskIdx.TryGetValue(k, dh) and (dh.BulkOps = nil) and
+             (dh.BulkList = nil);
+  if fastIns then
+  begin
+    if FSkipIdx.TryGetValue(k, sk) then
+    begin
+      FSkipIdx.Remove(k);
+      if FRetiredSkips.Count >= SKIP_RETIRE_MAX then
+      begin
+        oldSkip := FRetiredSkips[0];
+        FRetiredSkips.Delete(0);
+        oldSkip._Release;
+      end;
+      FRetiredSkips.Add(sk);
+      sk := nil;
+      if FKvB.InBatch then
+        IdxUndoInvalidate;
     end;
+    dh.BulkList := ops;
+    dh.Mutated := True;
+    FMemIdx.Remove(k);
+    NoteMemIdxStamp(k);
+    FIdxOps.Remove(k);
+    RemoveDirty(k);
+    Exit;
+  end;
   if allDel then
   begin
     // SKILL28 P1: yalniz silme kumesinde pk->son durum ve eski anahtar
@@ -14710,6 +14791,7 @@ begin
         end;
     end
     else
+    begin
       for p in lastOp do
       begin
         op := p.Value;
@@ -14727,6 +14809,7 @@ begin
           if sk.Add(op.Key, op.Pk, op.Cov) then
             IdxUndoAdd(0, k, op.Key, op.Pk, op.Cov, '', False);
       end;
+    end;
     // SKILL12: acik disk agaci varsa AYNI islem kumesi ona da uygulanir.
     // Agac commit'te yazilir (bkz. FlushDiskIdxOnCommit); commit'ten once
     // dosyaya hicbir sey gitmedigi icin yarim kalan islem kalici olmaz.
@@ -14891,6 +14974,7 @@ begin
   Mutated := False;
   BulkOps := nil;
   BulkOld := nil;
+  BulkList := nil;
   if ATree <> nil then BaseStamp := ATree.Stamp else BaseStamp := 0;
 end;
 
@@ -14898,6 +14982,7 @@ destructor TDixHolder.Destroy;
 begin
   BulkOps.Free;
   BulkOld.Free;
+  BulkList.Free;
   if Lock <> nil then
   begin
     Lock.Enter;
@@ -15193,7 +15278,7 @@ begin
     for i := 0 to keys.Count - 1 do
     begin
       AttachDiskIdx(keys[i]);
-      FlushIdxPending(keys[i]);
+      FlushIdxPending(keys[i], True);
     end;
   finally
     keys.Free;
@@ -15262,7 +15347,8 @@ var
   oldKey: string;
 begin
   ATook := False;
-  if (lastOp.Count >= BULK_MIN) or (Holder.BulkOps <> nil) then
+  if (lastOp.Count >= BULK_MIN) or (Holder.BulkOps <> nil) or
+     (Holder.BulkList <> nil) then
   begin
     if Holder.BulkOps = nil then
     begin
@@ -15359,8 +15445,20 @@ var
   v: Int64;
   nullCnt, pass, t, r, runEnd: Integer;
   cnt: array[0..65535] of Integer;
+  cnt8: array[0..255] of Integer;
   q: QWord;
+  diffQ, baseQ: QWord;
+  hasBase: Boolean;
+  keyPasses, rankPasses: Integer;
   runsOk: Boolean;
+  vranks: array of QWord;
+  srcAr, dstAr, swAr: array of Integer;
+  sVal: string;
+  vlen, d, vpos: Integer;
+  val64: QWord;
+  canon: Boolean;
+  diffRank, baseRank, prevRank, curRank: QWord;
+  ordered: Boolean;
 begin
   n := Length(A);
   if n < 2 then Exit;
@@ -15427,7 +15525,32 @@ begin
       end;
     if n - nullCnt > 1 then
     begin
-      for pass := 0 to 3 do
+      hasBase := False;
+      baseQ := 0;
+      diffQ := 0;
+      for i := 0 to n - 1 do
+        if not ikeys[i].IsNull then
+        begin
+          q := QWord(ikeys[i].V) xor QWord($8000000000000000);
+          if not hasBase then
+          begin
+            baseQ := q;
+            hasBase := True;
+          end
+          else
+            diffQ := diffQ or (q xor baseQ);
+        end;
+      if (diffQ shr 48) <> 0 then
+        keyPasses := 4
+      else if (diffQ shr 32) <> 0 then
+        keyPasses := 3
+      else if (diffQ shr 16) <> 0 then
+        keyPasses := 2
+      else if diffQ <> 0 then
+        keyPasses := 1
+      else
+        keyPasses := 0;
+      for pass := 0 to keyPasses - 1 do
       begin
         FillChar(cnt, SizeOf(cnt), 0);
         for t := nullCnt to n - 1 do
@@ -15473,6 +15596,103 @@ begin
     end;
     if runsOk then
     begin
+      SetLength(buf, n);
+      for k := 0 to n - 1 do
+        buf[k] := A[idx[k]];
+      A := buf;
+      Exit;
+    end;
+    { SKILL29: esit anahtar grubunda Val (PK) sirasi CompareStr ile
+      lexicografiktir. Val kanonik negatif olmayan ondalik tamsayi ve
+      <=15 hane ise lex sirasi 15 nibble'a bosluk-doldurulmus (hane+1:
+      0..15, 0 = sonlandirici) 60-bit rank ile birebir aynidir: kisa
+      onek kalan nibble'larda 0 alir ve CompareStr'de once gelir. Tum
+      Val'ler bu bicimdeyse her esit-anahtar grubu 8-bit LSD rank radix
+      ile siralanir; degilse genel merge yolu korunur. }
+    canon := True;
+    SetLength(vranks, n);
+    for i := 0 to n - 1 do
+    begin
+      sVal := A[i].Val;
+      vlen := Length(sVal);
+      if (vlen = 0) or (vlen > 15) or ((vlen > 1) and (sVal[1] = '0')) then
+      begin
+        canon := False;
+        Break;
+      end;
+      val64 := 0;
+      for vpos := 1 to vlen do
+      begin
+        if (sVal[vpos] < '0') or (sVal[vpos] > '9') then
+        begin
+          canon := False;
+          Break;
+        end;
+        val64 := (val64 shl 4) or QWord(Ord(sVal[vpos]) - 48 + 1);
+      end;
+      if not canon then Break;
+      vranks[i] := val64 shl (4 * (15 - vlen));
+    end;
+    if canon then
+    begin
+      i := 0;
+      while i < n do
+      begin
+        runEnd := i + 1;
+        while (runEnd < n) and
+              (ikeys[idx[runEnd - 1]].IsNull = ikeys[idx[runEnd]].IsNull) and
+              (ikeys[idx[runEnd - 1]].IsNull or
+               (ikeys[idx[runEnd - 1]].V = ikeys[idx[runEnd]].V)) do
+          Inc(runEnd);
+        if runEnd - i > 1 then
+        begin
+          baseRank := vranks[idx[i]];
+          diffRank := 0;
+          ordered := True;
+          prevRank := baseRank;
+          for t := i + 1 to runEnd - 1 do
+          begin
+            curRank := vranks[idx[t]];
+            if curRank < prevRank then ordered := False;
+            diffRank := diffRank or (curRank xor baseRank);
+            prevRank := curRank;
+          end;
+          if (not ordered) and (diffRank <> 0) then
+          begin
+            srcAr := idx;
+            dstAr := ibuf;
+            rankPasses := 0;
+            for pass := 0 to 7 do
+              if ((diffRank shr (pass * 8)) and $FF) <> 0 then
+              begin
+                FillChar(cnt8, SizeOf(cnt8), 0);
+                for t := i to runEnd - 1 do
+                  Inc(cnt8[(vranks[srcAr[t]] shr (pass * 8)) and $FF]);
+                k := i;
+                for r := 0 to 255 do
+                begin
+                  d := cnt8[r];
+                  cnt8[r] := k;
+                  Inc(k, d);
+                end;
+                for t := i to runEnd - 1 do
+                begin
+                  r := (vranks[srcAr[t]] shr (pass * 8)) and $FF;
+                  dstAr[cnt8[r]] := srcAr[t];
+                  Inc(cnt8[r]);
+                end;
+                swAr := srcAr;
+                srcAr := dstAr;
+                dstAr := swAr;
+                Inc(rankPasses);
+              end;
+            if Odd(rankPasses) then
+              for t := i to runEnd - 1 do
+                idx[t] := srcAr[t];
+          end;
+        end;
+        i := runEnd;
+      end;
       SetLength(buf, n);
       for k := 0 to n - 1 do
         buf[k] := A[idx[k]];
@@ -15614,51 +15834,76 @@ begin
   nOld := Holder.Tree.All(old);
   if nOld < 0 then nOld := 0;
   nIns := 0;
-  SetLength(ins, Holder.BulkOps.Count);
   try
-    for p in Holder.BulkOps do
+    if Holder.BulkList <> nil then
     begin
-      if p.Value.IsDel then Continue;
-      ins[nIns].Key := p.Value.Key;
-      ins[nIns].Val := p.Value.Pk;
-      ins[nIns].Cov := p.Value.Cov;
-      Inc(nIns);
+      SetLength(ins, Holder.BulkList.Count);
+      for i := 0 to Holder.BulkList.Count - 1 do
+      begin
+        ins[i].Key := Holder.BulkList[i].Key;
+        ins[i].Val := Holder.BulkList[i].Pk;
+        ins[i].Cov := Holder.BulkList[i].Cov;
+      end;
+      nIns := Holder.BulkList.Count;
+    end
+    else
+    begin
+      SetLength(ins, Holder.BulkOps.Count);
+      for p in Holder.BulkOps do
+      begin
+        if p.Value.IsDel then Continue;
+        ins[nIns].Key := p.Value.Key;
+        ins[nIns].Val := p.Value.Pk;
+        ins[nIns].Cov := p.Value.Cov;
+        Inc(nIns);
+      end;
     end;
     SetLength(ins, nIns);
     SortDixEntries(ins, Holder.Cmp);
-    SetLength(de, nOld + nIns);
-    n := 0;
-    ii := 0;
-    for i := 0 to nOld - 1 do
+    if nOld = 0 then
     begin
-      // Eski girdi, BulkOld'da ayni pk icin kayitli eski anahtarla AYNI ise
-      // silinecek; anahtar string'i uretmeye gerek yok (pk tekil).
-      if Holder.BulkOld.TryGetValue(old[i].Val, oldKey) and
-         (oldKey = old[i].Key) then Continue;
-      while (ii < nIns) and
-            (Holder.Cmp.CompareEntries(ins[ii].Key, ins[ii].Val,
-              old[i].Key, old[i].Val) < 0) do
+      de := ins;
+      ins := nil;
+    end
+    else
+    begin
+      SetLength(de, nOld + nIns);
+      n := 0;
+      ii := 0;
+      for i := 0 to nOld - 1 do
+      begin
+        // Eski girdi, BulkOld'da ayni pk icin kayitli eski anahtarla AYNI ise
+        // silinecek; anahtar string'i uretmeye gerek yok (pk tekil).
+        if (Holder.BulkOld <> nil) and
+           Holder.BulkOld.TryGetValue(old[i].Val, oldKey) and
+           (oldKey = old[i].Key) then Continue;
+        while (ii < nIns) and
+              (Holder.Cmp.CompareEntries(ins[ii].Key, ins[ii].Val,
+                old[i].Key, old[i].Val) < 0) do
+        begin
+          de[n] := ins[ii];
+          Inc(n);
+          Inc(ii);
+        end;
+        de[n] := old[i];
+        Inc(n);
+      end;
+      while ii < nIns do
       begin
         de[n] := ins[ii];
         Inc(n);
         Inc(ii);
       end;
-      de[n] := old[i];
-      Inc(n);
+      SetLength(de, n);
     end;
-    while ii < nIns do
-    begin
-      de[n] := ins[ii];
-      Inc(n);
-      Inc(ii);
-    end;
-    SetLength(de, n);
     Holder.Tree.BuildSorted(de, AStamp, Holder.Tree.Signature);
   finally
     Holder.BulkOps.Free;
     Holder.BulkOps := nil;
     Holder.BulkOld.Free;
     Holder.BulkOld := nil;
+    Holder.BulkList.Free;
+    Holder.BulkList := nil;
   end;
 end;
 
@@ -15765,7 +16010,7 @@ begin
             // giren bir `DurableOnFlush` degisikligi dogru uygulanir.
             h.Tree.SyncOnCommit := (FKvB = nil) or FKvB.DurableOnFlush;
             try
-              if h.BulkOps <> nil then
+              if (h.BulkOps <> nil) or (h.BulkList <> nil) then
                 // SKILL22 P4: ertelenmis toplu kume -> tek yeniden insa.
                 RebuildDiskIdxBulk(lst[i], h, stamp)
               else
@@ -17458,6 +17703,8 @@ var
   T: TTableDef;
   n, p, colCount, pkIdx, i, ri, nv, cap, sp, rowStart, contentLen: Integer;
   keyPrefix, acc, limitU: QWord;
+  maxQ: QWord;
+  limR: QWord;
   stage: TBytes;
   keys: array of QWord;
   offs, lens: array of Integer;
@@ -17470,7 +17717,6 @@ var
   dc: array[0..3] of Char;
   tmpU: QWord;
   tmpN, tmpJ: Integer;
-  tmpBuf: array[0..9] of Byte;
   pkStr: string;
   b: TBytes;
   exVals: TStrArray;
@@ -17478,7 +17724,10 @@ var
   exPk: string;
   rg: IVdbReadGate;
   bx: IVdbBatchExists;
-  haveBatch: Boolean;
+  fa: IVdbBatchFlatAppend;
+  haveBatch, haveFlatBatch, batchOk, pkMono: Boolean;
+  appended, ocNeed: Integer;
+  aiOld: Int64;
   existsFlags: array of Boolean;
   dupIdx: array of Integer;
   dupSlots: array of Integer;
@@ -17486,6 +17735,7 @@ var
   hMix: QWord;
   oc: TPkOrdCache;
   aiVal: Int64;
+  qAdd: Int64;
 
   procedure EnsureStage(Need: Integer); inline;
   var
@@ -17605,36 +17855,40 @@ begin
       Inc(sp);
       if T.Cols[nv].Ctype = VCT_INT then
       begin
+        // SKILL29: rakam taramasi + deger + PK hash'i + varint kodlama
+        // tek geciste; sabit limit sabitleriyle (div/mod yok).
         tokStart := p;
-        if (p <= n) and (Sql[p] = '-') then
+        neg := (p <= n) and (Sql[p] = '-');
+        if neg then
         begin
-          if (p < n) and (Sql[p + 1] in ['1'..'9']) then Inc(p) else Exit;
-          while (p <= n) and (Sql[p] in ['0'..'9']) do Inc(p);
+          if not ((p < n) and (Sql[p + 1] in ['1'..'9'])) then Exit;
+          Inc(p);
         end
         else
         begin
           if (p > n) or not (Sql[p] in ['0'..'9']) then Exit;
-          if Sql[p] = '0' then
-          begin
-            Inc(p);
-            if (p <= n) and (Sql[p] in ['0'..'9']) then Exit;
-          end
-          else
-            while (p <= n) and (Sql[p] in ['0'..'9']) do Inc(p);
+          if (Sql[p] = '0') and (p < n) and (Sql[p + 1] in ['0'..'9']) then Exit;
         end;
-        if (p <= n) and ((Sql[p] = '.') or
-          (Sql[p] in ['A'..'Z', 'a'..'z', '0'..'9', '_', '$'])) then Exit;
-        neg := Sql[tokStart] = '-';
-        if neg then limitU := QWord(1) shl 63
-        else limitU := (QWord(1) shl 63) - 1;
+        maxQ := QWord(922337203685477580);
+        if neg then limR := 8 else limR := 7;
         acc := 0;
-        for q := tokStart + Ord(neg) to p - 1 do
+        hMix := keyPrefix;
+        if neg and (nv = pkIdx) then
+          hMix := (hMix xor QWord(Ord('-'))) * QWord($100000001B3);
+        q := p;
+        while (q <= n) and (Sql[q] in ['0'..'9']) do
         begin
           tmpN := Ord(Sql[q]) - Ord('0');
-          if (acc > limitU div 10) or
-             ((acc = limitU div 10) and (QWord(tmpN) > limitU mod 10)) then Exit;
+          if (acc > maxQ) or
+             ((acc = maxQ) and (QWord(tmpN) > limR)) then Exit;
           acc := acc * 10 + QWord(tmpN);
+          if nv = pkIdx then
+            hMix := (hMix xor QWord(Byte(Sql[q]))) * QWord($100000001B3);
+          Inc(q);
         end;
+        p := q;
+        if (p <= n) and ((Sql[p] = '.') or
+          (Sql[p] in ['A'..'Z', 'a'..'z', '0'..'9', '_', '$'])) then Exit;
         if neg then
         begin
           if acc = (QWord(1) shl 63) then iv := Low(Int64)
@@ -17643,13 +17897,8 @@ begin
         else iv := Int64(acc);
         if nv = pkIdx then
         begin
-          acc := keyPrefix;
-          for q := tokStart to p - 1 do
-          begin
-            acc := (acc xor QWord(Byte(Sql[q]))) * QWord($100000001B3);
-          end;
-          if acc = 0 then acc := 1;
-          keys[nrows] := acc;
+          if hMix = 0 then hMix := 1;
+          keys[nrows] := hMix;
           pkVals[nrows] := iv;
           pkSet := True;
         end;
@@ -17657,12 +17906,14 @@ begin
           tmpU := (QWord(-(iv + 1)) shl 1) or 1
         else
           tmpU := QWord(iv) shl 1;
-        tmpN := 1;
-        while tmpN < 10 do
-        begin
-          if (tmpU shr (7 * tmpN)) = 0 then Break;
-          Inc(tmpN);
-        end;
+        if tmpU < (QWord(1) shl 7) then tmpN := 1
+        else if tmpU < (QWord(1) shl 14) then tmpN := 2
+        else if tmpU < (QWord(1) shl 21) then tmpN := 3
+        else if tmpU < (QWord(1) shl 28) then tmpN := 4
+        else if tmpU < (QWord(1) shl 35) then tmpN := 5
+        else if tmpU < (QWord(1) shl 42) then tmpN := 6
+        else if tmpU < (QWord(1) shl 49) then tmpN := 7
+        else tmpN := 8;
         if tmpN >= 8 then
         begin
           PutLenCodeS(8);
@@ -17677,13 +17928,9 @@ begin
           Inc(sp);
           for tmpJ := 0 to tmpN - 1 do
           begin
-            tmpBuf[tmpJ] := Byte(tmpU and $7F);
+            if tmpJ < tmpN - 1 then stage[sp] := Byte(tmpU and $7F) or $80
+            else stage[sp] := Byte(tmpU and $7F);
             tmpU := tmpU shr 7;
-          end;
-          for tmpJ := 0 to tmpN - 1 do
-          begin
-            if tmpJ < tmpN - 1 then stage[sp] := tmpBuf[tmpJ] or $80
-            else stage[sp] := tmpBuf[tmpJ];
             Inc(sp);
           end;
         end;
@@ -17774,6 +18021,15 @@ begin
   until False;
   while (p <= n) and (Sql[p] in [' ', #9, #10, #13]) do Inc(p);
   if p <= n then Exit;
+  // SKILL29: kapasite fazlasi (64/128) kirpilir; toplu yollar yalniz
+  // nrows satiri gormeli (asagida Keys uzunlugu nrows varsayilir).
+  if Length(keys) <> nrows then
+  begin
+    SetLength(keys, nrows);
+    SetLength(offs, nrows);
+    SetLength(lens, nrows);
+    SetLength(pkVals, nrows);
+  end;
 
   RequirePriv(Table, Ord(pkInsert));
 
@@ -17804,6 +18060,7 @@ begin
   end;
 
   haveBatch := Supports(FKvB, IVdbBatchExists, bx);
+  haveFlatBatch := Supports(FKvB, IVdbBatchFlatAppend, fa);
   if haveBatch then
   begin
     SetLength(existsFlags, nrows);
@@ -17861,38 +18118,88 @@ begin
                 'VDb: hash carpismasi (%s, %s)', [T.Name, pkStr]);
           end;
         end;
-        FKvB.PutPtr(keys[ri], @stage[offs[ri]], lens[ri]);
-        if pkVals[ri] > aiVal then
+      end;
+      batchOk := False;
+      if haveFlatBatch and (nrows > 0) then
+        batchOk := fa.AppendFlatPutBatch(keys, stage, offs, lens, appended) and
+          (appended = nrows);
+      if not batchOk then
+        for ri := 0 to nrows - 1 do
+          FKvB.PutPtr(keys[ri], @stage[offs[ri]], lens[ri]);
+      aiOld := aiVal;
+      for ri := 0 to nrows - 1 do
+        if pkVals[ri] > aiVal then aiVal := pkVals[ri];
+      if aiVal > aiOld then
+      begin
+        if FBatchAutoIncValid and (FBatchAutoIncTid = T.TableId) then
+          FBatchAutoIncVal := aiVal
+        else
         begin
-          aiVal := pkVals[ri];
-          if FBatchAutoIncValid and (FBatchAutoIncTid = T.TableId) then
-            FBatchAutoIncVal := aiVal
-          else
-          begin
-            if FBatchAutoIncValid then
-              FAutoInc.AddOrSetValue(FBatchAutoIncTid, FBatchAutoIncVal);
-            FBatchAutoIncTid := T.TableId;
-            FBatchAutoIncVal := aiVal;
-            FBatchAutoIncValid := True;
-          end;
-          FAutoIncDirty := True;
+          if FBatchAutoIncValid then
+            FAutoInc.AddOrSetValue(FBatchAutoIncTid, FBatchAutoIncVal);
+          FBatchAutoIncTid := T.TableId;
+          FBatchAutoIncVal := aiVal;
+          FBatchAutoIncValid := True;
         end;
-        if oc.Valid then
+        FAutoIncDirty := True;
+      end;
+      if oc.Valid and (nrows > 0) then
+      begin
+        pkMono := True;
+        if (oc.Count > 0) and (pkVals[0] <= oc.Keys[oc.Count - 1]) then
+          pkMono := False
+        else
+          for ri := 1 to nrows - 1 do
+            if pkVals[ri] <= pkVals[ri - 1] then
+            begin
+              pkMono := False;
+              Break;
+            end;
+        if pkMono then
         begin
-          if (oc.Count > 0) and (pkVals[ri] <= oc.Keys[oc.Count - 1]) then
+          ocNeed := oc.Count + nrows;
+          if ocNeed > Length(oc.Keys) then
           begin
-            oc.Valid := False;
-            SetLength(oc.Keys, 0);
-            SetLength(oc.Hashes, 0);
-            SetLength(oc.Alive, 0);
-            SetLength(oc.HintPage, 0);
-            SetLength(oc.HintSlot, 0);
-            SetLength(oc.HintDir, 0);
-            oc.Count := 0;
-            oc.AliveCount := 0;
-          end
-          else
+            if Length(oc.Keys) = 0 then ocN := 64
+            else ocN := Length(oc.Keys);
+            while ocN < ocNeed do ocN := ocN * 2;
+            SetLength(oc.Keys, ocN);
+            SetLength(oc.Hashes, ocN);
+            SetLength(oc.Alive, ocN);
+            SetLength(oc.HintPage, ocN);
+            SetLength(oc.HintSlot, ocN);
+            SetLength(oc.HintDir, ocN);
+          end;
+          for ri := 0 to nrows - 1 do
           begin
+            oc.Keys[oc.Count] := pkVals[ri];
+            oc.Hashes[oc.Count] := keys[ri];
+            oc.Alive[oc.Count] := True;
+            oc.HintPage[oc.Count] := 0;
+            oc.HintSlot[oc.Count] := -1;
+            oc.HintDir[oc.Count] := 0;
+            Inc(oc.Count);
+          end;
+          Inc(oc.AliveCount, nrows);
+          oc.NeedHints := True;
+        end
+        else
+        begin
+          for ri := 0 to nrows - 1 do
+          begin
+            if (oc.Count > 0) and (pkVals[ri] <= oc.Keys[oc.Count - 1]) then
+            begin
+              oc.Valid := False;
+              SetLength(oc.Keys, 0);
+              SetLength(oc.Hashes, 0);
+              SetLength(oc.Alive, 0);
+              SetLength(oc.HintPage, 0);
+              SetLength(oc.HintSlot, 0);
+              SetLength(oc.HintDir, 0);
+              oc.Count := 0;
+              oc.AliveCount := 0;
+              Break;
+            end;
             if oc.Count >= Length(oc.Keys) then
             begin
               if Length(oc.Keys) = 0 then ocN := 64

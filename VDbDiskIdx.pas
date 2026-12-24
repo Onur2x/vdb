@@ -171,6 +171,8 @@ type
     procedure DecodeInt(const P: TDixPageBuf; out S: TDixSepArray; out ALevel: Integer);
     procedure EncodeLeaf(var P: TDixPageBuf; ALevel: Integer; const E: TVDbDixEntries;
       ACount: Integer);
+    procedure EncodeLeafRange(var P: TDixPageBuf; ALevel: Integer;
+      const E: TVDbDixEntries; AStart, ACount: Integer);
     procedure EncodeInt(var P: TDixPageBuf; ALevel: Integer; const S: TDixSepArray;
       ACount: Integer);
     procedure SetLeaf(ANo: LongWord; ALevel: Integer; const E: TVDbDixEntries);
@@ -1280,6 +1282,25 @@ begin
   end;
 end;
 
+procedure TVDbDiskIdx.EncodeLeafRange(var P: TDixPageBuf; ALevel: Integer;
+  const E: TVDbDixEntries; AStart, ACount: Integer);
+var
+  i, n, dataEnd, clen: Integer;
+begin
+  InitPage(P, DIX_LEAF, ALevel);
+  n := ACount;
+  Hd(P)^.NKeys := Word(n);
+  dataEnd := DIX_PAGE_SIZE;
+  for i := n - 1 downto 0 do
+  begin
+    clen := DixCellSize(E[AStart + i].Key, E[AStart + i].Val, E[AStart + i].Cov);
+    Dec(dataEnd, clen);
+    WriteLeafCell(P, dataEnd, E[AStart + i].Key, E[AStart + i].Val, E[AStart + i].Cov);
+    Slt(P, i)^.Off := Word(dataEnd);
+    Slt(P, i)^.Len := Word(clen);
+  end;
+end;
+
 procedure TVDbDiskIdx.EncodeInt(var P: TDixPageBuf; ALevel: Integer;
   const S: TDixSepArray; ACount: Integer);
 var
@@ -1461,14 +1482,13 @@ type
   TChildRefs = array of TChildRef;
 var
   cur, nxt: TChildRefs;
-  i, n, lvl, j, cnt: Integer;
-  E: TVDbDixEntries;
+  i, n, lvl, j, cnt, pageStart: Integer;
   S: TDixSepArray;
   P: TDixPageBuf;
   firstKey, firstVal: string;
   cellLen, total: Integer;
   midDone: Boolean;
-  eCap, sCap, sN, curN, curCap, nxtN, nxtCap: Integer;
+  sCap, sN, curN, curCap, nxtN, nxtCap: Integer;
 
   function PutPage(var AP: TDixPageBuf): LongWord;
   begin
@@ -1519,11 +1539,11 @@ begin
   cur := nil;
   curN := 0;
   curCap := 0;
-  eCap := 0;
   i := 0;
   n := Length(AEntries);
   while i < n do
   begin
+    pageStart := i;
     cnt := 0;
     total := DIX_HDR_SIZE;
     while i < n do
@@ -1537,19 +1557,13 @@ begin
           raise EDixCellTooLarge.CreateFmt('indeks hucresi sayfaya sigmiyor (%d bayt)', [cellLen]);
         Break;
       end;
-      if cnt >= eCap then
-      begin
-        if eCap = 0 then eCap := 64 else eCap := eCap * 2;
-        SetLength(E, eCap);
-      end;
-      E[cnt] := AEntries[i];
       Inc(cnt);
       Inc(total, 4 + cellLen);
       Inc(i);
     end;
-    firstKey := E[0].Key;
-    firstVal := E[0].Val;
-    EncodeLeaf(P, 1, E, cnt);
+    firstKey := AEntries[pageStart].Key;
+    firstVal := AEntries[pageStart].Val;
+    EncodeLeafRange(P, 1, AEntries, pageStart, cnt);
     if curN >= curCap then
     begin
       if curCap = 0 then curCap := 64 else curCap := curCap * 2;

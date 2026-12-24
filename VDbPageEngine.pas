@@ -363,7 +363,8 @@ type
       var Done: array of Boolean; var Inserted: array of Boolean;
       var OldBuf: TBytes; var OldUsed: Integer;
       var OldOffs: array of Integer; var OldLens: array of Integer;
-      const HintPages: array of LongWord; const HintSlots: array of Integer);
+      var HintPages: array of LongWord; var HintSlots: array of Integer;
+      var HintDirs: array of LongWord);
     function TryGet(Key: QWord; out Value: TBytes): Boolean;
     function Contains(Key: QWord): Boolean;
     procedure ScanAll(Cb: TVdbHeap.TScanProc);
@@ -1685,14 +1686,15 @@ procedure TVdbPageEngine.BatchPutWithOld(const Keys: array of QWord;
   var Done: array of Boolean; var Inserted: array of Boolean;
   var OldBuf: TBytes; var OldUsed: Integer;
   var OldOffs: array of Integer; var OldLens: array of Integer;
-  const HintPages: array of LongWord; const HintSlots: array of Integer);
+  var HintPages: array of LongWord; var HintSlots: array of Integer;
+  var HintDirs: array of LongWord);
 var
   i: Integer;
   any: Boolean;
 begin
   RequireWritable;
   FHeap.BatchPutWithOld(Keys, DataPtrs, DataLens, Done, Inserted, OldBuf,
-    OldUsed, OldOffs, OldLens, HintPages, HintSlots);
+    OldUsed, OldOffs, OldLens, HintPages, HintSlots, HintDirs);
   any := False;
   for i := 0 to High(Done) do
     if Done[i] then

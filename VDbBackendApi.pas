@@ -197,6 +197,27 @@ type
       out Dirs: TLongWordArray);
   end;
 
+  { SKILL29: basarili bir toplu INSERT commit'inde heap'in yeni actigi
+    anahtarlarin (sayfa, slot, dizin) ipuclarini SQL katmanina tasir.
+    IVDbBackend'e metot eklenmez; yalniz bu oturumun son commit'ine aittir. }
+  IVdbBatchInsertHints = interface
+    ['{8F3C2A57-9B14-4D6E-B2A8-7C5E1F90D3A6}']
+    function TakeInsertHints(out Keys: TQWordArray;
+      out Pages: TLongWordArray; out Slots: TInt32Array;
+      out Dirs: TLongWordArray): Boolean;
+  end;
+
+  { SKILL29: ayni on-ekli flat put kumesine toplu yeni anahtar ekler.
+    Anahtarlar bu yazma kumesinde YENI ve TEKIL olmalidir (cagiran
+    dogrular); kosullar saglanmazsa False doner ve cagiran satir-satir
+    PutPtr yoluna duser. IVDbBackend'e metot eklenmez. }
+  IVdbBatchFlatAppend = interface
+    ['{C1F4A9D2-6B7E-4E38-9A51-3D8C2F6BE704}']
+    function AppendFlatPutBatch(const Keys: array of QWord;
+      const Data: TBytes; const Offs, Lens: array of Integer;
+      out AAppended: Integer): Boolean;
+  end;
+
   { SKILL27 P3: PK sirali aralik silmede PkOrd onbellegindeki konum/dizin
     ipuclarini motora tasir. Anahtarlar tekildir ve motorda var oldugu
     garanti edilir (BatchDeleteExistingKeys ile ayni sozlesme). }

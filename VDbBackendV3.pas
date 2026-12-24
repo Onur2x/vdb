@@ -110,6 +110,14 @@ type
     Value: Integer;
   end;
 
+  { SKILL29: anahtar/deger/durum TEK slotta (16 B) — ExistsMany ve toplu
+    doldurmada sondalama tek cache satirina dokunur (once 3 ayri dizi). }
+  TVdbKvIdxSlot = record
+    Key: QWord;
+    Value: Integer;
+    Used: Byte;
+  end;
+
   TVdbKvIdxMap = class;
 
   TVdbKvIdxEnum = class
@@ -125,12 +133,15 @@ type
 
   TVdbKvIdxMap = class
   private
-    FKeys: array of QWord;
-    FVals: array of Integer;
-    FUsed: array of Byte;   // 0 = bos, 1 = dolu
+    FSlots: array of TVdbKvIdxSlot;   // Used: 0 = bos, 1 = dolu
+    { SKILL29: 512KB bloom filtresi; ExistsMany'de olmayan anahtarlar
+      for slot tablosuna (32MB) dokunmadan elenir. Yalnizca yanlis pozitif
+      uretebilir; ekleme yollarinda her anahtar isaretlenir. }
+    FBloom: array of LongWord;
     FCap: Integer;          // kapasite (2'nin kuvveti; 0 = tablo yok)
     FCount: Integer;
     function EnumNext(var Pos: Integer; out Key: QWord; out Val: Integer): Boolean;
+    procedure BloomSetH(H1: LongWord);
     procedure PutFree(Key: QWord; Val: Integer);
     procedure Grow;
     procedure GrowTo(NCap: Integer);
@@ -145,6 +156,8 @@ type
     { SKILL27 P2: toplu anahtar->indeks doldurma (deger = sira). Kapasite
       bir kez ayarlanir, satir basina Grow/kapasite kontrolu yoktur. }
     procedure AddIndices(const Keys: array of QWord);
+    { SKILL29: mevcut girisleri koruyarak Base+i degerleriyle ekler. }
+    procedure AddIndicesFrom(const Keys: array of QWord; Base: Integer);
     procedure Remove(Key: QWord);
     procedure Clear;
     function Count: Integer;
@@ -218,7 +231,7 @@ type
 
   TVdbBackendV3 = class(TInterfacedObject, IVDbBackend,
     IVdbBatchExists, IVdbBatchIntPatch, IVdbBatchLoc, IVdbBatchLocDir,
-    IVdbBatchDeleteHinted,
+    IVdbBatchInsertHints, IVdbBatchDeleteHinted, IVdbBatchFlatAppend,
     IVdbStoreRefreshNotify, IVdbReplHost, IVdbDiagHost, IVdbStoreKeyProvider,
     IVdbReadGate, IVdbBatchDml)
   private
@@ -257,7 +270,9 @@ type
         Name: string;
         OrderLen: Integer;                 // FOrder'in savepoint anindaki uzunlugu
         Journal: TDictionary<QWord, TSavepointKeyRec>;
-        TagDelta: TDictionary<Integer, Int64>;  // FBatchTagDelta kopyasi
+        { SKILL29: FBatchTagDelta kopyasi. Dizi olarak tutulur: ortuk statement
+          kapsami her cumlede sozluk ayirmaz; tipik olarak 0-1 giris. }
+        TagDelta: array of TPair<Integer, Int64>;
         { v3.57: TRUE ise bu kayit kullanici SAVEPOINT'i degil, bir SQL
           cumlesinin ORTUK kapsamidir (explicit transaction icinde statement
           atomikligi). Isim aramasi bunlari ATLAR; kapanis Id ile yapilir.
@@ -593,6 +608,18 @@ type
         atlanir. Cok oturumlu kullanimda yanlis oturum SID'inden duser. }
       FBatchSet: TWriteSet;
       FBatchSetSid: Cardinal;
+      { SKILL29: son basarili toplu INSERT commit'inin actigi anahtarlarin
+        heap konum ipuclari (yalniz ayni oturumun hemen sonraki
+        PkOrdFillHints cagrisi icin; TakeInsertHints ile tuketilir). }
+      FHintKeys: TQWordArray;
+      FHintPages: TLongWordArray;
+      FHintSlots: TInt32Array;
+      FHintDirs: TLongWordArray;
+      FHintSession: Cardinal;
+      FHintValid: Boolean;
+      { SKILL29: FHint* alanlarini koruyan kisa kilit. TakeInsertHints
+        FEngCs ALMAZ; boylece arka plan checkpoint sirasinda bloke olmaz. }
+      FHintCs: TCriticalSection;
       { v3.1: ScanRawIterAll dogrudan akitilir (satir basina dizi buyutmesi
         ve toplu kopyalama YOK). }
       FStreamCb: TVDbRawCb;
@@ -1090,6 +1117,11 @@ type
     procedure BatchPutFlat(const Keys: array of QWord; var Buf: TBytes;
       const Offs: array of Integer; const Lens: array of Integer;
       const HintPages: array of LongWord; const HintSlots: array of Integer);
+    { SKILL29: flat put kumesine yeni anahtarlari toplu ekler
+      (IVdbBatchFlatAppend). Kosullar uymazsa False ve degisiklik yok. }
+    function AppendFlatPutBatch(const Keys: array of QWord;
+      const Data: TBytes; const Offs, Lens: array of Integer;
+      out AAppended: Integer): Boolean;
     { SKILL27 P2: toplu INT aralik UPDATE (IVdbBatchIntPatch). Tek sayfa
       gecisinde oku+guncelle; sonuc flat yazma kumesine baglanir. }
     function PatchIntRows(const Keys: array of QWord;
@@ -1101,6 +1133,9 @@ type
     procedure GetLocationsDir(const Keys: array of QWord;
       out Pages: TLongWordArray; out Slots: TInt32Array;
       out Dirs: TLongWordArray);
+    function TakeInsertHints(out Keys: TQWordArray;
+      out Pages: TLongWordArray; out Slots: TInt32Array;
+      out Dirs: TLongWordArray): Boolean;
     { SKILL26 P1: toplu varlik sorgusu (IVdbBatchExists). Exists ile ayni
       semantik; kilit/own-set bir kez alinir. }
     procedure ExistsMany(const Keys: array of QWord;
@@ -1260,6 +1295,7 @@ begin
   FEngCs := TVdbGate.Create;
   FEngCs.OnFirstEnter := StoreReadEnter;
   FEngCs.OnLastLeave := StoreReadLeave;
+  FHintCs := TCriticalSection.Create;
   FReplayCs := TVdbGate.Create;  { P-184 }
   { SK19-01: is parcacigi kapsamli replikasyon uygulama izni. }
   FReplApplyGate := TVdbGate.Create;
@@ -2050,6 +2086,7 @@ begin
   FreeAndNil(FSnapMap);
   FreeAndNil(FPendSnap);
   FEngCs.Free;
+  FHintCs.Free;
   FReplApplyGate.Free;  { SK19-01: kapanista acik izin kalmaz }
   FReplayCs.Free;  { P-184 }
   LogAbort;               // yarim grup yazilmaz
@@ -2097,14 +2134,27 @@ begin
   Result := False;
   Inc(Pos);
   while Pos < FCap do
-    if FUsed[Pos] <> 0 then
+    if FSlots[Pos].Used <> 0 then
     begin
-      Key := FKeys[Pos];
-      Val := FVals[Pos];
+      Key := FSlots[Pos].Key;
+      Val := FSlots[Pos].Value;
       Exit(True);
     end
     else
       Inc(Pos);
+end;
+
+procedure TVdbKvIdxMap.BloomSetH(H1: LongWord);
+var
+  b: LongWord;
+begin
+  if FBloom = nil then
+  begin
+    SetLength(FBloom, 131072);
+    FillChar(FBloom[0], 131072 * SizeOf(LongWord), 0);
+  end;
+  b := H1 and $3FFFFF;
+  FBloom[b shr 5] := FBloom[b shr 5] or (LongWord(1) shl (b and 31));
 end;
 
 procedure TVdbKvIdxMap.PutFree(Key: QWord; Val: Integer);
@@ -2112,11 +2162,11 @@ var
   h: LongWord;
 begin
   h := KvHash32(Key) and LongWord(FCap - 1);
-  while FUsed[h] <> 0 do
+  while FSlots[h].Used <> 0 do
     h := (h + 1) and LongWord(FCap - 1);
-  FKeys[h] := Key;
-  FVals[h] := Val;
-  FUsed[h] := 1;
+  FSlots[h].Key := Key;
+  FSlots[h].Value := Val;
+  FSlots[h].Used := 1;
 end;
 
 procedure TVdbKvIdxMap.Grow;
@@ -2131,26 +2181,18 @@ end;
 procedure TVdbKvIdxMap.GrowTo(NCap: Integer);
 var
   i: Integer;
-  oldKeys: array of QWord;
-  oldVals: array of Integer;
-  oldUsed: array of Byte;
+  oldSlots: array of TVdbKvIdxSlot;
 begin
   if NCap <= FCap then Exit;
-  oldKeys := FKeys;
-  oldVals := FVals;
-  oldUsed := FUsed;
-  FKeys := nil;
-  FVals := nil;
-  FUsed := nil;
+  oldSlots := FSlots;
+  FSlots := nil;
   FCap := NCap;
-  SetLength(FKeys, NCap);
-  SetLength(FVals, NCap);
-  SetLength(FUsed, NCap);
+  SetLength(FSlots, NCap);
   FCount := 0;
-  for i := 0 to High(oldUsed) do
-    if oldUsed[i] <> 0 then
+  for i := 0 to High(oldSlots) do
+    if oldSlots[i].Used <> 0 then
     begin
-      PutFree(oldKeys[i], oldVals[i]);
+      PutFree(oldSlots[i].Key, oldSlots[i].Value);
       Inc(FCount);
     end;
 end;
@@ -2173,13 +2215,9 @@ begin
       sayisinda daha az bellek erisimi demek. }
     if ncap <> FCap then
     begin
-      FKeys := nil;
-      FVals := nil;
-      FUsed := nil;
+      FSlots := nil;
       FCap := ncap;
-      SetLength(FKeys, ncap);
-      SetLength(FVals, ncap);
-      SetLength(FUsed, ncap);
+      SetLength(FSlots, ncap);
     end;
     Exit;
   end;
@@ -2188,16 +2226,22 @@ end;
 
 function TVdbKvIdxMap.TryGetValue(Key: QWord; out Value: Integer): Boolean;
 var
-  h: LongWord;
+  h, h1, b: LongWord;
 begin
   Result := False;
-  if FCap = 0 then Exit;
-  h := KvHash32(Key) and LongWord(FCap - 1);
-  while FUsed[h] <> 0 do
+  if (FCap = 0) or (FCount = 0) then Exit;
+  h1 := KvHash32(Key);
+  if FBloom <> nil then
   begin
-    if FKeys[h] = Key then
+    b := h1 and $3FFFFF;
+    if (FBloom[b shr 5] and (LongWord(1) shl (b and 31))) = 0 then Exit;
+  end;
+  h := h1 and LongWord(FCap - 1);
+  while FSlots[h].Used <> 0 do
+  begin
+    if FSlots[h].Key = Key then
     begin
-      Value := FVals[h];
+      Value := FSlots[h].Value;
       Exit(True);
     end;
     h := (h + 1) and LongWord(FCap - 1);
@@ -2213,23 +2257,25 @@ end;
 
 procedure TVdbKvIdxMap.Add(Key: QWord; Value: Integer);
 var
-  h: LongWord;
+  h, h1: LongWord;
 begin
   if (FCap = 0) or (FCount * 4 >= FCap * 3) then
     Grow;
-  h := KvHash32(Key) and LongWord(FCap - 1);
-  while FUsed[h] <> 0 do
+  h1 := KvHash32(Key);
+  BloomSetH(h1);
+  h := h1 and LongWord(FCap - 1);
+  while FSlots[h].Used <> 0 do
   begin
-    if FKeys[h] = Key then
+    if FSlots[h].Key = Key then
     begin
-      FVals[h] := Value;   { cagiran miss'ten sonra ekler; savunmaci uste yazma }
+      FSlots[h].Value := Value;   { cagiran miss'ten sonra ekler; savunmaci uste yazma }
       Exit;
     end;
     h := (h + 1) and LongWord(FCap - 1);
   end;
-  FKeys[h] := Key;
-  FVals[h] := Value;
-  FUsed[h] := 1;
+  FSlots[h].Key := Key;
+  FSlots[h].Value := Value;
+  FSlots[h].Used := 1;
   Inc(FCount);
 end;
 
@@ -2242,7 +2288,7 @@ procedure TVdbKvIdxMap.AddIndices(const Keys: array of QWord);
 var
   i, n, cap: Integer;
   k: QWord;
-  h: LongWord;
+  h, h1: LongWord;
 begin
   n := Length(Keys);
   if n = 0 then Exit;
@@ -2251,21 +2297,59 @@ begin
   for i := 0 to n - 1 do
   begin
     k := Keys[i];
-    h := KvHash32(k) and LongWord(cap - 1);
-    while FUsed[h] <> 0 do
+    h1 := KvHash32(k);
+    BloomSetH(h1);
+    h := h1 and LongWord(cap - 1);
+    while FSlots[h].Used <> 0 do
     begin
-      if FKeys[h] = k then
+      if FSlots[h].Key = k then
       begin
-        FVals[h] := i;
+        FSlots[h].Value := i;
         Break;
       end;
       h := (h + 1) and LongWord(cap - 1);
     end;
-    if FUsed[h] = 0 then
+    if FSlots[h].Used = 0 then
     begin
-      FKeys[h] := k;
-      FVals[h] := i;
-      FUsed[h] := 1;
+      FSlots[h].Key := k;
+      FSlots[h].Value := i;
+      FSlots[h].Used := 1;
+      Inc(FCount);
+    end;
+  end;
+end;
+
+procedure TVdbKvIdxMap.AddIndicesFrom(const Keys: array of QWord;
+  Base: Integer);
+var
+  i, n, cap: Integer;
+  k: QWord;
+  h, h1: LongWord;
+begin
+  n := Length(Keys);
+  if n = 0 then Exit;
+  EnsureCapacity(FCount + n);
+  cap := FCap;
+  for i := 0 to n - 1 do
+  begin
+    k := Keys[i];
+    h1 := KvHash32(k);
+    BloomSetH(h1);
+    h := h1 and LongWord(cap - 1);
+    while FSlots[h].Used <> 0 do
+    begin
+      if FSlots[h].Key = k then
+      begin
+        FSlots[h].Value := Base + i;
+        Break;
+      end;
+      h := (h + 1) and LongWord(cap - 1);
+    end;
+    if FSlots[h].Used = 0 then
+    begin
+      FSlots[h].Key := k;
+      FSlots[h].Value := Base + i;
+      FSlots[h].Used := 1;
       Inc(FCount);
     end;
   end;
@@ -2279,20 +2363,20 @@ var
 begin
   if FCap = 0 then Exit;
   h := KvHash32(Key) and LongWord(FCap - 1);
-  while FUsed[h] <> 0 do
+  while FSlots[h].Used <> 0 do
   begin
-    if FKeys[h] = Key then
+    if FSlots[h].Key = Key then
     begin
-      FUsed[h] := 0;
+      FSlots[h].Used := 0;
       Dec(FCount);
       { Dogrusal sondalamada kume butunlugu: bosalan slottan sonraki
         dolu girisler geriden tasinir (VDbPageStore.HashDel ile ayni). }
       j := (h + 1) and LongWord(FCap - 1);
-      while FUsed[j] <> 0 do
+      while FSlots[j].Used <> 0 do
       begin
-        k := FKeys[j];
-        v := FVals[j];
-        FUsed[j] := 0;
+        k := FSlots[j].Key;
+        v := FSlots[j].Value;
+        FSlots[j].Used := 0;
         Dec(FCount);
         PutFree(k, v);
         Inc(FCount);
@@ -2307,7 +2391,9 @@ end;
 procedure TVdbKvIdxMap.Clear;
 begin
   if FCount = 0 then Exit;
-  FillChar(FUsed[0], FCap, 0);
+  FillChar(FSlots[0], FCap * SizeOf(TVdbKvIdxSlot), 0);
+  if FBloom <> nil then
+    FillChar(FBloom[0], 131072 * SizeOf(LongWord), 0);
   FCount := 0;
 end;
 
@@ -2513,10 +2599,7 @@ var
   i: Integer;
 begin
   for i := 0 to Savepoints.Count - 1 do
-  begin
     Savepoints[i].Journal.Free;
-    Savepoints[i].TagDelta.Free;
-  end;
   Savepoints.Free;
   TagDelta.Free;
   Before.Free;
@@ -2533,10 +2616,7 @@ var
   i: Integer;
 begin
   for i := 0 to Savepoints.Count - 1 do
-  begin
     Savepoints[i].Journal.Free;
-    Savepoints[i].TagDelta.Free;
-  end;
   Savepoints.Clear;
   TagDelta.Clear;
   Before.Clear;
@@ -2756,6 +2836,107 @@ begin
   end;
   S.FlatSet.AddOrSetValue(Key, idx);
   S.FlatN := idx + 1;
+end;
+
+function TVdbBackendV3.AppendFlatPutBatch(const Keys: array of QWord;
+  const Data: TBytes; const Offs, Lens: array of Integer;
+  out AAppended: Integer): Boolean;
+var
+  s: TWriteSet;
+  n, i, idx, newCap, baseVal, totalLen, cum, ln, off0: Integer;
+  contig: Boolean;
+begin
+  Result := False;
+  AAppended := 0;
+  n := Length(Keys);
+  if n = 0 then Exit(True);
+  if (Length(Offs) <> n) or (Length(Lens) <> n) then Exit;
+  RequireBatchWrite;
+  s := OwnSet;
+  if s = nil then Exit;
+  if not (((s.FlatActive and s.FlatPut and s.FlatSetValid) or
+           ((not s.FlatActive) and CanStartFlat(s))) and
+          (not s.NeedBefore) and (s.Before.Count = 0)) then Exit;
+  if not s.FlatActive then
+  begin
+    s.FlatPut := True;
+    s.FlatActive := True;
+    s.FlatN := 0;
+    s.FlatSet.Clear;
+    s.FlatSetValid := True;
+  end;
+  idx := s.FlatN;
+  totalLen := 0;
+  contig := True;
+  off0 := Offs[0];
+  for i := 0 to n - 1 do
+  begin
+    ln := Lens[i];
+    if (ln < 0) or (Offs[i] < 0) then Exit;
+    if i > 0 then
+      if Offs[i] <> Offs[i - 1] + Lens[i - 1] then contig := False;
+    if ln > 0 then
+    begin
+      if Offs[i] + ln > Length(Data) then Exit;
+      Inc(totalLen, ln);
+    end;
+  end;
+  if (idx + n > Length(s.FlatKeys)) or
+     (idx + n > Length(s.FlatValOff)) or
+     (idx + n > Length(s.FlatValLen)) or
+     (idx + n > Length(s.FlatHintPage)) or
+     (idx + n > Length(s.FlatHintSlot)) or
+     (idx + n > Length(s.FlatHintDir)) then
+  begin
+    newCap := Length(s.FlatKeys) * 2;
+    if newCap < 16 then newCap := 16;
+    while newCap < idx + n do newCap := newCap * 2;
+    SetLength(s.FlatKeys, newCap);
+    SetLength(s.FlatValOff, newCap);
+    SetLength(s.FlatValLen, newCap);
+    SetLength(s.FlatHintPage, newCap);
+    SetLength(s.FlatHintSlot, newCap);
+    SetLength(s.FlatHintDir, newCap);
+  end;
+  baseVal := s.ValLen;
+  if totalLen > 0 then
+  begin
+    if baseVal + totalLen > Length(s.ValBuf) then
+      SetLength(s.ValBuf, (baseVal + totalLen) * 2 + 256);
+    if contig then
+      Move(Data[off0], s.ValBuf[baseVal], totalLen)
+    else
+    begin
+      cum := 0;
+      for i := 0 to n - 1 do
+      begin
+        ln := Lens[i];
+        if ln > 0 then
+        begin
+          Move(Data[Offs[i]], s.ValBuf[baseVal + cum], ln);
+          Inc(cum, ln);
+        end;
+      end;
+    end;
+  end;
+  cum := 0;
+  for i := 0 to n - 1 do
+  begin
+    ln := Lens[i];
+    s.FlatKeys[idx + i] := Keys[i];
+    s.FlatValLen[idx + i] := ln;
+    if ln > 0 then s.FlatValOff[idx + i] := baseVal + cum
+    else s.FlatValOff[idx + i] := 0;
+    s.FlatHintPage[idx + i] := 0;
+    s.FlatHintSlot[idx + i] := -1;
+    s.FlatHintDir[idx + i] := 0;
+    Inc(cum, ln);
+  end;
+  Inc(s.ValLen, totalLen);
+  s.FlatSet.AddIndicesFrom(Keys, idx);
+  s.FlatN := idx + n;
+  AAppended := n;
+  Result := True;
 end;
 
 function TVdbBackendV3.GetBatchMap: TVdbKvIdxMap;
@@ -3127,6 +3308,7 @@ type
     Kind: Byte;
   end;
 var
+  allIns: Boolean;
   i: Integer;
   key: QWord;
   rec: TBatchRec;
@@ -3437,7 +3619,7 @@ begin
 {$ENDIF}
       FEng.BatchPutWithOld(s.FlatKeys, putPtrs, putLens, putDone, putIns,
         applyOld, applyOldUsed, putOldOffs, putOldLens,
-        s.FlatHintPage, s.FlatHintSlot);
+        s.FlatHintPage, s.FlatHintSlot, s.FlatHintDir);
 {$IFDEF APPLPROF}
       APIns := APIns + (APQpc - apt);
 {$ENDIF}
@@ -3722,7 +3904,7 @@ begin
 {$ENDIF}
       FEng.BatchPutWithOld(putKeys, putPtrs, putLens, putDone, putIns,
         applyOld, applyOldUsed, putOldOffs, putOldLens, s.FlatHintPage,
-        s.FlatHintSlot);
+        s.FlatHintSlot, s.FlatHintDir);
 {$IFDEF APPLPROF}
       APIns := APIns + (APQpc - apt);
 {$ENDIF}
@@ -4082,6 +4264,32 @@ begin
     end;
     LogAbort;
     raise;
+  end;
+  if flatPutTried and (flatPutCnt > 0) then
+  begin
+    allIns := True;
+    for i := 0 to flatPutCnt - 1 do
+      if not putIns[i] then
+      begin
+        allIns := False;
+        Break;
+      end;
+    if allIns and (Length(s.FlatHintPage) >= flatPutCnt) and
+       (Length(s.FlatHintSlot) >= flatPutCnt) and
+       (Length(s.FlatHintDir) >= flatPutCnt) then
+    begin
+      FHintCs.Enter;
+      try
+        FHintKeys := s.FlatKeys;
+        FHintPages := s.FlatHintPage;
+        FHintSlots := s.FlatHintSlot;
+        FHintDirs := s.FlatHintDir;
+        FHintSession := s.Session;
+        FHintValid := True;
+      finally
+        FHintCs.Leave;
+      end;
+    end;
   end;
   s.Map.Clear;
   s.Order.Clear;
@@ -5066,6 +5274,56 @@ begin
   end;
 end;
 
+function TVdbBackendV3.TakeInsertHints(out Keys: TQWordArray;
+  out Pages: TLongWordArray; out Slots: TInt32Array;
+  out Dirs: TLongWordArray): Boolean;
+var
+  curSid: Cardinal;
+begin
+  Result := False;
+  Keys := nil;
+  Pages := nil;
+  Slots := nil;
+  Dirs := nil;
+  EnsureEngineUsable;
+  curSid := VdbBackendSessionId;
+  FHintCs.Enter;
+  try
+    if (not FHintValid) or (FHintSession <> curSid) then
+    begin
+      FHintValid := False;
+      SetLength(FHintKeys, 0);
+      SetLength(FHintPages, 0);
+      SetLength(FHintSlots, 0);
+      SetLength(FHintDirs, 0);
+      Exit;
+    end;
+    FHintValid := False;
+    if (Length(FHintKeys) = 0) or
+       (Length(FHintPages) <> Length(FHintKeys)) or
+       (Length(FHintSlots) <> Length(FHintKeys)) or
+       (Length(FHintDirs) <> Length(FHintKeys)) then
+    begin
+      SetLength(FHintKeys, 0);
+      SetLength(FHintPages, 0);
+      SetLength(FHintSlots, 0);
+      SetLength(FHintDirs, 0);
+      Exit;
+    end;
+    Keys := FHintKeys;
+    Pages := FHintPages;
+    Slots := FHintSlots;
+    Dirs := FHintDirs;
+    SetLength(FHintKeys, 0);
+    SetLength(FHintPages, 0);
+    SetLength(FHintSlots, 0);
+    SetLength(FHintDirs, 0);
+    Result := True;
+  finally
+    FHintCs.Leave;
+  end;
+end;
+
 function TVdbBackendV3.SnapActive: Boolean;
 var
   s: TWriteSet;
@@ -5431,6 +5689,26 @@ begin
     if (s <> nil) and s.FlatActive and
        ((not s.FlatPut) or s.SnapDirty or (not s.FlatSetValid)) then
       MaterializeFlat(s);
+    { SKILL29: toplu eklemede okuma gecmisi tasmis ve motor bosken (yaygin
+      toplu INSERT) satir basina dallanma/RecordRead/Contains kalkar. }
+    if (s <> nil) and s.FlatActive and s.FlatPut and (not s.SnapDirty) and
+       (not s.Optimistic) and s.ReadOverflow then
+    begin
+      if FEng.Count = 0 then
+      begin
+        for i := 0 to lim - 1 do
+          Flags[i] := s.FlatSet.TryGetValue(Keys[i], idx);
+      end
+      else
+        for i := 0 to lim - 1 do
+        begin
+          if s.FlatSet.TryGetValue(Keys[i], idx) then
+            Flags[i] := True
+          else
+            Flags[i] := FEng.Contains(Keys[i]);
+        end;
+      Exit;
+    end;
     for i := 0 to lim - 1 do
     begin
       key := Keys[i];
@@ -6316,6 +6594,16 @@ var
   cleanupDone: Boolean;
   cleanupErr: string;
 begin
+  FHintCs.Enter;
+  try
+    FHintValid := False;
+    SetLength(FHintKeys, 0);
+    SetLength(FHintPages, 0);
+    SetLength(FHintSlots, 0);
+    SetLength(FHintDirs, 0);
+  finally
+    FHintCs.Leave;
+  end;
   RequireWritable;
   s := OwnSet;
   if s = nil then
@@ -6823,6 +7111,15 @@ begin
       end;
       { Havuzda tutulmadiysa Free en dis finally'de (kapi DISINDA) yapilir. }
     end;
+    if not commitOk then
+    begin
+      FHintCs.Enter;
+      try
+        FHintValid := False;
+      finally
+        FHintCs.Leave;
+      end;
+    end;
     if s <> nil then s.Reserved := False;
     if holdHeld then FEng.Store.ReleaseWriteHold;
     { Fix 9bg: yukaridaki ic finally'ye hic girilmediyse (AcquireDataWrite
@@ -7047,7 +7344,6 @@ begin
   begin
     sp := Savepoints[i];
     sp.Journal.Free;
-    sp.TagDelta.Free;
   end;
   Savepoints.Clear;
 end;
@@ -7073,12 +7369,19 @@ begin
   for i := 0 to sps.Count - 1 do
   begin
     sp := sps[i];
-    if sp.Journal.ContainsKey(Key) then Continue;
+    if (sp.Journal <> nil) and sp.Journal.ContainsKey(Key) then Continue;
     { P-38: Map Integer (Recs indeksi) saklar; TBatchRec Recs'ten okunur.
       ValOff/ValLen ValBuf'a isaret eder; ValBuf ekleme-yonlu oldugu icin
       geri alma sirasinda deger hala oradadir. }
     if S.Map.TryGetValue(Key, idx) then
     begin
+      { SKILL29: sp bir KAYIT KOPYASI; tembel sozluk olusturulunca kayit
+        listeye geri yazilmali, yoksa tutucu kaybolur. }
+      if sp.Journal = nil then
+      begin
+        sp.Journal := TDictionary<QWord, TSavepointKeyRec>.Create;
+        sps[i] := sp;
+      end;
       je.HadBefore := True;
       je.Rec := S.Recs[idx];
       sp.Journal.AddOrSetValue(Key, je);
@@ -7090,6 +7393,11 @@ begin
         kapanirken OrderLen'e kirpilarak dusurulecek; toplu INSERT'te
         satir basina sozluk girisi = O(n) bellek demekti. }
       if sp.Internal then Continue;
+      if sp.Journal = nil then
+      begin
+        sp.Journal := TDictionary<QWord, TSavepointKeyRec>.Create;
+        sps[i] := sp;
+      end;
       je.HadBefore := False;
       je.Rec.Present := False;
       je.Rec.Value := nil;
@@ -7105,6 +7413,7 @@ procedure TVdbBackendV3.Savepoint(const Name: string);
 var
   sp: TSavepointRec;
   pair: TPair<Integer, Int64>;
+  k: Integer;
 begin
   RequireBatchWrite;
   if FindSavepoint(Name) >= 0 then
@@ -7116,9 +7425,13 @@ begin
   sp.Id := 0;
   sp.OrderLen := BatchOrder.Count;
   sp.Journal := TDictionary<QWord, TSavepointKeyRec>.Create;
-  sp.TagDelta := TDictionary<Integer, Int64>.Create;
+  SetLength(sp.TagDelta, BatchTagDelta.Count);
+  k := 0;
   for pair in BatchTagDelta do
-    sp.TagDelta.AddOrSetValue(pair.Key, pair.Value);
+  begin
+    sp.TagDelta[k] := pair;
+    Inc(k);
+  end;
   Savepoints.Add(sp);
 end;
 
@@ -7192,7 +7505,7 @@ begin
     HadBefore=False olanlar BatchMap'te hic yoktu -> kaydi da silinir ve
     cakisma denetimindeki "onceki deger" kaydi da unutulur (aksi halde
     artik yazmadigim bir anahtar icin bosuna cakisma gorunurdu). }
-  if not flatTrunc then
+  if (not flatTrunc) and (sp.Journal <> nil) then
   for pair in sp.Journal do
   begin
     if pair.Value.HadBefore then
@@ -7242,7 +7555,6 @@ begin
   begin
     sp := Savepoints[i];
     sp.Journal.Free;
-    sp.TagDelta.Free;
     Savepoints.Delete(i);
   end;
 end;
@@ -7270,7 +7582,6 @@ begin
   begin
     sp := Savepoints[i];
     sp.Journal.Free;
-    sp.TagDelta.Free;
     Savepoints.Delete(i);
   end;
   Result := True;
@@ -7283,6 +7594,7 @@ var
   sp: TSavepointRec;
   pair: TPair<Integer, Int64>;
   st: TWriteSet;
+  k: Integer;
 begin
   Result := -1;
   { Yalnizca ACIK bir yazma kumesi (explicit transaction) varsa anlamlidir;
@@ -7298,10 +7610,17 @@ begin
     sp.OrderLen := st.FlatN
   else
     sp.OrderLen := BatchOrder.Count;
-  sp.Journal := TDictionary<QWord, TSavepointKeyRec>.Create;
-  sp.TagDelta := TDictionary<Integer, Int64>.Create;
+  { SKILL29: Journal ilk gercek gunluk girdisinde (JournalKey) tembel acilir;
+    INSERT'in yeni anahtarlari gunluk yazmadigi icin toplu yukte HIC ayilmaz.
+    TagDelta kucuk bir dizi kopyasidir (sozluk ayirma/yikma yok). }
+  sp.Journal := nil;
+  SetLength(sp.TagDelta, BatchTagDelta.Count);
+  k := 0;
   for pair in BatchTagDelta do
-    sp.TagDelta.AddOrSetValue(pair.Key, pair.Value);
+  begin
+    sp.TagDelta[k] := pair;
+    Inc(k);
+  end;
   Savepoints.Add(sp);
   Result := sp.Id;
 end;
@@ -7319,7 +7638,6 @@ begin
   begin
     sp := Savepoints[i];
     sp.Journal.Free;
-    sp.TagDelta.Free;
     Savepoints.Delete(i);
   end;
 end;

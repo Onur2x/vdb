@@ -190,11 +190,14 @@ type
     function DirHash(K: QWord): LongWord;
     function DirFind(K: QWord; out Idx: LongWord): Boolean;
     procedure DirGrow;
+    procedure DirEnsureCapacity(ALiveAdd: Integer);
     procedure DirAdd(K: QWord; const L: TLoc);
     function DirDel(K: QWord): Boolean;
     procedure DirDelAt(Idx: LongWord);
     procedure DirReset;
     procedure PageMapAdd(PageNo: LongWord; K: QWord);
+    procedure PageMapAddRange(PageNo: LongWord; const Keys: array of QWord;
+      AStart, ACount: Integer);
     procedure PageMapRemove(PageNo: LongWord; K: QWord);
     procedure PageMapClear;
     procedure PlaceCell(const Cell; CellLen: Integer;
@@ -303,7 +306,8 @@ type
       var Done: array of Boolean; var Inserted: array of Boolean;
       var OldBuf: TBytes; var OldUsed: Integer;
       var OldOffs: array of Integer; var OldLens: array of Integer;
-      const HintPages: array of LongWord; const HintSlots: array of Integer);
+      var HintPages: array of LongWord; var HintSlots: array of Integer;
+      var HintDirs: array of LongWord);
     function TryGet(Key: QWord; out Value: TBytes): Boolean;
     function Contains(Key: QWord): Boolean;
 
@@ -1019,6 +1023,43 @@ begin
 {$ENDIF}
 end;
 
+procedure TVdbHeap.DirEnsureCapacity(ALiveAdd: Integer);
+var
+  oldDir: array of TDirEntry;
+  oldCap, newCap, i, h: LongWord;
+begin
+  if ALiveAdd <= 0 then Exit;
+  newCap := FCap;
+  if newCap = 0 then newCap := 256;
+  { Canli + mezar tasi toplami uzerinden hesapla; buyume olursa mezar
+    taslari atilir, FUsed = FCount olur. Doygunluk siniri %75. }
+  while (Int64(FUsed) + ALiveAdd) * 4 > Int64(newCap) * 3 do
+  begin
+    if newCap > LongWord($40000000) then
+      raise EVdbHeap.Create(Format('dizin kapasitesi asimi (cap=%d, add=%d)', [newCap, ALiveAdd]));
+    newCap := newCap * 2;
+  end;
+  if newCap <= FCap then Exit;
+  oldDir := FDir;
+  oldCap := FCap;
+  FCap := newCap;
+  SetLength(FDir, FCap);
+  FillChar(FDir[0], FCap * SizeOf(TDirEntry), 0);
+  FCount := 0;
+  FUsed := 0;
+  if oldCap > 0 then
+    for i := 0 to oldCap - 1 do
+      if oldDir[i].Used = 1 then
+      begin
+        h := DirHash(oldDir[i].Key);
+        while FDir[h].Used <> 0 do
+          h := (h + 1) and (FCap - 1);
+        FDir[h] := oldDir[i];
+        Inc(FCount);
+      end;
+  FUsed := LongWord(FCount);
+end;
+
 procedure TVdbHeap.DirAdd(K: QWord; const L: TLoc);
 var
   h: LongWord;
@@ -1096,6 +1137,30 @@ begin
   end;
   FPageKeys[PageNo][n] := K;
   FPageKeyCount[PageNo] := n + 1;
+end;
+
+procedure TVdbHeap.PageMapAddRange(PageNo: LongWord; const Keys: array of QWord;
+  AStart, ACount: Integer);
+var
+  n, cap, need: Integer;
+begin
+  if ACount <= 0 then Exit;
+  if PageNo >= LongWord(Length(FPageKeys)) then
+  begin
+    SetLength(FPageKeys, PageNo + 64);
+    SetLength(FPageKeyCount, PageNo + 64);
+  end;
+  n := FPageKeyCount[PageNo];
+  need := n + ACount;
+  cap := Length(FPageKeys[PageNo]);
+  if need > cap then
+  begin
+    if cap < 8 then cap := 8;
+    while cap < need do cap := cap * 2;
+    SetLength(FPageKeys[PageNo], cap);
+  end;
+  Move(PQWord(@Keys[AStart])^, FPageKeys[PageNo][n], ACount * SizeOf(QWord));
+  FPageKeyCount[PageNo] := need;
 end;
 
 procedure TVdbHeap.PageMapRemove(PageNo: LongWord; K: QWord);
@@ -3383,7 +3448,8 @@ procedure TVdbHeap.BatchPutWithOld(const Keys: array of QWord;
   var Done: array of Boolean; var Inserted: array of Boolean;
   var OldBuf: TBytes; var OldUsed: Integer;
   var OldOffs: array of Integer; var OldLens: array of Integer;
-  const HintPages: array of LongWord; const HintSlots: array of Integer);
+  var HintPages: array of LongWord; var HintSlots: array of Integer;
+  var HintDirs: array of LongWord);
 var
   n, i, j, m, k, cnt, dl, ci, ln, fidx, off, total: Integer;
   didx: LongWord;
@@ -3395,6 +3461,17 @@ var
   anyCh, dup, hintOK: Boolean;
   v, dummyOld: TBytes;
   ins, dummyIns: Boolean;
+  dummyLoc: TLoc;
+  h, guard: LongWord;
+  bulkP: PVdbPage;
+  bulkIdx, slotB, pmStart, pmCount: Integer;
+  bulkPage, pmPage: LongWord;
+  held, locOk: Boolean;
+  bucketActive: Boolean;
+  oHash, sHash: array of LongWord;
+  sIdx, bCnt: array of Integer;
+  b, shift, rowsWritten, fi: Integer;
+  fh: LongWord;
 {$IFDEF APPLPROF}
   t0, t1, t2, t3: Int64;
   nInline, nFallback, cNoCell, cOvf, cLenDiff, cCapFail: Integer;
@@ -3423,12 +3500,32 @@ begin
   t0 := HPQpc;
 {$ENDIF}
   n := Length(Keys);
-  for i := 0 to n - 1 do
+  if n > 0 then
   begin
-    if i <= High(Done) then Done[i] := False;
-    if i <= High(Inserted) then Inserted[i] := False;
-    if i <= High(OldOffs) then OldOffs[i] := 0;
-    if i <= High(OldLens) then OldLens[i] := 0;
+    if Length(Done) > 0 then
+    begin
+      j := n;
+      if j > Length(Done) then j := Length(Done);
+      FillChar(Done[0], j * SizeOf(Boolean), 0);
+    end;
+    if Length(Inserted) > 0 then
+    begin
+      j := n;
+      if j > Length(Inserted) then j := Length(Inserted);
+      FillChar(Inserted[0], j * SizeOf(Boolean), 0);
+    end;
+    if Length(OldOffs) > 0 then
+    begin
+      j := n;
+      if j > Length(OldOffs) then j := Length(OldOffs);
+      FillChar(OldOffs[0], j * SizeOf(Integer), 0);
+    end;
+    if Length(OldLens) > 0 then
+    begin
+      j := n;
+      if j > Length(OldLens) then j := Length(OldLens);
+      FillChar(OldLens[0], j * SizeOf(Integer), 0);
+    end;
   end;
   if n = 0 then Exit;
   { Onbellekli konum ipuclari (BatchGetFlat'in dogruladigi sayfa/slot):
@@ -3454,8 +3551,292 @@ begin
       FBatchItems[i].CallerIdx := i;
     end;
   end
+  else if FCount = 0 then
+    cnt := 0
+  else if FCount <= 16 then
+  begin
+    { SKILL29: az sayida mevcut satir varken BatchDirFind tum anahtarlari
+      dev dizinde arar; mevcut canli anahtarlari Keys icinde aramak cok
+      daha ucuz. Eslesme varsa gercek cnt/ipucu icin BatchDirFind. }
+    anyCh := False;
+    for fh := 0 to FCap - 1 do
+      if FDir[fh].Used = 1 then
+      begin
+        fi := 0;
+        while fi < n do
+        begin
+          if Keys[fi] = FDir[fh].Key then
+          begin
+            anyCh := True;
+            Break;
+          end;
+          Inc(fi);
+        end;
+        if anyCh then Break;
+      end;
+    if anyCh then cnt := BatchDirFind(Keys) else cnt := 0;
+  end
   else
     cnt := BatchDirFind(Keys);
+  if (not hintOK) and (cnt = 0) then
+  begin
+    { Tum anahtarlar yeni (BatchDirFind canli dizinde bulamadi). Dizini tek
+      seferde yeterli kapasiteye buyut, sonra satir basina ekle; PutWithOld
+      dongusundeki tekrarlanan DirGrow/arama maliyeti kalkar. }
+    DirEnsureCapacity(n);
+    { SKILL29: bos dizinde toplu eklemede FDir yazimlari orijinal satir
+      sirasinda rastgele 32MB'e dokunur. Once hucreler yazilir, hash ust
+      bitlerine gore 4096 kovaya counting-sort ile toplanir, sonra dizin
+      kova-kova (yerel bellek bolgesi) doldurulur. }
+    bucketActive := (n >= 4096) and (FCap >= 4096) and
+      (Length(HintPages) >= n) and (Length(HintSlots) >= n);
+    if bucketActive then
+    begin
+      SetLength(oHash, n);
+      SetLength(sIdx, n);
+      SetLength(sHash, n);
+      SetLength(bCnt, 4096);
+      FillChar(bCnt[0], 4096 * SizeOf(Integer), 0);
+      shift := 0;
+      j := FCap;
+      while j > 4096 do
+      begin
+        j := j shr 1;
+        Inc(shift);
+      end;
+    end;
+    i := 0;
+    rowsWritten := 0;
+    held := False;
+    bulkP := nil;
+    bulkIdx := -1;
+    bulkPage := 0;
+    pmPage := 0;
+    pmStart := 0;
+    pmCount := 0;
+    try
+      while i < n do
+      begin
+        h := DirHash(Keys[i]);
+        if not bucketActive then
+        begin
+          guard := 0;
+          while FDir[h].Used = 1 do
+          begin
+            h := (h + 1) and (FCap - 1);
+            Inc(guard);
+            if guard > FCap then
+              raise EVdbHeap.Create(Format(
+                'dizin ekleme dongusu (cap=%d, count=%d)', [FCap, FCount]));
+          end;
+        end;
+        locOk := False;
+        if DataLens[i] <= VDB_MAX_INLINE then
+        begin
+          { SKILL29: toplu all-new eklemede yazma sayfasi bir kez pinlenir;
+            sayfa dolana kadar satir basina GetPageIdx/ReleaseIdx yapilmaz. }
+          if held then
+          begin
+            if FWritePage = bulkPage then
+            begin
+              if PageInsertKV(bulkP, Keys[i], DataPtrs[i], DataLens[i], slotB) then
+              begin
+                dummyLoc.PageNo := bulkPage;
+                dummyLoc.Slot := Word(slotB);
+                locOk := True;
+              end
+              else
+              begin
+                FStore.ReleaseIdx(bulkIdx, True);
+                held := False;
+                bulkP := nil;
+              end;
+            end
+            else
+            begin
+              FStore.ReleaseIdx(bulkIdx, True);
+              held := False;
+              bulkP := nil;
+            end;
+          end;
+          if not locOk then
+          begin
+            InsertRaw(Keys[i], DataPtrs[i], DataLens[i], dummyLoc);
+            if FWritePage <> 0 then
+            begin
+              if not FStore.GetPageIdx(FWritePage, bulkP, bulkIdx) then
+                raise EVdbHeap.Create('yazma sayfasi okunamadi');
+              bulkPage := FWritePage;
+              held := True;
+            end;
+          end;
+        end
+        else
+        begin
+          if held then
+          begin
+            FStore.ReleaseIdx(bulkIdx, True);
+            held := False;
+            bulkP := nil;
+          end;
+          InsertRaw(Keys[i], DataPtrs[i], DataLens[i], dummyLoc);
+        end;
+        { SKILL29: ayni sayfaya ardisik anahtarlar tek SetLength+Move ile
+          ters haritaya eklenir; sayfa degisince onceki grup bosaltilir. }
+        if (pmCount > 0) and (dummyLoc.PageNo <> pmPage) then
+        begin
+          PageMapAddRange(pmPage, Keys, pmStart, pmCount);
+          pmCount := 0;
+        end;
+        if pmCount = 0 then
+        begin
+          pmPage := dummyLoc.PageNo;
+          pmStart := i;
+        end;
+        Inc(pmCount);
+        if i <= High(HintPages) then HintPages[i] := dummyLoc.PageNo;
+        if i <= High(HintSlots) then HintSlots[i] := dummyLoc.Slot;
+        if bucketActive then
+        begin
+          oHash[i] := h;
+          Inc(bCnt[h shr shift]);
+        end
+        else
+        begin
+          if i <= High(HintDirs) then HintDirs[i] := h + 1;
+          if FDir[h].Used = 0 then Inc(FUsed);
+          FDir[h].Key := Keys[i];
+          FDir[h].Loc := dummyLoc;
+          FDir[h].Used := 1;
+          Inc(FCount);
+          if i <= High(Done) then Done[i] := True;
+          if i <= High(Inserted) then Inserted[i] := True;
+        end;
+        rowsWritten := i + 1;
+        Inc(i);
+      end;
+      if pmCount > 0 then
+      begin
+        PageMapAddRange(pmPage, Keys, pmStart, pmCount);
+        pmCount := 0;
+      end;
+      if held then
+      begin
+        FStore.ReleaseIdx(bulkIdx, True);
+        held := False;
+        bulkP := nil;
+      end;
+      if bucketActive then
+      begin
+        j := 0;
+        for b := 0 to 4095 do
+        begin
+          k := bCnt[b];
+          bCnt[b] := j;
+          Inc(j, k);
+        end;
+        for i := 0 to n - 1 do
+        begin
+          h := oHash[i];
+          b := h shr shift;
+          j := bCnt[b];
+          sIdx[j] := i;
+          sHash[j] := h;
+          Inc(bCnt[b]);
+        end;
+        rowsWritten := n;
+        for k := 0 to n - 1 do
+        begin
+          j := sIdx[k];
+          h := sHash[k];
+          guard := 0;
+          while FDir[h].Used = 1 do
+          begin
+            h := (h + 1) and (FCap - 1);
+            Inc(guard);
+            if guard > FCap then
+              raise EVdbHeap.Create(Format(
+                'dizin ekleme dongusu (cap=%d, count=%d)', [FCap, FCount]));
+          end;
+          if FDir[h].Used = 0 then Inc(FUsed);
+          FDir[h].Key := Keys[j];
+          FDir[h].Loc.PageNo := HintPages[j];
+          FDir[h].Loc.Slot := Word(HintSlots[j]);
+          FDir[h].Used := 1;
+          Inc(FCount);
+          if j <= High(HintDirs) then HintDirs[j] := h + 1;
+          if j <= High(Done) then Done[j] := True;
+          if j <= High(Inserted) then Inserted[j] := True;
+        end;
+      end;
+    except
+      if held then
+      begin
+        try
+          FStore.ReleaseIdx(bulkIdx, True);
+        except
+        end;
+        held := False;
+        bulkP := nil;
+      end;
+      { Bekleyen ters harita grubu bosaltilmaz: temizlik Delete cagrilari
+        henuz haritaya girmemis bu satirlari bulamaz; bu dogrudur. }
+      pmCount := 0;
+      if bucketActive then
+      begin
+        { Kova yolu: FDir yazimi ertelendigi icin hucreleri yazilmis
+          satirlarin dizin girdisi ipucundan gecici olarak kurulur; Delete
+          hem hucreyi hem (varsa) ters harita girdisini temizler. }
+        for j := 0 to rowsWritten - 1 do
+        begin
+          try
+            if not DirFind(Keys[j], didx) then
+            begin
+              h := DirHash(Keys[j]);
+              guard := 0;
+              while FDir[h].Used = 1 do
+              begin
+                h := (h + 1) and (FCap - 1);
+                Inc(guard);
+                if guard > FCap then Break;
+              end;
+              if FDir[h].Used <> 1 then
+              begin
+                if FDir[h].Used = 0 then Inc(FUsed);
+                FDir[h].Key := Keys[j];
+                FDir[h].Loc.PageNo := HintPages[j];
+                FDir[h].Loc.Slot := Word(HintSlots[j]);
+                FDir[h].Used := 1;
+                Inc(FCount);
+              end;
+            end;
+            Delete(Keys[j]);
+          except
+          end;
+        end;
+        for j := 0 to rowsWritten - 1 do
+        begin
+          if j <= High(Done) then Done[j] := False;
+          if j <= High(Inserted) then Inserted[j] := False;
+        end;
+      end
+      else
+      begin
+        for j := 0 to i - 1 do
+          try
+            Delete(Keys[j]);
+          except
+          end;
+        for j := 0 to i - 1 do
+        begin
+          if j <= High(Done) then Done[j] := False;
+          if j <= High(Inserted) then Inserted[j] := False;
+        end;
+      end;
+      raise;
+    end;
+    Exit;
+  end;
   dup := False;
   if cnt > 1 then
   begin

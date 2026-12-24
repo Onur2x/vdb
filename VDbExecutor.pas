@@ -20727,6 +20727,20 @@ var
   vIsNull: Boolean;
   rlsOn: Boolean;
   rs: TVdbReadScope;
+  // SKILL29: ifade ici PK on-kontrolu (toplu INSERT hizli seridi)
+  pkPos, ri, dupSize, slot: Integer;
+  pk: string;
+  keyPrefix, hMix: QWord;
+  pkeys: array of QWord;
+  pexists: array of Boolean;
+  pslots: array of Integer;
+  pdup: array of Integer;
+  pb: TBytes;
+  exTid: Word;
+  exPk: string;
+  exVals: TStrArray;
+  bx: IVdbBatchExists;
+  preOk, oldSkip: Boolean;
 
   procedure SkipWs;
   begin
@@ -21014,12 +21028,129 @@ begin
     { H28: RLS tablo bazli sabittir; RlsApplies her satirda VDbNorm(ATable)
       yapiyordu. Cumle basina bir kez sorulur. }
     rlsOn := FT.RlsApplies(tbl);
+    { SKILL29: toplu literal INSERT'te PK cakisma denetimi ifade basina TEK
+      kilitli toplu sorguyla (IVdbBatchExists) ve ifade ici acik adresli
+      tabloyla onceden yapilir; satir dongusunde FSkipDupCheck=True iken
+      InsertEx satir basina Exists/Get (FEngCs + FlatSet) cagirmaz.
+      Yalniz kisit/trigger/RLS/identity/generated icermeyen, TUM kolonlari
+      ayni sirayla verilmis, PK'si kanonik ondalik INTEGER olan tabloda;
+      aksi halde hicbir durum degistirilmez ve eski yol aynen calisir. }
+    preOk := (not rlsOn) and (nrows >= 8) and (td.PkIndex >= 0) and
+      (td.PkIndex < Length(td.Cols)) and
+      (td.Cols[td.PkIndex].Ctype = VCT_INT) and
+      (td.PartType = '') and (Length(td.Checks) = 0) and (Length(td.Fks) = 0) and
+      (nc = Length(td.Cols));
+    if preOk then
+    begin
+      for bi2 := 0 to High(td.Cols) do
+        if cnames[bi2] <> td.Cols[bi2].Name then
+        begin
+          preOk := False;
+          Break;
+        end;
+      if preOk then
+        for bi2 := 0 to High(td.Cols) do
+          if td.Cols[bi2].NotNull or td.Cols[bi2].Unique or
+             (td.Cols[bi2].VecDim > 0) or (td.Cols[bi2].Identity <> 0) or
+             td.Cols[bi2].Generated then
+          begin
+            preOk := False;
+            Break;
+          end;
+      if preOk then
+        for bi2 := 0 to High(td.Idx) do
+          if td.Idx[bi2].Uniq then
+          begin
+            preOk := False;
+            Break;
+          end;
+    end;
+    if preOk then
+    begin
+      pkPos := td.PkIndex;
+      SetLength(pkeys, nrows);
+      keyPrefix := VDbHashKeyPrefix(td.Name);
+      for ri := 0 to nrows - 1 do
+      begin
+        pk := rows[ri][pkPos];
+        // kanonik ondalik tamsayi (CheckConstraints/EncodeRow ile ayni metin)
+        if (pk = '') or (Length(pk) > 18) then begin preOk := False; Break; end;
+        if (Length(pk) > 1) and (pk[1] = '0') then begin preOk := False; Break; end;
+        for bi2 := 1 to Length(pk) do
+          if not (pk[bi2] in ['0'..'9']) then begin preOk := False; Break; end;
+        if not preOk then Break;
+        pkeys[ri] := VDbHashKeyBytes(keyPrefix, PByte(@pk[1]), Length(pk));
+      end;
+      if preOk and not Supports(FT.Backend, IVdbBatchExists, bx) then
+        preOk := False;
+    end;
+    if preOk then
+    begin
+      SetLength(pdup, nrows);
+      dupSize := 4;
+      while dupSize < nrows * 2 do dupSize := dupSize * 2;
+      SetLength(pslots, dupSize);
+      FillChar(pslots[0], dupSize * SizeOf(Integer), $FF);
+      for ri := 0 to nrows - 1 do
+      begin
+        pdup[ri] := -1;
+        hMix := pkeys[ri] * QWord($9E3779B97F4A7C15);
+        hMix := hMix xor (hMix shr 29);
+        slot := Integer(hMix and QWord(dupSize - 1));
+        while pslots[slot] >= 0 do
+        begin
+          if pkeys[pslots[slot]] = pkeys[ri] then
+          begin
+            pdup[ri] := pslots[slot];
+            Break;
+          end;
+          slot := (slot + 1) and (dupSize - 1);
+        end;
+        if pdup[ri] < 0 then pslots[slot] := ri;
+      end;
+      SetLength(pexists, nrows);
+      bx.ExistsMany(pkeys, pexists);
+    end;
     { H28: her satirdaki InsertEx -> FKvB.Exists motor kapisini (FEngCs ->
       paylasimli dosya kilidi + tazelik denetimi) satir basina alip
       birakiyordu (~0,5 us/satir). Okuma kapisi ayni thread'de ic ice
       girisleri hizli yola sokar; cumle boyunca bir kez tutulur. }
     rs.Enter(FT.Backend);
+    oldSkip := FT.SkipDupCheck;
     try
+      if preOk then
+      begin
+        // Hata sirasi InsertEx ile ayni: satir sirasi, TickAbort once.
+        for ri := 0 to nrows - 1 do
+        begin
+          TickAbort;
+          if pdup[ri] >= 0 then
+          begin
+            pk := rows[ri][pkPos];
+            if rows[pdup[ri]][pkPos] = pk then
+              raise EVDbException.Create(ecDuplicatePrimaryKey,
+                'duplicate PK: ' + pk)
+            else
+              raise EVDbException.CreateFmt(ecHashCollision,
+                'VDb: hash carpismasi (%s, %s)', [td.Name, pk]);
+          end;
+          if pexists[ri] then
+          begin
+            if FT.Backend.Get(pkeys[ri], pb) then
+            begin
+              pk := rows[ri][pkPos];
+              if FT.DecodeRowDataPublic(pb, exTid, exPk, exVals) and
+                 (exTid = td.TableId) and (exPk = pk) then
+                raise EVDbException.Create(ecDuplicatePrimaryKey,
+                  'duplicate PK: ' + pk)
+              else
+                raise EVDbException.CreateFmt(ecHashCollision,
+                  'VDb: hash carpismasi (%s, %s)', [td.Name, pk]);
+            end;
+          end;
+        end;
+        FT.SkipDupCheck := True;
+      end;
       for bi2 := 0 to nrows - 1 do
       begin
         TickAbort;   // P-176: cok satirli INSERT de iptal edilebilir
@@ -21028,6 +21159,7 @@ begin
         FT.Insert(tbl, cnames, rows[bi2], @td);   // P-55
       end;
     finally
+      if preOk then FT.SkipDupCheck := oldSkip;
       rs.Leave;
     end;
     if bi = 1 then FT.CommitBatch;

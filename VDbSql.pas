@@ -4281,8 +4281,9 @@ function TVSql.StmtScopeApplies(const Sql: string): Boolean;
   sonrasi kapsam kimligi zaten kaybolurdu. DDL de disarida: sema
   degisikligi kaplamada degil, aninda uygulanir. }
 var
-  p, n: Integer;
-  w: string;
+  p, n, wn: Integer;
+  w: array[0..8] of Char;
+  c: Char;
 begin
   Result := False;
   if FStmtScopeDepth <> 0 then Exit;
@@ -4291,16 +4292,36 @@ begin
   p := 1;
   while (p <= n) and (Sql[p] in [' ', #9, #10, #13]) do Inc(p);
   if p > n then Exit;
-  w := '';
+  { SKILL29: ilk kelimeyi string biriktirmeden sabit tampona al. }
+  wn := 0;
   while (p <= n) and (Sql[p] in ['A'..'Z', 'a'..'z']) do
   begin
-    w := w + UpCase(Sql[p]);
+    if wn < 9 then
+    begin
+      c := Sql[p];
+      if c in ['a'..'z'] then c := Chr(Ord(c) - 32);
+      w[wn] := c;
+      Inc(wn);
+    end
+    else
+      wn := 10;
     Inc(p);
   end;
-  Result := (w = 'INSERT') or (w = 'UPDATE') or (w = 'DELETE') or
-            (w = 'MERGE') or (w = 'UPSERT') or (w = 'REPLACE') or
-            (w = 'COPY') or (w = 'TRUNCATE') or (w = 'CALL') or
-            (w = 'EXEC') or (w = 'EXECUTE') or (w = 'DO') or (w = 'WITH');
+  case wn of
+    2: Result := (w[0] = 'D') and (w[1] = 'O');
+    4: Result := ((w[0] = 'C') and (w[1] = 'A') and (w[2] = 'L') and (w[3] = 'L')) or
+                 ((w[0] = 'C') and (w[1] = 'O') and (w[2] = 'P') and (w[3] = 'Y')) or
+                 ((w[0] = 'E') and (w[1] = 'X') and (w[2] = 'E') and (w[3] = 'C')) or
+                 ((w[0] = 'W') and (w[1] = 'I') and (w[2] = 'T') and (w[3] = 'H'));
+    5: Result := (w[0] = 'M') and (w[1] = 'E') and (w[2] = 'R') and (w[3] = 'G') and (w[4] = 'E');
+    6: Result := ((w[0] = 'I') and (w[1] = 'N') and (w[2] = 'S') and (w[3] = 'E') and (w[4] = 'R') and (w[5] = 'T')) or
+                 ((w[0] = 'U') and (w[1] = 'P') and (w[2] = 'D') and (w[3] = 'A') and (w[4] = 'T') and (w[5] = 'E')) or
+                 ((w[0] = 'D') and (w[1] = 'E') and (w[2] = 'L') and (w[3] = 'E') and (w[4] = 'T') and (w[5] = 'E')) or
+                 ((w[0] = 'U') and (w[1] = 'P') and (w[2] = 'S') and (w[3] = 'E') and (w[4] = 'R') and (w[5] = 'T'));
+    7: Result := ((w[0] = 'R') and (w[1] = 'E') and (w[2] = 'P') and (w[3] = 'L') and (w[4] = 'A') and (w[5] = 'C') and (w[6] = 'E')) or
+                 ((w[0] = 'E') and (w[1] = 'X') and (w[2] = 'E') and (w[3] = 'C') and (w[4] = 'U') and (w[5] = 'T') and (w[6] = 'E'));
+    8: Result := (w[0] = 'T') and (w[1] = 'R') and (w[2] = 'U') and (w[3] = 'N') and (w[4] = 'C') and (w[5] = 'A') and (w[6] = 'T') and (w[7] = 'E');
+  end;
 end;
 
 function TVSql.ExecRaw(const Sql: string): TSqlResult;
