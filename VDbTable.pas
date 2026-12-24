@@ -11779,7 +11779,7 @@ begin
       bir araliksa satirlari cozup islem nesneleri uretmeden dogrudan disk
       agacina PK araligi silmesi uygulanir. Once tum indeksler icin guvenlik
       kosullari kontrol edilir; uymayan varsa eski yol kullanilir. }
-    if simpleIdx and selOk and hinted and (m >= 256) and
+    if simpleIdx and selOk and hinted and (m >= 2048) and
        (vals[m - 1] >= vals[0]) and
        (QWord(vals[m - 1]) - QWord(vals[0]) + 1 = QWord(m)) then
       directIdx := CanDirectIdxRangeDelete(t, m);

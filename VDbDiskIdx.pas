@@ -161,6 +161,7 @@ type
     function BufIdx(ANo: LongWord): Integer;
     procedure StoreBuf(ANo: LongWord; const P: TDixPageBuf);
     procedure LoadBuf(ANo: LongWord; out P: TDixPageBuf);
+    procedure ReadPageSlow(ANo: LongWord; out P: TDixPageBuf);
     procedure ReadPage(ANo: LongWord; out P: TDixPageBuf);
     procedure ReadPageCached(ANo: LongWord; out P: TDixPageBuf);
     procedure DropCache;
@@ -200,6 +201,7 @@ type
       out AMinKey, AMinVal: string): Integer;
     function DeletePkRangeNode(ANo: LongWord; ALo, AHi: Int64;
       AIsRoot, APruneKey: Boolean; const ALoKey, AHiKey: string;
+      const AIvLo, AIvHi: array of string; AIvN: Integer;
       out AOutNo: LongWord;
       out AEmptied, AMinChanged: Boolean;
       out AMinKey, AMinVal: string): Integer;
@@ -331,16 +333,19 @@ begin
   Result := 8 + Length(AKey) + Length(AVal) + Length(ACov);
 end;
 
-function PageCrc(const P: TDixPageBuf): LongWord;
+function PageCrc(var P: TDixPageBuf): LongWord;
 var
-  tmp: TDixPageBuf;
+  c: LongWord;
 begin
-  tmp := P;
-  Hd(tmp)^.Crc := 0;
-  Result := VDbCrc32Of(tmp, DIX_PAGE_SIZE);
+  { SKILL29: Crc alanini sifirlamak icin 4 KB sayfayi kopyalama; alani
+    gecici sifirla, hizli CRC'yi hesapla, geri yaz. }
+  c := Hd(P)^.Crc;
+  Hd(P)^.Crc := 0;
+  Result := VDbCrc32Of(P, DIX_PAGE_SIZE);
+  Hd(P)^.Crc := c;
 end;
 
-function CrcOk(const P: TDixPageBuf): Boolean;
+function CrcOk(var P: TDixPageBuf): Boolean;
 begin
   Result := Hd(P)^.Crc = PageCrc(P);
 end;
@@ -810,7 +815,7 @@ begin
   if idx >= 0 then
     P := FPages[idx]
   else
-    ReadPage(ANo, P);
+    ReadPageSlow(ANo, P);
 end;
 
 procedure TVDbDiskIdx.InvalidatePrefetch;
@@ -822,8 +827,7 @@ end;
 
 procedure TVDbDiskIdx.ReadPage(ANo: LongWord; out P: TDixPageBuf);
 var
-  idx, maxP, got, avail: Integer;
-  fsz: Int64;
+  idx: Integer;
 begin
   idx := BufIdx(ANo);
   if idx >= 0 then
@@ -831,6 +835,14 @@ begin
     P := FPages[idx];
     Exit;
   end;
+  ReadPageSlow(ANo, P);
+end;
+
+procedure TVDbDiskIdx.ReadPageSlow(ANo: LongWord; out P: TDixPageBuf);
+var
+  maxP, got, avail: Integer;
+  fsz: Int64;
+begin
   if ANo >= FPageCount then
     raise EDixError.CreateFmt('sayfa numarasi aralik disi: %d', [ANo]);
   fsz := FStream.Size;
@@ -2128,9 +2140,46 @@ begin
       ilk/son hucre D[fj..fj+nk) ile tam ortusuyorsa tum yaprak silinir. }
     nk := Hd(P)^.NKeys;
     if nk = 0 then Exit;
+    { SKILL29: ayni indeks anahtarini tasiyan yaprakta Val (PK) araligi
+      silme kumesiyle kesisiyor mu? Kesisiyorsa tum hucreleri cozup
+      karsilastirmak yerine yalnizca ilk/son hucreye bakilir. }
+    ReadLeafCell(P, Slt(P, 0)^.Off, firstE);
+    ReadLeafCell(P, Slt(P, nk - 1)^.Off, lastE);
+    if FCmp.CompareEntries(firstE.Key, '', lastE.Key, '') = 0 then
+    begin
+      bLo := DL;
+      bHi := DR;
+      while bLo < bHi do
+      begin
+        bMid := (bLo + bHi) shr 1;
+        if FCmp.CompareEntries(D[bMid].Key, '', firstE.Key, '') < 0 then
+          bLo := bMid + 1
+        else
+          bHi := bMid;
+      end;
+      fj := bLo;
+      if (fj >= DR) or
+         (FCmp.CompareEntries(D[fj].Key, '', firstE.Key, '') <> 0) then
+        Exit;
+      bLo := fj;
+      bHi := DR;
+      while bLo < bHi do
+      begin
+        bMid := (bLo + bHi) shr 1;
+        if FCmp.CompareEntries(D[bMid].Key, D[bMid].Val,
+             firstE.Key, firstE.Val) < 0 then
+          bLo := bMid + 1
+        else
+          bHi := bMid;
+      end;
+      if (bLo >= DR) or
+         (FCmp.CompareEntries(D[bLo].Key, '', firstE.Key, '') <> 0) or
+         (FCmp.CompareEntries(D[bLo].Key, D[bLo].Val,
+             lastE.Key, lastE.Val) > 0) then
+        Exit;
+    end;
     if (DR - DL) >= nk then
     begin
-      ReadLeafCell(P, Slt(P, 0)^.Off, firstE);
       bLo := DL;
       bHi := DR;
       while bLo < bHi do
@@ -2146,7 +2195,6 @@ begin
       if (fj + nk <= DR) and
          (FCmp.CompareEntries(D[fj].Key, D[fj].Val, firstE.Key, firstE.Val) = 0) then
       begin
-        ReadLeafCell(P, Slt(P, nk - 1)^.Off, lastE);
         if FCmp.CompareEntries(D[fj + nk - 1].Key, D[fj + nk - 1].Val,
              lastE.Key, lastE.Val) = 0 then
         begin
@@ -2421,8 +2469,81 @@ begin
   end;
 end;
 
+function DixPkCanonInRange(P: PByte; Len, LenLo, LenHi: Integer;
+  const ALoStr, AHiStr: string): Boolean; inline;
+var
+  i: Integer;
+  c: Byte;
+begin
+  Result := False;
+  if (Len < LenLo) or (Len > LenHi) then Exit;
+  if Len = LenLo then
+    for i := 0 to Len - 1 do
+    begin
+      c := P[i];
+      if c < Ord(ALoStr[i + 1]) then Exit;
+      if c > Ord(ALoStr[i + 1]) then Break;
+    end;
+  if Len = LenHi then
+    for i := 0 to Len - 1 do
+    begin
+      c := P[i];
+      if c > Ord(AHiStr[i + 1]) then Exit;
+      if c < Ord(AHiStr[i + 1]) then Break;
+    end;
+  Result := True;
+end;
+
+function CmpBytesStr(P: PByte; Len: Integer; const S: string): Integer;
+var
+  i, m: Integer;
+  a, b: Byte;
+begin
+  m := Len;
+  if Length(S) < m then m := Length(S);
+  for i := 0 to m - 1 do
+  begin
+    a := P[i];
+    b := Ord(S[i + 1]);
+    if a < b then Exit(-1);
+    if a > b then Exit(1);
+  end;
+  if Len < Length(S) then Result := -1
+  else if Len > Length(S) then Result := 1
+  else Result := 0;
+end;
+
+procedure BuildPkCanonIntervals(ALo, AHi: Int64;
+  out ALoArr, AHiArr: array of string; out AN: Integer);
+var
+  L: Integer;
+  p, loN, hiN: Int64;
+begin
+  AN := 0;
+  if ALo < 0 then ALo := 0;
+  if ALo > AHi then Exit;
+  p := 1;
+  for L := 1 to 19 do
+  begin
+    loN := p;
+    if L = 1 then loN := 0;
+    if L = 19 then hiN := High(Int64)
+    else hiN := p * 10 - 1;
+    if loN < ALo then loN := ALo;
+    if hiN > AHi then hiN := AHi;
+    if loN <= hiN then
+    begin
+      ALoArr[AN] := IntToStr(loN);
+      AHiArr[AN] := IntToStr(hiN);
+      Inc(AN);
+    end;
+    if L < 19 then p := p * 10;
+  end;
+end;
+
 function TVDbDiskIdx.DeletePkRangeNode(ANo: LongWord; ALo, AHi: Int64;
   AIsRoot, APruneKey: Boolean; const ALoKey, AHiKey: string;
+  const AIvLo, AIvHi: array of string; AIvN: Integer;
   out AOutNo: LongWord;
   out AEmptied, AMinChanged: Boolean; out AMinKey, AMinVal: string): Integer;
 var
@@ -2439,6 +2560,15 @@ var
   keepOffs, keepLens: array[0..1023] of Word;
   off, voff: Integer;
   firstE: TVDbDixEntry;
+  fastPk: Boolean;
+  pkLen, lenLo, lenHi: Integer;
+  cellIn: Boolean;
+  slot: PDixSlot;
+  loFirst, hiFirst: Byte;
+  firstOff, lastOff, fkl, lkl, fvLen, lvLen: Integer;
+  fv, lv: PByte;
+  iv: Integer;
+  leafHit: Boolean;
 begin
   Result := 0;
   AOutNo := ANo;
@@ -2457,12 +2587,65 @@ begin
     if n = 0 then Exit;
     pos := 0;
     removed := 0;
+    lenLo := Length(ALoKey);
+    lenHi := Length(AHiKey);
+    fastPk := (ALo >= 0) and (lenLo > 0) and (lenHi > 0) and
+      (ALoKey[1] <> '-') and (AHiKey[1] <> '-') and (lenLo <= 19) and
+      (lenHi <= 19);
+    loFirst := 0;
+    hiFirst := 0;
+    if fastPk then
+    begin
+      loFirst := Ord(ALoKey[1]);
+      hiFirst := Ord(AHiKey[1]);
+      { SKILL29: tum girisler ayni indeks anahtarindaysa Val (PK) alani
+        CompareStr ile sirali; yapranin Val araligi hedef kanonik ondalik
+        araliklardan biriyle kesisiyorsa tara, aksi halde yapraki atla. }
+      if (AIvN > 0) and (n >= 1) then
+      begin
+        firstOff := Slt(P, 0)^.Off;
+        lastOff := Slt(P, n - 1)^.Off;
+        fkl := PWord(@P[firstOff])^;
+        lkl := PWord(@P[lastOff])^;
+        if (fkl = lkl) and
+           ((fkl = 0) or (CompareByte(P[firstOff + 8], P[lastOff + 8], fkl) = 0)) then
+        begin
+          fvLen := PWord(@P[firstOff + 2])^;
+          lvLen := PWord(@P[lastOff + 2])^;
+          fv := @P[firstOff + 8 + fkl];
+          lv := @P[lastOff + 8 + lkl];
+          leafHit := False;
+          for iv := 0 to AIvN - 1 do
+            if (CmpBytesStr(lv, lvLen, AIvLo[iv]) >= 0) and
+               (CmpBytesStr(fv, fvLen, AIvHi[iv]) <= 0) then
+            begin
+              leafHit := True;
+              Break;
+            end;
+          if not leafHit then Exit;
+        end;
+      end;
+    end;
     for i := 0 to n - 1 do
     begin
-      off := Slt(P, i)^.Off;
-      clen := Slt(P, i)^.Len;
+      slot := Slt(P, i);
+      off := slot^.Off;
+      clen := slot^.Len;
       voff := off + 8 + PWord(@P[off])^;
-      if DixPkBytesInRange(@P[voff], PWord(@P[off + 2])^, ALo, AHi) then
+      pkLen := PWord(@P[off + 2])^;
+      if fastPk and (pkLen > 0) and (pkLen <= 19) and
+         (P[voff] >= Ord('1')) and (P[voff] <= Ord('9')) then
+      begin
+        if ((pkLen = lenLo) and (P[voff] < loFirst)) or
+           ((pkLen = lenHi) and (P[voff] > hiFirst)) then
+          cellIn := False
+        else
+          cellIn := DixPkCanonInRange(@P[voff], pkLen, lenLo, lenHi,
+            ALoKey, AHiKey);
+      end
+      else
+        cellIn := DixPkBytesInRange(@P[voff], pkLen, ALo, AHi);
+      if cellIn then
         Inc(removed)
       else
       begin
@@ -2543,7 +2726,7 @@ begin
     end
     else
       childRemoved := DeletePkRangeNode(S[i].Child, ALo, AHi, False,
-        APruneKey, ALoKey, AHiKey,
+        APruneKey, ALoKey, AHiKey, AIvLo, AIvHi, AIvN,
         newNo, childEmptied, childMinChanged, childMinKey, childMinVal);
     if childRemoved > 0 then
       changed := True;
@@ -2617,12 +2800,18 @@ var
   P: TDixPageBuf;
   S: TDixSepArray;
   oldRoot: LongWord;
+  loKey, hiKey: string;
+  ivLo, ivHi: array[0..18] of string;
+  ivN: Integer;
 begin
   EnsureWritable;
   Result := 0;
   if (FRoot = 0) or (ALo > AHi) then Exit;
-  removed := DeletePkRangeNode(FRoot, ALo, AHi, True, False, '', '',
-    outNo, emptied, minChanged, minKey, minVal);
+  loKey := IntToStr(ALo);
+  hiKey := IntToStr(AHi);
+  BuildPkCanonIntervals(ALo, AHi, ivLo, ivHi, ivN);
+  removed := DeletePkRangeNode(FRoot, ALo, AHi, True, False, loKey, hiKey,
+    ivLo, ivHi, ivN, outNo, emptied, minChanged, minKey, minVal);
   if removed = 0 then Exit;
   Result := removed;
   Dec(FNKeys, removed);
@@ -2659,14 +2848,17 @@ var
   P: TDixPageBuf;
   S: TDixSepArray;
   oldRoot: LongWord;
+  ivLo, ivHi: array[0..18] of string;
+  ivN: Integer;
 begin
   EnsureWritable;
   Result := 0;
   if (FRoot = 0) or (ALo > AHi) then Exit;
   loKey := IntToStr(ALo);
   hiKey := IntToStr(AHi);
+  BuildPkCanonIntervals(ALo, AHi, ivLo, ivHi, ivN);
   removed := DeletePkRangeNode(FRoot, ALo, AHi, True, True, loKey, hiKey,
-    outNo, emptied, minChanged, minKey, minVal);
+    ivLo, ivHi, ivN, outNo, emptied, minChanged, minKey, minVal);
   if removed = 0 then Exit;
   Result := removed;
   Dec(FNKeys, removed);
