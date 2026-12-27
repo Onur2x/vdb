@@ -193,7 +193,8 @@ function CorruptTrunkEntry(const APath: string; APageNo, ABadEntry: LongWord): B
 var
   fs: TFileStream;
   buf: array of Byte;
-  crc: LongWord;
+  crc, magic: LongWord;
+  hdr: Integer;
 begin
   Result := False;
   SetLength(buf, VDB_PAGE_SIZE);
@@ -201,8 +202,15 @@ begin
   try
     fs.Position := Int64(APageNo) * VDB_PAGE_SIZE;
     fs.ReadBuffer(buf[0], VDB_PAGE_SIZE);
-    { [16..19] = ilk girdi }
-    Move(ABadEntry, buf[VDB_TRUNK_HDR], SizeOf(ABadEntry));
+    { SKILL31: VFT2 trunk basligi 16. baytta LSN tasir; ilk girdi 20'de.
+      VFT1'de ilk girdi 16'dadir. }
+    magic := 0;
+    Move(buf[0], magic, SizeOf(magic));
+    if magic = VDB_TRUNK_MAGIC_V2 then
+      hdr := VDB_TRUNK_HDR_V2
+    else
+      hdr := VDB_TRUNK_HDR;
+    Move(ABadEntry, buf[hdr], SizeOf(ABadEntry));
     crc := VDbCrc32Of(buf[0], VDB_PAGE_BODY_END);
     { CRC, govde sonunda 4 bayt. }
     Move(crc, buf[VDB_PAGE_BODY_END], SizeOf(crc));

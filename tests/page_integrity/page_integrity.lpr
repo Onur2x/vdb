@@ -29,6 +29,7 @@ const
   META_FREETRUNK = 16;
   { Freelist trunk yerlesimi (VDbPageStore.Trunk* ile ayni). }
   TRUNK_ENTRY    = 16;
+  TRUNK_ENTRY_V2 = 20;
   { Heap hucre basligi: [8 bayt anahtar][4 bayt uzunluk][govde] }
   CELL_HDR       = 12;
   OVF_FLAG       = $80000000;
@@ -394,6 +395,8 @@ var
   B: TVDbPageBuf;
   big, ins: string;
   trunk, badEntry: LongWord;
+  magic: LongWord;
+  entryOff: Integer;
 
 begin
   GPass := 0;
@@ -587,7 +590,14 @@ begin
     begin
       LoadPage(Work, trunk, B);
       badEntry := MetaPageCount(Work) + 100;
-      Move(badEntry, B[TRUNK_ENTRY], SizeOf(LongWord));
+      { SKILL31: VFT2 trunk basligi LSN alani tasir; ilk girdi 20. baytta. }
+      magic := 0;
+      Move(B[0], magic, SizeOf(magic));
+      if magic = $32544656 then
+        entryOff := TRUNK_ENTRY_V2
+      else
+        entryOff := TRUNK_ENTRY;
+      Move(badEntry, B[entryOff], SizeOf(LongWord));
       SealTrunk(B);
       SavePage(Work, trunk, B);
       rc := OpenAndVerify(Work, ok, rep);

@@ -511,6 +511,10 @@ type
     // damgayi artirir; okuma yolunda karsilastirilir ve bayat girdi atilir.
     // Aksi halde bayat skiplist sessiz eksik satir uretir (bkz. OPEN_ISSUES P5).
     FMemStamp: TDictionary<Int64, Int64>;     // IdxKey -> son gorulen damga
+    { SKILL31 §1: kendi commit'imizden hemen onceki kapsam damgalari.
+      RefreshMemIdxStamps yalniz gercekten taze kalan kopyalari ilerletir. }
+    FCommitStampKeys: TArray<Int64>;
+    FCommitStampBefore: TArray<Int64>;
     FIdxOps: TDictionary<Int64, TList<TIdxOp>>;         // sirali bekleyen islemler
     FIdxCtype: TDictionary<Int64, Byte>;                // indeks kolon tipi
     // SKILL12: kalici disk indeksleri. Anahtar IdxKeyPos; deger yasam
@@ -916,6 +920,7 @@ type
     procedure NoteMemIdxStamp(const k: Int64);
     procedure DropMemIdxStamp(const k: Int64);
     // P5: kendi commit'imizden sonra TUM damgalari tazele (O(anahtar)).
+    procedure CaptureMemIdxStamps;
     procedure RefreshMemIdxStamps;
     // SKILL12: kalici disk indeksi. Yol adi k'ya baglidir; dosya yoksa,
     // damgasi guncel degilse veya imzasi tanimla uyusmuyorsa
@@ -8736,6 +8741,8 @@ begin
     SnapshotSchema;
     ClearSavepoints;   // v3.2: yeni islem -> eski savepoint'ler gecersiz
     ResetBatchTableCache;
+    SetLength(FCommitStampKeys, 0);
+    SetLength(FCommitStampBefore, 0);
     { SKILL22 §2 (P1-A): yeni islem -> indeks undo gunlugu temiz ve gecerli. }
     IdxUndoBoundary;
   except
@@ -8753,6 +8760,8 @@ begin
   try
     ClearSavepoints;
     ResetBatchTableCache;
+    SetLength(FCommitStampKeys, 0);
+    SetLength(FCommitStampBefore, 0);
     IdxUndoBoundary;
   except
     FKvB.AbortBatch;
@@ -8779,6 +8788,7 @@ begin
   // uygulanir (dosyaya yazilmaz; damga hala eski). Boylece commit sonrasi
   // tek is kaldi: agaci yeni damgayla yazmak.
     PrepareDiskIdxCommit;
+    CaptureMemIdxStamps;
     FLastPostCommitErr := '';
   FKvB.CommitBatch;
     { SKILL27 P2: commit'lenen PK onbellegi icin toplu konum ipuclari
@@ -8923,6 +8933,8 @@ begin
     if not done then
       IdxUndoInvalidate;   // guvenli yol: veriden tam yeniden insa
     IdxUndoClear;
+    SetLength(FCommitStampKeys, 0);
+    SetLength(FCommitStampBefore, 0);
   finally
     FIdxCs.Leave;
     touched.Free;
@@ -15143,8 +15155,16 @@ var
   allDel: Boolean;
   allIns: Boolean;
   fastIns: Boolean;
+  curStamp, wasStamp: Int64;
+  diskFresh: Boolean;
+  dhStale: Boolean;
 begin
   took := False;  // SO5: FDiskIdx yoksa ApplyOpsToDisk hic cagrilmaz; ilk deger sart
+  if FKvB = nil then
+    curStamp := 0
+  else
+    curStamp := IndexStamp(Word(k shr 32));
+  diskFresh := False;
   FIdxCs.Enter;   // B-02
   try
   if not FIdxOps.TryGetValue(k, ops) then Exit;
@@ -15153,6 +15173,17 @@ begin
     ops.Free;
     FIdxOps.Remove(k);
     Exit;
+  end;
+
+  { SKILL31 §1: kopya yabanci commit'ten once kalmis olabilir. Bayat
+    skiplist/dizi damgasini kullanip uzerine yazmak eksik indekse yol acar;
+    once at, sonra mevcut "indeks yok" yolundan devam et. }
+  if (not FMemStamp.TryGetValue(k, wasStamp)) or (wasStamp <> curStamp) then
+  begin
+    if FSkipIdx.ContainsKey(k) then
+      RetireIdxSkipLocked(k);
+    FMemIdx.Remove(k);
+    FMemStamp.Remove(k);
   end;
 
   // 1) her satir icin son durumu belirle
@@ -15172,9 +15203,24 @@ begin
     tutucusuna devredilir; agac commit'ten sonra tek gecisle kurulur.
     Yalniz disk tutucusu varsa ve toplu alani bossa calisir. Diger tum
     durumlar (UPDATE/DELETE/kucuk kume/okuma aninda flush) eski yolda. }
-  fastIns := ACommit and allIns and (ops.Count >= 4096) and
-             FDiskIdx.TryGetValue(k, dh) and (dh.BulkOps = nil) and
-             (dh.BulkList = nil);
+  diskFresh := False;
+  if FDiskIdx.TryGetValue(k, dh) then
+  begin
+    dh.Lock.Enter;
+    try
+      dhStale := dh.Stale or (dh.BaseStamp <> curStamp);
+      if dhStale then
+      begin
+        dh.Stale := True;
+        dh.Mutated := False;
+      end;
+    finally
+      dh.Lock.Leave;
+    end;
+    diskFresh := not dhStale;
+  end;
+  fastIns := ACommit and allIns and (ops.Count >= 4096) and diskFresh and
+             (dh.BulkOps = nil) and (dh.BulkList = nil);
   if fastIns then
   begin
     if FSkipIdx.TryGetValue(k, sk) then
@@ -15194,7 +15240,7 @@ begin
     dh.BulkList := ops;
     dh.Mutated := True;
     FMemIdx.Remove(k);
-    NoteMemIdxStamp(k);
+    FMemStamp.AddOrSetValue(k, curStamp);
     FIdxOps.Remove(k);
     RemoveDirty(k);
     Exit;
@@ -15294,7 +15340,7 @@ begin
     // SKILL12: acik disk agaci varsa AYNI islem kumesi ona da uygulanir.
     // Agac commit'te yazilir (bkz. FlushDiskIdxOnCommit); commit'ten once
     // dosyaya hicbir sey gitmedigi icin yarim kalan islem kalici olmaz.
-    if FDiskIdx.TryGetValue(k, dh) then
+    if diskFresh and FDiskIdx.TryGetValue(k, dh) then
     begin
       if allDel then
       begin
@@ -15324,7 +15370,7 @@ begin
       damga da siliniyordu ve okuma yolu damgayi bulamadigi icin her
       okumada O(n) yeniden insa yapiyordu (olculdu: 30k satirda tek satir
       rollback dongusu p50 0 ms -> 94 ms). }
-    NoteMemIdxStamp(k);
+    FMemStamp.AddOrSetValue(k, curStamp);
     if not took then
     begin
       lastOp.Free;
@@ -15341,7 +15387,7 @@ begin
   // SKILL12 ISTISNASI: acik bir disk agaci varsa islemler ATILMAZ, agaca
   // uygulanir. Aksi halde agac "damgasi guncel" gorunurken bu satirlari
   // icermez ve aralik taramasi SESSIZCE eksik satir dondururdu.
-  if FDiskIdx.TryGetValue(k, dh) then
+  if diskFresh and FDiskIdx.TryGetValue(k, dh) then
   begin
     if allDel then
     begin
@@ -16674,10 +16720,9 @@ begin
                 h.Tree.Commit;
               h.Mutated := False;
               h.BaseStamp := stamp;   // dosya artik bu damgada
-              // P5: kendi commit'imiz `.gen`'i artirdi; oturum ici
-              // kopyalarin damgasi TAZELENIR ki her commit'ten sonra
-              // gereksiz yere disk yoluna dusulmesin.
-              FMemStamp.AddOrSetValue(lst[i], stamp);
+              // SKILL31 §1: bellek damgasi burada KORELENMEZ; RefreshMemIdxStamps
+              // yalniz commit oncesi taze olan kopyalari ilerletir, bayat
+              // olanlari atar.
             except
               // Yazilamadi: dosya eski damgasinda kalir, yani gecersizdir;
               // sonraki okuma indeksi veriden yeniden insa eder. Sessiz
@@ -16821,14 +16866,15 @@ end;
   tazelemek, commit'ten sonra her indeksli okumada O(n) yeniden insayi
   onler. YALNIZCA `.gen`i bizim commit'imiz artirdiginda cagrilir; yabanci
   commit'te damgalar ESKI kalir ve okuma yolu kopyayi atar. }
-procedure TVTableDb.RefreshMemIdxStamps;
+procedure TVTableDb.CaptureMemIdxStamps;
 var
   keys: TArray<Int64>;
   k: Int64;
   i: Integer;
 begin
+  SetLength(FCommitStampKeys, 0);
+  SetLength(FCommitStampBefore, 0);
   if FMemStamp = nil then Exit;
-  // Anahtarlar kilit ALTINDA toplanir, IndexStamp kilit DISINDA cozulur.
   FIdxCs.Enter;
   try
     SetLength(keys, FMemStamp.Count);
@@ -16841,8 +16887,65 @@ begin
   finally
     FIdxCs.Leave;
   end;
+  SetLength(FCommitStampKeys, Length(keys));
+  SetLength(FCommitStampBefore, Length(keys));
   for i := 0 to High(keys) do
-    NoteMemIdxStamp(keys[i]);
+  begin
+    FCommitStampKeys[i] := keys[i];
+    if FKvB = nil then
+      FCommitStampBefore[i] := 0
+    else
+      FCommitStampBefore[i] := IndexStamp(Word(keys[i] shr 32));
+  end;
+end;
+
+procedure TVTableDb.RefreshMemIdxStamps;
+var
+  keys: TArray<Int64>;
+  befores: TArray<Int64>;
+  cur: TArray<Int64>;
+  k: Int64;
+  i: Integer;
+  oldSt, newSt: Int64;
+begin
+  if FMemStamp = nil then Exit;
+  keys := FCommitStampKeys;
+  befores := FCommitStampBefore;
+  SetLength(FCommitStampKeys, 0);
+  SetLength(FCommitStampBefore, 0);
+  // Anahtarlar kilit ALTINDA toplanmistir; IndexStamp kilit DISINDA cozulur.
+  SetLength(cur, Length(keys));
+  for i := 0 to High(keys) do
+  begin
+    if FKvB = nil then
+      cur[i] := 0
+    else
+      cur[i] := IndexStamp(Word(keys[i] shr 32));
+  end;
+  FIdxCs.Enter;
+  try
+    for i := 0 to High(keys) do
+    begin
+      k := keys[i];
+      if not FMemStamp.TryGetValue(k, oldSt) then Continue;
+      newSt := cur[i];
+      if newSt = oldSt then Continue; // tablo kapsami degismedi
+      { SKILL31 §1: yalniz commit oncesi taze olan kopya kendi commit'imizin
+        tek kapsam artisiyla ilerletilebilir. Yabanci commit araya girdiyse
+        (old <> before) veya artis birden fazlaysa kopya bayattir: at. }
+      if (befores[i] = oldSt) and (newSt = oldSt + 1) then
+        FMemStamp.AddOrSetValue(k, newSt)
+      else
+      begin
+        if FSkipIdx.ContainsKey(k) then
+          RetireIdxSkipLocked(k);
+        FMemIdx.Remove(k);
+        FMemStamp.Remove(k);
+      end;
+    end;
+  finally
+    FIdxCs.Leave;
+  end;
 end;
 
 function TVTableDb.IdxSourceReady(TableId: Word; ColIdx: Integer): Boolean;
@@ -17174,10 +17277,10 @@ begin
     FIdxCs.Enter;
     try
       FMemIdx.AddOrSetValue(k, Entries);
+      FMemStamp.AddOrSetValue(k, memStamp);   // P5: yakalanan damgaya bagla
     finally
       FIdxCs.Leave;
     end;
-    NoteMemIdxStamp(k);   // P5: dizi kopyasi guncel damgaya baglanir
     hasMem := True;
   end;
   if (not hasMem) and (not EngGateHeldNow) then
@@ -17230,10 +17333,10 @@ begin
     FIdxCs.Enter;
     try
       FMemIdx.AddOrSetValue(k, Entries);
+      FMemStamp.AddOrSetValue(k, memStamp);   // P5
     finally
       FIdxCs.Leave;
     end;
-    NoteMemIdxStamp(k);   // P5
     hasMem := True;
   end;
   Result := hasMem;

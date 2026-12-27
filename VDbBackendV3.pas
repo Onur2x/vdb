@@ -6505,7 +6505,14 @@ begin
       paylasan baska bir thread'in commit/WAL erisimiyle FWal.FStream
       konumu yarisamaz (olculen: EReadError / VFW1 sihirli sayi). }
     if gotReserve and FEng.Store.HoldRefreshed then
-      FEng.RefreshForeign;
+      if FEng.RefreshForeign then
+      begin
+        { SKILL31 §1: yabanci commit'ler motora alindi; oturum ici etiket
+          sayaci artik bu gorunumu yansitmiyor. Kendi commit'imiz sonunda
+          NoteTagCountsBase ile bayat sayaci guncel sanmasin. }
+        FTagCountsValid := False;
+        if BatchTagDelta <> nil then BatchTagDelta.Clear;
+      end;
     if FSets.TryGetValue(sid, s) then
     begin
       { F-45: islem zaten aciksa SET TRANSACTION yok sayilir; bekleyen
@@ -6745,6 +6752,15 @@ begin
       { v3.15: post-image'ler ONCEDEN toplanir (FEng hala eski degeri
         tasiyor), uygulama basarili olursa gecmise islenir. }
       SnapCapture(s);
+    end;
+    { SKILL31 §1: yabanci bir commit'in etiket sayacini bayatlattigi
+      durumda kendi commit'imiz sonunda sayaci guncel sanmayalim. }
+    if FTagCountsValid and
+       ((FEng.Store.DurableLsn <> FTagCountsDurableLsn) or
+        (FEng.Store.LSN <> FTagCountsOwnLsn)) then
+    begin
+      FTagCountsValid := False;
+      if BatchTagDelta <> nil then BatchTagDelta.Clear;
     end;
     FInApply := True;
     try

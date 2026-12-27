@@ -129,10 +129,20 @@ procedure WriteTrunkEntry(const AFile: string; APageNo: LongWord;
   AIdx: Integer; AValue: LongWord);
 var
   fs: TFileStream;
+  magic: LongWord;
+  hdr: Int64;
 begin
   fs := TFileStream.Create(AFile, fmOpenReadWrite or fmShareDenyNone);
   try
-    fs.Position := Int64(APageNo) * VDB_PAGE_SIZE + 16 + Int64(AIdx) * 4;
+    { SKILL31: VFT2 trunk basligi 16. baytta LSN tasir; girdiler 20'den
+      baslar. Bozulma testi hangi bicimdeyse ILK GIRDIYI bozmalidir. }
+    fs.Position := Int64(APageNo) * VDB_PAGE_SIZE;
+    fs.ReadBuffer(magic, SizeOf(magic));
+    if magic = $32544656 then
+      hdr := 20
+    else
+      hdr := 16;
+    fs.Position := Int64(APageNo) * VDB_PAGE_SIZE + hdr + Int64(AIdx) * 4;
     fs.WriteBuffer(AValue, 4);
   finally
     fs.Free;

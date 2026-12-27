@@ -45,6 +45,8 @@ const
   { Meta sayfa numarasi (VDbPageStore.VDB_HDR_PAGE ile ayni; bu birim
     depo birimine bagimli olmamak icin yerel sabit tutar). }
   VDB_WAL_META_PAGE   = 0;
+  VDB_WAL_TRUNK_MAGIC_V2 = $32544656; { 'VFT2' }
+  VDB_WAL_TRUNK_LSN_OFF  = 16;
   VDB_WAL_REC_FRAME   = $31574656;   // 'VFW1'
   VDB_WAL_REC_COMMIT  = $31435746;   // 'FWC1'
   VDB_WAL_REC_HDR     = 20;          // bayt
@@ -1248,7 +1250,10 @@ begin
     yalnizca gercek VDbPage imajlarina (VP sihirli sozcugu) yazilir. }
   if (PageNo <> VDB_WAL_META_PAGE) and
      (PageHdr(P)^.Magic = VDB_PAGE_MAGIC) then
-    PageHdr(P)^.LSN := ALsn;
+    PageHdr(P)^.LSN := ALsn
+  else if (PageNo <> VDB_WAL_META_PAGE) and
+          (PLongWord(@P^[0])^ = VDB_WAL_TRUNK_MAGIC_V2) then
+    Move(ALsn, P^[VDB_WAL_TRUNK_LSN_OFF], SizeOf(ALsn));
   PageSeal(P);
   AppendBuffer(PageNo, P);
 end;

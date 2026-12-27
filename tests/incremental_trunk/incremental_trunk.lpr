@@ -180,7 +180,8 @@ begin
     'taban_magic=$' + IntToHex(MagicOf(baseBuf), 8));
 
   ok := ReadPageAt(incPath, freePno, incBuf);
-  Chk('K8', ok and (MagicOf(incBuf) = VDB_TRUNK_MAGIC),
+  Chk('K8', ok and ((MagicOf(incBuf) = VDB_TRUNK_MAGIC) or
+    (MagicOf(incBuf) = VDB_TRUNK_MAGIC_V2)),
     'hedef_magic=$' + IntToHex(MagicOf(incBuf), 8));
 
   { Kaynak trunk imajini depodan tekrar oku ve bayt bayt karsilastir. }

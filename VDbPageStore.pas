@@ -122,6 +122,13 @@ const
   VDB_TRUNK_MAGIC  = $31544656;   // 'VFT1'
   VDB_TRUNK_HDR    = 16;
   VDB_TRUNK_MAX    = (VDB_PAGE_BODY_END - VDB_TRUNK_HDR) div SizeOf(LongWord);
+  { SKILL31: VFT2 trunk basligi 16. baytta LSN tasir; boylece trunk sayfasi
+    da VDbPage gibi bayat-yazma korumasina katilir. Eski VFT1 dosyalari
+    okunur, yazilirken VFT2'ye yukseltilir. }
+  VDB_TRUNK_MAGIC_V2 = $32544656; // 'VFT2'
+  VDB_TRUNK_HDR_V2   = 20;
+  VDB_TRUNK_LSN_OFF  = 16;
+  VDB_TRUNK_MAX_V2   = (VDB_PAGE_BODY_END - VDB_TRUNK_HDR_V2) div SizeOf(LongWord);
 
 type
   EVdbPageStore = class(Exception);
@@ -603,6 +610,10 @@ type
     procedure TrunkSetEntry(P: PVdbPage; I: Integer; V: LongWord);
     function TrunkNext(P: PVdbPage): LongWord;
     procedure TrunkSetNext(P: PVdbPage; V: LongWord);
+    function TrunkMaxOf(P: PVdbPage): LongWord;
+    function TrunkGetLsn(P: PVdbPage): LongWord;
+    procedure TrunkSetLsn(P: PVdbPage; V: LongWord);
+    procedure TrunkUpgradeToV2(P: PVdbPage);
     procedure TrunkInit(P: PVdbPage; PageNo, NextTrunk: LongWord);
     procedure TrunkSeal(P: PVdbPage);
     function TrunkCheck(P: PVdbPage; out Err: string): Boolean;
@@ -3880,7 +3891,50 @@ begin
   Result := False;
   if P = nil then Exit;
   Move(P^[0], m, SizeOf(m));
-  Result := m = VDB_TRUNK_MAGIC;
+  Result := (m = VDB_TRUNK_MAGIC) or (m = VDB_TRUNK_MAGIC_V2);
+end;
+
+function IsTrunkV2Image(P: PVdbPage): Boolean; inline;
+var
+  m: LongWord;
+begin
+  Result := False;
+  if P = nil then Exit;
+  Move(P^[0], m, SizeOf(m));
+  Result := m = VDB_TRUNK_MAGIC_V2;
+end;
+
+function ImageKnownLsn(P: PVdbPage; out Lsn: LongWord): Boolean;
+begin
+  Lsn := 0;
+  if IsVdbPageImage(P) then
+  begin
+    Lsn := PageHdr(P)^.LSN;
+    Result := True;
+  end
+  else if IsTrunkV2Image(P) then
+  begin
+    Move(P^[VDB_TRUNK_LSN_OFF], Lsn, SizeOf(Lsn));
+    Result := True;
+  end
+  else
+    Result := False;
+end;
+
+function TrunkImageValid(P: PVdbPage; PageNo: LongWord): Boolean;
+var
+  magic, selfNo, crc: LongWord;
+  q: PLongWord;
+begin
+  Result := False;
+  if P = nil then Exit;
+  Move(P^[0], magic, SizeOf(magic));
+  if (magic <> VDB_TRUNK_MAGIC) and (magic <> VDB_TRUNK_MAGIC_V2) then Exit;
+  Move(P^[12], selfNo, SizeOf(selfNo));
+  if selfNo <> PageNo then Exit;
+  q := PLongWord(@P^[VDB_PAGE_BODY_END]);
+  crc := q^;
+  Result := VDbCrc32Of(P^, VDB_PAGE_BODY_END) = crc;
 end;
 
 procedure TVDbPageStore.CheckReadImage(PageNo: LongWord; P: PVdbPage);
@@ -4052,23 +4106,23 @@ function TVDbPageStore.StaleOnDisk(PageNo: LongWord; P: PVdbPage): Boolean;
   surec daha yeni bir commit imajini yazmis ve WAL'i budamistir; eski
   imaji uzerine yazmak o commit'i kalici olarak siler.
 
-  Yalniz gecerli VDbPage imajlari karsilastirilir. Freelist trunk
-  sayfalari (VDB_TRUNK_MAGIC) VDbPage basligi tasimaz; 20. bayt LSN
-  degil ikinci girdidir. Meta sayfada da (VDB_HDR_PAGE) 20. bayt
-  FFreeCount'tur. Bu sayfalarda koruma uygulanmaz.
+  SKILL31: VFT2 freelist trunk sayfalari da 16. baytta LSN tasir ve
+  korumaya katilir (trunk <-> heap tur degisimi dahil). Eski VFT1
+  trunk'larda LSN yoktur; orada koruma uygulanmaz. Meta sayfa haric.
   Diskteki imaj gecersiz/yarim ise (sihirli sayi, kendi numarasi veya CRC
   tutmuyorsa) damgasina guvenilmez; yazmaya izin verilir. Okuma hatasi
   (EOF / bozuk zarf) da yazma yonundedir (diskLsn=0). }
 var
-  diskLsn: LongWord;
+  localLsn, diskLsn: LongWord;
+  hasLsn: Boolean;
   img: TVdbPageBuf;
   env, plain: TBytes;
 begin
   Result := False;
   if PageNo = VDB_HDR_PAGE then Exit;
   if PageNo >= FPageCount then Exit;   { yeni sayfa: diskte imaj yok }
-  { Yeni imaj da VDbPage bicimi degilse (trunk) LSN alani yoktur. }
-  if not IsVdbPageImage(P) then Exit;
+  hasLsn := ImageKnownLsn(P, localLsn);
+  if not hasLsn then Exit;
   diskLsn := 0;
   try
     if FEncrypted then
@@ -4080,7 +4134,14 @@ begin
       begin
         Move(plain[0], img, VDB_PAGE_SIZE);
         if IsVdbPageImage(@img) and (PageHdr(@img)^.PageNo = PageNo) then
-          diskLsn := PageHdr(@img)^.LSN;
+          diskLsn := PageHdr(@img)^.LSN
+        else if TrunkImageValid(@img, PageNo) then
+        begin
+          if IsTrunkV2Image(@img) then
+            Move(img[VDB_TRUNK_LSN_OFF], diskLsn, SizeOf(diskLsn))
+          else
+            diskLsn := 0;
+        end;
       end;
     end
     else
@@ -4090,12 +4151,19 @@ begin
         bir "LSN" okunup dogru yerel imaj atlatilamaz. }
       if IsVdbPageImage(@img) and (PageHdr(@img)^.PageNo = PageNo) and
          (PageCrcCalc(@img) = PageCrcStored(@img)) then
-        diskLsn := PageHdr(@img)^.LSN;
+        diskLsn := PageHdr(@img)^.LSN
+      else if TrunkImageValid(@img, PageNo) then
+      begin
+        if IsTrunkV2Image(@img) then
+          Move(img[VDB_TRUNK_LSN_OFF], diskLsn, SizeOf(diskLsn))
+        else
+          diskLsn := 0;
+      end;
     end;
   except
     diskLsn := 0;
   end;
-  Result := diskLsn > PageHdr(P)^.LSN;
+  Result := diskLsn > localLsn;
 end;
 
 function TVDbPageStore.DiskNewerLiveCells(PageNo: LongWord; P: PVdbPage;
@@ -4726,12 +4794,13 @@ var
   magic, zero: LongWord;
 begin
   FillChar(P^, VDB_PAGE_SIZE, 0);
-  magic := VDB_TRUNK_MAGIC;
+  magic := VDB_TRUNK_MAGIC_V2;
   zero := 0;
   Move(magic, P^[0], SizeOf(magic));
   Move(NextTrunk, P^[4], SizeOf(NextTrunk));
   Move(zero, P^[8], SizeOf(zero));
   Move(PageNo, P^[12], SizeOf(PageNo));
+  Move(zero, P^[VDB_TRUNK_LSN_OFF], SizeOf(zero));
   crc := VDbCrc32Of(P^, VDB_PAGE_BODY_END);
   q := PLongWord(@P^[VDB_PAGE_BODY_END]);
   q^ := crc;
@@ -4773,17 +4842,76 @@ begin
   Move(V, P^[4], SizeOf(V));
 end;
 
+function TVDbPageStore.TrunkMaxOf(P: PVdbPage): LongWord;
+var
+  magic: LongWord;
+begin
+  Move(P^[0], magic, SizeOf(magic));
+  if magic = VDB_TRUNK_MAGIC then
+    Result := VDB_TRUNK_MAX
+  else
+    Result := VDB_TRUNK_MAX_V2;
+end;
+
+function TVDbPageStore.TrunkGetLsn(P: PVdbPage): LongWord;
+var
+  magic, v: LongWord;
+begin
+  Result := 0;
+  Move(P^[0], magic, SizeOf(magic));
+  if magic <> VDB_TRUNK_MAGIC_V2 then Exit;
+  Move(P^[VDB_TRUNK_LSN_OFF], v, SizeOf(v));
+  Result := v;
+end;
+
+procedure TVDbPageStore.TrunkSetLsn(P: PVdbPage; V: LongWord);
+var
+  magic: LongWord;
+begin
+  Move(P^[0], magic, SizeOf(magic));
+  if magic <> VDB_TRUNK_MAGIC_V2 then Exit;
+  Move(V, P^[VDB_TRUNK_LSN_OFF], SizeOf(V));
+end;
+
+procedure TVDbPageStore.TrunkUpgradeToV2(P: PVdbPage);
+var
+  magic, magic2, cnt, zero: LongWord;
+  i: Integer;
+begin
+  magic2 := VDB_TRUNK_MAGIC_V2;
+  zero := 0;
+  Move(P^[0], magic, SizeOf(magic));
+  if magic <> VDB_TRUNK_MAGIC then Exit;
+  cnt := TrunkGet(P);
+  for i := Integer(cnt) - 1 downto 0 do
+    Move(P^[VDB_TRUNK_HDR + i * SizeOf(LongWord)],
+         P^[VDB_TRUNK_HDR_V2 + i * SizeOf(LongWord)], SizeOf(LongWord));
+  Move(magic2, P^[0], SizeOf(magic2));
+  Move(zero, P^[VDB_TRUNK_LSN_OFF], SizeOf(zero));
+end;
+
 function TVDbPageStore.TrunkEntry(P: PVdbPage; I: Integer): LongWord;
 var
   v: LongWord;
+  hdr: Integer;
 begin
-  Move(P^[VDB_TRUNK_HDR + I * SizeOf(LongWord)], v, SizeOf(v));
+  if TrunkMaxOf(P) = VDB_TRUNK_MAX then
+    hdr := VDB_TRUNK_HDR
+  else
+    hdr := VDB_TRUNK_HDR_V2;
+  Move(P^[hdr + I * SizeOf(LongWord)], v, SizeOf(v));
   Result := v;
 end;
 
 procedure TVDbPageStore.TrunkSetEntry(P: PVdbPage; I: Integer; V: LongWord);
+var
+  hdr: Integer;
 begin
-  Move(V, P^[VDB_TRUNK_HDR + I * SizeOf(LongWord)], SizeOf(V));
+  if TrunkMaxOf(P) = VDB_TRUNK_MAX then
+    hdr := VDB_TRUNK_HDR
+  else
+    hdr := VDB_TRUNK_HDR_V2;
+  Move(V, P^[hdr + I * SizeOf(LongWord)], SizeOf(V));
 end;
 
 function TVDbPageStore.TrunkCheck(P: PVdbPage; out Err: string): Boolean;
@@ -4793,7 +4921,7 @@ var
 begin
   Result := False;
   Move(P^[0], magic, SizeOf(magic));
-  if magic <> VDB_TRUNK_MAGIC then
+  if (magic <> VDB_TRUNK_MAGIC) and (magic <> VDB_TRUNK_MAGIC_V2) then
   begin
     Err := 'freelist trunk sihirli sayisi bozuk';
     Exit;
@@ -4806,7 +4934,7 @@ begin
     Exit;
   end;
   Move(P^[8], cnt, SizeOf(cnt));
-  if cnt > LongWord(VDB_TRUNK_MAX) then
+  if cnt > TrunkMaxOf(P) then
   begin
     Err := Format('freelist trunk sayaci gecersiz: %d', [cnt]);
     Exit;
@@ -4893,7 +5021,7 @@ begin
           raise EVdbPageStore.CreateFmt(
             'freelist indeksi: trunk %d bozuk: %s', [trunk, e]);
         cnt := TrunkGet(P);
-        if cnt > LongWord(VDB_TRUNK_MAX) then
+        if cnt > TrunkMaxOf(P) then
           raise EVdbPageStore.CreateFmt(
             'freelist indeksi: trunk %d sayaci gecersiz: %d', [trunk, cnt]);
         for i := 0 to Integer(cnt) - 1 do
@@ -5221,7 +5349,7 @@ begin
   end;
 
   cnt := TrunkGet(P);
-  if cnt >= LongWord(VDB_TRUNK_MAX) then
+  if cnt >= LongWord(VDB_TRUNK_MAX_V2) then
   begin
     { Trunk dolu: serbest birakilan sayfayi YENI trunk yap (dosya buyumesin).
       ExtendFile yerine PageNo kullanilir; trunk FreeCount'a girmez. }
@@ -5237,6 +5365,8 @@ begin
     Exit(True);
   end;
 
+  if TrunkMaxOf(P) = VDB_TRUNK_MAX then
+    TrunkUpgradeToV2(P);
   TrunkSetEntry(P, cnt, PageNo);
   TrunkSetCount(P, cnt + 1);
   TrunkSeal(P);
@@ -5373,7 +5503,7 @@ begin
         trunkDirty := False;
       end;
       cnt := TrunkGet(P);
-      if cnt >= LongWord(VDB_TRUNK_MAX) then
+      if cnt >= LongWord(VDB_TRUNK_MAX_V2) then
       begin
         trunk := FFreeTrunk;
         if trunkDirty then
@@ -5396,6 +5526,8 @@ begin
         Results[r] := True;
         Continue;
       end;
+      if TrunkMaxOf(P) = VDB_TRUNK_MAX then
+        TrunkUpgradeToV2(P);
       TrunkSetEntry(P, cnt, pageNo);
       TrunkSetCount(P, cnt + 1);
       trunkDirty := True;
@@ -5428,6 +5560,7 @@ var
   e: string;
   extended: Boolean;
   diskLive: Integer;
+  popped: Boolean;
 begin
   Result := False;
   P := nil;
@@ -5468,8 +5601,33 @@ begin
       FStructDirty := True;
       Break;
     end;
-    Dec(cnt);
-    PageNo := TrunkEntry(tp, cnt);
+    popped := False;
+    if TrunkMaxOf(tp) = VDB_TRUNK_MAX then
+    begin
+      { Eski VFT1 trunk yazilirken VFT2'ye yukseltilir. Dolu VFT1 (1019
+        girdi) VFT2'ye sigmaz: once son girdi alinir, kalan 1018 girdi
+        yeni basliga tasinir. }
+      if cnt = VDB_TRUNK_MAX then
+      begin
+        PageNo := TrunkEntry(tp, cnt - 1);
+        TrunkSetCount(tp, cnt - 1);
+        TrunkUpgradeToV2(tp);
+        Dec(cnt);
+        popped := True;
+      end
+      else
+      begin
+        TrunkUpgradeToV2(tp);
+        Dec(cnt);
+        PageNo := TrunkEntry(tp, cnt);
+        popped := True;
+      end;
+    end;
+    if not popped then
+    begin
+      Dec(cnt);
+      PageNo := TrunkEntry(tp, cnt);
+    end;
     { Sprint D (5.1): girisi indeksten de dusur; ayni sayfa ikinci kez
       tahsis edilemez. }
     if FreeIndexValid then
@@ -5555,7 +5713,7 @@ procedure TVDbPageStore.Flush(DoSync: Boolean);
 var
   i, written: Integer;
   skipped: Integer;
-  locLsn: LongWord;
+  locLsn, diskLsn: LongWord;
   t0, ms: QWord;
 begin
   if FStream = nil then Exit;
@@ -5577,7 +5735,8 @@ begin
         { SKILL9 (Fix 9bv, TESHIS): bayat diye atilan her kirli cerceveyi
           isimlendir. Olculen ariza: checkpoint sonrasi sema katalogu kaydi
           kayboluyor ve freelist ile sayfa imaji celisiyor (f9bu_9). }
-        locLsn := PageHdr(@FFrames[i].Data)^.LSN;
+        if not ImageKnownLsn(@FFrames[i].Data, locLsn) then
+          locLsn := 0;
         { C-1/C-16: baska surec daha yeni bir imaji yazmis. Eski imaji
           uzerine yazmak o commit'i siler; cerceve diskteki GUNCEL
           surumle tazelenir ve temizlenir (okumalar eski veri
@@ -5589,9 +5748,12 @@ begin
           Inc(VdbStatStaleDiskSkips);
           Inc(skipped);
           if LockLogOn then
+          begin
+            if not ImageKnownLsn(@FFrames[i].Data, diskLsn) then
+              diskLsn := 0;
             NoteEv(Format('fl:bayat p=%d yer=%u disk=%u',
-              [Int64(FFrames[i].PageNo), Int64(locLsn),
-               Int64(PageHdr(@FFrames[i].Data)^.LSN)]));
+              [Int64(FFrames[i].PageNo), Int64(locLsn), Int64(diskLsn)]));
+          end;
         except
           FFrames[i].Dirty := True;
         end;
@@ -6272,7 +6434,8 @@ begin
           dogrulanir. Aksi halde serbest sayfa iceren SAGLAM bir yedek
           "yedek bozuk" diye reddediliyordu (SKILL17). }
         Move(buf[0], magic32, SizeOf(magic32));
-        if magic32 <> VDB_TRUNK_MAGIC then
+        if (magic32 <> VDB_TRUNK_MAGIC) and
+           (magic32 <> VDB_TRUNK_MAGIC_V2) then
         begin
           PageVerify(PVdbPage(@buf), err);
           Report := Format('yedek bozuk: sayfa %d: %s', [pno, err]);
@@ -6287,7 +6450,16 @@ begin
           Exit;
         end;
         Move(buf[8], cnt, SizeOf(cnt));
-        if cnt > LongWord(VDB_TRUNK_MAX) then
+        if magic32 = VDB_TRUNK_MAGIC then
+        begin
+          if cnt > LongWord(VDB_TRUNK_MAX) then
+          begin
+            Report := Format('yedek bozuk: sayfa %d: freelist trunk sayaci gecersiz: %d',
+              [pno, cnt]);
+            Exit;
+          end;
+        end
+        else if cnt > LongWord(VDB_TRUNK_MAX_V2) then
         begin
           Report := Format('yedek bozuk: sayfa %d: freelist trunk sayaci gecersiz: %d',
             [pno, cnt]);
@@ -6371,6 +6543,7 @@ var
   idx: Integer;
   buf: TVDbPageBuf;
   isNew: Boolean;
+  inLsn, curLsn: LongWord;
 begin
   if FStream = nil then
     raise EVdbPageStore.Create('depolama acik degil (InstallPage)');
@@ -6416,9 +6589,9 @@ begin
       MONOTONDUR: gecerli iki imajdan KUCUK LSN'li GELEN imaj her zaman
       atilir (yerlesik imaj korunur).
       Meta sayfa haric (meta LSN'i FLSN'dir; ayri kurallarla benimsenir). }
-    if (PageNo <> VDB_HDR_PAGE) and IsVdbPageImage(P) and
-       IsVdbPageImage(PVdbPage(@FFrames[idx].Data)) and
-       (PageHdr(P)^.LSN <= PageHdr(PVdbPage(@FFrames[idx].Data))^.LSN) then
+    if (PageNo <> VDB_HDR_PAGE) and ImageKnownLsn(P, inLsn) and
+       ImageKnownLsn(PVdbPage(@FFrames[idx].Data), curLsn) and
+       (inLsn <= curLsn) then
     begin
       Inc(FDiscardStaleImage);
       Inc(VdbStatDiscardStaleImage);

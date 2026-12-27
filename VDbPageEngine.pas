@@ -709,6 +709,7 @@ begin
       FStore.SetViewLsn(FStore.LSN);
     if FHeap <> nil then
       FHeap.Open;
+    NextDataStamp;
     Exit;
   end;
 
@@ -838,6 +839,10 @@ begin
         InstallPending(True);
       FHeap.Open;
     end;
+    { Yabanci commit/checkpoint sonrasi tam tazeleme: gorunur veri degismis
+      olabilir; sayfa zone-map onbellegi gibi DataStamp'e bagli hizli
+      yollar bayat damgayla eski min/max kullanmasin. }
+    NextDataStamp;
     { SKILL9 (Fix 2b): ust katmana (SQL sema onbellegi) HABER VER. Tam
       tazeleme onbellekteki TUM cerceveleri attigi icin sema sayfasi da
       yeniden diskten okunur; sema katmani kendi FTables kopyasini
@@ -2236,6 +2241,10 @@ begin
       FHeap.ReindexPages(FWal.AppliedPages);
   end;
   Result := st.Commits > 0;
+  { Yabanci commit gorunume uygulandi: DataStamp'e bagli onbellekler
+    (sayfa zone-map min/max, vb.) bayatlamis olabilir. }
+  if Result or (st.Frames > 0) then
+    NextDataStamp;
 
   { Kapanis denetimi: hala gorunum durabil LSN'in gerisindeyse tazeleme
     basarisiz demektir; bayat imajla YAZMAK yerine commit reddedilir
