@@ -171,6 +171,11 @@ function VDbOpenProbeStream(const APath: string): THandleStream;
   Donus: False = yol okunamadi (cagiran kimligi "bilinmiyor" sayar). }
 function VDbFileIdentity(const APath: string; out AId: QWord): Boolean;
 
+{ SKILL31 §2: ACIK stream taniticisinin dosya kimligi (yol yarisi yok).
+  Unix: fstat(fd) - unlink/rename sonrasi bile eski inode kimligini verir.
+  Windows: GetFileInformationByHandle(handle) - acik handle'in dosyasi. }
+function VDbStreamIdentity(S: THandleStream; out AId: QWord): Boolean;
+
 // 2026-10-04: "dosya baska islemde acik" ayrimini yapar.
 // Windows'ta paylasim ihlali ERROR_SHARING_VIOLATION (32) veya
 // ERROR_LOCK_VIOLATION (33) kodunu verir; FPC bunu EFOpenError
@@ -1156,6 +1161,31 @@ begin
   {$ELSE}
   FillChar(st, SizeOf(st), 0);
   Result := FpStat(PChar(APath), st) = 0;
+  if Result then
+    AId := (QWord(Cardinal(st.st_dev)) shl 32) xor QWord(Cardinal(st.st_ino));
+  {$ENDIF}
+end;
+
+function VDbStreamIdentity(S: THandleStream; out AId: QWord): Boolean;
+{$IFDEF WINDOWS}
+var
+  fi: TBYHandleFileInformation;
+{$ELSE}
+var
+  st: stat;
+{$ENDIF}
+begin
+  AId := 0;
+  if S = nil then Exit(False);
+  {$IFDEF WINDOWS}
+  if not GetFileInformationByHandle(S.Handle, fi) then Exit(False);
+  AId := (QWord(fi.dwVolumeSerialNumber) shl 48) xor
+         (QWord(fi.nFileIndexHigh) shl 32) xor
+         QWord(fi.nFileIndexLow);
+  Result := True;
+  {$ELSE}
+  FillChar(st, SizeOf(st), 0);
+  Result := FpFStat(S.Handle, st) = 0;
   if Result then
     AId := (QWord(Cardinal(st.st_dev)) shl 32) xor QWord(Cardinal(st.st_ino));
   {$ENDIF}

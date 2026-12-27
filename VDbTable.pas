@@ -243,6 +243,10 @@ type
       dosyanin damgasi hala buna esit degilse BASKA bir yazar araya girmis
       demektir; bu agac yazilmaz (yoksa digerinin satirlarini silerdi). }
     BaseStamp: Int64;
+    { SKILL31 §2 (S08): commit oncesi okunan tablo kapsam damgasi. Commit
+      sonrasi damga yalniz bunun +1'i ise yazma guvenlidir; baska yazar
+      araya girdiyse bu agac onun satirlarini icermez ve YAZILMAZ. }
+    PendingStamp: Int64;
     { SKILL22 P4: COK SATIRLI commit'te tek tek Insert/Remove yerine TEK
       toplu yeniden insa. Kucuk commit'ler artimsal kalir. Kume commit
       ANINDA (heap commit'i basarili olduktan sonra) uygulanir; boylece
@@ -253,8 +257,20 @@ type
     { S29: salt-INSERT buyuk kumede sozluk kopyasi yerine op listesi
       dogrudan tutucuya devredilir. Tum op'lar insert; replikasyon yok. }
     BulkList: TList<TIdxOp>;
+    { SKILL31 §2: bu tutucu son referansi birakinca dosyasi guvenle
+      silinecek mi? Yalniz dosya kalici heap'e gore kesin gecersizse
+      isaretlenir; aktif okuyucu (ref) varsa silme Destroy'a ertelenir.
+      Silmeden once yol kimligi + meta damga/imza dogrulanir; baska
+      yazarin yeni dosyasi ASLA silinmez. }
+    DeleteOnRelease: Boolean;
+    DeletePath: string;
+    DeleteFileId: QWord;
+    HasFileId: Boolean;
+    DeleteStamp: Int64;
+    DeleteSig: Int64;
     constructor Create(ATree: TVDbDiskIdx; ACmp: TDixCmpAdapter);
     destructor Destroy; override;
+    procedure RetireForDelete;
   end;
 
   { Bir indeksin okuma kaynagi: yeni yol skiplist, yedek yol dizi,
@@ -521,6 +537,11 @@ type
     // tutucusu (agac + karsilastirici). RAM: yalniz acik olan indeksler;
     // okuma diskten yapilir, tum indeksler acilista yuklenmez.
     FDiskIdx: TDictionary<Int64, TDixHolder>;
+    { SKILL31 §2: bayat/bozuk .dix dosyasi silindikten sonra ilk indeks
+      erisiminde yeniden insa tetiklensin. Aksi halde COUNT(*) hizli yolu
+      indeks kaynagini "hazir degil" sayip tam taramaya duser ve disk
+      indeksi hic yenilenmezdi. FIdxCs altinda erisilir. }
+    FDixNeedRebuild: TDictionary<Int64, Boolean>;
     FDiskIdxHits: Int64;      // SKILL12: diskten SERVIS edilen okuma sayisi
     FDiskIdxBuilds: Int64;    // SKILL12: diske YAZILAN indeks sayisi
     { SKILL9 (Fix 9s): heap commit DURABIL olduktan sonra kosan bakim
@@ -914,7 +935,8 @@ type
     procedure FreeIdxUniqMaps;
     procedure FreeIdxPend;
     procedure FlushIdxPending(const k: Int64; ACommit: Boolean = False);
-    procedure SetIdxSkipFromEntries(const k: Int64; const E: TIdxEntries);
+    procedure SetIdxSkipFromEntries(const k: Int64; const E: TIdxEntries;
+      AStamp: Int64 = -1);
     // P5: oturum ici indeks kopyasini guncel `.gen` damgasina baglar.
     // Yabanci commit damgayi artirinca TryGetIdxSource kopyayi atar.
     procedure NoteMemIdxStamp(const k: Int64);
@@ -934,7 +956,8 @@ type
     function  TryGetDiskIdx(const k: Int64; const T: TTableDef; IdxPos: Integer;
       ACtype: Byte; const ACtypes: TByteArray; var Src: TIdxSource): Boolean;
     procedure PersistDiskIdx(const k: Int64; const T: TTableDef; IdxPos: Integer;
-      const E: TIdxEntries; KeyCt: Byte; const Ctypes: TByteArray);
+      const E: TIdxEntries; KeyCt: Byte; const Ctypes: TByteArray;
+      AStamp: Int64);
     function  AttachDiskIdx(const k: Int64): Boolean;
     procedure PrepareDiskIdxCommit;
     procedure AddPersistPending(const k: Int64);
@@ -955,6 +978,10 @@ type
     procedure RebuildDiskIdxBulk(const k: Int64; Holder: TDixHolder;
       AStamp: Int64);
     procedure DropDiskIdx(const k: Int64);
+    { SKILL31 §2: tutucuyu sozlukten cikarir ve birakildiginda eski
+      .dix dosyasinin guvenli temizligini planlar. Aktif okur varsa
+      dosya okur referansi bitene kadar yasamaya devam eder. }
+    function RetireDiskIdx(const k: Int64): Boolean;
     { SKILL28 P1: hedef kolonu iceren ikincil indekslerin oturum ici
       kopyalarini ve bekleyen islemlerini gecersiz kilar. Sonraki okuma
       indeksi heap'ten yeniden kurar; commit'te disk agaci yeniden
@@ -964,6 +991,10 @@ type
     { SKILL30 §1: ertelenmis disk indeksi yazimlarini kapanis/yikimda
       durabil hale getirir (veri fsync + meta Durable=1 + meta fsync). }
     procedure FlushDurableDiskIdx;
+    { SKILL31 §2: stale/bozuk oldugu icin dusurulen disk indekslerini
+      kapanista heap'ten yeniden insa eder. Boylece ne eski dosya kalir ne
+      de dosyasiz/stale indeks acilista gereksiz tam yeniden insaya zorlar. }
+    procedure RebuildPendingDiskIdx;
     procedure InvalidateDiskIdx;
     procedure FreeDiskIdx;
     procedure PruneDiskIdxFiles;
@@ -6979,6 +7010,7 @@ begin
   FIdxOps := TDictionary<Int64, TList<TIdxOp>>.Create;
   FIdxCtype := TDictionary<Int64, Byte>.Create;
   FDiskIdx := TDictionary<Int64, TDixHolder>.Create;   // SKILL12
+  FDixNeedRebuild := TDictionary<Int64, Boolean>.Create;   // SKILL31 §2
   FDiskIdxHits := 0;      // SKILL12
   FDiskIdxBuilds := 0;    // SKILL12
   FIdxUniq := TDictionary<Int64, TDictionary<string, string>>.Create;
@@ -7028,6 +7060,10 @@ begin
     FlushDurableDiskIdx;
   except
   end;
+  try
+    RebuildPendingDiskIdx;
+  except
+  end;
   // Yikimda sahiplik engeli uygulanmaz: kaynaklar her durumda serbest kalmali.
   FSnapOwner := 0;
   ClearSchemaSnapshot;
@@ -7075,6 +7111,7 @@ begin
   FSkipIdx.Free;    // B-2: sozluk nesnesi de serbest birakilir
   FreeDiskIdx;      // SKILL12: acik disk agaclari birakilir (commit ETMEZ)
   FDiskIdx.Free;    // SKILL12: sozluk nesnesi
+  FDixNeedRebuild.Free;   // SKILL31 §2
   FMemIdx.Free;
   FMemStamp.Free;
   FreeIdxPend;      // TList'leri serbest birakir
@@ -8584,23 +8621,56 @@ procedure TVTableDb.PruneDiskIdxFiles;
 // alinir; baska dosyalara dokunulmaz.
 var
   sr: TSearchRec;
-  live: TDictionary<Int64, Boolean>;
+  live: TDictionary<Int64, Integer>;
   kv: TPair<string, TTableDef>;
   t: TTableDef;
-  j: Integer;
-  nm, full: string;
-  k: Int64;
+  j, ci: Integer;
+  nm, full, reason: string;
+  k, ps, psig: Int64;
   i: Integer;
   s: string;
+  hasHolder: Boolean;
+  function OwnedByOpenHolder(const AKey: Int64): Boolean;
+  begin
+    Result := False;
+    if (FIdxCs = nil) or (FDiskIdx = nil) then Exit;
+    FIdxCs.Enter;
+    try
+      Result := FDiskIdx.ContainsKey(AKey);
+    finally
+      FIdxCs.Leave;
+    end;
+  end;
+  function TryDeleteFile(const APath: string): Boolean;
+  var
+    n: Integer;
+  begin
+    for n := 1 to 3 do
+    begin
+      DeleteFile(APath);
+      if not FileExists(APath) then Break;
+    end;
+    Result := not FileExists(APath);
+  end;
+  procedure MarkRebuild(const AKey: Int64);
+  begin
+    if (FIdxCs = nil) or (FDixNeedRebuild = nil) then Exit;
+    FIdxCs.Enter;
+    try
+      FDixNeedRebuild.AddOrSetValue(AKey, True);
+    finally
+      FIdxCs.Leave;
+    end;
+  end;
 begin
   if FDir = '' then Exit;
-  live := TDictionary<Int64, Boolean>.Create;
+  live := TDictionary<Int64, Integer>.Create;
   try
     for kv in FTables do
     begin
       t := kv.Value;
       for j := 0 to High(t.Idx) do
-        live.AddOrSetValue(IdxKeyPos(t, j), True);
+        live.AddOrSetValue(IdxKeyPos(t, j), j);
     end;
     if FindFirst(FDir + 'vdbidx_*.dix', faAnyFile, sr) = 0 then
     try
@@ -8616,12 +8686,36 @@ begin
         begin
           // Kendi dosyamiz: sahipsiz kalmis; silinmesi guvenli (indeks
           // veriden yeniden insa edilebilir; veri kaybi yok).
-          for i := 1 to 3 do
+          if not OwnedByOpenHolder(k) then
+            TryDeleteFile(full);
+        end
+        else if not OwnedByOpenHolder(k) then
+        begin
+          { SKILL31 §2: canli anahtarda ama meta gecersiz/damgasi veya
+            imzasi semayla uyusmuyorsa dosya servis edilemez; yeniden insa
+            oncesi orphan/stale dosyayi temizle. Ilk indeks erisiminde
+            yeniden insa tetiklensin diye anahtar isaretlenir. }
+          j := live[k];
+          t := IdxTDefByKey(k, ci);
+          if (t.TableId <> 0) and (j >= 0) and (j <= High(t.Idx)) then
           begin
-            DeleteFile(full);
-            if not FileExists(full) then Break;
+            if (not VDbDixPeekMeta(full, ps, psig, reason)) or
+               (ps <> IndexStamp(Word(k shr 32))) or
+               (psig <> DiskIdxSig(t, j)) then
+              if TryDeleteFile(full) then
+                MarkRebuild(k);
           end;
         end;
+      until FindNext(sr) <> 0;
+    finally
+      FindClose(sr);
+    end;
+    // Yarim kalmis .dix.tmp kalintilari (cokme/kesinti).
+    if FindFirst(FDir + 'vdbidx_*.dix.tmp', faAnyFile, sr) = 0 then
+    try
+      repeat
+        if (sr.Attr and faDirectory) <> 0 then Continue;
+        TryDeleteFile(FDir + sr.Name);
       until FindNext(sr) <> 0;
     finally
       FindClose(sr);
@@ -8973,6 +9067,10 @@ begin
   // indeksi gecersiz sayip heap'ten yeniden kurar.
   try
     FlushDurableDiskIdx;
+  except
+  end;
+  try
+    RebuildPendingDiskIdx;
   except
   end;
   // F-36: tetikleyici govdeleri AST nesnesidir; Close ile serbest
@@ -13387,6 +13485,7 @@ var
   ctypes: TByteArray;
   pred, expr: string;
   keyCt: Byte;   // F-18
+  stBefore, stAfter: Int64;
 begin
   ci := T.Idx[IdxPos].Col;
   pred := T.Idx[IdxPos].Predicate;    // F-17 ('' = normal indeks)
@@ -13399,6 +13498,10 @@ begin
   // asagidaki insa dosyayi guncellese bile eski tutucu yasamaya devam eder
   // ve bir sonraki commit onun BAYAT icerigini yeni damgayla yazardi.
   DropDiskIdx(k);
+  // SKILL31 §2 (S08): damga taramadan ONCE okunur. Tarama sirasinda baska
+  // yazar commit ederse agac onun satirlarini icermez; commit sonrasi
+  // okunan damgayla yazmak eksik indeksi kalici hale getirirdi.
+  stBefore := IndexStamp(T.TableId);
   // R-22: tarama + girdi uretimi ortak yardimcida (anlik goruntu aynisi
   // CONCURRENTLY insasinda da kullanilir).
   BuildIdxEntries(T, IdxPos, e, ctypes, keyCt);
@@ -13414,7 +13517,7 @@ begin
     SortIdxEntries(e, T.Cols[ci].Ctype);
   // B-02: yaprak kilit altinda uzun is yapilmaz. Skip listesi ve UNIQUE
   // haritasi ONCE (FIdxCs disinda) kurulur; yalniz takas kisa tutulur.
-  SetIdxSkipFromEntries(k, e);
+  SetIdxSkipFromEntries(k, e, stBefore);
   // UNIQUE kolonlarda "deger -> sahip pk" haritasini kur
   // F-17: bos (=NULL) anahtar haritaya yazilmaz.
   um := nil;
@@ -13443,7 +13546,20 @@ begin
   // SKILL12: kalici disk indeksi. Yalniz islem (batch) ACIK DEGILKEN yazilir:
   // acik islemdeki satirlar henuz onaylanmadi, damga tutmaz ve geri alma
   // sonrasi eski agac "taze" gorunup yanlis satir dondurebilirdi.
-  PersistDiskIdx(k, T, IdxPos, e, keyCt, ctypes);
+  stAfter := IndexStamp(T.TableId);
+  if stAfter = stBefore then
+    PersistDiskIdx(k, T, IdxPos, e, keyCt, ctypes, stBefore)
+  else
+  begin
+    // SKILL31 §2 (S08): tarama sirasinda yabanci commit araya girdi.
+    // Bu taramadan disk dosyasi YAZILMAZ; kapanista/okumada yeniden kurulur.
+    FIdxCs.Enter;
+    try
+      FDixNeedRebuild.AddOrSetValue(k, True);
+    finally
+      FIdxCs.Leave;
+    end;
+  end;
 end;
 
 function TVTableDb.FindIdxDefById(ATableId: Word; const AIndexName: string;
@@ -15239,6 +15355,7 @@ begin
     end;
     dh.BulkList := ops;
     dh.Mutated := True;
+    dh.PendingStamp := curStamp;
     FMemIdx.Remove(k);
     FMemStamp.AddOrSetValue(k, curStamp);
     FIdxOps.Remove(k);
@@ -15359,10 +15476,16 @@ begin
           end;
         end
         else
+        begin
           ApplyDeleteOpsToDisk(dh, ops);
+          dh.PendingStamp := curStamp;
+        end;
       end
       else
+      begin
         ApplyOpsToDisk(k, dh, lastOp, oldKeys, took);
+        dh.PendingStamp := curStamp;
+      end;
     end;
     FMemIdx.Remove(k);   // dizi (entries) kopyasi bayat
     { P5: SKIPLIST TAM GUNCEL — bekleyen islemler yukarida bu anahtara
@@ -15402,10 +15525,16 @@ begin
         end;
       end
       else
+      begin
         ApplyDeleteOpsToDisk(dh, ops);
+        dh.PendingStamp := curStamp;
+      end;
     end
     else
+    begin
       ApplyOpsToDisk(k, dh, lastOp, oldKeys, took);
+      dh.PendingStamp := curStamp;
+    end;
   end;
   if not took then
   begin
@@ -15536,13 +15665,44 @@ begin
   Lock := TCriticalSection.Create;
   Mutated := False;
   Stale := False;
+  PendingStamp := 0;
   BulkOps := nil;
   BulkOld := nil;
   BulkList := nil;
-  if ATree <> nil then BaseStamp := ATree.Stamp else BaseStamp := 0;
+  DeleteOnRelease := False;
+  DeletePath := '';
+  DeleteFileId := 0;
+  HasFileId := False;
+  DeleteStamp := 0;
+  DeleteSig := 0;
+  if ATree <> nil then
+  begin
+    BaseStamp := ATree.Stamp;
+    DeletePath := ATree.FileName;
+    HasFileId := ATree.FileIdentity(DeleteFileId);
+  end
+  else
+    BaseStamp := 0;
+end;
+
+procedure TDixHolder.RetireForDelete;
+begin
+  Mutated := False;
+  if Tree <> nil then
+  begin
+    Tree.CommitOnClose := False;
+    DeletePath := Tree.FileName;
+    DeleteStamp := BaseStamp;
+    DeleteSig := Tree.Signature;
+    DeleteOnRelease := True;
+  end;
 end;
 
 destructor TDixHolder.Destroy;
+var
+  curId: QWord;
+  ps, psig: Int64;
+  reason: string;
 begin
   BulkOps.Free;
   BulkOld.Free;
@@ -15560,6 +15720,25 @@ begin
   else
     Tree.Free;
   Cmp.Free;
+  if DeleteOnRelease and HasFileId and (DeletePath <> '') then
+  try
+    { SKILL31 §2: stream kapandi (Windows'ta acik handle silmeyi
+      engeller). Yol hala AYNI fiziksel dosyaya mi bakiyor? Kimlik
+      uyusmuyorsa (unlink+rename) yeni dosyaya dokunma. Meta hala eski
+      damga/imzada mi (veya bozuk mu)? Baska yazar guncellediyse silme. }
+    if VDbFileIdentity(DeletePath, curId) and (curId = DeleteFileId) then
+    begin
+      if VDbDixPeekMeta(DeletePath, ps, psig, reason) then
+      begin
+        if (ps = DeleteStamp) and (psig = DeleteSig) then
+          DeleteFile(DeletePath);
+      end
+      else
+        DeleteFile(DeletePath);
+    end;
+  except
+    { Temizlik hatasi heap/commit sonucunu bozmaz; orphan prune eder. }
+  end;
   inherited;
 end;
 
@@ -15577,10 +15756,12 @@ var
   sig, stamp: Int64;
   orphan: Boolean;
   stale: Boolean;
+  needRetire: Boolean;
   oldStale: TDixHolder;
 begin
   Result := False;
   stale := False;
+  needRetire := False;
   FIdxCs.Enter;
   try
     if FDiskIdx.TryGetValue(k, h) then
@@ -15598,7 +15779,15 @@ begin
       stamp := IndexStamp(Word(k shr 32));
       h.Lock.Enter;
       try
-        stale := h.Stale or (not DixStampOk(h.Tree, stamp));
+        stale := h.Stale;
+        if not DixStampOk(h.Tree, stamp) then
+        begin
+          stale := True;
+          { SKILL31 §2: damga uyusmazligi dosyanin kalici heap'e gore
+            kesin eski oldugunu gosterir; birakilinca silinebilir. Yalniz
+            Stale (commit oncesi isaret) bu yetkiyi vermez. }
+          needRetire := True;
+        end;
       finally
         h.Lock.Leave;
       end;
@@ -15618,7 +15807,12 @@ begin
     FIdxCs.Leave;
   end;
   if stale then
-    DropDiskIdx(k);   // FIdxCs DISINDA: kendi kilidini alir
+  begin
+    if needRetire then
+      RetireDiskIdx(k)
+    else
+      DropDiskIdx(k);   // FIdxCs DISINDA: kendi kilidini alir
+  end;
 
   path := DiskIdxPath(k);
   if not FileExists(path) then Exit;
@@ -15690,7 +15884,7 @@ end;
 
 procedure TVTableDb.PersistDiskIdx(const k: Int64; const T: TTableDef;
   IdxPos: Integer; const E: TIdxEntries; KeyCt: Byte;
-  const Ctypes: TByteArray);
+  const Ctypes: TByteArray; AStamp: Int64);
 // Sirali girisi disk agacina toplu yazar (BuildSorted) ve dosyayi
 // atomik olarak yerine koyar (.tmp + RenameFile).
 var
@@ -15718,8 +15912,26 @@ begin
   for i := 0 to High(E) do
   begin
     // Hucre sayfaya sigmiyorsa disk indeksi TUTULMAZ (acik sinir).
-    if Length(E[i].Key) > DIX_MAX_KEY then Exit;
-    if DixCellSize(E[i].Key, E[i].Pk, E[i].Cov) > DIX_MAX_CELL then Exit;
+    if Length(E[i].Key) > DIX_MAX_KEY then
+    begin
+      FIdxCs.Enter;
+      try
+        FDixNeedRebuild.Remove(k);
+      finally
+        FIdxCs.Leave;
+      end;
+      Exit;
+    end;
+    if DixCellSize(E[i].Key, E[i].Pk, E[i].Cov) > DIX_MAX_CELL then
+    begin
+      FIdxCs.Enter;
+      try
+        FDixNeedRebuild.Remove(k);
+      finally
+        FIdxCs.Leave;
+      end;
+      Exit;
+    end;
   end;
   SetLength(de, Length(E));
   for i := 0 to High(E) do
@@ -15735,15 +15947,36 @@ begin
     if FileExists(tmp) then DeleteFile(tmp);
     tree := TVDbDiskIdx.CreateNew(tmp, cmp);
     try
-      tree.BuildSorted(de, IndexStamp(Word(k shr 32)), DiskIdxSig(T, IdxPos));
+      tree.BuildSorted(de, AStamp, DiskIdxSig(T, IdxPos));
     finally
       tree.Free;
     end;
-    // Eski agac kapatilmali; Windows'ta acik dosya uzerine rename olmaz.
-    DropDiskIdx(k);
-    if FileExists(path) then DeleteFile(path);
-    if RenameFile(tmp, path) then
+    if IndexStamp(Word(k shr 32)) <> AStamp then
     begin
+      // SKILL31 §2 (S08): agac kurulurken kapsam damgasi ilerledi; bu
+      // kopya guncel heap durumunu temsil etmez, dosyaya koymayiz.
+      if FileExists(tmp) then DeleteFile(tmp);
+      FIdxCs.Enter;
+      try
+        FDixNeedRebuild.AddOrSetValue(k, True);
+      finally
+        FIdxCs.Leave;
+      end;
+      Exit;
+    end;
+    // SKILL31 §2: eski tutucu RETIRE edilir. Aktif okur yoksa Destroy
+    // dosyayi (kimlik + meta guard'i ile) temizler; okur varsa Windows'ta
+    // rename engellenebilir, Unix'te eski okur eski inode'da yasamaya devam
+    // eder ve Destroy yeni dosyayi kimlik farkiyla korur.
+    RetireDiskIdx(k);
+    if VDbReplaceFile(tmp, path) then
+    begin
+      FIdxCs.Enter;
+      try
+        FDixNeedRebuild.Remove(k);
+      finally
+        FIdxCs.Leave;
+      end;
       Inc(FDiskIdxBuilds);   // SKILL12: diske yazildi (olcum)
       // Yeni dosyayi HEMEN sahiplen. Aksi halde sonraki yazmalar yalniz
       // FIdxOps'a duser, commit'te yazilacak bir agac bulunmaz ve dosya
@@ -16522,16 +16755,57 @@ procedure TVTableDb.DropDiskIdx(const k: Int64);
 var
   h: TDixHolder;
 begin
+  h := nil;
   FIdxCs.Enter;
   try
     if FDiskIdx.TryGetValue(k, h) then
     begin
       FDiskIdx.Remove(k);
-      h._Release;   // sozlugun referansi birakilir (okurlar varsa yasar)
-    end;
+      h.Lock.Enter;
+      try
+        if h.Tree <> nil then h.Tree.CommitOnClose := False;
+        h.Mutated := False;
+      finally
+        h.Lock.Leave;
+      end;
+    end
+    else
+      h := nil;
   finally
     FIdxCs.Leave;
   end;
+  // Birakma/yikim FIdxCs DISINDA: okurlar varsa yasar, yoksa agac kapanir.
+  if h <> nil then
+    h._Release;
+end;
+
+function TVTableDb.RetireDiskIdx(const k: Int64): Boolean;
+var
+  h: TDixHolder;
+begin
+  Result := False;
+  h := nil;
+  FIdxCs.Enter;
+  try
+    if FDiskIdx.TryGetValue(k, h) then
+    begin
+      FDiskIdx.Remove(k);
+      h.Lock.Enter;
+      try
+        h.RetireForDelete;
+      finally
+        h.Lock.Leave;
+      end;
+      FDixNeedRebuild.AddOrSetValue(k, True);
+      Result := True;
+    end
+    else
+      h := nil;
+  finally
+    FIdxCs.Leave;
+  end;
+  if h <> nil then
+    h._Release;
 end;
 
 procedure TVTableDb.InvalidateDiskIdx;
@@ -16600,22 +16874,42 @@ begin
     end;
     for i := 0 to lst.Count - 1 do
     begin
+      h := nil;
+      drop := False;
       FIdxCs.Enter;
       try
-        drop := False;
-        if not FDiskIdx.TryGetValue(lst[i], h) then Continue;
+        if not FDiskIdx.TryGetValue(lst[i], h) then
+        begin
+          h := nil;
+          Continue;
+        end;
         h.Lock.Enter;
         try
           if not h.Mutated then
           begin
             if h.Stale then
-              drop := True
+            begin
+              drop := True;
+              { SKILL31 §2: yalniz kalici heap damgasi ilerlemisse dosya
+                kesin eskidir; rollback/commit-oncesi stale dosyayi korur. }
+              if h.BaseStamp <> IndexStamp(Word(lst[i] shr 32)) then
+                h.RetireForDelete
+              else
+              begin
+                if h.Tree <> nil then h.Tree.CommitOnClose := False;
+                h.Mutated := False;
+              end;
+            end
             else if not h.Tree.Flushed then
             begin
               peekOk := h.Tree.PeekMetaOnStream(fstamp, fsig, freason);
               if (not peekOk) or (fstamp <> h.BaseStamp) or
                  (fsig <> h.Tree.Signature) then
-                drop := True
+              begin
+                drop := True;
+                h.Tree.CommitOnClose := False;
+                h.Mutated := False;
+              end
               else
               begin
                 h.Tree.Stamp := h.BaseStamp;
@@ -16624,6 +16918,8 @@ begin
                   h.Tree.Commit;
                 except
                   drop := True;
+                  h.Tree.CommitOnClose := False;
+                  h.Mutated := False;
                 end;
               end;
             end;
@@ -16635,15 +16931,72 @@ begin
         begin
           drop := False;
           FDiskIdx.Remove(lst[i]);
-          h._Release;
-          h := nil;
-        end;
+          if h.DeleteOnRelease then
+            FDixNeedRebuild.AddOrSetValue(lst[i], True);
+        end
+        else
+          h := nil;   // birakilmayacak
       finally
         FIdxCs.Leave;
+      end;
+      if h <> nil then
+      begin
+        h._Release;   // kilit DISINDA
+        h := nil;
       end;
     end;
   finally
     lst.Free;
+  end;
+end;
+
+procedure TVTableDb.RebuildPendingDiskIdx;
+// SKILL31 §2: silme commit'i stale isaretleyip dosyayi temizlediginde
+// indeksin dogru disk kopyasi kapanista heap'ten kurulur. Gecici hata
+// kapanisi bozmaz; sonraki acilis/okuma indeksi zaten heap'ten kurar.
+var
+  keys: TArray<Int64>;
+  k: Int64;
+  kv: TPair<string, TTableDef>;
+  t: TTableDef;
+  i, j: Integer;
+begin
+  if (FIdxCs = nil) or (FDixNeedRebuild = nil) then Exit;
+  SetLength(keys, 0);
+  FIdxCs.Enter;
+  try
+    if FDixNeedRebuild.Count > 0 then
+    begin
+      SetLength(keys, FDixNeedRebuild.Count);
+      i := 0;
+      for k in FDixNeedRebuild.Keys do
+      begin
+        keys[i] := k;
+        Inc(i);
+      end;
+    end;
+  finally
+    FIdxCs.Leave;
+  end;
+  for i := 0 to High(keys) do
+  begin
+    if FTables = nil then Exit;
+    for kv in FTables do
+    begin
+      t := kv.Value;
+      for j := 0 to High(t.Idx) do
+        if IdxKeyPos(t, j) = keys[i] then
+        begin
+          if not t.Idx[j].Invalid then
+          begin
+            try
+              BuildOneIndex(t, j);
+            except
+            end;
+          end;
+          Break;
+        end;
+    end;
   end;
 end;
 
@@ -16672,17 +17025,25 @@ begin
   try
     for i := 0 to lst.Count - 1 do
     begin
+      h := nil;
+      drop := False;
       FIdxCs.Enter;
       try
-        drop := False;
-        if not FDiskIdx.TryGetValue(lst[i], h) then Continue;
+        if not FDiskIdx.TryGetValue(lst[i], h) then
+        begin
+          h := nil;
+          Continue;
+        end;
         // Damga HER ANAHTAR icin ayri cozulur: kapsam sayaci tablo basina.
         stamp := IndexStamp(Word(lst[i] shr 32));
         h.Lock.Enter;
         try
           if h.Stale then
           begin
-            h.Mutated := False;
+            { SKILL31 §2: heap commit BASARILI oldu; stale tutucunun dosyasi
+              artik kalici heap'e gore gecersizdir. Son okur birakinca
+              (kimlik + meta guard'i ile) guvenli temizlenir. }
+            h.RetireForDelete;
             drop := True;
           end
           else
@@ -16696,6 +17057,17 @@ begin
              (fstamp <> h.BaseStamp) or (fsig <> h.Tree.Signature) then
           begin
             h.Mutated := False;
+            if h.Tree <> nil then h.Tree.CommitOnClose := False;
+            drop := True;
+          end
+          else if h.Mutated and (stamp <> h.PendingStamp + 1) then
+          begin
+            { SKILL31 §2 (S08): commit'ten sonra kapsam damgasi yalnizca
+              kendi commit'imizle artmadi (baska yazar araya girdi). Agac
+              o yazarin satirlarini icermez; guncel damgayla yazmak eksik
+              indeksi kalici hale getirirdi. Dosyaya DOKUNMADAN birak. }
+            h.Mutated := False;
+            if h.Tree <> nil then h.Tree.CommitOnClose := False;
             drop := True;
           end
           else
@@ -16728,6 +17100,7 @@ begin
               // sonraki okuma indeksi veriden yeniden insa eder. Sessiz
               // yanlis sonuc yok.
               h.Mutated := False;
+              if h.Tree <> nil then h.Tree.CommitOnClose := False;
               drop := True;
             end;
           end;
@@ -16741,11 +17114,18 @@ begin
         begin
           drop := False;
           FDiskIdx.Remove(lst[i]);
-          h._Release;
+          if h.DeleteOnRelease then
+            FDixNeedRebuild.AddOrSetValue(lst[i], True);
+        end
+        else
           h := nil;
-        end;
       finally
         FIdxCs.Leave;
+      end;
+      if h <> nil then
+      begin
+        h._Release;   // FIdxCs DISINDA
+        h := nil;
       end;
     end;
   finally
@@ -16788,7 +17168,8 @@ begin
   end;
 end;
 
-procedure TVTableDb.SetIdxSkipFromEntries(const k: Int64; const E: TIdxEntries);
+procedure TVTableDb.SetIdxSkipFromEntries(const k: Int64; const E: TIdxEntries;
+  AStamp: Int64);
 var
   sk, old: TIdxSkip;
   ct: Byte;
@@ -16797,8 +17178,12 @@ var
 begin
   // B-02: IdxCtypesByKey -> GetTable cagirir; FIdxCs TUTULMADAN hesaplanir.
   cts := IdxCtypesByKey(k);
-  // P5: damga FIdxCs DISINDA cozulur (mmap okumasi, kilit gerekmez).
-  if FKvB = nil then
+  // SKILL31 §2 (S08): girdi taramasi bir heap durumundan uretildiyse
+  // damga o taramadan ONCE alinmis olmalidir; sonradan okumak yabanci
+  // commit'i icine katar ve eksik kopyayi taze gosterir.
+  if AStamp >= 0 then
+    st := AStamp
+  else if FKvB = nil then
     st := 0
   else
     st := IndexStamp(Word(k shr 32));
@@ -16957,7 +17342,8 @@ begin
   FIdxCs.Enter;   // B-02
   try
     has := FMemIdx.ContainsKey(k) or FSkipIdx.ContainsKey(k) or
-           (FIdxDirty.IndexOf(k) >= 0) or FDiskIdx.ContainsKey(k);
+           (FIdxDirty.IndexOf(k) >= 0) or FDiskIdx.ContainsKey(k) or
+           ((FDixNeedRebuild <> nil) and FDixNeedRebuild.ContainsKey(k));
   finally
     FIdxCs.Leave;
   end;
@@ -17581,14 +17967,17 @@ begin
             FSkipIdx.Remove(kk);
           end;
           FIdxCtype.Remove(kk);
+          FDixNeedRebuild.Remove(kk);
         finally
           FIdxCs.Leave;
         end;
         // SKILL12: kalici disk indeksi de kapatilir ve dosyasi silinir.
         // Aksi halde ayni adla yeniden olusturulan indeks ESKI dosyayi
         // acabilirdi (imza ayni) - dosya silinerek bu risk kapatilir.
-        DropDiskIdx(kk);
-        if FileExists(ip) then DeleteFile(ip);
+        // SKILL31 §2: aktif tutucu varsa retire edilir (okur bitince
+        // dosya silinir); yoksa dosya dogrudan silinir.
+        if not RetireDiskIdx(kk) then
+          if FileExists(ip) then DeleteFile(ip);
         for m := j to High(t.Idx) - 1 do
           t.Idx[m] := t.Idx[m + 1];
         SetLength(t.Idx, Length(t.Idx) - 1);

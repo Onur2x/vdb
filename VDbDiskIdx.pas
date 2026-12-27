@@ -259,6 +259,8 @@ type
       damga/imza uyusmaz. Cagiran, agacin kilidini tutmalidir. }
     function PeekMetaOnStream(out AStamp, ASig: Int64;
       out AReason: string): Boolean;
+    { SKILL31 §2: acik stream'in fiziksel dosya kimligi (silme guvenligi). }
+    function FileIdentity(out AId: QWord): Boolean;
     property Stamp: Int64 read FStamp write FStamp;
     property Signature: Int64 read FSig write FSig;
     property FileName: string read FFileName;
@@ -744,6 +746,12 @@ begin
   end;
   ATree := T;
   Result := True;
+end;
+
+function TVDbDiskIdx.FileIdentity(out AId: QWord): Boolean;
+begin
+  Result := VDbStreamIdentity(FStream, AId);
+  if not Result then AId := 0;
 end;
 
 destructor TVDbDiskIdx.Destroy;
