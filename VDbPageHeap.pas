@@ -2985,7 +2985,7 @@ var
     if ALen <= 0 then Exit;
     if OldUsed + ALen > Length(OldBuf) then
     begin
-      total := Length(OldBuf) + (Length(OldBuf) shr 3);
+      total := Length(OldBuf) + (Length(OldBuf) shr 2);
       if total < OldUsed + ALen then total := OldUsed + ALen;
       Inc(total, 256);
       SetLength(OldBuf, total);
@@ -3231,7 +3231,7 @@ begin
           alen := Integer(len);
           if (alen > 0) and (OldUsed + alen > Length(OldBuf)) then
           begin
-            total := Length(OldBuf) + (Length(OldBuf) shr 3);
+            total := Length(OldBuf) + (Length(OldBuf) shr 2);
             if total < OldUsed + alen then total := OldUsed + alen;
             Inc(total, 256);
             SetLength(OldBuf, total);

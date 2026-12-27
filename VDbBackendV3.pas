@@ -594,6 +594,15 @@ type
       FScanN: Integer;
       FScanCap: Integer;
       FScanFilter: Integer;
+      { SKILL30: ApplyBatch'in tek-satirlik autocommit yolunda her commit'te
+        6 dinamik dizi tahsis etmemesi icin yeniden kullanilan calisma
+        tamponlari. Yalniz FEngCs altindaki ApplyBatch dokunur. }
+      putPtrs: array of PByte;
+      putLens: array of Integer;
+      putDone: array of Boolean;
+      putIns: array of Boolean;
+      putOldOffs: array of Integer;
+      putOldLens: array of Integer;
       { P1-1: filtreli tarama sirasinda etiketi cozulemeyen bir satir
         gorulduyse True; tarama sonunda kapsam damgasi global esige yukseltilir. }
       FScanUnknownTag: Boolean;
@@ -3349,10 +3358,9 @@ var
   oldNeed: Integer;
   cnt, putN, delN, fj, flatN: Integer;
   putKeys, delKeys: array of QWord;
-  putPtrs: array of PByte;
-  putLens, putMap, delMap: array of Integer;
-  putDone, putIns, delDone: array of Boolean;
-  putOldOffs, putOldLens, delOldOffs, delOldLens: array of Integer;
+  putMap, delMap: array of Integer;
+  delDone: array of Boolean;
+  delOldOffs, delOldLens: array of Integer;
   rowOldOff, rowOldLen: array of Integer;
   rowIns, rowDone: array of Boolean;
   { SKILL28 P0/Q5: hangi toplu motor cagrisinin uygulandigi; hata yolunda
@@ -3583,21 +3591,17 @@ begin
     begin
       { SKILL26 P1: flat diziler buyume icin kapasite fazlasi tasiyabilir;
         motor High(Keys) kadarini okur, bu yuzden FlatN'e kirpilir. }
+      { SKILL30: motor yalniz FlatKeys uzunlugunu (Length(Keys)) kadar isler;
+        diger dizilerin kapasitesi korunur. Boylece tek satirlik autocommit
+        INSERT'te her commit'te 6 dinamik dizi yeniden tahsis edilmez. }
       if Length(s.FlatKeys) > cnt then
-      begin
         SetLength(s.FlatKeys, cnt);
-        SetLength(s.FlatValOff, cnt);
-        SetLength(s.FlatValLen, cnt);
-        SetLength(s.FlatHintPage, cnt);
-        SetLength(s.FlatHintSlot, cnt);
-        if Length(s.FlatHintDir) > cnt then SetLength(s.FlatHintDir, cnt);
-      end;
-      SetLength(putPtrs, cnt);
-      SetLength(putLens, cnt);
-      SetLength(putDone, cnt);
-      SetLength(putIns, cnt);
-      SetLength(putOldOffs, cnt);
-      SetLength(putOldLens, cnt);
+      if Length(putPtrs) <> cnt then SetLength(putPtrs, cnt);
+      if Length(putLens) <> cnt then SetLength(putLens, cnt);
+      if Length(putDone) <> cnt then SetLength(putDone, cnt);
+      if Length(putIns) <> cnt then SetLength(putIns, cnt);
+      if Length(putOldOffs) <> cnt then SetLength(putOldOffs, cnt);
+      if Length(putOldLens) <> cnt then SetLength(putOldLens, cnt);
       oldNeed := 0;
       for i := 0 to cnt - 1 do
       begin
@@ -3610,8 +3614,12 @@ begin
         else
           putPtrs[i] := nil;
       end;
-      if oldNeed + (oldNeed shr 2) + 4096 > Length(applyOld) then
-        SetLength(applyOld, oldNeed + (oldNeed shr 2) + 4096);
+      { SKILL30: eski imaj yoksa (salt INSERT) hic ayirma; AppendOld
+        zaten gerektiginde buyutur. 4096'lik on tahsis tek satirlik
+        autocommit INSERT'te her commit'te bosa gidiyordu. }
+      if (oldNeed > 0) and
+         (oldNeed + (oldNeed shr 2) + 256 > Length(applyOld)) then
+        SetLength(applyOld, oldNeed + (oldNeed shr 2) + 256);
       flatPutCnt := cnt;
       flatPutTried := True;
 {$IFDEF APPLPROF}
@@ -3758,8 +3766,11 @@ begin
         SetLength(s.FlatHintSlot, cnt);
         SetLength(s.FlatHintDir, cnt);
       end;
-      if cnt * 32 + 1024 > Length(applyOld) then
-        SetLength(applyOld, cnt * 32 + 1024);
+      { SKILL30: satir basina ~49-60 bayt eski imaj; 32 bayt ilk tahsis
+        10K+ silmede OldBuf'u 4 kez buyutup kopyaliyordu. 64 bayt + 4KB
+        tek tahsiste karsilar; yine yetmezse ReserveOld %25 buyutur. }
+      if cnt * 64 + 4096 > Length(applyOld) then
+        SetLength(applyOld, cnt * 64 + 4096);
       SetLength(delDone, cnt);
       SetLength(delOldOffs, cnt);
       SetLength(delOldLens, cnt);
@@ -4299,9 +4310,9 @@ begin
   s.FlatN := 0;
   s.FlatSet.Clear;
   s.FlatSetValid := False;
-  SetLength(s.FlatHintPage, 0);
-  SetLength(s.FlatHintSlot, 0);
-  SetLength(s.FlatHintDir, 0);
+  { SKILL30: FlatHint dizilerinin kapasitesi korunur (AppendFlatPutBatch
+    eklenen satirlar icin degerlerini zaten yazar); her autocommit'te
+    yeniden tahsis edilmez. }
   s.ValLen := 0;   // P-38: ValBuf kapasitesi korunur, icerik bosaltildi
   FDirty := True;
 end;

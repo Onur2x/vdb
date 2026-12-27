@@ -232,6 +232,13 @@ type
     Cmp: TDixCmpAdapter;    // agacin siralama kurali (sahibi bu nesne)
     Lock: TCriticalSection; // agac erisimlerini serilestirir
     Mutated: Boolean;       // bu islemde degisti mi? (commit'te yazilir)
+    { SKILL30 §1: yalniz-silme commit'inde disk agaci guncellenmeden
+      gecersiz kilindi. Boyle bir tutucu okunamaz/yazilamaz; sozlukten
+      dusurulur ve indeks heap'ten yeniden kurulur. Boylece silme
+      maliyeti commit kritik yolundan cikar; heap (WAL + fsync) hala
+      dayanikli tek kaynaktir ve eski dosya asla yanlis damgayla servis
+      edilmez. }
+    Stale: Boolean;
     { Dosya acildiginda meta sayfada yazan damga. Commit'ten hemen once
       dosyanin damgasi hala buna esit degilse BASKA bir yazar araya girmis
       demektir; bu agac yazilmaz (yoksa digerinin satirlarini silerdi). }
@@ -949,6 +956,9 @@ type
       yazilmaz. Geri alma tam yeniden insa yolunu kullanir. }
     procedure InvalidateColIdxCache(TableId: Word; ColIdx: Integer);
     procedure FlushDiskIdxOnCommit;
+    { SKILL30 §1: ertelenmis disk indeksi yazimlarini kapanis/yikimda
+      durabil hale getirir (veri fsync + meta Durable=1 + meta fsync). }
+    procedure FlushDurableDiskIdx;
     procedure InvalidateDiskIdx;
     procedure FreeDiskIdx;
     procedure PruneDiskIdxFiles;
@@ -1057,6 +1067,7 @@ type
     procedure CloneDef(const Src: TTableDef; out Dst: TTableDef);
     function SqlTypeToCtype(const S: string): Byte;
     procedure BeginBatch;
+    procedure BeginBatchDml; // sema degistirmeyecek DML icin sema yedegi almaz
     procedure CommitBatch;
     procedure AbortBatch; // FKv abort + index onarimi
     { v3.2: SAVEPOINT / ROLLBACK TO / RELEASE SAVEPOINT (R-02).
@@ -1136,6 +1147,8 @@ type
       out AUpdated: Integer): Boolean;
     function DeleteWhere(const Table: string; const Groups: TWhereGroups): Integer;
     function ReadRow(const Table: string; const Pk: string; out Vals: TStrArray): Boolean;
+    // SKILL30: tablo tanimi hazirken ikinci GetTable/VDbNorm atlanir.
+    function ReadRowT(const T: TTableDef; const Pk: string; out Vals: TStrArray): Boolean;
     { v3.71 / SKILL6 03 (F-49) asama 2b: ReadRow + NULL maskesi. Nulls[i] =
       True ise Vals[i] NULL'dur. Maske her zaman kolon sayisi kadardir. }
     function ReadRowEx(const Table: string; const Pk: string;
@@ -7004,6 +7017,12 @@ begin
     FRefreshNotify := nil;
   end;
   StopConcBuilders;   // R-22: surmekte olan insalar durdurulur (INVALID kalir)
+  // SKILL30 §1: Close cagrilmadan yikilan oturumlarda (test/kapanis yolu)
+  // ertelenmis disk indeksi yazimlari burada durabil hale getirilir.
+  try
+    FlushDurableDiskIdx;
+  except
+  end;
   // Yikimda sahiplik engeli uygulanmaz: kaynaklar her durumda serbest kalmali.
   FSnapOwner := 0;
   ClearSchemaSnapshot;
@@ -8725,6 +8744,22 @@ begin
   end;
 end;
 
+procedure TVTableDb.BeginBatchDml;
+begin
+  { SKILL30: yalniz DML yapan hizli yollar (or. FastLiteralInsert) kullanir;
+    DDL/sema degisikligi bu islemde olusamaz, geri almada sema yedegi
+    gerekmez. Genel BeginBatch sema yedegini korumaya devam eder. }
+  FKvB.BeginBatch;
+  try
+    ClearSavepoints;
+    ResetBatchTableCache;
+    IdxUndoBoundary;
+  except
+    FKvB.AbortBatch;
+    raise;
+  end;
+end;
+
 procedure TVTableDb.CommitBatch;
   { SKILL9 (Fix 9s): durabil commit sonrasi bakim adimi hatasi. Istisnayi
     YUTMAYIZ; adim adiyla kaydederiz, commit basarili kalir. }
@@ -8921,6 +8956,13 @@ begin
   // gibi). Insa bellek-icidir: yeniden acilista devam ETMEZ; indeks ya
   // DROP edilir ya da yeniden CREATE edilir.
   StopConcBuilders;
+  // SKILL30 §1: ertelenmis disk indeksi yazimlari durabil hale getirilir.
+  // Kapanis asla patlamaz; hata yutulur, acilista damga/Durable kontrolu
+  // indeksi gecersiz sayip heap'ten yeniden kurar.
+  try
+    FlushDurableDiskIdx;
+  except
+  end;
   // F-36: tetikleyici govdeleri AST nesnesidir; Close ile serbest
   // birakilmazsa yeniden acilan oturumda ayni AST'ye erisilir.
   ClearTriggers;
@@ -9504,6 +9546,7 @@ end;
 function TVTableDb.RlsEnabled(const ATable: string): Boolean;
 var v: Boolean;
 begin
+  if FRlsOn.Count = 0 then Exit(False);   // SKILL30: RLS hic etkin degil
   Result := FRlsOn.TryGetValue(VDbNorm(ATable), v) and v;
 end;
 
@@ -11458,6 +11501,7 @@ var
 begin
   if FPkOrd.TryGetValue(TableId, c) then
   begin
+    if not c.Valid then Exit;   // SKILL30: zaten gecersiz/ bos; diziler zaten bos
     c.Valid := False;
     SetLength(c.Keys, 0);
     SetLength(c.Hashes, 0);
@@ -11653,6 +11697,9 @@ var
 begin
   Result := False;
   ADeleted := 0;
+  selOk := False;
+  simpleIdx := False;
+  directIdx := False;
   if ALo > AHi then Exit(True);
   t := GetTable(Table);
   if (t.PkIndex < 0) or (t.PkIndex > High(t.Cols)) or
@@ -11783,7 +11830,9 @@ begin
        (vals[m - 1] >= vals[0]) and
        (QWord(vals[m - 1]) - QWord(vals[0]) + 1 = QWord(m)) then
       directIdx := CanDirectIdxRangeDelete(t, m);
-    if not directIdx then
+    { SKILL30: ikincil indeks yokken hinted toplu silme yolu satir/anahtar
+      cozumunu kullanmaz; BatchGetFlat + tum satirlari cozme bosuna maliyet. }
+    if (not directIdx) and not ((not hasIdx) and hinted) then
     begin
       SetLength(rows, m);
       SetLength(pks, m);
@@ -15248,7 +15297,24 @@ begin
     if FDiskIdx.TryGetValue(k, dh) then
     begin
       if allDel then
-        ApplyDeleteOpsToDisk(dh, ops)
+      begin
+        if ACommit then
+        begin
+          { SKILL30 §1: yalniz-silme commit'inde disk indeksi guncelleme
+            yerine gecersiz kilinir (heap dayanikli kaynak; sonraki okuma
+            veya kapanis yeniden kurar). Diger durumlarda (acik islem
+            icindeki okuma flush'i) eski davranis korunur. }
+          dh.Lock.Enter;
+          try
+            dh.Stale := True;
+            dh.Mutated := False;
+          finally
+            dh.Lock.Leave;
+          end;
+        end
+        else
+          ApplyDeleteOpsToDisk(dh, ops);
+      end
       else
         ApplyOpsToDisk(k, dh, lastOp, oldKeys, took);
     end;
@@ -15278,7 +15344,20 @@ begin
   if FDiskIdx.TryGetValue(k, dh) then
   begin
     if allDel then
-      ApplyDeleteOpsToDisk(dh, ops)
+    begin
+      if ACommit then
+      begin
+        dh.Lock.Enter;
+        try
+          dh.Stale := True;
+          dh.Mutated := False;
+        finally
+          dh.Lock.Leave;
+        end;
+      end
+      else
+        ApplyDeleteOpsToDisk(dh, ops);
+    end
     else
       ApplyOpsToDisk(k, dh, lastOp, oldKeys, took);
   end;
@@ -15367,7 +15446,13 @@ function DixStampOk(tree: TVDbDiskIdx; expected: Int64): Boolean;
 // gercekten 0 damgali (hic commit edilmemis) bir agac da olabilir. Bu
 // yuzden 0 damgasina yalnizca BOS agac icin guvenilir.
 begin
-  Result := (tree.Stamp = expected) and ((expected <> 0) or (tree.Count = 0));
+  // SKILL30 §1: Ertelenmis yazimda meta Durable=0 olabilir; boyle bir agac
+  // cokme sonrasi guvenilir degildir ve asla DISKTEN servis edilmez
+  // (TryOpenExpect FOnDiskDurable kontrolu yapar). Ayni oturumdaki CANLI
+  // holder'in agaci ise gunceldir; Flushed=False onu reddetmemeli, yoksa
+  // her UPDATE indeksi heap'ten yeniden insa edilir (olculdu: 18-36x).
+  Result := (tree.Stamp = expected) and
+            ((expected <> 0) or (tree.Count = 0));
 end;
 
 constructor TDixCmpAdapter.Create(ACtype: Byte; const ACtypes: TByteArray);
@@ -15404,6 +15489,7 @@ begin
   Cmp := ACmp;
   Lock := TCriticalSection.Create;
   Mutated := False;
+  Stale := False;
   BulkOps := nil;
   BulkOld := nil;
   BulkList := nil;
@@ -15445,6 +15531,7 @@ var
   sig, stamp: Int64;
   orphan: Boolean;
   stale: Boolean;
+  oldStale: TDixHolder;
 begin
   Result := False;
   stale := False;
@@ -15465,7 +15552,7 @@ begin
       stamp := IndexStamp(Word(k shr 32));
       h.Lock.Enter;
       try
-        stale := not DixStampOk(h.Tree, stamp);
+        stale := h.Stale or (not DixStampOk(h.Tree, stamp));
       finally
         h.Lock.Leave;
       end;
@@ -15491,18 +15578,14 @@ begin
   if not FileExists(path) then Exit;
   cmp := TDixCmpAdapter.Create(ACtype, ACtypes);
   tree := nil;
-  if not TVDbDiskIdx.TryOpen(path, cmp, False, tree, reason) then
-  begin
-    // Bozuk/kesik/yabanci dosya: KULLANILMAZ. Dosyayi burada silmiyoruz;
-    // yeniden insa basarili olursa uzerine yazilir.
-    cmp.Free;
-    Exit;
-  end;
   sig := DiskIdxSig(T, IdxPos);
   stamp := IndexStamp(Word(k shr 32));
-  if (tree.Signature <> sig) or (not DixStampOk(tree, stamp)) then
+  { SKILL30 §2: imza/damga meta okumasindan hemen sonra kontrol edilir;
+    bayat dosya icin tum agaci taramak (MarkReachable + CRC) atlanir. }
+  if not TVDbDiskIdx.TryOpenExpect(path, cmp, False, sig, stamp, tree, reason) then
   begin
-    tree.Free;
+    // Bozuk/kesik/yabanci/bayat dosya: KULLANILMAZ. Dosyayi burada
+    // silmiyoruz; yeniden insa basarili olursa uzerine yazilir.
     cmp.Free;
     Exit;
   end;
@@ -15517,9 +15600,10 @@ begin
   // .dix dosya tanitici surec sonuna kadar acik kalir (Windows'ta kilit).
   h._AddRef;
   orphan := True;   // referans sozluge devredilmezse birakilir (sizinti yok)
+  oldStale := nil;
   FIdxCs.Enter;
   try
-    if FDiskIdx.TryGetValue(k, h2) then
+    if FDiskIdx.TryGetValue(k, h2) and (not h2.Stale) then
     begin
       // Arada baska bir parcacik ayni indeksi acmis: onunki kullanilir.
       Src.Keep := h2;
@@ -15530,6 +15614,13 @@ begin
     end
     else
     begin
+      { Bayat tutucu hala sozlukteyse cikar; referansi kilit disinda
+        birakilir (sozlukteki eski referans + okurlarin Keep'i). }
+      if FDiskIdx.TryGetValue(k, h2) then
+      begin
+        FDiskIdx.Remove(k);
+        oldStale := h2;
+      end;
       FDiskIdx.Add(k, h);          // sozluk 1 referans tutar
       Src.Keep := h;               // okur 1 referans daha alir
       Src.Disk := h.Tree;
@@ -15541,6 +15632,8 @@ begin
   finally
     FIdxCs.Leave;
   end;
+  if oldStale <> nil then
+    oldStale._Release;
   if orphan then
     h._Release;
   // Soguk acilis da DISKTEN servistir: dosya okundu, RAM'e tamami
@@ -15651,15 +15744,9 @@ begin
   cts := IdxCtypesOf(t, j);
   cmp := TDixCmpAdapter.Create(ct, cts);
   tree := nil;
-  if not TVDbDiskIdx.TryOpen(path, cmp, False, tree, reason) then
+  if not TVDbDiskIdx.TryOpenExpect(path, cmp, False, DiskIdxSig(t, j),
+     IndexStamp(Word(k shr 32)), tree, reason) then
   begin
-    cmp.Free;
-    Exit;
-  end;
-  if (tree.Signature <> DiskIdxSig(t, j)) or
-     (not DixStampOk(tree, IndexStamp(Word(k shr 32)))) then
-  begin
-    tree.Free;
     cmp.Free;
     Exit;
   end;
@@ -15779,6 +15866,7 @@ var
   oldKey: string;
 begin
   ATook := False;
+  if Holder.Stale then Exit;
   if (lastOp.Count >= BULK_MIN) or (Holder.BulkOps <> nil) or
      (Holder.BulkList <> nil) then
   begin
@@ -15828,6 +15916,7 @@ var
   pkV, loP, hiP: Int64;
   spanOk: Boolean;
 begin
+  if Holder.Stale then Exit;
   if Holder.BulkOps <> nil then
   begin
     for i := 0 to ops.Count - 1 do
@@ -15843,6 +15932,9 @@ begin
     Silme kumesi tam bir tamsayi PK araligiysa (ops.Count == max-min+1),
     D kopyasi + siralama + DeleteBatch yerine yapraklari PK araligina gore
     tek gecisde suz. Kume aralik degilse eski yol aynen calisir. }
+  { SKILL30 §1: 500 satirlik aralik silme BULK_MIN (512) altinda kaldigi
+    icin her indekste DecodeLeaf/EncodeLeaf (500 hucre) yapiyordu. Tam
+    tamsayi PK araligi her boyutta ham hucre suzme yolundan gecer. }
   if (not Holder.Cmp.C.IsMulti) and (Holder.Cmp.C.Ctype = VCT_INT) and
      (ops.Count >= 512) then
   begin
@@ -15885,15 +15977,15 @@ begin
     D[i].Val := ops[i].Pk;
     D[i].Cov := '';
   end;
-    SortDixEntries(D, Holder.Cmp);
-    Holder.Lock.Enter;
+  SortDixEntries(D, Holder.Cmp);
+  Holder.Lock.Enter;
   try
     removed := Holder.Tree.DeleteBatch(D);
     Holder.Mutated := True;
   finally
     Holder.Lock.Leave;
   end;
-  end;
+end;
 
 procedure TVTableDb.SortDixEntries(var A: TVDbDixEntries; ACmp: TDixCmpAdapter);
 // SKILL22 P4: yalniz YENI girdiler siralanir (kucuk kume). Yerlesik
@@ -16432,6 +16524,83 @@ begin
   InvalidateDiskIdx;
 end;
 
+procedure TVTableDb.FlushDurableDiskIdx;
+// SKILL30 §1: Commit'te ertelenen disk indeksi yazimlarini durabil yapar.
+// Kapanis/yikimda cagrilir. Mutasyonu commit edilmemis tutuculara DOKUNMAZ
+// (onlarin agacinda heap'te onaylanmamis islemler olabilir; yazmak yanlis
+// damga uretirdi). Yazma guard'i commit yolundaki ile aynidir: dosya
+// baska bir yazar tarafindan degistiyse bu agac birakilir; sonraki okuma
+// heap'ten yeniden kurar. Damga olarak IndexStamp degil h.BaseStamp
+// kullanilir: boylece arada baska bir commit tablo damgasini ilerlettiyse
+// eski icerik yeni damgayla etiketlenmez (DixStampOk uyusmazligi -> rebuild).
+var
+  lst: TList<Int64>;
+  kv: TPair<Int64, TDixHolder>;
+  h: TDixHolder;
+  i: Integer;
+  fstamp, fsig: Int64;
+  freason: string;
+  drop, peekOk: Boolean;
+begin
+  if FIdxCs = nil then Exit;
+  lst := TList<Int64>.Create;
+  try
+    FIdxCs.Enter;
+    try
+      if FDiskIdx <> nil then
+        for kv in FDiskIdx do lst.Add(kv.Key);
+    finally
+      FIdxCs.Leave;
+    end;
+    for i := 0 to lst.Count - 1 do
+    begin
+      FIdxCs.Enter;
+      try
+        drop := False;
+        if not FDiskIdx.TryGetValue(lst[i], h) then Continue;
+        h.Lock.Enter;
+        try
+          if not h.Mutated then
+          begin
+            if h.Stale then
+              drop := True
+            else if not h.Tree.Flushed then
+            begin
+              peekOk := h.Tree.PeekMetaOnStream(fstamp, fsig, freason);
+              if (not peekOk) or (fstamp <> h.BaseStamp) or
+                 (fsig <> h.Tree.Signature) then
+                drop := True
+              else
+              begin
+                h.Tree.Stamp := h.BaseStamp;
+                h.Tree.SyncOnCommit := True;
+                try
+                  h.Tree.Commit;
+                except
+                  drop := True;
+                end;
+              end;
+            end;
+          end;
+        finally
+          h.Lock.Leave;
+        end;
+        if drop then
+        begin
+          drop := False;
+          FDiskIdx.Remove(lst[i]);
+          h._Release;
+          h := nil;
+        end;
+      finally
+        FIdxCs.Leave;
+      end;
+    end;
+  finally
+    lst.Free;
+  end;
+end;
+
 procedure TVTableDb.FlushDiskIdxOnCommit;
 // Heap commit'i BASARILI olduktan sonra cagrilir. Damga, commit'in
 // ARTIRDIGI tablo kapsam sayacidir (tablo basina durabil); boylece
@@ -16450,7 +16619,7 @@ begin
   FIdxCs.Enter;
   try
     for kv in FDiskIdx do
-      if kv.Value.Mutated then lst.Add(kv.Key);
+      if kv.Value.Mutated or kv.Value.Stale then lst.Add(kv.Key);
   finally
     FIdxCs.Leave;
   end;
@@ -16465,6 +16634,13 @@ begin
         stamp := IndexStamp(Word(lst[i] shr 32));
         h.Lock.Enter;
         try
+          if h.Stale then
+          begin
+            h.Mutated := False;
+            drop := True;
+          end
+          else
+          begin
           // YAZMA GUARD'I: baska bir oturum/surec bu indekse araya yazdiysa
           // bu agac onun satirlarini ICERMEZ. Uzerine yazmak o commit'i
           // silerdi (sessiz eksik satir). Dosya dokunulmadan birakilir;
@@ -16479,9 +16655,17 @@ begin
           else
           begin
             h.Tree.Stamp := stamp;
-            // SKILL22 W-1: durabilite sozlesmesi commit ANINDA okunur; araya
-            // giren bir `DurableOnFlush` degisikligi dogru uygulanir.
-            h.Tree.SyncOnCommit := (FKvB = nil) or FKvB.DurableOnFlush;
+            { SKILL30 §1: Disk indeksi heap'ten turetilmis bir yapidir.
+              Heap commit'i WAL + fsync ile zaten durabildir. Indeksin her
+              commit'te ayrica fsync edilmesi 500 satirlik DELETE'te
+              maliyetin ana kalemiydi (indeks basina 1 veri + 1 meta fsync).
+              Bu yuzden commit'te indeks sayfalari/meta'si yazilir ama
+              Durable=0 ile ertelenir; kapanis/yikimda FlushDurableDiskIdx
+              veri sayfalarini fsync edip meta'yi Durable=1 yapar. Cokme
+              halinde Durable=0 agac DixStampOk'tan gecmez; heap'ten yeniden
+              kurulur. Boylece kalicilik kapatilmaz, yalniz turetilmis
+              yapinin disk bariyeri ertelenir. }
+            h.Tree.SyncOnCommit := False;
             try
               if (h.BulkOps <> nil) or (h.BulkList <> nil) then
                 // SKILL22 P4: ertelenmis toplu kume -> tek yeniden insa.
@@ -16501,6 +16685,7 @@ begin
               h.Mutated := False;
               drop := True;
             end;
+          end;
           end;
         finally
           h.Lock.Leave;
@@ -18217,7 +18402,7 @@ var
     if sp + Need > Length(stage) then
     begin
       nc := Length(stage);
-      if nc < 1024 then nc := 1024;
+      if nc < 256 then nc := 256;
       while sp + Need > nc do nc := nc * 2;
       SetLength(stage, nc);
     end;
@@ -18306,7 +18491,9 @@ begin
     Inc(p);
     if nrows >= cap then
     begin
-      if cap = 0 then cap := 64 else cap := cap * 2;
+      { SKILL30: tek satirlik autocommit INSERT'te 64 elemanlik 4 dizi
+        tahsis etmemek icin 1'den basla; buyuk partide katlanarak buyur. }
+      if cap = 0 then cap := 1 else cap := cap * 2;
       SetLength(keys, cap);
       SetLength(offs, cap);
       SetLength(lens, cap);
@@ -18509,27 +18696,32 @@ begin
   { SKILL26 P1: ayni cumle icindeki yinelenen PK'lar yerel acik adresli
     tabloyla, motorda var olan anahtarlar ise tek kilitli toplu sorguyla
     (IVdbBatchExists) bulunur. Hata mesajlari/sirasi InsertEx ile ayni. }
-  SetLength(dupIdx, nrows);
-  for ri := 0 to nrows - 1 do dupIdx[ri] := -1;
-  dupSize := 4;
-  while dupSize < nrows * 2 do dupSize := dupSize * 2;
-  SetLength(dupSlots, dupSize);
-  FillChar(dupSlots[0], dupSize * SizeOf(Integer), $FF);
-  for ri := 0 to nrows - 1 do
+  { SKILL30: tek satirlik INSERT'te cumle ici yinelenen PK olamaz; iki
+    gecici dizi tahsisi ve hash doldurma tamamen atlanir. }
+  if nrows > 1 then
   begin
-    hMix := keys[ri] * QWord($9E3779B97F4A7C15);
-    hMix := hMix xor (hMix shr 29);
-    slot := Integer(hMix and QWord(dupSize - 1));
-    while dupSlots[slot] >= 0 do
+    SetLength(dupIdx, nrows);
+    for ri := 0 to nrows - 1 do dupIdx[ri] := -1;
+    dupSize := 4;
+    while dupSize < nrows * 2 do dupSize := dupSize * 2;
+    SetLength(dupSlots, dupSize);
+    FillChar(dupSlots[0], dupSize * SizeOf(Integer), $FF);
+    for ri := 0 to nrows - 1 do
     begin
-      if keys[dupSlots[slot]] = keys[ri] then
+      hMix := keys[ri] * QWord($9E3779B97F4A7C15);
+      hMix := hMix xor (hMix shr 29);
+      slot := Integer(hMix and QWord(dupSize - 1));
+      while dupSlots[slot] >= 0 do
       begin
-        dupIdx[ri] := dupSlots[slot];
-        Break;
+        if keys[dupSlots[slot]] = keys[ri] then
+        begin
+          dupIdx[ri] := dupSlots[slot];
+          Break;
+        end;
+        slot := (slot + 1) and (dupSize - 1);
       end;
-      slot := (slot + 1) and (dupSize - 1);
+      if dupIdx[ri] < 0 then dupSlots[slot] := ri;
     end;
-    if dupIdx[ri] < 0 then dupSlots[slot] := ri;
   end;
 
   haveBatch := Supports(FKvB, IVdbBatchExists, bx);
@@ -18543,7 +18735,7 @@ begin
   bi := 0;
   if not FKvB.InBatch then
   begin
-    BeginBatch;
+    BeginBatchDml;
     bi := 1;
   end;
   try
@@ -18565,7 +18757,7 @@ begin
       for ri := 0 to nrows - 1 do
       begin
         if Assigned(ACancel) then ACancel;
-        dupAt := dupIdx[ri];
+        if nrows > 1 then dupAt := dupIdx[ri] else dupAt := -1;
         if dupAt >= 0 then
         begin
           pkStr := IntToStr(pkVals[ri]);
@@ -18739,7 +18931,7 @@ var
 begin
   t := GetTable(Table);
   CheckRowWritable(t.Name, Pk);
-  if not ReadRow(t.Name, Pk, vals) then Exit(False);
+  if not ReadRowT(t, Pk, vals) then Exit(False);
   CheckRestrict(t, vals, 'DELETE', '');
   IdxDelRow(t, vals, Pk, -1);
   Result := FKvB.Delete(FastKeyHash(t, Pk));
@@ -18919,20 +19111,19 @@ begin
     Result := VDbHashKey(T.Name, Pk);
 end;
 
-function TVTableDb.ReadRow(const Table: string; const Pk: string; out Vals: TStrArray): Boolean;
+function TVTableDb.ReadRowT(const T: TTableDef; const Pk: string;
+  out Vals: TStrArray): Boolean;
 var
-  t: TTableDef;
   b: TBytes;
   tid: Word;
   apk: string;
   hk: QWord;
 begin
   Result := False;
-  t := GetTable(Table);
-  hk := FastKeyHash(t, Pk);
+  hk := FastKeyHash(T, Pk);
   if not FKvB.Get(hk, b) then Exit;
   if not DecodeRow(b, tid, apk, Vals) then Exit;
-  if (tid = t.TableId) and (apk = Pk) then
+  if (tid = T.TableId) and (apk = Pk) then
   begin
     Result := True;
     Exit;
@@ -18940,9 +19131,17 @@ begin
   // Anahtara bir kayit var ama icindeki (tablo, pk) beklenen degil.
   // ONCEDEN burada sadece False donuluyordu; sonuc SATIR GORUNMEZ OLURDU
   // (sessiz veri kaybi). Artik net hata verilir.
-  raise EVDbException.CreateFmt(ecHashCollision, 
+  raise EVDbException.CreateFmt(ecHashCollision,
     'HASH CARPISMASI: tablo %s, istenen pk=%s ama kayit %s satiri iceriyor. ' +
-    'Veritabani bozulmus; yedekten geri yukleyin.', [t.Name, Pk, apk]);
+    'Veritabani bozulmus; yedekten geri yukleyin.', [T.Name, Pk, apk]);
+end;
+
+function TVTableDb.ReadRow(const Table: string; const Pk: string; out Vals: TStrArray): Boolean;
+var
+  t: TTableDef;
+begin
+  t := GetTable(Table);
+  Result := ReadRowT(t, Pk, Vals);
 end;
 
 { v3.71 / SKILL6 03 (F-49) asama 2b: ReadRow ile BIREBIR ayni, ancak

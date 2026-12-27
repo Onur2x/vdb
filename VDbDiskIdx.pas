@@ -145,6 +145,10 @@ type
       yapilir; yalniz disk bariyeri atlanir. Varsayilan True = eski
       davranis (tam dayaniklilik). }
     FSyncOnCommit: Boolean;
+    { SKILL30 §1: diskteki meta kopyasinin isaretledigi "veri sayfalari
+      fsync edildi" bayragi. False ise agac guvenilir degildir (cokme
+      sonrasi heap'ten yeniden kurulur). }
+    FOnDiskDurable: Boolean;
     FSyncCount: Int64;
     FPagesWritten: Int64;
     FPagesRead: Int64;
@@ -152,6 +156,15 @@ type
     FPreCount: Integer;
     FPreBuf: array of Byte;
     FPreValid: Boolean;
+    { SKILL30 §5: sayfa onbellek/prefetch olcum sayaclari. }
+    FPreUsed: array of Boolean;
+    FPrefetchReads: Int64;
+    FPrefetchPages: Int64;
+    FPrefetchUsed: Int64;
+    FPrefetchWasted: Int64;
+    FCacheHits: Int64;
+    FCacheMisses: Int64;
+    FInvalidations: Int64;
   private
     procedure InvalidatePrefetch;
     procedure ResetStorage;
@@ -170,7 +183,7 @@ type
     procedure ReleasePage(ANo: LongWord);
     function MutPage(ANo: LongWord; out AKind, ALevel: Byte): LongWord;
     function StoreCOWPage(ANo: LongWord; var AP: TDixPageBuf): LongWord;
-    procedure WriteMeta;
+    procedure WriteMeta(ADurable: Boolean);
     procedure AfterOp;
     procedure CrashPoint(AStage: Integer);
     procedure EnsureWritable;
@@ -207,6 +220,12 @@ type
       out AMinKey, AMinVal: string): Integer;
   public
     class function TryOpen(const AFileName: string; ACmp: TVDbDixCmp; AReadOnly: Boolean;
+      out ATree: TVDbDiskIdx; out AReason: string): Boolean;
+    { SKILL30 §2: beklenen imza/damga meta okumasindan hemen sonra
+      dogrulanir; eski dosya icin tum agaci CRC'leyerek taramak (MarkReachable)
+      bosuna yapilmaz. }
+    class function TryOpenExpect(const AFileName: string; ACmp: TVDbDixCmp;
+      AReadOnly: Boolean; AExpectSig, AExpectStamp: Int64;
       out ATree: TVDbDiskIdx; out AReason: string): Boolean;
     class function CreateNew(const AFileName: string; ACmp: TVDbDixCmp): TVDbDiskIdx;
     destructor Destroy; override;
@@ -250,6 +269,23 @@ type
     property SyncCount: Int64 read FSyncCount;
     { SKILL22 W-1: False = commit fsync etmez (DurableOnFlush=0). }
     property SyncOnCommit: Boolean read FSyncOnCommit write FSyncOnCommit;
+    { SKILL30 §5: sayfa onbellek/prefetch olcumleri. }
+    class function Crc32OfPage(const P: TDixPageBuf): LongWord;
+    { §5 testi: paylasilan buffer uzerinde dogrudan CRC (buffer'a yazmaz). }
+    class function Crc32Raw(var P: TDixPageBuf): LongWord;
+    procedure ProbeReadCached(ANo: LongWord);
+    procedure ProbeDropCache;
+    property CacheHits: Int64 read FCacheHits;
+    property CacheMisses: Int64 read FCacheMisses;
+    property PrefetchReads: Int64 read FPrefetchReads;
+    property PrefetchPages: Int64 read FPrefetchPages;
+    property PrefetchUsed: Int64 read FPrefetchUsed;
+    property PrefetchWasted: Int64 read FPrefetchWasted;
+    property Invalidations: Int64 read FInvalidations;
+    procedure ResetPageCounters;
+    { SKILL30 §1: meta'daki Durable bayragi. True ise veri sayfalari
+      fsync edilmis ve meta bu durumu isaretlemistir. }
+    property Flushed: Boolean read FOnDiskDurable;
     property CommitOnClose: Boolean read FCommitOnClose write FCommitOnClose;
     property AutoCommitEvery: Integer read FAutoCommit write FAutoCommit;
     property ReadOnly: Boolean read FReadOnly;
@@ -270,6 +306,9 @@ function VDbDixPeekMeta(const AFileName: string; out AStamp, ASig: Int64;
   artar; davranis degismez. }
 procedure VDbDixMetaPeekCounters(out AStreamPeeks, AOpenPeeks: Int64);
 procedure VDbDixMetaPeekReset;
+{ SKILL30 §1: disk indeks fsync'larini veri sayfasi / meta olarak ayirir. }
+procedure VDbDixSyncCounters(out ADataFsyncs, AMetaFsyncs: Int64);
+procedure VDbDixSyncReset;
 
 { SKILL12: cokme enjeksiyonu. Ikisi de varsayilan olarak ETKISIZDIR. }
 var
@@ -335,19 +374,60 @@ end;
 
 function PageCrc(var P: TDixPageBuf): LongWord;
 var
-  c: LongWord;
+  zero: LongWord;
 begin
-  { SKILL29: Crc alanini sifirlamak icin 4 KB sayfayi kopyalama; alani
-    gecici sifirla, hizli CRC'yi hesapla, geri yaz. }
-  c := Hd(P)^.Crc;
-  Hd(P)^.Crc := 0;
-  Result := VDbCrc32Of(P, DIX_PAGE_SIZE);
-  Hd(P)^.Crc := c;
+  { SKILL30: Crc alani (offset 16..19) sifirlanmis kabul edilerek parcali
+    hesaplanir. Buffer'a YAZILMAZ: ayni buffer'in baska thread tarafindan
+    okunmasi sirasinda gecici alan degisikligi/exception riski yoktur. }
+  zero := 0;
+  Result := VDbCrc32Init;
+  Result := VDbCrc32UpdatePtr(Result, @P[0], 16);
+  Result := VDbCrc32UpdatePtr(Result, @zero, 4);
+  Result := VDbCrc32UpdatePtr(Result, @P[20], DIX_PAGE_SIZE - 20);
+  Result := VDbCrc32Final(Result);
 end;
 
 function CrcOk(var P: TDixPageBuf): Boolean;
 begin
   Result := Hd(P)^.Crc = PageCrc(P);
+end;
+
+class function TVDbDiskIdx.Crc32OfPage(const P: TDixPageBuf): LongWord;
+var
+  tmp: TDixPageBuf;
+begin
+  tmp := P;
+  Result := PageCrc(tmp);
+end;
+
+class function TVDbDiskIdx.Crc32Raw(var P: TDixPageBuf): LongWord;
+begin
+  Result := PageCrc(P);
+end;
+
+procedure TVDbDiskIdx.ProbeReadCached(ANo: LongWord);
+var
+  P: TDixPageBuf;
+begin
+  ReadPageCached(ANo, P);
+  if not CrcOk(P) then
+    raise EDixError.CreateFmt('onbellek sayfa CRC bozuk: %d', [ANo]);
+end;
+
+procedure TVDbDiskIdx.ProbeDropCache;
+begin
+  DropCache;
+end;
+
+procedure TVDbDiskIdx.ResetPageCounters;
+begin
+  FPrefetchReads := 0;
+  FPrefetchPages := 0;
+  FPrefetchUsed := 0;
+  FPrefetchWasted := 0;
+  FCacheHits := 0;
+  FCacheMisses := 0;
+  FInvalidations := 0;
 end;
 
 var
@@ -366,6 +446,22 @@ procedure VDbDixMetaPeekReset;
 begin
   InterlockedExchange(GDixMetaStreamPeeks, 0);
   InterlockedExchange(GDixMetaOpenPeeks, 0);
+end;
+
+var
+  GDixDataFsyncs: LongInt = 0;
+  GDixMetaFsyncs: LongInt = 0;
+
+procedure VDbDixSyncCounters(out ADataFsyncs, AMetaFsyncs: Int64);
+begin
+  ADataFsyncs := GDixDataFsyncs;
+  AMetaFsyncs := GDixMetaFsyncs;
+end;
+
+procedure VDbDixSyncReset;
+begin
+  InterlockedExchange(GDixDataFsyncs, 0);
+  InterlockedExchange(GDixMetaFsyncs, 0);
 end;
 
 function VDbDixPeekMeta(const AFileName: string; out AStamp, ASig: Int64;
@@ -600,6 +696,56 @@ begin
   Result := True;
 end;
 
+class function TVDbDiskIdx.TryOpenExpect(const AFileName: string;
+  ACmp: TVDbDixCmp; AReadOnly: Boolean; AExpectSig, AExpectStamp: Int64;
+  out ATree: TVDbDiskIdx; out AReason: string): Boolean;
+var
+  T: TVDbDiskIdx;
+begin
+  Result := False;
+  ATree := nil;
+  AReason := '';
+  if not FileExists(AFileName) then
+  begin
+    AReason := 'dosya yok';
+    Exit;
+  end;
+  T := TVDbDiskIdx.Create;
+  T.FFileName := AFileName;
+  T.FCmp := ACmp;
+  T.FReadOnly := AReadOnly;
+  T.FCommitOnClose := True;
+  T.FSyncOnCommit := True;
+  T.FAutoCommit := 4096;
+  T.FMap := TDictionary<LongWord, Integer>.Create;
+  T.FCache := TDictionary<LongWord, TDixPageBuf>.Create;
+  try
+    T.FStream := VDbOpenStreamNoFlock(AFileName, AReadOnly, False);
+    if T.FStream.Size < Int64(DIX_META_PAGES) * DIX_PAGE_SIZE then
+      raise EDixError.Create('dosya cok kisa');
+    T.LoadMeta;
+    { DixStampOk esdegeri: damga + durable bayragi; 0 damga yalniz bos agac. }
+    if (T.FSig <> AExpectSig) or (not T.FOnDiskDurable) or
+       (T.FStamp <> AExpectStamp) or
+       ((AExpectStamp = 0) and (T.FNKeys <> 0)) then
+    begin
+      AReason := 'damga uyusmuyor';
+      T.Free;
+      Exit;
+    end;
+    T.MarkReachable;
+  except
+    on E: Exception do
+    begin
+      AReason := E.ClassName + ': ' + E.Message;
+      T.Free;
+      Exit;
+    end;
+  end;
+  ATree := T;
+  Result := True;
+end;
+
 destructor TVDbDiskIdx.Destroy;
 begin
   try
@@ -645,6 +791,7 @@ begin
   FModified := False;
   FTxnOps := 0;
   FPagesRead := 0;
+  FOnDiskDurable := False;
   if FStream.Size > 0 then
     FStream.Size := 0;
 end;
@@ -687,6 +834,7 @@ begin
       FNKeys := M^.NKeys;
       FStamp := M^.Stamp;
       FSig := M^.Sig;
+      FOnDiskDurable := (M^.Reserved[0] = 1);
     end;
   end;
   if best < 0 then
@@ -819,10 +967,19 @@ begin
 end;
 
 procedure TVDbDiskIdx.InvalidatePrefetch;
+var
+  i: Integer;
 begin
+  if FPreValid and (FPreCount > 0) then
+  begin
+    for i := 0 to High(FPreUsed) do
+      if not FPreUsed[i] then
+        Inc(FPrefetchWasted);
+  end;
   FPreValid := False;
   FPreStart := 0;
   FPreCount := 0;
+  FPreUsed := nil;
 end;
 
 procedure TVDbDiskIdx.ReadPage(ANo: LongWord; out P: TDixPageBuf);
@@ -851,6 +1008,14 @@ begin
   if FPreValid and (ANo >= FPreStart) and
      (ANo < FPreStart + LongWord(FPreCount)) then
   begin
+    if (ANo - FPreStart) < LongWord(Length(FPreUsed)) then
+    begin
+      if not FPreUsed[ANo - FPreStart] then
+      begin
+        FPreUsed[ANo - FPreStart] := True;
+        Inc(FPrefetchUsed);
+      end;
+    end;
     Move(FPreBuf[(ANo - FPreStart) * DIX_PAGE_SIZE], P[0], DIX_PAGE_SIZE);
   end
   else
@@ -863,6 +1028,7 @@ begin
       maxP := Integer(fsz div DIX_PAGE_SIZE - Int64(ANo));
     if maxP < 1 then
       raise EDixError.CreateFmt('dosya kesik, sayfa %d yok', [ANo]);
+    InvalidatePrefetch;
     SetLength(FPreBuf, maxP * DIX_PAGE_SIZE);
     FStream.Position := Int64(ANo) * DIX_PAGE_SIZE;
     got := FStream.Read(FPreBuf[0], maxP * DIX_PAGE_SIZE);
@@ -871,6 +1037,11 @@ begin
     FPreStart := ANo;
     FPreCount := got div DIX_PAGE_SIZE;
     FPreValid := True;
+    SetLength(FPreUsed, FPreCount);
+    if FPreCount > 0 then FPreUsed[0] := True;
+    Inc(FPrefetchReads);
+    Inc(FPrefetchPages, FPreCount);
+    Inc(FPrefetchUsed);
     Move(FPreBuf[0], P[0], DIX_PAGE_SIZE);
   end;
   if Hd(P)^.PageNo <> ANo then
@@ -888,6 +1059,7 @@ begin
   FCacheQ := nil;
   FCacheN := 0;
   InvalidatePrefetch;
+  Inc(FInvalidations);
 end;
 
 procedure TVDbDiskIdx.ReadPageCached(ANo: LongWord; out P: TDixPageBuf);
@@ -896,11 +1068,16 @@ var
 begin
   if FMap.TryGetValue(ANo, idx) then
   begin
+    Inc(FCacheHits);
     P := FPages[idx];
     Exit;
   end;
   if FCache.TryGetValue(ANo, P) then
+  begin
+    Inc(FCacheHits);
     Exit;
+  end;
+  Inc(FCacheMisses);
   ReadPage(ANo, P);
   if FCacheN >= DIX_CACHE_PAGES then
   begin
@@ -1095,7 +1272,7 @@ begin
   Result := True;
 end;
 
-procedure TVDbDiskIdx.WriteMeta;
+procedure TVDbDiskIdx.WriteMeta(ADurable: Boolean);
 var
   P: TDixPageBuf;
   M: PDixMetaRec;
@@ -1117,22 +1294,22 @@ begin
   M^.NKeys := FNKeys;
   M^.Stamp := FStamp;
   M^.Sig := FSig;
+  FillChar(M^.Reserved[0], SizeOf(M^.Reserved), 0);
+  if ADurable then
+    M^.Reserved[0] := 1;
   Hd(P)^.Crc := 0;
   Hd(P)^.Crc := PageCrc(P);
   CrashPoint(DIX_CRASH_PRE_META);
   FStream.Position := Int64(no) * DIX_PAGE_SIZE;
   FStream.WriteBuffer(P, DIX_PAGE_SIZE);
   Inc(FPagesWritten);
-  { Yeni meta cekirdege gecti ama fsync YOK. SUREC olumunde (guclu kapanma
-    degil) yazma gorunur kalir: sonraki acilis yeni Seq/Stamp'i okur. }
+  { SKILL30 §1: Meta iki kopyadir (sayfa 0/1) ve Seq artar. ADurable=True
+    ise veri sayfalari bu meta yazilmadan ONCE fsync edilmistir; bayrak
+    acilista bu agacin guvenilir olup olmadigini belirler. ADurable=False
+    (ertelenmis commit) ise eski kopya ya da bu meta'nin kendisi gecersiz
+    sayilir; DixStampOk Flushed=False gorup heap'ten yeniden kurar. Meta
+    fsync'i Commit'te ADurable=True dalinda yapilir. }
   CrashPoint(DIX_CRASH_POST_META);
-  { SKILL22 W-1: DurableOnFlush=0 -> fsync ertelenir (checkpoint/kapanis).
-    Yazma yine yapildi; yalniz disk bariyeri atlanir. }
-  if FSyncOnCommit then
-  begin
-    VDbFlushStream(FStream);
-    Inc(FSyncCount);
-  end;
 end;
 
 procedure DixSortPages(var A: array of LongWord; L, R: Integer);
@@ -1216,17 +1393,33 @@ begin
     end;
   end;
   if written then
+    { Sayfalar diske indi, META henuz yazilmadi: eski commit gecerli. }
+    CrashPoint(DIX_CRASH_POST_PAGE);
+  if FSyncOnCommit then
   begin
-    { SKILL22 W-1: fsync yalniz tam dayaniklilikta. }
-    if FSyncOnCommit then
+    { SKILL30 §1: Tam dayaniklilik (kapanis / kalici flush). Once onceki
+      ertelenmis commit'lerin veri sayfalari dahil TUM veri sayfalari
+      fsync edilir; sonra meta Durable=1 yazilir ve meta fsync edilir.
+      Durable bayragi meta'ya yazilirken veri sayfalari zaten durabildir. }
+    if written or (not FOnDiskDurable) or FModified then
     begin
       VDbFlushStream(FStream);
       Inc(FSyncCount);
+      InterlockedIncrement(GDixDataFsyncs);
     end;
-    { Sayfalar diske indi, META henuz yazilmadi: eski commit gecerli. }
-    CrashPoint(DIX_CRASH_POST_PAGE);
+    WriteMeta(True);
+    VDbFlushStream(FStream);
+    Inc(FSyncCount);
+    InterlockedIncrement(GDixMetaFsyncs);
+    FOnDiskDurable := True;
+  end
+  else
+  begin
+    { SKILL30 §1: Ertelenmis commit. Veri sayfalari ve meta yazilir; disk
+      bariyeri yok, meta Durable=0. Cokme sonrasi agac asla servis edilmez. }
+    WriteMeta(False);
+    FOnDiskDurable := False;
   end;
-  WriteMeta;
   { serbest birakilan sayfalar commit'ten SONRA yeniden kullanilabilir }
   for i := 0 to FPendingCount - 1 do
     PushFree(FPending[i]);
@@ -1530,11 +1723,25 @@ begin
   end;
   DecodeLeaf(P, C.Leaf);
   C.Pos := LeafLowerBoundKey(C.Leaf, ABound);
+  { SKILL30 §10 duzeltme: ayni anahtarin tum girisleri bir yaprak sinirini
+    asabilir. ChildIdxKey tam giris (anahtar, pk) ile karsilastirdigindan
+    ABound/'' ile iniş, aranan anahtarin ILK girisinin bir sonraki yaprakta
+    kaldigi durumda bu yapragin sonuna (Pos = Length) duser. Eskiden burada
+    C.Valid := False donuluyor ve CursorNext hic cagrilmadigi icin aralik
+    sorgusu 0 sonuc veriyordu. Yaprak sonundan sonraki yapraga gecilir;
+    dislayici sinirda (AInclusive=False) esit anahtarlar yapraklar arasinda
+    da atlanir. }
+  C.Valid := True;
+  if C.Pos >= Length(C.Leaf) then
+  begin
+    if not CursorNext(C) then
+      C.Valid := False;
+  end;
   if not AInclusive then
-    while (C.Pos < Length(C.Leaf)) and
+    while C.Valid and
           (FCmp.CompareKeyBound(C.Leaf[C.Pos].Key, ABound) = 0) do
-      Inc(C.Pos);
-  C.Valid := C.Pos < Length(C.Leaf);
+      if not CursorNext(C) then
+        C.Valid := False;
   Result := C.Valid;
 end;
 
@@ -1637,11 +1844,24 @@ begin
     InitPage(P, DIX_LEAF, 1);
     FRoot := PutPage(P);
     FHeight := 1;
-    VDbFlushStream(FStream);
-    Inc(FSyncCount);
     { `Commit` ile ayni: sayfalar indi, META henuz yazilmadi. }
     CrashPoint(DIX_CRASH_POST_PAGE);
-    WriteMeta;
+    if FSyncOnCommit then
+    begin
+      VDbFlushStream(FStream);
+      Inc(FSyncCount);
+      InterlockedIncrement(GDixDataFsyncs);
+      WriteMeta(True);
+      VDbFlushStream(FStream);
+      Inc(FSyncCount);
+      InterlockedIncrement(GDixMetaFsyncs);
+      FOnDiskDurable := True;
+    end
+    else
+    begin
+      WriteMeta(False);
+      FOnDiskDurable := False;
+    end;
     Exit;
   end;
 
@@ -1748,11 +1968,26 @@ begin
 
   FRoot := cur[0].No;
   FHeight := lvl;
-  VDbFlushStream(FStream);
-  Inc(FSyncCount);
   { SKILL22 P4: `Commit` ile ayni — tum sayfalar indi, META yazilmadi. }
   CrashPoint(DIX_CRASH_POST_PAGE);
-  WriteMeta;
+  if FSyncOnCommit then
+  begin
+    VDbFlushStream(FStream);
+    Inc(FSyncCount);
+    InterlockedIncrement(GDixDataFsyncs);
+    WriteMeta(True);
+    VDbFlushStream(FStream);
+    Inc(FSyncCount);
+    InterlockedIncrement(GDixMetaFsyncs);
+    FOnDiskDurable := True;
+  end
+  else
+  begin
+    { SKILL30 §1: ertelenmis toplu yeniden insa; veri sayfalari yazildi
+      ama fsync/meta Durable=0. Kapanista FlushDurableDiskIdx tamamlar. }
+    WriteMeta(False);
+    FOnDiskDurable := False;
+  end;
   DropCache;
 end;
 
@@ -2106,6 +2341,8 @@ end;
 
 { ------------------------------- toplu silme ------------------------------ }
 
+function CmpBytesStr(P: PByte; Len: Integer; const S: string): Integer; forward;
+
 function TVDbDiskIdx.DeleteBatchNode(ANo: LongWord; const D: TVDbDixEntries;
   DL, DR: Integer; AIsRoot: Boolean; out AOutNo: LongWord;
   out AEmptied, AMinChanged: Boolean; out AMinKey, AMinVal: string): Integer;
@@ -2122,7 +2359,11 @@ var
   childMinKey, childMinVal: string;
   changed, firstSet: Boolean;
   firstE, lastE: TVDbDixEntry;
-  nk, fj: Integer;
+  nk, fj, dLo, dHi: Integer;
+  singleKey: Boolean;
+  keepOffs, keepLens: array[0..1023] of Word;
+  off, clen, voff, vlen: Integer;
+  slot: PDixSlot;
 begin
   Result := 0;
   AOutNo := ANo;
@@ -2145,6 +2386,9 @@ begin
       karsilastirmak yerine yalnizca ilk/son hucreye bakilir. }
     ReadLeafCell(P, Slt(P, 0)^.Off, firstE);
     ReadLeafCell(P, Slt(P, nk - 1)^.Off, lastE);
+    singleKey := False;
+    dLo := DL;
+    dHi := DR;
     if FCmp.CompareEntries(firstE.Key, '', lastE.Key, '') = 0 then
     begin
       bLo := DL;
@@ -2177,6 +2421,19 @@ begin
          (FCmp.CompareEntries(D[bLo].Key, D[bLo].Val,
              lastE.Key, lastE.Val) > 0) then
         Exit;
+      dLo := bLo;
+      bHi := DR;
+      while bLo < bHi do
+      begin
+        bMid := (bLo + bHi) shr 1;
+        if FCmp.CompareEntries(D[bMid].Key, D[bMid].Val,
+             lastE.Key, lastE.Val) <= 0 then
+          bLo := bMid + 1
+        else
+          bHi := bMid;
+      end;
+      dHi := bLo;
+      singleKey := True;
     end;
     if (DR - DL) >= nk then
     begin
@@ -2215,6 +2472,79 @@ begin
           Exit;
         end;
       end;
+    end;
+    { SKILL30: tek indeks anahtarli yaprakta (dusuk kardinaliteli ikincil
+      indeksler) hucreleri cozup yeniden kodlamak yerine Val alanina gore
+      ham bayt karsilastirmasiyla suz; korunan hucreler oldugu gibi kalir. }
+    if singleKey then
+    begin
+      pos := 0;
+      removed := 0;
+      j := dLo;
+      for i := 0 to nk - 1 do
+      begin
+        slot := Slt(P, i);
+        off := slot^.Off;
+        clen := slot^.Len;
+        voff := off + 8 + PWord(@P[off])^;
+        vlen := PWord(@P[off + 2])^;
+        while (j < dHi) and
+              (CmpBytesStr(@P[voff], vlen, D[j].Val) > 0) do
+          Inc(j);
+        if (j < dHi) and
+           (CmpBytesStr(@P[voff], vlen, D[j].Val) = 0) then
+        begin
+          Inc(j);
+          Inc(removed);
+        end
+        else
+        begin
+          keepOffs[pos] := Word(off);
+          keepLens[pos] := Word(clen);
+          Inc(pos);
+        end;
+      end;
+      if removed = 0 then Exit;
+      Result := removed;
+      lvlB := Hd(P)^.Level;
+      if pos = 0 then
+      begin
+        if AIsRoot then
+        begin
+          FillChar(NP, DIX_PAGE_SIZE, 0);
+          InitPage(NP, DIX_LEAF, lvlB);
+          Hd(NP)^.NKeys := 0;
+          AOutNo := StoreCOWPage(ANo, NP);
+        end
+        else
+        begin
+          ReleasePage(ANo);
+          AOutNo := 0;
+          AEmptied := True;
+        end;
+      end
+      else
+      begin
+        FillChar(NP, DIX_PAGE_SIZE, 0);
+        InitPage(NP, DIX_LEAF, lvlB);
+        Hd(NP)^.NKeys := Word(pos);
+        i := DIX_PAGE_SIZE;
+        while pos > 0 do
+        begin
+          Dec(pos);
+          clen := keepLens[pos];
+          Dec(i, clen);
+          Move(P[keepOffs[pos]], NP[i], clen);
+          Slt(NP, pos)^.Off := Word(i);
+          Slt(NP, pos)^.Len := Word(clen);
+        end;
+        AOutNo := StoreCOWPage(ANo, NP);
+        AMinChanged := False;
+        ReadLeafCell(P, keepOffs[0], firstE);
+        AMinKey := firstE.Key;
+        AMinVal := firstE.Val;
+      end;
+      Exit;
     end;
     DecodeLeaf(P, E);
     n := Length(E);

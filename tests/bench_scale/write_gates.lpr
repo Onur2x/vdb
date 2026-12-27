@@ -10,13 +10,13 @@ uses
   {$IFDEF MSWINDOWS}Windows,{$ENDIF}
   SysUtils, Classes,
   VDbTypes, VDbFactory, VDbBackendApi, VDbBackendV3, VDbPageEngine,
-  VDbPageWal, VDbTable, VDbSql;
+  VDbPageWal, VDbTable, VDbSql, VDbDiskIdx;
 
 var
   GDb, GWork: string;
   GN: Int64;
   GDurable: Boolean;
-  GExtra: Int64;
+  GExtra, GExtra2: Int64;
 
 function NowUs: Int64;
 {$IFDEF MSWINDOWS}
@@ -195,6 +195,51 @@ begin
   Exec1(Sq, 'COMMIT');
 end;
 
+{ SKILL30 §1/§2: 0..4 ikincil indeksli tablo. }
+procedure SetupSchemaMulti(Sq: TVSql; ANIdx: Integer);
+var
+  j: Integer;
+begin
+  Exec1(Sq, 'CREATE TABLE bench (id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER, txt TEXT, c3 INTEGER, c4 INTEGER)');
+  if ANIdx >= 1 then Exec1(Sq, 'CREATE INDEX ix_grp ON bench(grp)');
+  if ANIdx >= 2 then Exec1(Sq, 'CREATE INDEX ix_val ON bench(val)');
+  if ANIdx >= 3 then Exec1(Sq, 'CREATE INDEX ix_txt ON bench(txt)');
+  if ANIdx >= 4 then Exec1(Sq, 'CREATE INDEX ix_c3 ON bench(c3)');
+  j := ANIdx;
+  if j < 0 then j := 0;
+end;
+
+function BatchSqlMulti(ABase: Int64): string;
+var
+  j: Integer;
+  i: Int64;
+  rows: string;
+begin
+  rows := '';
+  for j := 0 to 99 do
+  begin
+    i := ABase + j;
+    if j > 0 then rows := rows + ',';
+    rows := rows + Format('(%d,%d,%d,''row-%d'',%d,%d)',
+      [i, i mod 10, i, i, i mod 7, i mod 5]);
+  end;
+  Result := 'INSERT INTO bench (id, grp, val, txt, c3, c4) VALUES ' + rows;
+end;
+
+procedure PrefillMulti(Sq: TVSql; Count: Int64);
+var
+  base: Int64;
+begin
+  Exec1(Sq, 'BEGIN');
+  base := 0;
+  while base < Count do
+  begin
+    Exec1(Sq, BatchSqlMulti(base));
+    Inc(base, 100);
+  end;
+  Exec1(Sq, 'COMMIT');
+end;
+
 procedure SetupSchema(Sq: TVSql; const Kind: string);
 begin
   if Kind = 'pkonly' then
@@ -224,6 +269,10 @@ var
   Eng: TVdbPageEngine;
   snap0, snap1: TMetricSnap;
   dbPath, dir: string;
+  idxD0, idxM0, idxD1, idxM1: Int64;
+  delPi, delLo, delCnt2: Int64;
+  st: string;
+  j2, nIdx: Integer;
 begin
   if ParamCount < 4 then
   begin
@@ -236,6 +285,8 @@ begin
   GDurable := ParamStr(4) <> '0';
   GExtra := 0;
   if ParamCount >= 5 then GExtra := StrToInt64(ParamStr(5));
+  GExtra2 := 0;
+  if ParamCount >= 6 then GExtra2 := StrToInt64(ParamStr(6));
   dir := ExtractFileDir(GDb);
   if dir <> '' then ForceDirectories(dir);
   WipeDb(GDb);
@@ -441,6 +492,52 @@ begin
         ops := GN div 10;
       txCount := 1;
     end
+    else if (GWork = 'delete_idx') then
+    begin
+      nIdx := Integer(GExtra);
+      delCnt2 := GExtra2;
+      SetupSchemaMulti(Sq, nIdx);
+      PrefillMulti(Sq, GN);
+      delLo := GN div 3;
+      VDbDixSyncReset;
+      snap0 := TakeSnap(Eng);
+      VDbDixSyncCounters(idxD0, idxM0);
+      t0 := NowUs;
+      Exec1(Sq, 'BEGIN');
+      Exec1(Sq, Format('DELETE FROM bench WHERE id BETWEEN %d AND %d',
+        [delLo, delLo + delCnt2 - 1]));
+      Exec1(Sq, 'COMMIT');
+      t1 := NowUs;
+      VDbDixSyncCounters(idxD1, idxM1);
+      ops := delCnt2;
+      txCount := 1;
+    end
+    else if (GWork = 'point_tx_multi') or (GWork = 'point_auto_multi') then
+    begin
+      nIdx := Integer(GExtra);
+      delCnt2 := GExtra2;
+      SetupSchemaMulti(Sq, nIdx);
+      PrefillMulti(Sq, GN);
+      stmts := TStringList.Create;
+      try
+        for k := 0 to Integer(delCnt2) - 1 do
+          stmts.Add(Format('DELETE FROM bench WHERE id = %d', [3 + k * 7]));
+        VDbDixSyncReset;
+        snap0 := TakeSnap(Eng);
+        VDbDixSyncCounters(idxD0, idxM0);
+        t0 := NowUs;
+        if GWork = 'point_tx_multi' then Exec1(Sq, 'BEGIN');
+        for k := 0 to stmts.Count - 1 do
+          Exec1(Sq, stmts[k]);
+        if GWork = 'point_tx_multi' then Exec1(Sq, 'COMMIT');
+        t1 := NowUs;
+        VDbDixSyncCounters(idxD1, idxM1);
+      finally
+        stmts.Free;
+      end;
+      ops := delCnt2;
+      if GWork = 'point_tx_multi' then txCount := 1 else txCount := delCnt2;
+    end
     else
     begin
       WriteLn(ErrOutput, 'bilinmeyen workload: ', GWork);
@@ -490,6 +587,12 @@ begin
     WriteLn('AWAIT_US=', snap1.AwaitUs - snap0.AwaitUs);
     WriteLn('CHECKPOINT_COUNT=', snap1.CheckpointCount - snap0.CheckpointCount);
     WriteLn('CHECKPOINT_US=', snap1.CheckpointUs - snap0.CheckpointUs);
+    if (GWork = 'delete_idx') or (GWork = 'point_tx_multi') or
+       (GWork = 'point_auto_multi') then
+    begin
+      WriteLn('IDX_FSYNC_DATA=', idxD1 - idxD0);
+      WriteLn('IDX_FSYNC_META=', idxM1 - idxM0);
+    end;
   finally
     Sq.Free;
     Tb.Free;

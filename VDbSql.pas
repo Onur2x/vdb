@@ -3580,6 +3580,38 @@ begin
       Result := Default(TSqlResult);
     end;
 
+    { SKILL30: temiz tek cumle (noktali virgul/bosluk yok) icin TStrArray
+      ayirma ve string kopyasi atlanir; SplitStatements'in P-20 sonucuyla
+      birebir ayni tek elemanli listedir. }
+    if (Length(Sql) > 0) and (Sql[1] > ' ') and
+       (Sql[Length(Sql)] > ' ') and (Pos(';', Sql) = 0) then
+    begin
+      SetLength(FParams, 0);
+      FParamIdx := 0;
+      if (Sql[1] in ['S', 's', 'W', 'w']) and IsSelectStatement(Sql) then
+      begin
+        FT.LockRead;
+        try
+          Result := ExecRaw(Sql);
+          Result.Stmts := 1;
+        finally
+          FT.UnlockRead;
+        end;
+      end
+      else
+      begin
+        FT.Lock;
+        try
+          Result := ExecRaw(Sql);
+          Result.Stmts := 1;
+          if FT.Backend.Dirty then FT.Backend.Flush;
+        finally
+          FT.Unlock;
+        end;
+      end;
+      Exit;
+    end;
+
     // KR-7 (MREW): SELECT sorgulari LockRead (paralel), yazma Lock (seri).
     st := SplitStatements(Sql);
     if Length(st) = 0 then

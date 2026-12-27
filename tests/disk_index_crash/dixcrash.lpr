@@ -474,8 +474,9 @@ begin
   RunStage('midpages', 1, 1);
   RunStage('postpage', 1, 1);
   RunStage('premeta', 1, 1);
-  { Meta indi ve damga heap ile AYNI -> dosyadan servis, insa YOK. }
-  RunStage('postmeta', 1, 0);
+  { SKILL30 §1: Meta indi ama ertelenmis commit Durable=0 ile yazilir;
+    cokme sonrasi agac guvenilir sayilmaz -> yeniden insa SART. }
+  RunStage('postmeta', 1, 1);
 
   WriteLn;
   WriteLn('SONUC: ', GPass, ' PASS, ', GFail, ' FAIL');

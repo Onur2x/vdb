@@ -32,8 +32,7 @@ interface
 
 uses
   SysUtils, Classes, DateUtils, Generics.Collections, VDbCrc32, VDbPage, VDbSync,
-  {$IFDEF WINDOWS}Windows,{$ENDIF} VDbCrypt, VDbPageCrypto, VDbParallel, VDbErr
-  {$IFDEF CPUPROF}, VDbCpuProf{$ENDIF};
+  {$IFDEF WINDOWS}Windows,{$ENDIF} VDbCrypt, VDbPageCrypto, VDbParallel, VDbErr;
 
 const
   VDB_FILE_MAGIC   = $33424456;   // 'VDB3' (little endian)
@@ -3176,14 +3175,7 @@ begin
 end;
 
 procedure TVDbPageStore.AcquireDataWrite;
-{$IFDEF CPUPROF}
-var
-  pA, pB: Int64;
-{$ENDIF}
 begin
-{$IFDEF CPUPROF}
-  pA := CpuProfNow;
-{$ENDIF}
   if FStream = nil then
     raise EVdbPageStore.Create('kapali veritabani: yazma kilidi alinamaz');
   if FReadOnly then
@@ -3210,9 +3202,6 @@ begin
       FLocked := False;
     end;
     Trace('dataw:ex');
-{$IFDEF CPUPROF}
-    pB := CpuProfNow; CP[23] := CP[23] + (pB - pA);
-{$ENDIF}
     { R-40: LockExclusive mesgulde istisna atarsa paylasimli kilit yukarida
       birakilmis, FReadDepth ise hala okuyucu sahipligini gosteriyor olurdu;
       sonraki ReleaseRead derinlik>0 sanip kilidi hic birakamaz ve okumalar
@@ -3222,9 +3211,6 @@ begin
       istisna atilmaz cunku asil nedeni (mesgul/kimlik hatasi) maskelerdi. }
     try
       LockExclusive;
-{$IFDEF CPUPROF}
-      pA := CpuProfNow; CP[20] := CP[20] + (pA - pB);
-{$ENDIF}
     except
       if FReadDepth > 0 then
       begin
@@ -3248,13 +3234,7 @@ begin
         kaybolurdu. AcquireWrite/AcquireRead/AcquireWriteHold ile ayni sira:
         once EnsureFileIdentity, sonra RefreshIfStaleForce. }
       EnsureFileIdentity;
-{$IFDEF CPUPROF}
-      pB := CpuProfNow; CP[22] := CP[22] + (pB - pA); pA := pB;
-{$ENDIF}
       RefreshIfStaleForce;
-{$IFDEF CPUPROF}
-      pB := CpuProfNow; CP[21] := CP[21] + (pB - pA);
-{$ENDIF}
     except
       VDbUnlockStream(FStream);
       FLockedExcl := False;
