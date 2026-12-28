@@ -8888,7 +8888,36 @@ procedure TVTableDb.CommitBatch;
     else
       FLastPostCommitErr := AAdim + ': ' + AE.Message;
   end;
+{$IFDEF APPLPROF}
+var
+  cq: array[0..7] of Int64;
+  cqf: Int64;
+
+  procedure CMark(AIx: Integer);
+  begin
+    QpcCounter(cq[AIx]);
+  end;
+
+  procedure CDump;
+  begin
+    cqf := 0;
+    QpcFrequency(cqf);
+    if cqf > 0 then
+      WriteLn(Format('CB_US prep=%.1f heap=%.1f hints=%.1f undo=%.1f flush=%.1f refresh=%.1f persist=%.1f total=%.1f',
+        [((cq[1] - cq[0]) * 1000000.0) / cqf,
+         ((cq[2] - cq[1]) * 1000000.0) / cqf,
+         ((cq[3] - cq[2]) * 1000000.0) / cqf,
+         ((cq[4] - cq[3]) * 1000000.0) / cqf,
+         ((cq[5] - cq[4]) * 1000000.0) / cqf,
+         ((cq[6] - cq[5]) * 1000000.0) / cqf,
+         ((cq[7] - cq[6]) * 1000000.0) / cqf,
+         ((cq[7] - cq[0]) * 1000000.0) / cqf]));
+  end;
+{$ENDIF}
 begin
+{$IFDEF APPLPROF}
+  CMark(0);
+{$ENDIF}
   FlushAutoIncCache;           // P-31: sayac onbellegini sozluge yazdir
   ResetBatchTableCache;
   if FSchemaDirty then
@@ -8898,8 +8927,14 @@ begin
   // tek is kaldi: agaci yeni damgayla yazmak.
     PrepareDiskIdxCommit;
     CaptureMemIdxStamps;
+{$IFDEF APPLPROF}
+    CMark(1);
+{$ENDIF}
     FLastPostCommitErr := '';
   FKvB.CommitBatch;
+{$IFDEF APPLPROF}
+    CMark(2);
+{$ENDIF}
     { SKILL27 P2: commit'lenen PK onbellegi icin toplu konum ipuclari
     doldurulur (sonraki UPDATE'lerde dizin aramasi tekrarini onler).
     Bakim adimidir; hata commit basarisini bozmaz. }
@@ -8908,6 +8943,9 @@ begin
   except
     on E: Exception do NotePost('pk konum ipuclari', E);
   end;
+{$IFDEF APPLPROF}
+    CMark(3);
+{$ENDIF}
   { SKILL22 §2 (P1-A): commit edilen degisiklikler artik geri alinamaz;
     undo gunlugu BOSALTILIR. Bu yapilmazsa sonraki bir ROLLBACK daha once
     commit edilmis indeks degisikliklerini geri alirdi (veri kaybi). }
@@ -8917,6 +8955,9 @@ begin
   finally
     FIdxCs.Leave;
   end;
+{$IFDEF APPLPROF}
+    CMark(4);
+{$ENDIF}
   // SKILL12: disk indeksleri HEAP COMMIT'INDEN SONRA yazilir. Sirayla:
   //   (1) heap WAL commit + fsync  -> yeni LSN = L
   //   (2) disk agaci Commit, damga = L
@@ -8930,6 +8971,9 @@ begin
   except
     on E: Exception do NotePost('disk indeksi yazimi', E);
   end;
+{$IFDEF APPLPROF}
+    CMark(5);
+{$ENDIF}
     // P5: commit `.gen`i ilerletti.
     // P5: commit oturum ici kopyalar commit edilen her seyi
   // zaten icerdigi icin yeni damgada gecerlidir; tazelemek commit sonrasi
@@ -8939,6 +8983,9 @@ begin
   except
     on E: Exception do NotePost('bellek indeksi damgasi', E);
   end;
+{$IFDEF APPLPROF}
+    CMark(6);
+{$ENDIF}
   // SKILL12: islem icinde kurulan indeksler (DDL batch'i) ertelenmisti;
   // simdi diske yazilir. Sira: once heap damgasi ilerledi, sonra agac.
   try
@@ -8946,6 +8993,9 @@ begin
   except
     on E: Exception do NotePost('ertelenmis indeks', E);
   end;
+{$IFDEF APPLPROF}
+    CMark(7);
+{$ENDIF}
   try
     ClearSavepoints;   // v3.2
   except
@@ -8960,6 +9010,9 @@ begin
   // gerekli degil. Temizlenmezse GuardSchemaLoss sonraki gercek kayiplari
   // (koruma) sessizce atlar.
   SetLength(FIntentDrop, 0);
+{$IFDEF APPLPROF}
+  CDump;
+{$ENDIF}
 end;
 
 procedure TVTableDb.AbortBatch;
@@ -11163,7 +11216,15 @@ var
   k, pkK: Int64;
   dh: TDixHolder;
   hadPk, hasPkKey, keyIsPk: Boolean;
+{$IFDEF APPLPROF}
+  q0, q1, qf: Int64;
+{$ENDIF}
 begin
+{$IFDEF APPLPROF}
+  qf := 0;
+  QpcFrequency(qf);
+  QpcCounter(q0);
+{$ENDIF}
   hasPkKey := False;
   pkK := 0;
   FIdxCs.Enter;
@@ -11216,6 +11277,11 @@ begin
     NoteMemIdxStamp(IdxKeyPos(T, j));
   if hasPkKey then
     NoteMemIdxStamp(pkK);
+{$IFDEF APPLPROF}
+  QpcCounter(q1);
+  if qf > 0 then
+    WriteLn(Format('IDXDEL_US=%.1f', [((q1 - q0) * 1000000.0) / qf]));
+{$ENDIF}
 end;
 
 procedure TVTableDb.IdxDelRowsBatch(const T: TTableDef; const Pks: TStrArray;
@@ -11832,12 +11898,16 @@ var
   intCache: array[0..1023] of string;
   ivKey: Int64;
   cached: Boolean;
+  qf, q0, q1, q2, q3: Int64;
 begin
   Result := False;
   ADeleted := 0;
   selOk := False;
   simpleIdx := False;
   directIdx := False;
+{$IFDEF APPLPROF}
+  QpcCounter(q0);
+{$ENDIF}
   if ALo > AHi then Exit(True);
   t := GetTable(Table);
   if (t.PkIndex < 0) or (t.PkIndex > High(t.Cols)) or
@@ -11846,6 +11916,9 @@ begin
   if not c.Valid then Exit;
   hinted := Supports(FKvB, IVdbBatchDeleteHinted, bdh) and
     Supports(FKvB, IVdbBatchDml, bd);
+{$IFDEF APPLPROF}
+  WriteLn(Format('FD_HINT hinted=%d keys=%d rows=%d', [Ord(hinted), Length(keys), alive]));
+{$ENDIF}
   // lower_bound(ALo)
   lo := 0; hi := c.Count;
   while lo < hi do
@@ -11964,7 +12037,7 @@ begin
       bir araliksa satirlari cozup islem nesneleri uretmeden dogrudan disk
       agacina PK araligi silmesi uygulanir. Once tum indeksler icin guvenlik
       kosullari kontrol edilir; uymayan varsa eski yol kullanilir. }
-    if simpleIdx and selOk and hinted and (m >= 2048) and
+    if simpleIdx and selOk and hinted and (m >= 256) and
        (vals[m - 1] >= vals[0]) and
        (QWord(vals[m - 1]) - QWord(vals[0]) + 1 = QWord(m)) then
       directIdx := CanDirectIdxRangeDelete(t, m);
@@ -11991,9 +12064,22 @@ begin
           for j := 0 to m - 1 do
           begin
             if (rlens[j] <= 0) or (roffs[j] < 0) or
-               (roffs[j] + rlens[j] > Length(rawBuf)) then Exit(False);
+               (roffs[j] + rlens[j] > Length(rawBuf)) then
+            begin
+{$IFDEF APPLPROF}
+              WriteLn(Format('FD_FAIL_LEN j=%d m=%d len=%d off=%d buf=%d',
+                [j, m, rlens[j], roffs[j], Length(rawBuf)]));
+{$ENDIF}
+              Exit(False);
+            end;
             if not VDbDecodeRawIntColsP(@rawBuf[roffs[j]], rlens[j], need,
-              tid, colVals) then Exit(False);
+              tid, colVals) then
+            begin
+{$IFDEF APPLPROF}
+              WriteLn(Format('FD_FAIL_DEC j=%d m=%d len=%d', [j, m, rlens[j]]));
+{$ENDIF}
+              Exit(False);
+            end;
             if tid <> t.TableId then Exit(False);
             pks[j] := IntToStr(vals[j]);
             for kk := 0 to High(t.Idx) do
@@ -12050,6 +12136,9 @@ begin
         end;
     end;
   end;
+{$IFDEF APPLPROF}
+  QpcCounter(q1);
+{$ENDIF}
   FIdxCs.Enter;
   try
     hadPkIdx := FPkIdx.ContainsKey(t.TableId);
@@ -12063,6 +12152,9 @@ begin
     CheckRangeWritableInt(t.Name, vals, 0, m);
     bdh.BatchDeleteExistingKeysHinted(keys, hintPages, hintSlots, hintDirs,
       delCnt);
+{$IFDEF APPLPROF}
+    QpcCounter(q2);
+{$ENDIF}
     if hasIdx then
     begin
       if directIdx then
@@ -12075,6 +12167,17 @@ begin
     else if hadPkIdx then
       for j := 0 to m - 1 do
         IdxDelRow(t, nil, IntToStr(vals[j]), -1);
+{$IFDEF APPLPROF}
+    QpcCounter(q3);
+    qf := 0;
+    QpcFrequency(qf);
+    if qf > 0 then
+      WriteLn(Format('FD_US m=%d prep=%.1f heap=%.1f idx=%.1f tail=%.1f', [
+        m, ((q1 - q0) * 1000000.0) / qf,
+        ((q2 - q1) * 1000000.0) / qf,
+        ((q3 - q2) * 1000000.0) / qf,
+        ((q3 - q0) * 1000000.0) / qf]));
+{$ENDIF}
   end
   else if Supports(FKvB, IVdbBatchDml, bd) then
   begin
@@ -15489,12 +15592,13 @@ begin
     begin
       if allDel then
       begin
-        if ACommit then
+        { SKILL31 §4: kismi yalniz-silme commit'inde disk agaci guncellenir
+          (eski davranis her silmede agaci stale isaretleyip eski .dix
+          dosyasini commit icinde siliyordu). Tum girdiler siliniyorsa §2
+          yasam dongusu korunur: eski agac stale/retire edilir, son okur
+          birakinca dosyasi guvenle temizlenir. }
+        if (dh.Tree = nil) or (ops.Count >= dh.Tree.Count) then
         begin
-          { SKILL30 §1: yalniz-silme commit'inde disk indeksi guncelleme
-            yerine gecersiz kilinir (heap dayanikli kaynak; sonraki okuma
-            veya kapanis yeniden kurar). Diger durumlarda (acik islem
-            icindeki okuma flush'i) eski davranis korunur. }
           dh.Lock.Enter;
           try
             dh.Stale := True;
@@ -15542,7 +15646,7 @@ begin
   begin
     if allDel then
     begin
-      if ACommit then
+      if (dh.Tree = nil) or (ops.Count >= dh.Tree.Count) then
       begin
         dh.Lock.Enter;
         try
@@ -15731,7 +15835,17 @@ var
   curId: QWord;
   ps, psig: Int64;
   reason: string;
+{$IFDEF APPLPROF}
+  hq0, hq1, hq2, hqf: Int64;
+  hdel: Integer;
+{$ENDIF}
 begin
+{$IFDEF APPLPROF}
+  hqf := 0;
+  QpcFrequency(hqf);
+  QpcCounter(hq0);
+  hdel := 0;
+{$ENDIF}
   BulkOps.Free;
   BulkOld.Free;
   BulkList.Free;
@@ -15748,6 +15862,9 @@ begin
   else
     Tree.Free;
   Cmp.Free;
+{$IFDEF APPLPROF}
+  QpcCounter(hq1);
+{$ENDIF}
   if DeleteOnRelease and HasFileId and (DeletePath <> '') then
   try
     { SKILL31 §2: stream kapandi (Windows'ta acik handle silmeyi
@@ -15759,14 +15876,31 @@ begin
       if VDbDixPeekMeta(DeletePath, ps, psig, reason) then
       begin
         if (ps = DeleteStamp) and (psig = DeleteSig) then
+        begin
+{$IFDEF APPLPROF}
+          hdel := Ord(DeleteFile(DeletePath));
+{$ELSE}
           DeleteFile(DeletePath);
+{$ENDIF}
+        end;
       end
       else
+{$IFDEF APPLPROF}
+        hdel := Ord(DeleteFile(DeletePath));
+{$ELSE}
         DeleteFile(DeletePath);
+{$ENDIF}
     end;
   except
     { Temizlik hatasi heap/commit sonucunu bozmaz; orphan prune eder. }
   end;
+{$IFDEF APPLPROF}
+  QpcCounter(hq2);
+  if (hqf > 0) and DeleteOnRelease then
+    WriteLn(Format('HDR_US free=%.1f del=%.1f ok=%d', [
+      ((hq1 - hq0) * 1000000.0) / hqf,
+      ((hq2 - hq1) * 1000000.0) / hqf, hdel]));
+{$ENDIF}
   inherited;
 end;
 
@@ -16242,8 +16376,8 @@ begin
   { SKILL30 §1: 500 satirlik aralik silme BULK_MIN (512) altinda kaldigi
     icin her indekste DecodeLeaf/EncodeLeaf (500 hucre) yapiyordu. Tam
     tamsayi PK araligi her boyutta ham hucre suzme yolundan gecer. }
-  if (not Holder.Cmp.C.IsMulti) and (Holder.Cmp.C.Ctype = VCT_INT) and
-     (ops.Count >= 512) then
+  if (ops.Count > 0) and
+     (not Holder.Cmp.C.IsMulti) and (Holder.Cmp.C.Ctype = VCT_INT) then
   begin
     spanOk := True;
     loP := 0; hiP := 0;

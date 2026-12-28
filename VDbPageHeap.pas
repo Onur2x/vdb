@@ -3564,6 +3564,7 @@ var
   keyVal: QWord;
 {$IFDEF APPLPROF}
   nInline, nFallback, cNoCell, cOvf, cLenDiff, cCapFail: Integer;
+  t1, t2, t3: Int64;
 {$ENDIF}
 
   procedure AppendOld(ACi: Integer; ASrc: PByte; ALen: Integer);

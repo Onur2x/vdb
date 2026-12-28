@@ -80,6 +80,10 @@ type
     Key: string;
     Val: string;
     Child: LongWord;
+    { SKILL31 §4: cocuk alt agacin PK min/max ust siniri (genis olabilir). }
+    MinPk: Int64;
+    MaxPk: Int64;
+    BoundsValid: Boolean;
   end;
   TDixSepArray = array of TDixSep;
 
@@ -217,7 +221,8 @@ type
       const AIvLo, AIvHi: array of string; AIvN: Integer;
       out AOutNo: LongWord;
       out AEmptied, AMinChanged: Boolean;
-      out AMinKey, AMinVal: string): Integer;
+      out AMinKey, AMinVal: string;
+      out AChildValid: Boolean; out AChildMinPk, AChildMaxPk: Int64): Integer;
   public
     class function TryOpen(const AFileName: string; ACmp: TVDbDixCmp; AReadOnly: Boolean;
       out ATree: TVDbDiskIdx; out AReason: string): Boolean;
@@ -363,6 +368,13 @@ function Slt(const P: TDixPageBuf; i: Integer): PDixSlot; inline;
 begin
   Result := PDixSlot(@P[DIX_HDR_SIZE + i * 4]);
 end;
+
+{$IFDEF APPLPROF}
+procedure DixQpc(var v: Int64);
+  stdcall; external 'kernel32' name 'QueryPerformanceCounter';
+function DixQpcFreq(var v: Int64): LongBool;
+  stdcall; external 'kernel32' name 'QueryPerformanceFrequency';
+{$ENDIF}
 
 function CP(const P: TDixPageBuf; i: Integer): PByte; inline;
 begin
@@ -594,8 +606,12 @@ begin
     Move(P[o], E.Cov[1], cl);
 end;
 
+const
+  DIX_PKB_FLAG = $B1;
+  DIX_PF_CHILDBOUNDS = $A5;
+
 procedure WriteIntCell(var P: TDixPageBuf; AOff: Integer; const AKey, AVal: string;
-  AChild: LongWord);
+  AChild: LongWord; AMinPk, AMaxPk: Int64; AValid: Boolean);
 var
   kl, vl: Integer;
 begin
@@ -604,26 +620,150 @@ begin
   PWord(@P[AOff])^ := kl;
   PWord(@P[AOff + 2])^ := vl;
   PLongWord(@P[AOff + 4])^ := AChild;
+  Move(AMinPk, P[AOff + 8], 8);
+  Move(AMaxPk, P[AOff + 16], 8);
+  if AValid then P[AOff + 24] := DIX_PKB_FLAG else P[AOff + 24] := 0;
   if kl > 0 then
-    Move(AKey[1], P[AOff + 8], kl);
+    Move(AKey[1], P[AOff + 25], kl);
   if vl > 0 then
-    Move(AVal[1], P[AOff + 8 + kl], vl);
+    Move(AVal[1], P[AOff + 25 + kl], vl);
 end;
 
 procedure ReadIntCell(const P: TDixPageBuf; AOff: Integer; out AKey, AVal: string;
-  out AChild: LongWord);
+  out AChild: LongWord; out AMinPk, AMaxPk: Int64; out AValid: Boolean;
+  AExtended: Boolean);
 var
   kl, vl: Word;
+  o: Integer;
 begin
   kl := PWord(@P[AOff])^;
   vl := PWord(@P[AOff + 2])^;
   AChild := PLongWord(@P[AOff + 4])^;
+  AMinPk := 0;
+  AMaxPk := 0;
+  AValid := False;
+  if AExtended then
+  begin
+    Move(P[AOff + 8], AMinPk, 8);
+    Move(P[AOff + 16], AMaxPk, 8);
+    AValid := (P[AOff + 24] = DIX_PKB_FLAG) and (AMinPk <= AMaxPk);
+    o := AOff + 25;
+  end
+  else
+    o := AOff + 8;
   SetLength(AKey, kl);
   if kl > 0 then
-    Move(P[AOff + 8], AKey[1], kl);
+    Move(P[o], AKey[1], kl);
   SetLength(AVal, vl);
   if vl > 0 then
-    Move(P[AOff + 8 + kl], AVal[1], vl);
+    Move(P[o + kl], AVal[1], vl);
+end;
+
+{ SKILL31 §4: sayfa basina PK min/max sinirlari. Header'in kullanilmayan
+  alanlarinda (Reserved+Flags = offset 8..15 min, Tail[0..7] = 20..27 max,
+  Tail[8] = gecerlilik bayragi) tutulur; CRC bu baytlari kapsar. Eski
+  sayfalarda bayrak 0'dir -> sinir bilinmez, tam tarama yapilir. Sinirlar
+  her zaman gercek kumeyi KAPSAYAN ust sinirdir; dar olmasi guvenlidir,
+  genis olmasi yalnizca budamayi azaltir. }
+procedure SetPagePkBounds(var P: TDixPageBuf; AValid: Boolean;
+  AMin, AMax: Int64);
+begin
+  if not AValid then
+  begin
+    FillChar(P[8], 4, 0);
+    P[28] := 0;
+    FillChar(P[20], 8, 0);
+    Exit;
+  end;
+  Move(AMin, P[8], 8);
+  Move(AMax, P[20], 8);
+  P[28] := DIX_PKB_FLAG;
+end;
+
+function GetPagePkBounds(const P: TDixPageBuf; out AMin, AMax: Int64): Boolean;
+begin
+  Result := False;
+  AMin := 0;
+  AMax := 0;
+  if P[28] <> DIX_PKB_FLAG then Exit;
+  Move(P[8], AMin, 8);
+  Move(P[20], AMax, 8);
+  Result := (AMin <= AMax);
+end;
+
+function ParseCanonI64Bytes(P: PByte; L: Integer; out V: Int64): Boolean;
+var
+  i, start, digits: Integer;
+  neg: Boolean;
+  q: QWord;
+begin
+  Result := False;
+  V := 0;
+  if (L <= 0) or (L > 20) then Exit;
+  neg := P[0] = Ord('-');
+  if neg then start := 1 else start := 0;
+  if start >= L then Exit;
+  digits := L - start;
+  if digits > 19 then Exit;
+  if (digits > 1) and (P[start] = Ord('0')) then Exit;
+  if neg and (digits = 1) and (P[start] = Ord('0')) then Exit;
+  q := 0;
+  for i := start to L - 1 do
+  begin
+    if (P[i] < Ord('0')) or (P[i] > Ord('9')) then Exit;
+    q := q * 10 + (P[i] - Ord('0'));
+  end;
+  if neg then
+  begin
+    if q > QWord(High(Int64)) + 1 then Exit;
+    if q = QWord(High(Int64)) + 1 then
+      V := Low(Int64)
+    else
+      V := -Int64(q);
+  end
+  else
+  begin
+    if q > QWord(High(Int64)) then Exit;
+    V := Int64(q);
+  end;
+  Result := True;
+end;
+
+function ParseCanonI64Str(const S: string; out V: Int64): Boolean;
+begin
+  if Length(S) = 0 then
+  begin
+    V := 0;
+    Exit(False);
+  end;
+  Result := ParseCanonI64Bytes(@S[1], Length(S), V);
+end;
+
+procedure ComputeLeafPkBounds(const P: TDixPageBuf; out AValid: Boolean;
+  out AMin, AMax: Int64);
+var
+  i, n, off, kl, vl: Integer;
+  v: Int64;
+begin
+  AValid := False;
+  AMin := 0;
+  AMax := 0;
+  n := Hd(P)^.NKeys;
+  if n <= 0 then Exit;
+  for i := 0 to n - 1 do
+  begin
+    off := Slt(P, i)^.Off;
+    kl := PWord(@P[off])^;
+    vl := PWord(@P[off + 2])^;
+    if not ParseCanonI64Bytes(@P[off + 8 + kl], vl, v) then
+    begin
+      AValid := False;
+      Exit;
+    end;
+    if (not AValid) or (v < AMin) then AMin := v;
+    if (not AValid) or (v > AMax) then AMax := v;
+    AValid := True;
+  end;
 end;
 
 { ------------------------------- nesne yasami ------------------------------ }
@@ -1545,11 +1685,14 @@ procedure TVDbDiskIdx.DecodeInt(const P: TDixPageBuf; out S: TDixSepArray;
   out ALevel: Integer);
 var
   i, n: Integer;
+  ext: Boolean;
 begin
   n := Hd(P)^.NKeys;
   SetLength(S, n);
+  ext := Hd(P)^.Tail[11] = DIX_PF_CHILDBOUNDS;
   for i := 0 to n - 1 do
-    ReadIntCell(P, Slt(P, i)^.Off, S[i].Key, S[i].Val, S[i].Child);
+    ReadIntCell(P, Slt(P, i)^.Off, S[i].Key, S[i].Val, S[i].Child,
+      S[i].MinPk, S[i].MaxPk, S[i].BoundsValid, ext);
   ALevel := Hd(P)^.Level;
 end;
 
@@ -1568,7 +1711,7 @@ var
 begin
   Result := DIX_HDR_SIZE + ACount * 4;
   for i := 0 to ACount - 1 do
-    Inc(Result, 8 + Length(S[i].Key) + Length(S[i].Val));
+    Inc(Result, 25 + Length(S[i].Key) + Length(S[i].Val));
 end;
 
 procedure TVDbDiskIdx.EncodeLeaf(var P: TDixPageBuf; ALevel: Integer;
@@ -1619,26 +1762,58 @@ begin
   if IntSize(S, ACount) > DIX_PAGE_SIZE then
     raise EDixError.Create('ic sayfa sigmiyor');
   InitPage(P, DIX_INTERNAL, ALevel);
+  Hd(P)^.Tail[11] := DIX_PF_CHILDBOUNDS;
   n := ACount;
   Hd(P)^.NKeys := Word(n);
   dataEnd := DIX_PAGE_SIZE;
   for i := n - 1 downto 0 do
   begin
-    clen := 8 + Length(S[i].Key) + Length(S[i].Val);
+    clen := 25 + Length(S[i].Key) + Length(S[i].Val);
     Dec(dataEnd, clen);
-    WriteIntCell(P, dataEnd, S[i].Key, S[i].Val, S[i].Child);
+    WriteIntCell(P, dataEnd, S[i].Key, S[i].Val, S[i].Child,
+      S[i].MinPk, S[i].MaxPk, S[i].BoundsValid);
     Slt(P, i)^.Off := Word(dataEnd);
     Slt(P, i)^.Len := Word(clen);
   end;
+end;
+
+procedure ApplyInsertPkBounds(var P: TDixPageBuf;
+  AOldValid: Boolean; AOldMin, AOldMax: Int64;
+  AHasNew, ANewValid: Boolean; ANewPk: Int64);
+var
+  v: Boolean;
+  mn, mx: Int64;
+begin
+  if not AOldValid then
+  begin
+    SetPagePkBounds(P, False, 0, 0);
+    Exit;
+  end;
+  v := True;
+  mn := AOldMin;
+  mx := AOldMax;
+  if AHasNew then
+    if ANewValid then
+    begin
+      if ANewPk < mn then mn := ANewPk;
+      if ANewPk > mx then mx := ANewPk;
+    end
+    else
+      v := False;
+  SetPagePkBounds(P, v, mn, mx);
 end;
 
 procedure TVDbDiskIdx.SetLeaf(ANo: LongWord; ALevel: Integer;
   const E: TVDbDixEntries);
 var
   P: TDixPageBuf;
+  v: Boolean;
+  mn, mx: Int64;
 begin
   LoadBuf(ANo, P);
   EncodeLeaf(P, ALevel, E, Length(E));
+  ComputeLeafPkBounds(P, v, mn, mx);
+  SetPagePkBounds(P, v, mn, mx);
   StoreBuf(ANo, P);
 end;
 
@@ -1802,6 +1977,8 @@ type
     No: LongWord;
     FirstKey: string;
     FirstVal: string;
+    MinPk, MaxPk: Int64;
+    ValidPk: Boolean;
   end;
   TChildRefs = array of TChildRef;
 var
@@ -1813,6 +1990,8 @@ var
   cellLen, total: Integer;
   midDone: Boolean;
   sCap, sN, curN, curCap, nxtN, nxtCap: Integer;
+  bv: Boolean;
+  bmn, bmx, pkv: Int64;
 
   function PutPage(var AP: TDixPageBuf): LongWord;
   begin
@@ -1902,6 +2081,22 @@ begin
     firstKey := AEntries[pageStart].Key;
     firstVal := AEntries[pageStart].Val;
     EncodeLeafRange(P, 1, AEntries, pageStart, cnt);
+    bv := False;
+    bmn := 0;
+    bmx := 0;
+    for j := pageStart to pageStart + cnt - 1 do
+      if ParseCanonI64Str(AEntries[j].Val, pkv) then
+      begin
+        if (not bv) or (pkv < bmn) then bmn := pkv;
+        if (not bv) or (pkv > bmx) then bmx := pkv;
+        bv := True;
+      end
+      else
+      begin
+        bv := False;
+        Break;
+      end;
+    SetPagePkBounds(P, bv, bmn, bmx);
     if curN >= curCap then
     begin
       if curCap = 0 then curCap := 64 else curCap := curCap * 2;
@@ -1910,6 +2105,9 @@ begin
     cur[curN].No := PutPage(P);
     cur[curN].FirstKey := firstKey;
     cur[curN].FirstVal := firstVal;
+    cur[curN].MinPk := bmn;
+    cur[curN].MaxPk := bmx;
+    cur[curN].ValidPk := bv;
     Inc(curN);
   end;
 
@@ -1925,6 +2123,7 @@ begin
     i := 0;
     while i < curN do
     begin
+      pageStart := i;
       if sCap = 0 then
       begin
         sCap := 16;
@@ -1934,13 +2133,16 @@ begin
       S[0].Key := '';
       S[0].Val := '';
       S[0].Child := cur[i].No;
+      S[0].MinPk := cur[i].MinPk;
+      S[0].MaxPk := cur[i].MaxPk;
+      S[0].BoundsValid := cur[i].ValidPk;
       firstKey := cur[i].FirstKey;
       firstVal := cur[i].FirstVal;
       Inc(i);
-      total := DIX_HDR_SIZE + 4 + 8;
+      total := DIX_HDR_SIZE + 4 + 25;
       while i < curN do
       begin
-        cellLen := 8 + Length(cur[i].FirstKey) + Length(cur[i].FirstVal);
+        cellLen := 25 + Length(cur[i].FirstKey) + Length(cur[i].FirstVal);
         if total + 4 + cellLen > DIX_PAGE_SIZE then
           Break;
         if sN >= sCap then
@@ -1951,11 +2153,28 @@ begin
         S[sN].Key := cur[i].FirstKey;
         S[sN].Val := cur[i].FirstVal;
         S[sN].Child := cur[i].No;
+        S[sN].MinPk := cur[i].MinPk;
+        S[sN].MaxPk := cur[i].MaxPk;
+        S[sN].BoundsValid := cur[i].ValidPk;
         Inc(total, 4 + cellLen);
         Inc(sN);
         Inc(i);
       end;
       EncodeInt(P, lvl, S, sN);
+      bv := True;
+      bmn := 0;
+      bmx := 0;
+      for j := pageStart to i - 1 do
+      begin
+        if not cur[j].ValidPk then
+        begin
+          bv := False;
+          Break;
+        end;
+        if (j = pageStart) or (cur[j].MinPk < bmn) then bmn := cur[j].MinPk;
+        if (j = pageStart) or (cur[j].MaxPk > bmx) then bmx := cur[j].MaxPk;
+      end;
+      SetPagePkBounds(P, bv, bmn, bmx);
       if nxtN >= nxtCap then
       begin
         if nxtCap = 0 then nxtCap := 16 else nxtCap := nxtCap * 2;
@@ -1964,6 +2183,9 @@ begin
       nxt[nxtN].No := PutPage(P);
       nxt[nxtN].FirstKey := firstKey;
       nxt[nxtN].FirstVal := firstVal;
+      nxt[nxtN].MinPk := bmn;
+      nxt[nxtN].MaxPk := bmx;
+      nxt[nxtN].ValidPk := bv;
       Inc(nxtN);
     end;
     cur := nxt;
@@ -2016,6 +2238,9 @@ var
   carryKey, newMinKey, newMinVal, carryVal: string;
   carryChild: LongWord;
   cmp: Integer;
+  P2: TDixPageBuf;
+  rootV, oldV, newV, bv, hadSplit: Boolean;
+  rootMn, rootMx, oldMn, oldMx, newPk, bmn, bmx: Int64;
 begin
   EnsureWritable;
   Result := False;
@@ -2038,6 +2263,10 @@ begin
     AfterOp;
     Exit(True);
   end;
+
+  LoadBuf(FRoot, P);
+  rootV := GetPagePkBounds(P, rootMn, rootMx);
+  newV := ParseCanonI64Str(AVal, newPk);
 
   { kokten yapraga in }
   depth := 0;
@@ -2133,8 +2362,33 @@ begin
   while i >= 0 do
   begin
     LoadBuf(pathNo[i], P);
+    oldV := GetPagePkBounds(P, oldMn, oldMx);
+    if oldV then
+    begin
+      bv := True;
+      bmn := oldMn;
+      bmx := oldMx;
+      if not updated then
+        if newV then
+        begin
+          if newPk < bmn then bmn := newPk;
+          if newPk > bmx then bmx := newPk;
+        end
+        else
+          bv := False;
+    end
+    else
+    begin
+      bv := False;
+      bmn := 0;
+      bmx := 0;
+    end;
     DecodeInt(P, S, lvl);
+    hadSplit := splitPending;
     S[pathIdx[i]].Child := curNo;
+    S[pathIdx[i]].MinPk := bmn;
+    S[pathIdx[i]].MaxPk := bmx;
+    S[pathIdx[i]].BoundsValid := bv;
     if minChanged then
     begin
       { alt agacin en kucuk anahtari degisti: ayiriciyi tazele }
@@ -2158,12 +2412,18 @@ begin
       S[pathIdx[i] + 1].Key := carryKey;
       S[pathIdx[i] + 1].Val := carryVal;
       S[pathIdx[i] + 1].Child := carryChild;
+      S[pathIdx[i] + 1].MinPk := bmn;
+      S[pathIdx[i] + 1].MaxPk := bmx;
+      S[pathIdx[i] + 1].BoundsValid := bv;
       splitPending := False;
     end;
     if IntSize(S, Length(S)) <= DIX_PAGE_SIZE then
     begin
       newNo := MutPage(pathNo[i], kindB, lvlB);
       SetInt(newNo, lvlB, S);
+      LoadBuf(newNo, P2);
+      ApplyInsertPkBounds(P2, oldV, oldMn, oldMx, not updated, newV, newPk);
+      StoreBuf(newNo, P2);
       curNo := newNo;
     end
     else
@@ -2176,8 +2436,14 @@ begin
       SR := Copy(S, mid, n - mid);
       newNo := MutPage(pathNo[i], kindB, lvlB);
       SetInt(newNo, lvlB, SL);
+      LoadBuf(newNo, P2);
+      ApplyInsertPkBounds(P2, oldV, oldMn, oldMx, not updated, newV, newPk);
+      StoreBuf(newNo, P2);
       rightNo := NewPage(DIX_INTERNAL, lvl);
       SetInt(rightNo, lvlB, SR);
+      LoadBuf(rightNo, P2);
+      ApplyInsertPkBounds(P2, oldV, oldMn, oldMx, not updated, newV, newPk);
+      StoreBuf(rightNo, P2);
       carryChild := rightNo;
       curNo := newNo;
       splitPending := True;
@@ -2188,14 +2454,43 @@ begin
   if splitPending then
   begin
     SetLength(S, 2);
+    if rootV then
+    begin
+      bv := True;
+      bmn := rootMn;
+      bmx := rootMx;
+      if not updated then
+        if newV then
+        begin
+          if newPk < bmn then bmn := newPk;
+          if newPk > bmx then bmx := newPk;
+        end
+        else
+          bv := False;
+    end
+    else
+    begin
+      bv := False;
+      bmn := 0;
+      bmx := 0;
+    end;
     S[0].Key := '';
     S[0].Val := '';
     S[0].Child := curNo;
+    S[0].MinPk := bmn;
+    S[0].MaxPk := bmx;
+    S[0].BoundsValid := bv;
     S[1].Key := carryKey;
     S[1].Val := carryVal;
     S[1].Child := carryChild;
+    S[1].MinPk := bmn;
+    S[1].MaxPk := bmx;
+    S[1].BoundsValid := bv;
     newNo := NewPage(DIX_INTERNAL, FHeight + 1);
     SetInt(newNo, FHeight + 1, S);
+    LoadBuf(newNo, P2);
+    ApplyInsertPkBounds(P2, rootV, rootMn, rootMx, not updated, newV, newPk);
+    StoreBuf(newNo, P2);
     FRoot := newNo;
     Inc(FHeight);
   end
@@ -2316,7 +2611,10 @@ begin
       unlink := False;
     end
     else
+    begin
       S[pathIdx[i]].Child := curNo;
+      S[pathIdx[i]].BoundsValid := False;
+    end;
     newNo := MutPage(pathNo[i], kindB, lvlB);
     SetInt(newNo, lvlB, S);
     curNo := newNo;
@@ -2661,6 +2959,8 @@ begin
       else
         newS[pos] := S[c];
       newS[pos].Child := newNo;
+      if childRemoved > 0 then
+        newS[pos].BoundsValid := False;
       { SKILL28 P1: ayirici ESKI alt sinir olarak kalir. Silme yalniz
         minimumu BUYUTEBILIR; eski anahtar hala gecerli alt sinirdir.
         Ayiriciyi yeni ilk girise cekmek, anahtar-disi aramada (pk='')
@@ -2883,7 +3183,8 @@ function TVDbDiskIdx.DeletePkRangeNode(ANo: LongWord; ALo, AHi: Int64;
   AIsRoot, APruneKey: Boolean; const ALoKey, AHiKey: string;
   const AIvLo, AIvHi: array of string; AIvN: Integer;
   out AOutNo: LongWord;
-  out AEmptied, AMinChanged: Boolean; out AMinKey, AMinVal: string): Integer;
+  out AEmptied, AMinChanged: Boolean; out AMinKey, AMinVal: string;
+  out AChildValid: Boolean; out AChildMinPk, AChildMaxPk: Int64): Integer;
 var
   P, NP: TDixPageBuf;
   E: TVDbDixEntries;
@@ -2907,6 +3208,9 @@ var
   fv, lv: PByte;
   iv: Integer;
   leafHit: Boolean;
+  ChildP: TDixPageBuf;
+  bv, cValid: Boolean;
+  bmn, bmx, cmin, cmax, cMinPk, cMaxPk: Int64;
 begin
   Result := 0;
   AOutNo := ANo;
@@ -2914,9 +3218,13 @@ begin
   AMinChanged := False;
   AMinKey := '';
   AMinVal := '';
+  AChildValid := False;
+  AChildMinPk := 0;
+  AChildMaxPk := 0;
   if ANo = 0 then Exit;
 
   LoadBuf(ANo, P);
+  AChildValid := GetPagePkBounds(P, AChildMinPk, AChildMaxPk);
   if Hd(P)^.Kind = DIX_LEAF then
   begin
     { SKILL29: yaprak hücrelerini cozup yeniden kodlamak yerine ham hucre
@@ -3002,6 +3310,8 @@ begin
         FillChar(NP, DIX_PAGE_SIZE, 0);
         InitPage(NP, DIX_LEAF, lvlB);
         Hd(NP)^.NKeys := 0;
+        SetPagePkBounds(NP, False, 0, 0);
+        AChildValid := False;
         AOutNo := StoreCOWPage(ANo, NP);
       end
       else
@@ -3025,6 +3335,21 @@ begin
         Slt(NP, i)^.Off := Word(dataEnd);
         Slt(NP, i)^.Len := Word(clen);
       end;
+      { SKILL31 §4: eski sayfa PK sinirlari kalan kumeyi de kapsar (silme
+        yalniz daraltir); gecerliyse yeniden tum hucreleri cozup sinir
+        hesaplamaya gerek yok. Eski/gecersiz sinirda tam tarama yapilir. }
+      if AChildValid then
+      begin
+        bv := True;
+        bmn := AChildMinPk;
+        bmx := AChildMaxPk;
+      end
+      else
+        ComputeLeafPkBounds(NP, bv, bmn, bmx);
+      SetPagePkBounds(NP, bv, bmn, bmx);
+      AChildValid := bv;
+      AChildMinPk := bmn;
+      AChildMaxPk := bmx;
       AOutNo := StoreCOWPage(ANo, NP);
       AMinChanged := False;
       ReadLeafCell(P, keepOffs[0], firstE);
@@ -3053,6 +3378,27 @@ begin
               (FCmp.CompareKeyBound(S[i + 1].Key, ALoKey) <= 0) then
         skipChild := True;
     end;
+    { Birden fazla sutunlu olmayan (APruneKey=False) indekste anahtar
+      sirasi PK'yi sinirlamaz; ancak komsu ayiricilarin indeks anahtari
+      AYNI ise bu alt agactaki tum satirlarin PK degeri [S[i].Val,
+      S[i+1].Val) araligindadir (tie-break CompareStr). Bu aralik hedef
+      kanonik PK araliklariyla kesisiyorsa taranir; kesisiyorsa atlanir. }
+    if (not skipChild) and (not APruneKey) and (ALo >= 0) and (AIvN > 0) and
+       (i > 0) and (i < n - 1) and
+       (CompareStr(S[i].Key, S[i + 1].Key) = 0) then
+    begin
+      skipChild := True;
+      for k := 0 to AIvN - 1 do
+        if (CompareStr(S[i].Val, AIvHi[k]) <= 0) and
+           (CompareStr(S[i + 1].Val, AIvLo[k]) > 0) then
+        begin
+          skipChild := False;
+          Break;
+        end;
+    end;
+    if (not skipChild) and S[i].BoundsValid and
+       ((S[i].MaxPk < ALo) or (S[i].MinPk > AHi)) then
+      skipChild := True;
     if skipChild then
     begin
       childRemoved := 0;
@@ -3065,7 +3411,8 @@ begin
     else
       childRemoved := DeletePkRangeNode(S[i].Child, ALo, AHi, False,
         APruneKey, ALoKey, AHiKey, AIvLo, AIvHi, AIvN,
-        newNo, childEmptied, childMinChanged, childMinKey, childMinVal);
+        newNo, childEmptied, childMinChanged, childMinKey, childMinVal,
+        cValid, cMinPk, cMaxPk);
     if childRemoved > 0 then
       changed := True;
     if childEmptied then
@@ -3076,6 +3423,12 @@ begin
     Inc(removed, childRemoved);
     newS[pos] := S[i];
     newS[pos].Child := newNo;
+    if not skipChild then
+    begin
+      newS[pos].BoundsValid := cValid;
+      newS[pos].MinPk := cMinPk;
+      newS[pos].MaxPk := cMaxPk;
+    end;
     if not firstSet then
     begin
       firstSet := True;
@@ -3126,14 +3479,32 @@ begin
   end;
   SetLength(newS, pos);
   EncodeInt(NP, lvl, newS, pos);
+  bv := True;
+  bmn := 0;
+  bmx := 0;
+  for k := 0 to pos - 1 do
+  begin
+    if not newS[k].BoundsValid then
+    begin
+      bv := False;
+      Break;
+    end;
+    if (k = 0) or (newS[k].MinPk < bmn) then bmn := newS[k].MinPk;
+    if (k = 0) or (newS[k].MaxPk > bmx) then bmx := newS[k].MaxPk;
+  end;
+  SetPagePkBounds(NP, bv, bmn, bmx);
+  AChildValid := bv;
+  AChildMinPk := bmn;
+  AChildMaxPk := bmx;
   AOutNo := StoreCOWPage(ANo, NP);
 end;
 
 function TVDbDiskIdx.DeleteByPkRange(ALo, AHi: Int64): Integer;
 var
   outNo: LongWord;
-  emptied, minChanged: Boolean;
+  emptied, minChanged, childV: Boolean;
   minKey, minVal: string;
+  childMn, childMx: Int64;
   removed, lvl, n: Integer;
   P: TDixPageBuf;
   S: TDixSepArray;
@@ -3141,7 +3512,13 @@ var
   loKey, hiKey: string;
   ivLo, ivHi: array[0..18] of string;
   ivN: Integer;
+{$IFDEF APPLPROF}
+  qt0, qt1, qf: Int64;
+{$ENDIF}
 begin
+{$IFDEF APPLPROF}
+  qf := 0; DixQpcFreq(qf); DixQpc(qt0);
+{$ENDIF}
   EnsureWritable;
   Result := 0;
   if (FRoot = 0) or (ALo > AHi) then Exit;
@@ -3149,7 +3526,8 @@ begin
   hiKey := IntToStr(AHi);
   BuildPkCanonIntervals(ALo, AHi, ivLo, ivHi, ivN);
   removed := DeletePkRangeNode(FRoot, ALo, AHi, True, False, loKey, hiKey,
-    ivLo, ivHi, ivN, outNo, emptied, minChanged, minKey, minVal);
+    ivLo, ivHi, ivN, outNo, emptied, minChanged, minKey, minVal,
+    childV, childMn, childMx);
   if removed = 0 then Exit;
   Result := removed;
   Dec(FNKeys, removed);
@@ -3175,20 +3553,32 @@ begin
       FHeight := 1;
   end;
   Inc(FTxnOps, removed);
+{$IFDEF APPLPROF}
+  DixQpc(qt1);
+  if qf > 0 then
+    WriteLn(Format('DIXDEL_%s_US=%.1f', ['plain', ((qt1 - qt0) * 1000000.0) / qf]));
+{$ENDIF}
 end;
 
 function TVDbDiskIdx.DeleteByPkRangeKeyed(ALo, AHi: Int64): Integer;
 var
   outNo: LongWord;
-  emptied, minChanged: Boolean;
+  emptied, minChanged, childV: Boolean;
   minKey, minVal, loKey, hiKey: string;
+  childMn, childMx: Int64;
   removed, lvl, n: Integer;
   P: TDixPageBuf;
   S: TDixSepArray;
   oldRoot: LongWord;
   ivLo, ivHi: array[0..18] of string;
   ivN: Integer;
+{$IFDEF APPLPROF}
+  qt0, qt1, qf: Int64;
+{$ENDIF}
 begin
+{$IFDEF APPLPROF}
+  qf := 0; DixQpcFreq(qf); DixQpc(qt0);
+{$ENDIF}
   EnsureWritable;
   Result := 0;
   if (FRoot = 0) or (ALo > AHi) then Exit;
@@ -3196,7 +3586,8 @@ begin
   hiKey := IntToStr(AHi);
   BuildPkCanonIntervals(ALo, AHi, ivLo, ivHi, ivN);
   removed := DeletePkRangeNode(FRoot, ALo, AHi, True, True, loKey, hiKey,
-    ivLo, ivHi, ivN, outNo, emptied, minChanged, minKey, minVal);
+    ivLo, ivHi, ivN, outNo, emptied, minChanged, minKey, minVal,
+    childV, childMn, childMx);
   if removed = 0 then Exit;
   Result := removed;
   Dec(FNKeys, removed);
@@ -3222,6 +3613,11 @@ begin
       FHeight := 1;
   end;
   Inc(FTxnOps, removed);
+{$IFDEF APPLPROF}
+  DixQpc(qt1);
+  if qf > 0 then
+    WriteLn(Format('DIXDEL_%s_US=%.1f', ['keyed', ((qt1 - qt0) * 1000000.0) / qf]));
+{$ENDIF}
 end;
 
 function TVDbDiskIdx.DeleteBatch(const D: TVDbDixEntries): Integer;
