@@ -1200,6 +1200,8 @@ type
     function ReadRow(const Table: string; const Pk: string; out Vals: TStrArray): Boolean;
     // SKILL30: tablo tanimi hazirken ikinci GetTable/VDbNorm atlanir.
     function ReadRowT(const T: TTableDef; const Pk: string; out Vals: TStrArray): Boolean;
+    // SKILL31 §5: degerleri cozmeden satir varligini/bicimini dogrular.
+    function ReadRowPkOnlyT(const T: TTableDef; const Pk: string): Boolean;
     { v3.71 / SKILL6 03 (F-49) asama 2b: ReadRow + NULL maskesi. Nulls[i] =
       True ise Vals[i] NULL'dur. Maske her zaman kolon sayisi kadardir. }
     function ReadRowEx(const Table: string; const Pk: string;
@@ -19681,9 +19683,36 @@ function TVTableDb.Delete(const Table: string; const Pk: string): Boolean;
 var
   t: TTableDef;
   vals: TStrArray;
+  hasFkRef: Boolean;
+  kv: TPair<string, TTableDef>;
+  n: Integer;
 begin
   t := GetTable(Table);
   CheckRowWritable(t.Name, Pk);
+  // SKILL31 §5: ikincil indeks yoksa ve bu tabloya referans veren FK yoksa
+  // satir degerlerini cozmek (ozellikle TEXT/BLOB) gereksizdir; satir
+  // varligi ve PK dogrulamasi korunur, CheckRestrict/IdxDelRow semantigi
+  // degismez (Vals yalniz bu iki yolda kullanilir).
+  if Length(t.Idx) = 0 then
+  begin
+    hasFkRef := False;
+    for kv in FTables do
+      if Length(kv.Value.Fks) > 0 then
+        for n := 0 to High(kv.Value.Fks) do
+          if kv.Value.Fks[n].RefTable = t.Name then
+          begin
+            hasFkRef := True;
+            Break;
+          end;
+    if not hasFkRef then
+    begin
+      if not ReadRowPkOnlyT(t, Pk) then Exit(False);
+      IdxDelRow(t, nil, Pk, -1);
+      Result := FKvB.Delete(FastKeyHash(t, Pk));
+      if Result then PkOrdInvalidate(t.TableId);
+      Exit;
+    end;
+  end;
   if not ReadRowT(t, Pk, vals) then Exit(False);
   CheckRestrict(t, vals, 'DELETE', '');
   IdxDelRow(t, vals, Pk, -1);
@@ -19895,6 +19924,45 @@ var
 begin
   t := GetTable(Table);
   Result := ReadRowT(t, Pk, Vals);
+end;
+
+function TVTableDb.ReadRowPkOnlyT(const T: TTableDef; const Pk: string): Boolean;
+// SKILL31 §5: deger cozumu yapmadan satir varligi + PK + govde bicimi.
+var
+  b: TBytes;
+  H: TVdbRowHdr;
+  tid: Word;
+  apk: string;
+  hk: QWord;
+  p, i, cc: Integer;
+  vl: LongInt;
+begin
+  Result := False;
+  hk := FastKeyHash(T, Pk);
+  if not FKvB.Get(hk, b) then Exit;
+  if Length(b) < 2 then Exit;
+  if not VdbRowHdrOf(@b[0], Length(b), H) then Exit;
+  tid := H.TableId;
+  if not VdbRowPkOf(@b[0], Length(b), H, apk) then Exit;
+  cc := H.ColCount;
+  p := H.ColOff;
+  for i := 0 to cc - 1 do
+  begin
+    if p >= Length(b) then Exit;
+    Inc(p);   // deger tipi baytini atla (degerler silme tarafindan kullanilmaz)
+    if not VdbRowColLen(@b[0], Length(b), p, H.Ext, vl) then Exit;
+    if vl = -1 then Continue;
+    if (vl < 0) or (p + vl > Length(b)) then Exit;
+    Inc(p, vl);
+  end;
+  if (tid = T.TableId) and (apk = Pk) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  raise EVDbException.CreateFmt(ecHashCollision,
+    'HASH CARPISMASI: tablo %s, istenen pk=%s ama kayit %s satiri iceriyor. ' +
+    'Veritabani bozulmus; yedekten geri yukleyin.', [T.Name, Pk, apk]);
 end;
 
 { v3.71 / SKILL6 03 (F-49) asama 2b: ReadRow ile BIREBIR ayni, ancak
