@@ -78,6 +78,7 @@ type
     constructor Create;
     destructor Destroy; override;
     procedure Enter;
+    function TryEnter: Boolean;
     procedure Leave;
     { SKILL11A: TEMIZLIK girisi. Yalnizca SUREC ICI karsilikli dislama
       saglar: OnFirstEnter/OnLastLeave CAGRILMAZ (yani veri dosyasinda
@@ -1808,6 +1809,47 @@ begin
   end;
 end;
 
+function TVdbGate.TryEnter: Boolean;
+var
+  i: Integer;
+begin
+  { SKILL31 §9: arka plan checkpoint kilidi BEKLEMEDEN alir. Alinamazsa
+    cagiran isi erteler; boylece rezervasyon tutarken FEngCs bekleyen bir
+    thread, FEngCs tutup rezervasyon bekleyen thread ile kilitlenmez. }
+  for i := 0 to VdbGateHeldN - 1 do
+    if VdbGateHeld[i] = Self then
+    begin
+      Inc(VdbGateDepth[i]);
+      Inc(FDepth);
+      if FDepth > FMaxDepth then FMaxDepth := FDepth;
+      Exit(True);
+    end;
+  if not FCs.TryEnter then Exit(False);
+  FDepth := 1;
+  if FDepth > FMaxDepth then FMaxDepth := FDepth;
+  if VdbGateHeldN > High(VdbGateHeld) then
+  begin
+    FDepth := 0;
+    FCs.Leave;
+    Exit(False);
+  end;
+  VdbGateHeld[VdbGateHeldN] := Self;
+  VdbGateDepth[VdbGateHeldN] := 1;
+  Inc(VdbGateHeldN);
+  if Assigned(OnFirstEnter) then
+  try
+    OnFirstEnter;
+  except
+    Dec(VdbGateHeldN);
+    VdbGateHeld[VdbGateHeldN] := nil;
+    VdbGateDepth[VdbGateHeldN] := 0;
+    FDepth := 0;
+    FCs.Leave;
+    raise;
+  end;
+  Result := True;
+end;
+
 procedure TVdbGate.Leave;
 var
   i, j: Integer;
@@ -3420,17 +3462,13 @@ begin
   if (FEng = nil) or (not FCheckpointBg) then Exit;
   if InterlockedExchange(FBgCkPending, 0) = 0 then Exit;
   if FEng.Store.ReadOnly then Exit;
-  { SKILL9 (Fix 9ao) KILIT SIRASI - OLCULEN KARSILIKLI KILITLENME:
-    Tek dogru sira `.gen` rezervasyonu -> veri dosyasi tam kilidi
-    (bkz. AcquireWrite ve Commit yolu). Burada ONCE AcquireDataWrite ile veri
-    kilidi alinip Checkpoint icinde (Fix 9ad) rezervasyon isteniyordu; yani
-    sira TERSTI. Rezervasyonu tutup veri kilidini bekleyen normal bir yazarla
-    checkpoint karsilikli kilitleniyordu (olculen: yazici 0 satir, 211 s =
-    7 x 30 s busy timeout; kilit defterinde main res=1 iken diger handle X).
-    Artik rezervasyon ONCE ve BEKLEMEDEN alinir; alinamazsa checkpoint
-    ertelenir (30 s bos bekleme yok). }
+  { SKILL31 §9: arka plan checkpoint ONCE FEngCs'i BEKLEMEDEN almali.
+    Once rezervasyon alip FEngCs beklemek, FEngCs tutup rezervasyon bekleyen
+    bir thread ile karsilikli kilitlenme yaratir (or. BackupTo/Checkpoint).
+    Kilit sirasi: FEngCs (denemeli) -> rezervasyon (denemeli) -> veri kilidi
+    -> checkpoint. Alinamayan adim isi erteler; kismi kilidi geri birakir. }
   try
-    if not FEng.Store.TryAcquireWriteHold then
+    if not FEngCs.TryEnter then
     begin
       InterlockedExchange(FBgCkPending, 1);
       Exit;
@@ -3440,16 +3478,25 @@ begin
     Exit;
   end;
   try
-    { Rezervasyon bizdeyken baska yazar commit edemez; veri kilidi kisa
-      sure icin alinir. Alinamazsa ERTELE. }
     try
-      FEng.Store.AcquireDataWrite;
+      if not FEng.Store.TryAcquireWriteHold then
+      begin
+        InterlockedExchange(FBgCkPending, 1);
+        Exit;
+      end;
     except
-      InterlockedExchange(FBgCkPending, 1);   // sonraki yoklamada yeniden dene
+      InterlockedExchange(FBgCkPending, 1);
       Exit;
     end;
     try
-      FEngCs.Enter;
+      { Rezervasyon bizdeyken baska yazar commit edemez; veri kilidi kisa
+        sure icin alinir. Alinamazsa ERTELE. }
+      try
+        FEng.Store.AcquireDataWrite;
+      except
+        InterlockedExchange(FBgCkPending, 1);   // sonraki yoklamada yeniden dene
+        Exit;
+      end;
       try
         canRun := (not FEng.InTxn) and (not BatchOpen) and
           (FCheckpointBytes > 0) and (FEng.Wal.Bytes >= FCheckpointBytes);
@@ -3468,13 +3515,13 @@ begin
           end;
         end;
       finally
-        FEngCs.Leave;
+        FEng.Store.ReleaseDataWrite;
       end;
     finally
-      FEng.Store.ReleaseDataWrite;
+      FEng.Store.ReleaseWriteHold;
     end;
   finally
-    FEng.Store.ReleaseWriteHold;
+    FEngCs.Leave;
   end;
 end;
 

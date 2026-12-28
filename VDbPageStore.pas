@@ -849,7 +849,7 @@ type
 
     { Kirli sayfalari yazar, meta sayfayi gunceller. DoSync=True ise
       fsync eder (P-DUR sozlesmesi: commit fsync eder). }
-    procedure Flush(DoSync: Boolean = True);
+    procedure Flush(DoSync: Boolean = True; AForceStaleCheck: Boolean = False);
 
     { Tum pinleri sifirlar ve onbellegi bosaltir (test/kurtarma icin).
       NOT (SKILL8): yalniz TEMIZ cerceveleri atar. Kirli cerceveleri de atan
@@ -2659,7 +2659,18 @@ begin
     raise EVdbPageStore.Create('kapali veritabani: yazma kilidi alinamaz');
   if FReadOnly then
     raise EVdbPageStore.Create('salt-okunur oturumda yazma yapilamaz');
-  EnterCriticalSection(FWriteCs);
+  { SKILL31 §9 (arka plan checkpoint yarisi): FHoldDepth surec ici ortaktir;
+    rezervasyon BASKA thread'deyse (or. arka plan checkpoint) bu thread onu
+    "kendi rezervasyonu" sanip ayni anda tam kilide girmemelidir. Once
+    rezervasyon birakilana kadar bekle. }
+  repeat
+    EnterCriticalSection(FWriteCs);
+    if (FHoldDepth = 0) or (FHoldOwner = VdbPageStoreThreadId) or
+       (FWriteDepth > 0) then
+      Break;
+    LeaveCriticalSection(FWriteCs);
+    Sleep(1);
+  until False;
   try
     { Ayni surecte ic ice giris: kilit zaten bizde. }
     if FWriteDepth > 0 then
@@ -3021,7 +3032,16 @@ begin
     raise EVdbPageStore.Create('kapali veritabani: yazma kilidi alinamaz');
   if FReadOnly then
     raise EVdbPageStore.Create('salt-okunur oturumda yazma yapilamaz');
-  EnterCriticalSection(FWriteCs);
+  { SKILL31 §9: rezervasyon ayni store'da BASKA thread'de (arka plan
+    checkpoint) ise ic ice giris sanip derinligi artirma; birakilana kadar
+    bekle. Ayni thread'in ic ice cagrilari eski davranisi korur. }
+  repeat
+    EnterCriticalSection(FWriteCs);
+    if (FHoldDepth = 0) or (FHoldOwner = VdbPageStoreThreadId) then
+      Break;
+    LeaveCriticalSection(FWriteCs);
+    Sleep(1);
+  until False;
   try
     if FHoldDepth > 0 then
     begin
@@ -3119,6 +3139,9 @@ begin
   try
     if FHoldDepth > 0 then
     begin
+      { SKILL31 §9: BASKA thread'in rezervasyonu ic ice giris degildir;
+        bekleyen/arka plan checkpoint ayni anda calismasin. }
+      if FHoldOwner <> VdbPageStoreThreadId then Exit(False);
       Inc(FHoldDepth);
       FHeldRefreshed := False;
       Exit(True);
@@ -5709,7 +5732,7 @@ end;
 
 { ==================================================================== flush }
 
-procedure TVDbPageStore.Flush(DoSync: Boolean);
+procedure TVDbPageStore.Flush(DoSync: Boolean; AForceStaleCheck: Boolean = False);
 var
   i, written: Integer;
   skipped: Integer;
@@ -5728,7 +5751,11 @@ begin
     kirli cerceve icin diskten 4 KB okuyup CRC hesapliyordu (checkpoint'te
     8127 sayfa ~100 ms). Rezervasyon yokken (acilis, tam tazeleme, kapanis)
     koruma aynen calismaya devam eder. }
-  staleCheck := FHoldDepth <= 0;
+  { SKILL31 §9 DUZELTME: tam tazeleme (DropCacheForFullRefresh) rezervasyon
+    tutarken cagrilir; onbellekteki kirli cerceveler baska oturumun
+    checkpoint ile diske indirdigi daha yeni imajlardan ESKI olabilir.
+    Bu yuzden tam tazeleme Flush'i StaleOnDisk korumasini zorla acar. }
+  staleCheck := (FHoldDepth <= 0) or AForceStaleCheck;
   { v3.31: tazeleme sirasinda yeni sayfa no'su FPageCount'i artirmis olabilir
     ama disk buyutulmemisti (paylasimli kilit). Burada yazma kilidi altinda
     dosya mantiksal boyuna buyutulur; aksi halde WritePageAt EOF'a yazar ve
@@ -5871,7 +5898,7 @@ begin
     COMMIT EDILMIS imajlardir; yazma StaleOnDisk korumasiyla yapilir (diskte
     daha yeni imaj varsa bu oturumun imaji yazilmaz). }
   if not FReadOnly then
-    Flush(False);
+    Flush(False, True);
 
   for i := 0 to High(FFrames) do
   begin
