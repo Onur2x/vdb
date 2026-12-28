@@ -652,6 +652,12 @@ type
       FHintDirs: TLongWordArray;
       FHintSession: Cardinal;
       FHintValid: Boolean;
+      { SKILL31 §6: son commit sirasinda FEngCs altinda okunan depo nesli.
+        GetStoreGen bu degeri kilitsiz dondurur; PkOrd onbellegi ayni nesli
+        bekledigini MarkFlatBatchKnownNew'de kilit altinda dogrular, yani
+        bayat/torn bir deger yalnizca guvenli "atlama yok" sonucu uretir. }
+      FLastStoreGen: QWord;
+      FLastStoreGenValid: Boolean;
       { SKILL29: FHint* alanlarini koruyan kisa kilit. TakeInsertHints
         FEngCs ALMAZ; boylece arka plan checkpoint sirasinda bloke olmaz. }
       FHintCs: TCriticalSection;
@@ -2997,9 +3003,23 @@ function TVdbBackendV3.GetStoreGen(out G: QWord): Boolean;
 begin
   G := 0;
   EnsureEngineUsable;
+  { SKILL31 §6: CommitBatch FEngCs altinda son nesli yakalar. Burada kapıyı
+    tekrar almak OnFirstEnter/OnLastLeave uzerinden paylasimli dosya kilidi
+    alip birakiyordu (olculen ~5,6 us/tek satir autocommit). Onbellek yoksa
+    eski guvenli yol korunur. }
+  if FLastStoreGenValid then
+  begin
+    G := FLastStoreGen;
+    Exit(True);
+  end;
   FEngCs.Enter;
   try
     Result := FEng.Store.TryReadGen(G);
+    if Result then
+    begin
+      FLastStoreGen := G;
+      FLastStoreGenValid := True;
+    end;
   finally
     FEngCs.Leave;
   end;
@@ -3030,6 +3050,8 @@ begin
     else if not CanStartFlat(s) then
       Exit;
     if not FEng.Store.TryReadGen(g) then Exit;
+    FLastStoreGen := g;
+    FLastStoreGenValid := True;
     { SKILL31 §3: PkOrd onbellegi yabanci commit'ten once kurulmus olabilir.
       Cagiranin gordugu depo nesli canli nesille ayni degilse atlama yok. }
     if (AExpectedGen = 0) or (g <> AExpectedGen) then Exit;
@@ -7191,6 +7213,11 @@ begin
   finally
     FEng.Store.Trace('commit:rel');
     FEng.Store.ReleaseDataWrite;
+    { SKILL31 §6: FEngCs hala elimizde ve kapi kapanmadan once depo neslini
+      yakala; ReleaseDataWrite az once BumpGen yapti. Boylece PkOrdFillHints
+      ayni nesli kilit almadan okuyabilir. }
+    if FEng.Store.TryReadGen(FLastStoreGen) then
+      FLastStoreGenValid := True;
     FEng.Store.Trace('commit:reldone');
     FEngCs.Leave;
     engcsHeld := False;

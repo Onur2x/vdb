@@ -16228,6 +16228,14 @@ var
   keys: TList<Int64>;
   i: Integer;
 begin
+  FIdxCs.Enter;
+  try
+    { SKILL31 §6: kirli disk-indeks anahtari yoksa TList tahsisi ve kilit
+      altinda kopyalama tamamen atlanir (autocommit hizli yolun ortak hali). }
+    if FIdxDirty.Count = 0 then Exit;
+  finally
+    FIdxCs.Leave;
+  end;
   keys := TList<Int64>.Create;
   try
     FIdxCs.Enter;
@@ -19455,29 +19463,11 @@ begin
 
   haveBatch := Supports(FKvB, IVdbBatchExists, bx);
   haveFlatBatch := Supports(FKvB, IVdbBatchFlatAppend, fa);
-  skipExists := False;
-  { SKILL31 §3: acik islem yazar rezervasyonunu tutuyorsa, PkOrd onbellegi
-    gecerli ve bu ifadenin tum PK'lari onbellegin son (en buyuk) PK'sindan
-    buyuk + kendi icinde kesin artan ise hicbir anahtar yazma kumesinde veya
-    motorda yoktur. Varlik taramasi ve hash tekrari atlanir; kosullari
-    backend da dogrular (IVdbBatchFlatNew). }
-  if haveBatch and haveFlatBatch and FKvB.InBatch and pkMono and
-     (nrows > 0) and Supports(FKvB, IVdbBatchFlatNew, faNew) then
-  begin
-    oc := nil;
-    if FPkOrd.TryGetValue(T.TableId, oc) and oc.Valid and
-       oc.StoreGenValid and
-       ((oc.Count = 0) or (pkVals[0] > oc.Keys[oc.Count - 1])) then
-    begin
-      skipExists := faNew.MarkFlatBatchKnownNew(keys, oc.StoreGen);
-    end;
-  end;
-  if haveBatch and (not skipExists) then
-  begin
-    SetLength(existsFlags, nrows);
-    bx.ExistsMany(keys, existsFlags);
-  end;
-
+  { SKILL31 §6: autocommit INSERT'te varlik taramasindan ONCE yazma
+    kumesini ac. Boylece rezervasyon ifade boyunca bizde kalir; monoton PK
+    hizli yolu (MarkFlatBatchKnownNew) ve PkOrd ipuclari kullanilabilir.
+    Her INSERT hala kendi tek islemidir; hata halinde AbortBatch ile geri
+    alinir. Acik islemde ek islem/batch acilmaz (bi = 0). }
   bi := 0;
   if not FKvB.InBatch then
   begin
@@ -19485,6 +19475,29 @@ begin
     bi := 1;
   end;
   try
+    skipExists := False;
+    { SKILL31 §3: acik islem yazar rezervasyonunu tutuyorsa, PkOrd onbellegi
+      gecerli ve bu ifadenin tum PK'lari onbellegin son (en buyuk) PK'sindan
+      buyuk + kendi icinde kesin artan ise hicbir anahtar yazma kumesinde veya
+      motorda yoktur. Varlik taramasi ve hash tekrari atlanir; kosullari
+      backend da dogrular (IVdbBatchFlatNew). }
+    if haveBatch and haveFlatBatch and FKvB.InBatch and pkMono and
+       (nrows > 0) and Supports(FKvB, IVdbBatchFlatNew, faNew) then
+    begin
+      oc := nil;
+      if FPkOrd.TryGetValue(T.TableId, oc) and oc.Valid and
+         oc.StoreGenValid and
+         ((oc.Count = 0) or (pkVals[0] > oc.Keys[oc.Count - 1])) then
+      begin
+        skipExists := faNew.MarkFlatBatchKnownNew(keys, oc.StoreGen);
+      end;
+    end;
+    if haveBatch and (not skipExists) then
+    begin
+      SetLength(existsFlags, nrows);
+      bx.ExistsMany(keys, existsFlags);
+    end;
+
     rg := nil;
     if Supports(FKvB, IVdbReadGate, rg) then rg.EnterReadGate;
     try
