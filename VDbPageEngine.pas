@@ -133,6 +133,11 @@ type
         3,24 us/anahtar; havuz 8192 -> 1,24 us/anahtar). Artik hash ile
         O(1). Dizi semantigi (swap-remove) korunur. }
       FPendingIdx: TDictionary<LongWord, Integer>;
+      { SKILL31 §3: checkpoint sirasinda InstallPending ile diske yazilan
+        sayfalar ve imaj LSN'leri. WAL kurtarma ayni sayfayi ikinci kez
+        yazmasin diye yalniz bu checkpoint boyunca tutulur (bkz ApplyCheckpoint). }
+      FCheckpointPendLsn: TDictionary<LongWord, LongWord>;
+      FCheckpointTrack: Boolean;
       FInTxn: Boolean;
       { v3.3: ICERIK damgasi (zone map onbellegi). Yalnizca veri degistiren
         commit'lerde artar; salt-okunur islem commit'i artirmaz. }
@@ -364,9 +369,12 @@ type
       var OldBuf: TBytes; var OldUsed: Integer;
       var OldOffs: array of Integer; var OldLens: array of Integer;
       var HintPages: array of LongWord; var HintSlots: array of Integer;
-      var HintDirs: array of LongWord);
+      var HintDirs: array of LongWord; const KnownNew: Boolean = False);
     function TryGet(Key: QWord; out Value: TBytes): Boolean;
     function Contains(Key: QWord): Boolean;
+    { SKILL31 §3: toplu Contains; False bayraklari doldurur. }
+    procedure FillContainsMissing(const Keys: array of QWord;
+      var Flags: array of Boolean; Count: Integer);
     procedure ScanAll(Cb: TVdbHeap.TScanProc);
     { v3.1: sifir-kopya tarama (satir basina tahsis yok). }
     procedure ScanAllRaw(Cb: TVdbHeap.TScanRawProc);
@@ -574,6 +582,8 @@ begin
   FRecoverLimit := 0;
   FWalMaxBytes := VDB_WAL_MAX_BYTES;
   FPendingIdx := TDictionary<LongWord, Integer>.Create;
+  FCheckpointPendLsn := TDictionary<LongWord, LongWord>.Create;
+  FCheckpointTrack := False;
   FPendingCount := 0;
   FPendingCap := 0;
   SetLength(FPending, 0);
@@ -664,6 +674,7 @@ begin
     ClearPending;          // ayri ayrilmis 4 KB imajlari birak
   end;
   FreeAndNil(FPendingIdx);
+  FreeAndNil(FCheckpointPendLsn);
   FreeAndNil(FSyncEvt);
   FreeAndNil(FSyncCs);
   inherited Destroy;
@@ -1541,7 +1552,20 @@ begin
 end;
 
 procedure TVdbPageEngine.ApplyCheckpoint(PageNo: LongWord; P: PVdbPage);
+var
+  plsn: LongWord;
 begin
+  { SKILL31 §3: ayni checkpoint'te InstallPending bu sayfayi zaten diske
+    yazdi. WAL cercevesinin LSN'i yazilan pending imajin LSN'inden kucuk/esit
+    ve sayfa onbellekte degilse diskteki imaj daha yeni/esittir; ikinci kez
+    yazmak (33 MB checkpoint'ta ~6700 sayfa) bosa is olur. Daha yeni bir WAL
+    cercevesi (plsn < frame LSN), onbellekteki cerceve veya meta sayfasi bu
+    atlamayi devre disi birakir; WAL/CRC/fsync/durabilite aynen korunur. }
+  if FCheckpointTrack and (PageNo <> VDB_HDR_PAGE) and
+     (PageHdr(P)^.Magic = VDB_PAGE_MAGIC) and
+     FCheckpointPendLsn.TryGetValue(PageNo, plsn) and
+     (PageHdr(P)^.LSN <= plsn) and not FStore.IsResident(PageNo) then
+    Exit;
   FStore.InstallPageCheckpoint(PageNo, P);
 end;
 
@@ -1698,14 +1722,14 @@ procedure TVdbPageEngine.BatchPutWithOld(const Keys: array of QWord;
   var OldBuf: TBytes; var OldUsed: Integer;
   var OldOffs: array of Integer; var OldLens: array of Integer;
   var HintPages: array of LongWord; var HintSlots: array of Integer;
-  var HintDirs: array of LongWord);
+  var HintDirs: array of LongWord; const KnownNew: Boolean = False);
 var
   i: Integer;
   any: Boolean;
 begin
   RequireWritable;
   FHeap.BatchPutWithOld(Keys, DataPtrs, DataLens, Done, Inserted, OldBuf,
-    OldUsed, OldOffs, OldLens, HintPages, HintSlots, HintDirs);
+    OldUsed, OldOffs, OldLens, HintPages, HintSlots, HintDirs, KnownNew);
   any := False;
   for i := 0 to High(Done) do
     if Done[i] then
@@ -1727,6 +1751,13 @@ function TVdbPageEngine.Contains(Key: QWord): Boolean;
 begin
   EnsureUsable;
   Result := FHeap.Contains(Key);
+end;
+
+procedure TVdbPageEngine.FillContainsMissing(const Keys: array of QWord;
+  var Flags: array of Boolean; Count: Integer);
+begin
+  EnsureUsable;
+  FHeap.ContainsMissing(Keys, Flags, Count);
 end;
 
 procedure TVdbPageEngine.ScanAll(Cb: TVdbHeap.TScanProc);
@@ -2108,6 +2139,8 @@ var
   i, n, oldCount: Integer;
   pages: array of LongWord;
   datas: array of Pointer;
+  imgLsn: LongWord;
+  trackImg: Boolean;
 begin
   { v3.29: Checkpoint'in "pending -> onbellek" adimi. Diske yazma, fsync ve
     WAL budama YAPILMAZ; bu yuzden veri kaybi riski yoktur (bkz
@@ -2156,8 +2189,15 @@ begin
     FPendingCount := 0;
   for i := 0 to n - 1 do
   begin
+    trackImg := (not AViewOnly) and FCheckpointTrack and
+      (pages[i] <> VDB_HDR_PAGE) and
+      (PageHdr(PVdbPage(datas[i]))^.Magic = VDB_PAGE_MAGIC);
+    if trackImg then
+      imgLsn := PageHdr(PVdbPage(datas[i]))^.LSN;
     try
       FStore.InstallPage(pages[i], PVdbPage(datas[i]), AViewOnly);
+      if trackImg then
+        FCheckpointPendLsn.AddOrSetValue(pages[i], imgLsn);
     finally
       FreeMem(datas[i]);
       datas[i] := nil;
@@ -2297,6 +2337,8 @@ begin
     checkpoint hatasi tum yazarlari kilitler. Kilit artik HER durumda
     birakilir; sayfa/WAL durumu degismez, yalnizca kilit sahipligi duser. }
   try
+  FCheckpointPendLsn.Clear;
+  FCheckpointTrack := True;
   { Tahliye edilmis sayfalar once dosyaya, sonra onbellekteki kirli
     sayfalar yazilir. InstallPage tahliye tetiklemez.
 
@@ -2430,6 +2472,8 @@ begin
   CrashPoint(VDB_CRASH_STAGE_CP_DONE);
   Result := True;
   finally
+    FCheckpointTrack := False;
+    FCheckpointPendLsn.Clear;
     FStore.ReleaseWriteHold;
     FStore.EndIoWrite;
   end;

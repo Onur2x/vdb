@@ -41,6 +41,7 @@ DEFAULT_WORKLOADS = {
 EXTRA_WORKLOADS = {
     'bulk_1000': [100000],
     'bulk_pkonly': [100000],
+    'bulk_pkonly_chunk1m': [100000, 500000, 1000000, 5000000, 10000000],
     'bulk_idx': [100000],
     'bulk_idx_1000': [100000],
     'point_delete_tx': [100000],
@@ -71,7 +72,7 @@ def pct(vals, p):
 
 
 def schema_kind(workload):
-    if workload == 'bulk_pkonly':
+    if workload in ('bulk_pkonly', 'bulk_pkonly_chunk1m'):
         return 'pkonly'
     if workload in ('bulk_idx', 'bulk_idx_1000', 'update_indexed', 'update_unindexed',
                     'update_indexed_100k', 'update_unindexed_100k'):
@@ -168,18 +169,28 @@ def run_sqlite(db, workload, n, sync, kind):
         ops = 0
         tx = 0
 
-        if workload in ('bulk_insert', 'bulk_1000', 'bulk_pkonly', 'bulk_idx', 'bulk_idx_1000'):
+        if workload in ('bulk_insert', 'bulk_1000', 'bulk_pkonly',
+                         'bulk_pkonly_chunk1m', 'bulk_idx', 'bulk_idx_1000'):
             sqlite_setup(cur, kind)
             batch = 1000 if workload in ('bulk_1000', 'bulk_idx_1000') else 100
             stmts = build_insert_stmts(kind, n, batch)
             t0 = time.perf_counter()
-            cur.execute('BEGIN')
-            for s in stmts:
-                cur.execute(s)
-            cur.execute('COMMIT')
+            if workload == 'bulk_pkonly_chunk1m':
+                chunk_stmts = 1000000 // batch
+                for start in range(0, len(stmts), chunk_stmts):
+                    cur.execute('BEGIN')
+                    for s in stmts[start:start + chunk_stmts]:
+                        cur.execute(s)
+                    cur.execute('COMMIT')
+                    tx += 1
+            else:
+                cur.execute('BEGIN')
+                for s in stmts:
+                    cur.execute(s)
+                cur.execute('COMMIT')
+                tx = 1
             t1 = time.perf_counter()
             ops = n
-            tx = 1
         elif workload == 'autocommit_insert':
             sqlite_setup(cur, kind)
             stmts = build_insert_stmts(kind, n, 1)
@@ -511,7 +522,8 @@ def main():
                     'compiler': args.compiler,
                     'platform': py_platform,
                     'durability': durability,
-                    'transaction': ('single_tx' if res['tx'] == 1 else ('autocommit_%d' % res['tx'])),
+                    'transaction': ('chunks_1m_%d' % res['tx']) if workload == 'bulk_pkonly_chunk1m' else
+                                   ('single_tx' if res['tx'] == 1 else ('autocommit_%d' % res['tx'])),
                 }
                 records.append(rec)
                 if measured:

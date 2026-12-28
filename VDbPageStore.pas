@@ -5715,11 +5715,20 @@ var
   skipped: Integer;
   locLsn, diskLsn: LongWord;
   t0, ms: QWord;
+  staleCheck: Boolean;
 begin
   if FStream = nil then Exit;
   t0 := GetTickCount64;
   written := 0;
   skipped := 0;
+  { SKILL31 §3: yazar rezervasyonu (FHoldDepth > 0) bizdeyken baska surec
+    commit EDEMEZ; rezervasyon alinirken nesil farki varsa onbellek zaten
+    tazelenmistir (AcquireWriteHold/TryAcquireWriteHold). Bu nedenle diskte
+    bu oturumun cercevesinden daha yeni bir imaj olamaz. StaleOnDisk her
+    kirli cerceve icin diskten 4 KB okuyup CRC hesapliyordu (checkpoint'te
+    8127 sayfa ~100 ms). Rezervasyon yokken (acilis, tam tazeleme, kapanis)
+    koruma aynen calismaya devam eder. }
+  staleCheck := FHoldDepth <= 0;
   { v3.31: tazeleme sirasinda yeni sayfa no'su FPageCount'i artirmis olabilir
     ama disk buyutulmemisti (paylasimli kilit). Burada yazma kilidi altinda
     dosya mantiksal boyuna buyutulur; aksi halde WritePageAt EOF'a yazar ve
@@ -5730,7 +5739,7 @@ begin
     if (FFrames[i].PageNo <> 0) and FFrames[i].Dirty then
     begin
       PageSeal(@FFrames[i].Data);
-      if StaleOnDisk(FFrames[i].PageNo, @FFrames[i].Data) then
+      if staleCheck and StaleOnDisk(FFrames[i].PageNo, @FFrames[i].Data) then
       begin
         { SKILL9 (Fix 9bv, TESHIS): bayat diye atilan her kirli cerceveyi
           isimlendir. Olculen ariza: checkpoint sonrasi sema katalogu kaydi
@@ -6737,10 +6746,15 @@ begin
     Exit;
   end;
   { Pending imajlar surec ici tampondur ve AddPending'de muhurlenmez;
-    dogrudan diske yazmadan once CRC burada tazelenmelidir. }
+    dogrudan diske yazmadan once CRC burada tazelenmelidir.
+    SKILL31 §3: yazar rezervasyonu bizdeyken (FHoldDepth > 0) baska surec
+    commit edemez; diskte bu imajdan daha yeni bir surum olamaz. StaleOnDisk
+    her sayfa icin diskten okuyup CRC hesapliyordu (checkpoint'te binlerce
+    sayfa). Rezervasyon yokken kontrol aynen surer. }
   PageSeal(P);
-  if not StaleOnDisk(PageNo, P) then
-    WritePageAt(PageNo, P);
+  if (FHoldDepth <= 0) and StaleOnDisk(PageNo, P) then
+    Exit;
+  WritePageAt(PageNo, P);
 end;
 
 procedure TVDbPageStore.InstallPageCheckpoint(PageNo: LongWord; P: PVdbPage);
@@ -6780,8 +6794,11 @@ begin
     FStructDirty := True;
   end;
   PageSeal(P);
-  if not StaleOnDisk(PageNo, P) then
-    WritePageAt(PageNo, P);
+  { SKILL31 §3: ayni gerekce — checkpoint yazar rezervasyonunu tutarken
+    StaleOnDisk gereksiz disk okumasi + CRC'tir. Rezervasyon yoksa korunur. }
+  if (FHoldDepth <= 0) and StaleOnDisk(PageNo, P) then
+    Exit;
+  WritePageAt(PageNo, P);
 end;
 
 function TVDbPageStore.IsResident(PageNo: LongWord): Boolean;

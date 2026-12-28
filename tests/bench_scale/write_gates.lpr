@@ -12,6 +12,12 @@ uses
   VDbTypes, VDbFactory, VDbBackendApi, VDbBackendV3, VDbPageEngine,
   VDbPageWal, VDbTable, VDbSql, VDbDiskIdx;
 
+{$IFDEF UNIX}
+const
+  CLOCK_MONOTONIC = 1;
+function clock_gettime(clk_id: LongInt; tp: Pointer): LongInt; cdecl; external 'c';
+{$ENDIF}
+
 var
   GDb, GWork: string;
   GN: Int64;
@@ -22,6 +28,12 @@ function NowUs: Int64;
 {$IFDEF MSWINDOWS}
 var
   f, t: Int64;
+{$ELSE}
+var
+  ts: record
+    sec: Int64;
+    nsec: Int64;
+  end;
 {$ENDIF}
 begin
 {$IFDEF MSWINDOWS}
@@ -29,11 +41,8 @@ begin
   QueryPerformanceCounter(t);
   Result := (t * 1000000) div f;
 {$ELSE}
-var
-  tv: TimeVal;
-begin
-  fpGetTimeOfDay(@tv, nil);
-  Result := Int64(tv.tv_sec) * 1000000 + Int64(tv.tv_usec);
+  if clock_gettime(CLOCK_MONOTONIC, @ts) <> 0 then Exit(0);
+  Result := Int64(ts.sec) * 1000000 + Int64(ts.nsec) div 1000;
 {$ENDIF}
 end;
 
@@ -273,6 +282,7 @@ var
   delPi, delLo, delCnt2: Int64;
   st: string;
   j2, nIdx: Integer;
+  stop, chunkStmts: Integer;
 begin
   if ParamCount < 4 then
   begin
@@ -303,7 +313,7 @@ begin
     Sq := TVSql.Create(Tb);
 
     kind := 'std';
-    if (GWork = 'bulk_pkonly') then kind := 'pkonly';
+    if (GWork = 'bulk_pkonly') or (GWork = 'bulk_pkonly_chunk1m') then kind := 'pkonly';
     if (GWork = 'bulk_idx') or (GWork = 'bulk_idx_1000') or
        (GWork = 'update_indexed') or (GWork = 'update_unindexed') or
        (GWork = 'update_indexed_100k') or (GWork = 'update_unindexed_100k') or
@@ -311,8 +321,8 @@ begin
        (GWork = 'range_delete_idx_100k') then kind := 'idx';
 
     if (GWork = 'bulk_insert') or (GWork = 'bulk_1000') or
-       (GWork = 'bulk_pkonly') or (GWork = 'bulk_idx') or
-       (GWork = 'bulk_idx_1000') then
+       (GWork = 'bulk_pkonly') or (GWork = 'bulk_pkonly_chunk1m') or
+       (GWork = 'bulk_idx') or (GWork = 'bulk_idx_1000') then
     begin
       SetupSchema(Sq, kind);
       { SQL metni uretimi olcum disinda: iki motorda da parser+storage
@@ -353,16 +363,35 @@ begin
         end;
         snap0 := TakeSnap(Eng);
         t0 := NowUs;
-        Exec1(Sq, 'BEGIN');
-        for k := 0 to stmts.Count - 1 do
-          Exec1(Sq, stmts[k]);
-        Exec1(Sq, 'COMMIT');
+        if GWork = 'bulk_pkonly_chunk1m' then
+        begin
+          chunkStmts := 1000000 div 100;
+          base := 0;
+          while base < stmts.Count do
+          begin
+            Exec1(Sq, 'BEGIN');
+            stop := Integer(base) + chunkStmts - 1;
+            if stop >= stmts.Count then stop := stmts.Count - 1;
+            for k := Integer(base) to stop do
+              Exec1(Sq, stmts[k]);
+            Exec1(Sq, 'COMMIT');
+            Inc(txCount);
+            Inc(base, chunkStmts);
+          end;
+        end
+        else
+        begin
+          Exec1(Sq, 'BEGIN');
+          for k := 0 to stmts.Count - 1 do
+            Exec1(Sq, stmts[k]);
+          Exec1(Sq, 'COMMIT');
+          txCount := 1;
+        end;
         t1 := NowUs;
       finally
         stmts.Free;
       end;
       ops := GN;
-      txCount := 1;
     end
     else if GWork = 'autocommit_insert' then
     begin

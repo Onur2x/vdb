@@ -218,6 +218,21 @@ type
       out AAppended: Integer): Boolean;
   end;
 
+  { SKILL31 §3: PK'si kesin artan ve tablodaki tum canli PK'lardan buyuk
+    yeni satirlar icin cagiran, varlik sorgusunu atlayarak toplu flat put
+    kumesine "yeni" isaretini verir. Yalniz yazar rezervasyonu bu islemde
+    tutuluyorken ve kume kosullari uygunsa True doner; aksi halde False
+    (cagiran normal ExistsMany yoluna duser). IVDbBackend'e metot eklenmez. }
+  IVdbBatchFlatNew = interface
+    ['{D8A7F2C4-91B6-4E3A-A5D0-6F14C9B2E871}']
+    { AExpectedGen: cagiranin PK ordinal onbelleginin gordugu deposal
+      nesil; backend'in canli nesli bununla ayni degilse (yabanci commit
+      olmus olabilir) False doner. }
+    function MarkFlatBatchKnownNew(const Keys: array of QWord;
+      AExpectedGen: QWord): Boolean;
+    function GetStoreGen(out G: QWord): Boolean;
+  end;
+
   { SKILL27 P3: PK sirali aralik silmede PkOrd onbellegindeki konum/dizin
     ipuclarini motora tasir. Anahtarlar tekildir ve motorda var oldugu
     garanti edilir (BatchDeleteExistingKeys ile ayni sozlesme). }

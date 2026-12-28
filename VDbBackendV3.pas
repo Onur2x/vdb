@@ -148,6 +148,10 @@ type
     procedure EnsureCapacity(MinCount: Integer);
   public
     function TryGetValue(Key: QWord; out Value: Integer): Boolean;
+    { SKILL31 §3: hash'i da dondurur; ExistsMany sonrasi AppendFlatPutBatch
+      ayni hash'i tekrar hesaplamaz. }
+    function TryGetValueH(Key: QWord; out H1: LongWord;
+      out Value: Integer): Boolean;
     function ContainsKey(Key: QWord): Boolean;
     { Add: anahtar varsa uzerine yazar (cagiranlar miss'ten sonra ekler;
       TDictionary.Add'in cift-anahtar hatasi davranisi hic kullanilmiyor). }
@@ -156,8 +160,13 @@ type
     { SKILL27 P2: toplu anahtar->indeks doldurma (deger = sira). Kapasite
       bir kez ayarlanir, satir basina Grow/kapasite kontrolu yoktur. }
     procedure AddIndices(const Keys: array of QWord);
+    { SKILL31 §3: ilk Count anahtari ekler (lazy FlatSet'i geri kurar). }
+    procedure AddIndicesRange(const Keys: array of QWord; Count: Integer);
     { SKILL29: mevcut girisleri koruyarak Base+i degerleriyle ekler. }
     procedure AddIndicesFrom(const Keys: array of QWord; Base: Integer);
+    { SKILL31 §3: onceden hesaplanmis hash'lerle toplu ekleme. }
+    procedure AddIndicesFromHashed(const Keys: array of QWord;
+      Base: Integer; const Hashes: array of LongWord);
     procedure Remove(Key: QWord);
     procedure Clear;
     function Count: Integer;
@@ -232,6 +241,7 @@ type
   TVdbBackendV3 = class(TInterfacedObject, IVDbBackend,
     IVdbBatchExists, IVdbBatchIntPatch, IVdbBatchLoc, IVdbBatchLocDir,
     IVdbBatchInsertHints, IVdbBatchDeleteHinted, IVdbBatchFlatAppend,
+    IVdbBatchFlatNew,
     IVdbStoreRefreshNotify, IVdbReplHost, IVdbDiagHost, IVdbStoreKeyProvider,
     IVdbReadGate, IVdbBatchDml)
   private
@@ -421,6 +431,18 @@ type
         FlatHintPage: array of LongWord;
         FlatHintSlot: array of Integer;
         FlatHintDir: array of LongWord;
+        { SKILL31 §3: ExistsMany ile ayni motor neslinde yoklugu dogrulanan
+          anahtarlar. ApplyBatch motor nesli degismediyse BatchDirFind'i
+          atlar; degistiyse normal yola duser (semantik degismez). }
+        FlatNew: array of Boolean;
+        FlatNewGen: QWord;
+        FlatNewGenValid: Boolean;
+        LastExistsKeys: array of QWord;
+        LastExistsFlags: array of Boolean;
+        LastExistsHashes: array of LongWord;
+        LastExistsN: Integer;
+        LastExistsGen: QWord;
+        LastExistsGenValid: Boolean;
         { SKILL26 P1: flat put kumesindeki anahtarlar -> flat indeks. Flat
           buyurken Exists/PutPtr anahtari materialize etmeden bulur. }
         FlatSet: TVdbKvIdxMap;
@@ -428,6 +450,10 @@ type
           guncellemesinde kurulum maliyetini atlamak icin False birakir;
           FlatSet'e guvenen hizli yollar bu durumda materialize eder. }
         FlatSetValid: Boolean;
+        { SKILL31 §3: FlatSet bilerek bos birakildi; FlatKeys[0..FlatN-1]
+          anahtarlari orada siralariyla temsil edilir. Herhangi bir
+          arama/ekleme/silme oncesi EnsureFlatSet ile geri kurulur. }
+        FlatSetLazy: Boolean;
         { F-45 (SKILL6 01): bu YAZMA KUMESI icin SERIALIZABLE dogrulamasi.
           BeginBatch'te oturumun bekleyen bayragindan kopyalanir; commit
           aninda YALNIZ bu kume okunur. Ayni backend'i paylasan diger
@@ -722,6 +748,8 @@ type
       function OwnSet: TWriteSet;
       { SKILL25: saf flat plani klasik Order/Recs/Map kumesine cevirir. }
       procedure MaterializeFlat(S: TWriteSet);
+      { SKILL31 §3: lazy FlatSet'i FlatKeys'ten yeniden kurar. }
+      procedure EnsureFlatSet(S: TWriteSet);
       { SKILL25: kume bos ve yan etkisiz toplu DML icin uygun mu? }
       function CanStartFlat(S: TWriteSet): Boolean;
       procedure AppendFlatPut(S: TWriteSet; Key: QWord; Data: PByte;
@@ -1131,6 +1159,11 @@ type
     function AppendFlatPutBatch(const Keys: array of QWord;
       const Data: TBytes; const Offs, Lens: array of Integer;
       out AAppended: Integer): Boolean;
+    { SKILL31 §3: kesin artan yeni PK'lar icin varlik sorgusunu atlayan
+      ic bilgi isareti (IVdbBatchFlatNew). }
+    function MarkFlatBatchKnownNew(const Keys: array of QWord;
+      AExpectedGen: QWord): Boolean;
+    function GetStoreGen(out G: QWord): Boolean;
     { SKILL27 P2: toplu INT aralik UPDATE (IVdbBatchIntPatch). Tek sayfa
       gecisinde oku+guncelle; sonuc flat yazma kumesine baglanir. }
     function PatchIntRows(const Keys: array of QWord;
@@ -2235,17 +2268,25 @@ end;
 
 function TVdbKvIdxMap.TryGetValue(Key: QWord; out Value: Integer): Boolean;
 var
-  h, h1, b: LongWord;
+  h1: LongWord;
+begin
+  Result := TryGetValueH(Key, h1, Value);
+end;
+
+function TVdbKvIdxMap.TryGetValueH(Key: QWord; out H1: LongWord;
+  out Value: Integer): Boolean;
+var
+  h, b: LongWord;
 begin
   Result := False;
+  H1 := KvHash32(Key);
   if (FCap = 0) or (FCount = 0) then Exit;
-  h1 := KvHash32(Key);
   if FBloom <> nil then
   begin
-    b := h1 and $3FFFFF;
+    b := H1 and $3FFFFF;
     if (FBloom[b shr 5] and (LongWord(1) shl (b and 31))) = 0 then Exit;
   end;
-  h := h1 and LongWord(FCap - 1);
+  h := H1 and LongWord(FCap - 1);
   while FSlots[h].Used <> 0 do
   begin
     if FSlots[h].Key = Key then
@@ -2328,6 +2369,43 @@ begin
   end;
 end;
 
+procedure TVdbKvIdxMap.AddIndicesRange(const Keys: array of QWord;
+  Count: Integer);
+var
+  i, n, cap: Integer;
+  k: QWord;
+  h, h1: LongWord;
+begin
+  n := Count;
+  if n > Length(Keys) then n := Length(Keys);
+  if n <= 0 then Exit;
+  EnsureCapacity(n);
+  cap := FCap;
+  for i := 0 to n - 1 do
+  begin
+    k := Keys[i];
+    h1 := KvHash32(k);
+    BloomSetH(h1);
+    h := h1 and LongWord(cap - 1);
+    while FSlots[h].Used <> 0 do
+    begin
+      if FSlots[h].Key = k then
+      begin
+        FSlots[h].Value := i;
+        Break;
+      end;
+      h := (h + 1) and LongWord(cap - 1);
+    end;
+    if FSlots[h].Used = 0 then
+    begin
+      FSlots[h].Key := k;
+      FSlots[h].Value := i;
+      FSlots[h].Used := 1;
+      Inc(FCount);
+    end;
+  end;
+end;
+
 procedure TVdbKvIdxMap.AddIndicesFrom(const Keys: array of QWord;
   Base: Integer);
 var
@@ -2343,6 +2421,47 @@ begin
   begin
     k := Keys[i];
     h1 := KvHash32(k);
+    BloomSetH(h1);
+    h := h1 and LongWord(cap - 1);
+    while FSlots[h].Used <> 0 do
+    begin
+      if FSlots[h].Key = k then
+      begin
+        FSlots[h].Value := Base + i;
+        Break;
+      end;
+      h := (h + 1) and LongWord(cap - 1);
+    end;
+    if FSlots[h].Used = 0 then
+    begin
+      FSlots[h].Key := k;
+      FSlots[h].Value := Base + i;
+      FSlots[h].Used := 1;
+      Inc(FCount);
+    end;
+  end;
+end;
+
+procedure TVdbKvIdxMap.AddIndicesFromHashed(const Keys: array of QWord;
+  Base: Integer; const Hashes: array of LongWord);
+var
+  i, n, cap: Integer;
+  k: QWord;
+  h, h1: LongWord;
+begin
+  n := Length(Keys);
+  if n = 0 then Exit;
+  if Length(Hashes) <> n then
+  begin
+    AddIndicesFrom(Keys, Base);
+    Exit;
+  end;
+  EnsureCapacity(FCount + n);
+  cap := FCap;
+  for i := 0 to n - 1 do
+  begin
+    k := Keys[i];
+    h1 := Hashes[i];
     BloomSetH(h1);
     h := h1 and LongWord(cap - 1);
     while FSlots[h].Used <> 0 do
@@ -2601,6 +2720,11 @@ begin
   StartStoreGen := 0;
   StartStoreGenOk := False;
   Serializable := False;
+  FlatNewGen := 0;
+  FlatNewGenValid := False;
+  LastExistsN := 0;
+  LastExistsGen := 0;
+  LastExistsGenValid := False;
 end;
 
 destructor TVdbBackendV3.TWriteSet.Destroy;
@@ -2634,6 +2758,7 @@ begin
   Map.Clear;
   FlatSet.Clear;
   FlatSetValid := False;
+  FlatSetLazy := False;
   ReadGen.Clear;
   ScanGen := -1;
   ReadOverflow := False;
@@ -2655,6 +2780,11 @@ begin
   StartStoreGen := 0;
   StartStoreGenOk := False;
   Serializable := False;
+  FlatNewGen := 0;
+  FlatNewGenValid := False;
+  LastExistsN := 0;
+  LastExistsGen := 0;
+  LastExistsGenValid := False;
 end;
 
 function TVdbBackendV3.AcquireSet(ASession: Cardinal): TWriteSet;
@@ -2784,12 +2914,22 @@ begin
   S.FlatN := 0;
   S.FlatSet.Clear;
   S.FlatSetValid := False;
+  S.FlatSetLazy := False;
   SetLength(S.FlatKeys, 0);
   SetLength(S.FlatValOff, 0);
   SetLength(S.FlatValLen, 0);
   SetLength(S.FlatHintPage, 0);
   SetLength(S.FlatHintSlot, 0);
   SetLength(S.FlatHintDir, 0);
+end;
+
+procedure TVdbBackendV3.EnsureFlatSet(S: TWriteSet);
+begin
+  if (S = nil) or (not S.FlatSetLazy) then Exit;
+  S.FlatSet.Clear;
+  if S.FlatN > 0 then
+    S.FlatSet.AddIndicesRange(S.FlatKeys, S.FlatN);
+  S.FlatSetLazy := False;
 end;
 
 function TVdbBackendV3.CanStartFlat(S: TWriteSet): Boolean;
@@ -2818,7 +2958,8 @@ begin
   idx := S.FlatN;
   if (idx >= Length(S.FlatKeys)) or (idx >= Length(S.FlatValOff)) or
      (idx >= Length(S.FlatValLen)) or (idx >= Length(S.FlatHintPage)) or
-     (idx >= Length(S.FlatHintSlot)) or (idx >= Length(S.FlatHintDir)) then
+     (idx >= Length(S.FlatHintSlot)) or (idx >= Length(S.FlatHintDir)) or
+     (idx >= Length(S.FlatNew)) then
   begin
     newCap := Length(S.FlatKeys) * 2;
     if newCap < 16 then newCap := 16;
@@ -2829,6 +2970,7 @@ begin
     SetLength(S.FlatHintPage, newCap);
     SetLength(S.FlatHintSlot, newCap);
     SetLength(S.FlatHintDir, newCap);
+    SetLength(S.FlatNew, newCap);
   end;
   S.FlatKeys[idx] := Key;
   S.FlatValOff[idx] := S.ValLen;
@@ -2836,6 +2978,9 @@ begin
   S.FlatHintPage[idx] := 0;
   S.FlatHintSlot[idx] := -1;
   S.FlatHintDir[idx] := 0;
+  { SKILL31 §3: bu yol ExistsMany "yeni" kanitini bilmez (guncelleme
+    olabilir); ayni tampondan kalan bayrak "yeni" sayilmamali. }
+  S.FlatNew[idx] := False;
   if DataLen > 0 then
   begin
     if S.ValLen + DataLen > Length(S.ValBuf) then
@@ -2843,8 +2988,66 @@ begin
     Move(Data^, S.ValBuf[S.ValLen], DataLen);
     Inc(S.ValLen, DataLen);
   end;
+  if S.FlatSetLazy then EnsureFlatSet(S);
   S.FlatSet.AddOrSetValue(Key, idx);
   S.FlatN := idx + 1;
+end;
+
+function TVdbBackendV3.GetStoreGen(out G: QWord): Boolean;
+begin
+  G := 0;
+  EnsureEngineUsable;
+  FEngCs.Enter;
+  try
+    Result := FEng.Store.TryReadGen(G);
+  finally
+    FEngCs.Leave;
+  end;
+end;
+
+function TVdbBackendV3.MarkFlatBatchKnownNew(
+  const Keys: array of QWord; AExpectedGen: QWord): Boolean;
+var
+  s: TWriteSet;
+  n, i: Integer;
+  g: QWord;
+begin
+  Result := False;
+  EnsureEngineUsable;
+  RequireBatchWrite;
+  n := Length(Keys);
+  if n = 0 then Exit;
+  FEngCs.Enter;
+  try
+    s := OwnSet;
+    if (s = nil) or (not s.Reserved) or s.NeedBefore or s.Optimistic or
+       s.SnapDirty or s.Serializable or (s.Before.Count > 0) then
+      Exit;
+    if s.FlatActive then
+    begin
+      if not (s.FlatPut and s.FlatSetValid) then Exit;
+    end
+    else if not CanStartFlat(s) then
+      Exit;
+    if not FEng.Store.TryReadGen(g) then Exit;
+    { SKILL31 §3: PkOrd onbellegi yabanci commit'ten once kurulmus olabilir.
+      Cagiranin gordugu depo nesli canli nesille ayni degilse atlama yok. }
+    if (AExpectedGen = 0) or (g <> AExpectedGen) then Exit;
+    SetLength(s.LastExistsKeys, n);
+    SetLength(s.LastExistsFlags, n);
+    for i := 0 to n - 1 do
+    begin
+      s.LastExistsKeys[i] := Keys[i];
+      s.LastExistsFlags[i] := False;
+    end;
+    s.LastExistsN := n;
+    s.LastExistsGen := g;
+    s.LastExistsGenValid := True;
+    SetLength(s.LastExistsHashes, 0);
+    Result := True;
+  finally
+    FEngCs.Leave;
+  end;
 end;
 
 function TVdbBackendV3.AppendFlatPutBatch(const Keys: array of QWord;
@@ -2853,7 +3056,7 @@ function TVdbBackendV3.AppendFlatPutBatch(const Keys: array of QWord;
 var
   s: TWriteSet;
   n, i, idx, newCap, baseVal, totalLen, cum, ln, off0: Integer;
-  contig: Boolean;
+  contig, batchNew: Boolean;
 begin
   Result := False;
   AAppended := 0;
@@ -2873,6 +3076,7 @@ begin
     s.FlatN := 0;
     s.FlatSet.Clear;
     s.FlatSetValid := True;
+    s.FlatSetLazy := False;
   end;
   idx := s.FlatN;
   totalLen := 0;
@@ -2895,7 +3099,8 @@ begin
      (idx + n > Length(s.FlatValLen)) or
      (idx + n > Length(s.FlatHintPage)) or
      (idx + n > Length(s.FlatHintSlot)) or
-     (idx + n > Length(s.FlatHintDir)) then
+     (idx + n > Length(s.FlatHintDir)) or
+     (idx + n > Length(s.FlatNew)) then
   begin
     newCap := Length(s.FlatKeys) * 2;
     if newCap < 16 then newCap := 16;
@@ -2906,6 +3111,34 @@ begin
     SetLength(s.FlatHintPage, newCap);
     SetLength(s.FlatHintSlot, newCap);
     SetLength(s.FlatHintDir, newCap);
+    SetLength(s.FlatNew, newCap);
+  end;
+  { SKILL31 §3: ExistsMany'nin bu ifade icin motor nesli ayni kaldiginda
+    "yok" dedigi anahtarlari isaretle. ApplyBatch yalniz tumu isaretli ve
+    nesil hala guvenilirse (veya yazar rezervasyonu bizdeyse) dizin aramasini
+    atlar; aksi halde normal BatchDirFind yolu calisir. }
+  batchNew := s.LastExistsGenValid and (s.LastExistsN = n);
+  if batchNew then
+    for i := 0 to n - 1 do
+      if (not s.LastExistsFlags[i]) and (s.LastExistsKeys[i] = Keys[i]) then
+        Continue
+      else
+      begin
+        batchNew := False;
+        Break;
+      end;
+  if batchNew then
+  begin
+    if not s.FlatNewGenValid then
+    begin
+      s.FlatNewGen := s.LastExistsGen;
+      s.FlatNewGenValid := True;
+    end;
+    { SKILL31 §3: islem ilk flat partisiyle basliyor ve tum anahtarlar
+      kesin yeni ise FlatSet'i simdilik bos tut (lazy). Sonraki arama/
+      ekleme/silme ihtiyacinda FlatKeys'ten bir kez kurulur. }
+    if (idx = 0) and (not s.FlatSetLazy) and (s.FlatSet.Count = 0) then
+      s.FlatSetLazy := True;
   end;
   baseVal := s.ValLen;
   if totalLen > 0 then
@@ -2928,21 +3161,42 @@ begin
       end;
     end;
   end;
-  cum := 0;
-  for i := 0 to n - 1 do
+  Move(Pointer(@Keys[0])^, s.FlatKeys[idx], n * SizeOf(QWord));
+  Move(Pointer(@Lens[0])^, s.FlatValLen[idx], n * SizeOf(Integer));
+  FillChar(s.FlatHintPage[idx], n * SizeOf(LongWord), 0);
+  FillChar(s.FlatHintSlot[idx], n * SizeOf(Integer), $FF);
+  FillChar(s.FlatHintDir[idx], n * SizeOf(LongWord), 0);
+  FillChar(s.FlatNew[idx], n, Ord(batchNew));
+  if contig then
   begin
-    ln := Lens[i];
-    s.FlatKeys[idx + i] := Keys[i];
-    s.FlatValLen[idx + i] := ln;
-    if ln > 0 then s.FlatValOff[idx + i] := baseVal + cum
-    else s.FlatValOff[idx + i] := 0;
-    s.FlatHintPage[idx + i] := 0;
-    s.FlatHintSlot[idx + i] := -1;
-    s.FlatHintDir[idx + i] := 0;
-    Inc(cum, ln);
+    for i := 0 to n - 1 do
+      if Lens[i] > 0 then
+        s.FlatValOff[idx + i] := baseVal + (Offs[i] - off0)
+      else
+        s.FlatValOff[idx + i] := 0;
+  end
+  else
+  begin
+    cum := 0;
+    for i := 0 to n - 1 do
+    begin
+      ln := Lens[i];
+      if ln > 0 then s.FlatValOff[idx + i] := baseVal + cum
+      else s.FlatValOff[idx + i] := 0;
+      Inc(cum, ln);
+    end;
   end;
   Inc(s.ValLen, totalLen);
-  s.FlatSet.AddIndicesFrom(Keys, idx);
+  { SKILL31 §3: ExistsMany bu ifade icin hash'leri zaten hesapladi; ayni
+    anahtarlar oldugu (batchNew + LastExistsKeys eslesmesi) dogrulandi. }
+  if not (batchNew and s.FlatSetLazy) then
+  begin
+    EnsureFlatSet(s);
+    if batchNew and (Length(s.LastExistsHashes) = n) then
+      s.FlatSet.AddIndicesFromHashed(Keys, idx, s.LastExistsHashes)
+    else
+      s.FlatSet.AddIndicesFrom(Keys, idx);
+  end;
   s.FlatN := idx + n;
   AAppended := n;
   Result := True;
@@ -3351,6 +3605,8 @@ var
   {$ENDIF}
   { SKILL25: page-local toplu uygulama (yalniz hizli DML kumeleri). }
   fastGo, anyPutFail: Boolean;
+  knownNew: Boolean;
+  knownNewGen: QWord;
   tagOn, haveScopeTag: Boolean;
   lastScopeTag: Integer;
   haveLastScopeTag: Boolean;
@@ -3622,12 +3878,26 @@ begin
         SetLength(applyOld, oldNeed + (oldNeed shr 2) + 256);
       flatPutCnt := cnt;
       flatPutTried := True;
+      knownNew := (Length(s.FlatNew) >= cnt);
+      if knownNew then
+        for i := 0 to cnt - 1 do
+          if not s.FlatNew[i] then
+          begin
+            knownNew := False;
+            Break;
+          end;
+      if knownNew and (not s.Reserved) then
+      begin
+        if not (s.FlatNewGenValid and FEng.Store.TryReadGen(knownNewGen) and
+                (knownNewGen = s.FlatNewGen)) then
+          knownNew := False;
+      end;
 {$IFDEF APPLPROF}
       apt := APQpc;
 {$ENDIF}
       FEng.BatchPutWithOld(s.FlatKeys, putPtrs, putLens, putDone, putIns,
         applyOld, applyOldUsed, putOldOffs, putOldLens,
-        s.FlatHintPage, s.FlatHintSlot, s.FlatHintDir);
+        s.FlatHintPage, s.FlatHintSlot, s.FlatHintDir, knownNew);
 {$IFDEF APPLPROF}
       APIns := APIns + (APQpc - apt);
 {$ENDIF}
@@ -3915,7 +4185,7 @@ begin
 {$ENDIF}
       FEng.BatchPutWithOld(putKeys, putPtrs, putLens, putDone, putIns,
         applyOld, applyOldUsed, putOldOffs, putOldLens, s.FlatHintPage,
-        s.FlatHintSlot, s.FlatHintDir);
+        s.FlatHintSlot, s.FlatHintDir, False);
 {$IFDEF APPLPROF}
       APIns := APIns + (APQpc - apt);
 {$ENDIF}
@@ -4310,6 +4580,7 @@ begin
   s.FlatN := 0;
   s.FlatSet.Clear;
   s.FlatSetValid := False;
+  s.FlatSetLazy := False;
   { SKILL30: FlatHint dizilerinin kapasitesi korunur (AppendFlatPutBatch
     eklenen satirlar icin degerlerini zaten yazar); her autocommit'te
     yeniden tahsis edilmez. }
@@ -4690,6 +4961,7 @@ begin
     if s.FlatActive and s.FlatPut and s.FlatSetValid and
        (not s.NeedBefore) and (s.Before.Count = 0) then
     begin
+      EnsureFlatSet(s);
       if not s.FlatSet.TryGetValue(Key, oldIdx) then
       begin
         AppendFlatPut(s, Key, Data, DataLen);
@@ -4705,6 +4977,7 @@ begin
       s.FlatN := 0;
       s.FlatSet.Clear;
       s.FlatSetValid := True;
+      s.FlatSetLazy := False;
       AppendFlatPut(s, Key, Data, DataLen);
       Exit;
     end;
@@ -5094,6 +5367,7 @@ begin
     s.FlatSet.Clear;
     s.FlatSet.AddIndices(Keys);
     s.FlatSetValid := True;
+    s.FlatSetLazy := False;
     Exit;
   end;
   doNote := s.NeedBefore or (s.Savepoints.Count > 0);
@@ -5240,6 +5514,7 @@ begin
     s.FlatActive := True;
     s.FlatSet.Clear;
     s.FlatSetValid := False;
+    s.FlatSetLazy := False;
     AUpdated := changed;
     Result := True;
   finally
@@ -5311,9 +5586,9 @@ begin
     end;
     FHintValid := False;
     if (Length(FHintKeys) = 0) or
-       (Length(FHintPages) <> Length(FHintKeys)) or
-       (Length(FHintSlots) <> Length(FHintKeys)) or
-       (Length(FHintDirs) <> Length(FHintKeys)) then
+       (Length(FHintPages) < Length(FHintKeys)) or
+       (Length(FHintSlots) < Length(FHintKeys)) or
+       (Length(FHintDirs) < Length(FHintKeys)) then
     begin
       SetLength(FHintKeys, 0);
       SetLength(FHintPages, 0);
@@ -5614,6 +5889,7 @@ begin
     if s.FlatActive and s.FlatPut and s.FlatSetValid then
     begin
       { SKILL26 P1: flat put anahtari materialize etmeden bulunur. }
+      EnsureFlatSet(s);
       if s.FlatSet.TryGetValue(Key, idx) then Exit(True);
     end
     else
@@ -5646,6 +5922,7 @@ begin
       begin
         if s.FlatPut and s.FlatSetValid then
         begin
+          EnsureFlatSet(s);
           if s.FlatSet.TryGetValue(Key, idx) then Exit(True);
         end
         else
@@ -5690,6 +5967,31 @@ var
   pres: Boolean;
   G0: QWord;
   key: QWord;
+  h1: LongWord;
+
+  procedure RecordExists;
+  var
+    k: Integer;
+  begin
+    if s = nil then Exit;
+    if not FEng.Store.TryReadGen(s.LastExistsGen) then
+    begin
+      s.LastExistsGenValid := False;
+      s.LastExistsN := 0;
+      SetLength(s.LastExistsHashes, 0);
+      Exit;
+    end;
+    SetLength(s.LastExistsKeys, lim);
+    SetLength(s.LastExistsFlags, lim);
+    for k := 0 to lim - 1 do
+    begin
+      s.LastExistsKeys[k] := Keys[k];
+      s.LastExistsFlags[k] := Flags[k];
+    end;
+    s.LastExistsN := lim;
+    s.LastExistsGenValid := True;
+  end;
+
 begin
   EnsureEngineUsable;
   lim := Length(Keys);
@@ -5705,26 +6007,37 @@ begin
     if (s <> nil) and s.FlatActive and s.FlatPut and (not s.SnapDirty) and
        (not s.Optimistic) and s.ReadOverflow then
     begin
+      EnsureFlatSet(s);
+      if Length(s.LastExistsHashes) <> lim then
+        SetLength(s.LastExistsHashes, lim);
       if FEng.Count = 0 then
       begin
         for i := 0 to lim - 1 do
-          Flags[i] := s.FlatSet.TryGetValue(Keys[i], idx);
+        begin
+          Flags[i] := s.FlatSet.TryGetValueH(Keys[i], h1, idx);
+          s.LastExistsHashes[i] := h1;
+        end;
       end
       else
+      begin
         for i := 0 to lim - 1 do
         begin
-          if s.FlatSet.TryGetValue(Keys[i], idx) then
-            Flags[i] := True
-          else
-            Flags[i] := FEng.Contains(Keys[i]);
+          Flags[i] := s.FlatSet.TryGetValueH(Keys[i], h1, idx);
+          s.LastExistsHashes[i] := h1;
         end;
+        FEng.FillContainsMissing(Keys, Flags, lim);
+      end;
+      RecordExists;
       Exit;
     end;
+    if s <> nil then
+      SetLength(s.LastExistsHashes, 0);
     for i := 0 to lim - 1 do
     begin
       key := Keys[i];
       if (s <> nil) and s.FlatActive and s.FlatPut then
       begin
+        EnsureFlatSet(s);
         if s.FlatSet.TryGetValue(key, idx) then
         begin
           Flags[i] := True;
@@ -5754,6 +6067,7 @@ begin
       end;
       Flags[i] := FEng.Contains(key);
     end;
+    RecordExists;
   finally
     FEngCs.Leave;
   end;
@@ -7483,7 +7797,7 @@ begin
     begin
       { SKILL26 P1: flat put kumesi statement sinirlari arasinda buyuyebilir.
         Kapsam geri alinirken yalniz sonradan eklenen anahtarlar kirpilir. }
-      if st.FlatSetValid then
+      if st.FlatSetValid and (not st.FlatSetLazy) then
         for i := sp.OrderLen to st.FlatN - 1 do
           st.FlatSet.Remove(st.FlatKeys[i]);
       if sp.OrderLen = 0 then
@@ -7493,6 +7807,7 @@ begin
         st.FlatN := 0;
         st.FlatSet.Clear;
         st.FlatSetValid := False;
+        st.FlatSetLazy := False;
         SetLength(st.FlatKeys, 0);
         SetLength(st.FlatValOff, 0);
         SetLength(st.FlatValLen, 0);
@@ -7525,6 +7840,7 @@ begin
       st.FlatN := 0;
       st.FlatSet.Clear;
       st.FlatSetValid := False;
+      st.FlatSetLazy := False;
       SetLength(st.FlatHintPage, 0);
       SetLength(st.FlatHintSlot, 0);
       SetLength(st.FlatHintDir, 0);

@@ -491,6 +491,10 @@ type
       kabul edilir; commit basina tum diziyi taramak (O(n^2)) yerine yalniz
       buradan sonrasi taranir. }
     HintFrom: Integer;
+    { SKILL31 §3: bu onbellegin gordugu depo nesli. Yabanci commit nesli
+      ilerletirse atlama yapilmaz; kendi commit'imizde PkOrdFillHints tazeler. }
+    StoreGen: QWord;
+    StoreGenValid: Boolean;
   end;
 
   TVTableDb = class
@@ -553,6 +557,17 @@ type
     FPkIdx: TDictionary<Word, TIdxEntries>;  // PK lazy index (tableId -> sorted)
     FPkIdxDirty: TDictionary<Word, Boolean>; // PK index kirli mi?
     FPkOrd: TDictionary<Word, TPkOrdCache>;  // H29: artan INT PK ordinal onbellegi
+    { SKILL31 §3: FastLiteralInsert calisma tamponlari. Her ifadede
+      sifirdan tahsis etmek yerine yeniden kullanilir; ifade sonunda
+      geri yazilir, hata/erken cikista guvenle yeniden kurulur. }
+    FFlStage: TBytes;
+    FFlKeys: array of QWord;
+    FFlOffs: array of Integer;
+    FFlLens: array of Integer;
+    FFlPkVals: array of Int64;
+    FFlExistsFlags: array of Boolean;
+    FFlDupIdx: array of Integer;
+    FFlDupSlots: array of Integer;
     // P-17a (2026-10-16): AutoInc sayaci SICAK yolda ayri sozlukte tutulur.
     // ONCEDEN sayaci ilerleyen her INSERT (acik artan PK dahil) tum TTableDef
     // kaydini (Cols/Idx/Fks/Checks dizileriyle) FTables'a geri yaziyordu:
@@ -11643,6 +11658,9 @@ var
   locH: IVdbBatchInsertHints;
   hasDir, hintOk: Boolean;
   c: TPkOrdCache;
+  fg: IVdbBatchFlatNew;
+  storeG: QWord;
+  haveStoreG: Boolean;
   i, j, n, k, hn, base, start, newFrom: Integer;
   keys: array of QWord;
   pages: TLongWordArray;
@@ -11658,6 +11676,11 @@ begin
   hintOk := False;
   if Supports(FKvB, IVdbBatchInsertHints, locH) then
     hintOk := locH.TakeInsertHints(hKeys, hPages, hSlots, hDirs);
+  { SKILL31 §3: commit sonrasi guncel depo nesli PkOrd onbellegine yazilir;
+    yabanci commit nesli ilerletirse hizli yeni-PK atlamasi kapanir. }
+  haveStoreG := False;
+  if Supports(FKvB, IVdbBatchFlatNew, fg) then
+    haveStoreG := fg.GetStoreGen(storeG);
   hasDir := Supports(FKvB, IVdbBatchLocDir, locD);
   if not hasDir then
   begin
@@ -11665,6 +11688,11 @@ begin
   end;
   for c in FPkOrd.Values do
   begin
+    if haveStoreG and c.Valid then
+    begin
+      c.StoreGen := storeG;
+      c.StoreGenValid := True;
+    end;
     if (not c.Valid) or (c.Count = 0) or (not c.NeedHints) then Continue;
     if Length(c.HintPage) < c.Count then
     begin
@@ -18875,7 +18903,8 @@ var
   rg: IVdbReadGate;
   bx: IVdbBatchExists;
   fa: IVdbBatchFlatAppend;
-  haveBatch, haveFlatBatch, batchOk, pkMono: Boolean;
+  faNew: IVdbBatchFlatNew;
+  haveBatch, haveFlatBatch, batchOk, pkMono, hasDup, skipExists: Boolean;
   appended, ocNeed: Integer;
   aiOld: Int64;
   existsFlags: array of Boolean;
@@ -18886,6 +18915,10 @@ var
   oc: TPkOrdCache;
   aiVal: Int64;
   qAdd: Int64;
+  SqlP: PAnsiChar;
+  sb: Byte;
+  qp: PAnsiChar;
+  dstP: PByte;
 
   procedure EnsureStage(Need: Integer); inline;
   var
@@ -18967,19 +19000,32 @@ begin
   keyPrefix := FPrefixCacheVal;
 
   n := Length(Sql);
+  SqlP := PAnsiChar(Sql);
   p := ValuesPos;
   sp := 0;
   nrows := 0;
-  cap := 0;
-  SetLength(stage, 0);
-  SetLength(keys, 0);
-  SetLength(offs, 0);
-  SetLength(lens, 0);
-  SetLength(pkVals, 0);
+  stage := FFlStage; FFlStage := nil;
+  keys := FFlKeys; FFlKeys := nil;
+  offs := FFlOffs; FFlOffs := nil;
+  lens := FFlLens; FFlLens := nil;
+  pkVals := FFlPkVals; FFlPkVals := nil;
+  existsFlags := FFlExistsFlags; FFlExistsFlags := nil;
+  dupIdx := FFlDupIdx; FFlDupIdx := nil;
+  dupSlots := FFlDupSlots; FFlDupSlots := nil;
+  cap := Length(keys);
+  if (Length(offs) <> cap) or (Length(lens) <> cap) or
+     (Length(pkVals) <> cap) then
+  begin
+    cap := 0;
+    SetLength(keys, 0);
+    SetLength(offs, 0);
+    SetLength(lens, 0);
+    SetLength(pkVals, 0);
+  end;
 
   repeat
-    while (p <= n) and (Sql[p] in [' ', #9, #10, #13]) do Inc(p);
-    if (p > n) or (Sql[p] <> '(') then Exit;
+    while (p <= n) and (SqlP[p - 1] in [' ', #9, #10, #13]) do Inc(p);
+    if (p > n) or (SqlP[p - 1] <> '(') then Exit;
     Inc(p);
     if nrows >= cap then
     begin
@@ -18992,15 +19038,37 @@ begin
       SetLength(pkVals, cap);
     end;
     rowStart := sp;
-    PutU16S(VDB_ROW_EXT);
-    PutU16S(T.TableId);
-    PutVarUS(0);
-    PutVarUS(LongWord(pkIdx) + 1);
-    PutVarUS(LongWord(colCount));
+    { Sabit satir basligi: EXT(2) + TableId(2) + 0 + pkIdx+1 + colCount. }
+    EnsureStage(20);
+    stage[sp] := Byte(VDB_ROW_EXT);
+    stage[sp + 1] := Byte(VDB_ROW_EXT shr 8);
+    stage[sp + 2] := Byte(T.TableId);
+    stage[sp + 3] := Byte(T.TableId shr 8);
+    Inc(sp, 4);
+    stage[sp] := 0;
+    Inc(sp);
+    tmpN := pkIdx + 1;
+    while tmpN >= $80 do
+    begin
+      stage[sp] := Byte(tmpN and $7F) or $80;
+      Inc(sp);
+      tmpN := tmpN shr 7;
+    end;
+    stage[sp] := Byte(tmpN);
+    Inc(sp);
+    tmpN := colCount;
+    while tmpN >= $80 do
+    begin
+      stage[sp] := Byte(tmpN and $7F) or $80;
+      Inc(sp);
+      tmpN := tmpN shr 7;
+    end;
+    stage[sp] := Byte(tmpN);
+    Inc(sp);
     nv := 0;
     pkSet := False;
     repeat
-      while (p <= n) and (Sql[p] in [' ', #9, #10, #13]) do Inc(p);
+      while (p <= n) and (SqlP[p - 1] in [' ', #9, #10, #13]) do Inc(p);
       if nv >= colCount then Exit;
       EnsureStage(2);
       stage[sp] := Byte(T.Cols[nv].Ctype);
@@ -19010,16 +19078,20 @@ begin
         // SKILL29: rakam taramasi + deger + PK hash'i + varint kodlama
         // tek geciste; sabit limit sabitleriyle (div/mod yok).
         tokStart := p;
-        neg := (p <= n) and (Sql[p] = '-');
+        sb := Byte(SqlP[p - 1]);
+        neg := sb = Ord('-');
         if neg then
         begin
-          if not ((p < n) and (Sql[p + 1] in ['1'..'9'])) then Exit;
+          if not ((p < n) and (Byte(SqlP[p]) >= Ord('1')) and
+             (Byte(SqlP[p]) <= Ord('9'))) then Exit;
           Inc(p);
         end
         else
         begin
-          if (p > n) or not (Sql[p] in ['0'..'9']) then Exit;
-          if (Sql[p] = '0') and (p < n) and (Sql[p + 1] in ['0'..'9']) then Exit;
+          if (p > n) or (sb < Ord('0')) or (sb > Ord('9')) then Exit;
+          if (sb = Ord('0')) and (p < n) and
+             (Byte(SqlP[p]) >= Ord('0')) and (Byte(SqlP[p]) <= Ord('9')) then
+            Exit;
         end;
         maxQ := QWord(922337203685477580);
         if neg then limR := 8 else limR := 7;
@@ -19028,19 +19100,29 @@ begin
         if neg and (nv = pkIdx) then
           hMix := (hMix xor QWord(Ord('-'))) * QWord($100000001B3);
         q := p;
-        while (q <= n) and (Sql[q] in ['0'..'9']) do
+        qp := SqlP + p - 1;
+        while q <= n do
         begin
-          tmpN := Ord(Sql[q]) - Ord('0');
+          sb := Byte(qp^);
+          if (sb < Ord('0')) or (sb > Ord('9')) then Break;
+          tmpN := sb - Ord('0');
           if (acc > maxQ) or
              ((acc = maxQ) and (QWord(tmpN) > limR)) then Exit;
           acc := acc * 10 + QWord(tmpN);
           if nv = pkIdx then
-            hMix := (hMix xor QWord(Byte(Sql[q]))) * QWord($100000001B3);
+            hMix := (hMix xor QWord(sb)) * QWord($100000001B3);
           Inc(q);
+          Inc(qp);
         end;
         p := q;
-        if (p <= n) and ((Sql[p] = '.') or
-          (Sql[p] in ['A'..'Z', 'a'..'z', '0'..'9', '_', '$'])) then Exit;
+        if p <= n then
+        begin
+          sb := Byte(SqlP[p - 1]);
+          if (sb = Ord('.')) or ((sb >= Ord('A')) and (sb <= Ord('Z'))) or
+             ((sb >= Ord('a')) and (sb <= Ord('z'))) or
+             ((sb >= Ord('0')) and (sb <= Ord('9'))) or
+             (sb = Ord('_')) or (sb = Ord('$')) then Exit;
+        end;
         if neg then
         begin
           if acc = (QWord(1) shl 63) then iv := Low(Int64)
@@ -19068,28 +19150,31 @@ begin
         else tmpN := 8;
         if tmpN >= 8 then
         begin
-          PutLenCodeS(8);
-          EnsureStage(8);
+          EnsureStage(10);
+          stage[sp] := 9;
+          Inc(sp);
           Move(iv, stage[sp], 8);
           Inc(sp, 8);
         end
         else
         begin
           EnsureStage(tmpN + 1);
-          stage[sp] := Byte(tmpN + 1);
-          Inc(sp);
-          for tmpJ := 0 to tmpN - 1 do
+          dstP := @stage[sp];
+          dstP^ := Byte(tmpN + 1);
+          Inc(dstP);
+          for tmpJ := 0 to tmpN - 2 do
           begin
-            if tmpJ < tmpN - 1 then stage[sp] := Byte(tmpU and $7F) or $80
-            else stage[sp] := Byte(tmpU and $7F);
+            dstP^ := Byte(tmpU and $7F) or $80;
+            Inc(dstP);
             tmpU := tmpU shr 7;
-            Inc(sp);
           end;
+          dstP^ := Byte(tmpU and $7F);
+          Inc(sp, tmpN + 1);
         end;
       end
       else
       begin
-        if (p > n) or (Sql[p] <> '''') then Exit;
+        if (p > n) or (SqlP[p - 1] <> '''') then Exit;
         Inc(p);
         tokStart := p;
         contentLen := 0;
@@ -19098,9 +19183,10 @@ begin
         closed := False;
         while p <= n do
         begin
-          if Sql[p] = '''' then
+          sb := Byte(SqlP[p - 1]);
+          if sb = Ord('''') then
           begin
-            if (p < n) and (Sql[p + 1] = '''') then
+            if (p < n) and (SqlP[p] = '''') then
             begin
               c := '''';
               if contentLen = 0 then firstCh := c;
@@ -19113,8 +19199,8 @@ begin
             closed := True;
             Break;
           end;
-          c := Sql[p];
-          if c >= #128 then Exit;
+          if sb >= 128 then Exit;
+          c := AnsiChar(sb);
           if contentLen = 0 then firstCh := c;
           lastCh := c;
           if contentLen < 4 then dc[contentLen] := c;
@@ -19134,7 +19220,7 @@ begin
         q := tokStart;
         while q < tokEnd do
         begin
-          if Sql[q] = '''' then
+          if SqlP[q - 1] = '''' then
           begin
             stage[sp] := Ord('''');
             Inc(sp);
@@ -19142,36 +19228,36 @@ begin
           end
           else
           begin
-            stage[sp] := Byte(Sql[q]);
+            stage[sp] := Byte(SqlP[q - 1]);
             Inc(sp);
             Inc(q);
           end;
         end;
       end;
       Inc(nv);
-      while (p <= n) and (Sql[p] in [' ', #9, #10, #13]) do Inc(p);
-      if (p <= n) and (Sql[p] = ',') then
+      while (p <= n) and (SqlP[p - 1] in [' ', #9, #10, #13]) do Inc(p);
+      if (p <= n) and (SqlP[p - 1] = ',') then
       begin
         Inc(p);
         Continue;
       end;
       Break;
     until False;
-    if (p > n) or (Sql[p] <> ')') then Exit;
+    if (p > n) or (SqlP[p - 1] <> ')') then Exit;
     Inc(p);
     if (nv <> colCount) or (not pkSet) then Exit;
     offs[nrows] := rowStart;
     lens[nrows] := sp - rowStart;
     Inc(nrows);
-    while (p <= n) and (Sql[p] in [' ', #9, #10, #13]) do Inc(p);
-    if (p <= n) and (Sql[p] = ',') then
+    while (p <= n) and (SqlP[p - 1] in [' ', #9, #10, #13]) do Inc(p);
+    if (p <= n) and (SqlP[p - 1] = ',') then
     begin
       Inc(p);
       Continue;
     end;
     Break;
   until False;
-  while (p <= n) and (Sql[p] in [' ', #9, #10, #13]) do Inc(p);
+  while (p <= n) and (SqlP[p - 1] in [' ', #9, #10, #13]) do Inc(p);
   if p <= n then Exit;
   // SKILL29: kapasite fazlasi (64/128) kirpilir; toplu yollar yalniz
   // nrows satiri gormeli (asagida Keys uzunlugu nrows varsayilir).
@@ -19190,35 +19276,67 @@ begin
     (IVdbBatchExists) bulunur. Hata mesajlari/sirasi InsertEx ile ayni. }
   { SKILL30: tek satirlik INSERT'te cumle ici yinelenen PK olamaz; iki
     gecici dizi tahsisi ve hash doldurma tamamen atlanir. }
+  hasDup := False;
+  pkMono := True;
   if nrows > 1 then
   begin
-    SetLength(dupIdx, nrows);
-    for ri := 0 to nrows - 1 do dupIdx[ri] := -1;
-    dupSize := 4;
-    while dupSize < nrows * 2 do dupSize := dupSize * 2;
-    SetLength(dupSlots, dupSize);
-    FillChar(dupSlots[0], dupSize * SizeOf(Integer), $FF);
-    for ri := 0 to nrows - 1 do
-    begin
-      hMix := keys[ri] * QWord($9E3779B97F4A7C15);
-      hMix := hMix xor (hMix shr 29);
-      slot := Integer(hMix and QWord(dupSize - 1));
-      while dupSlots[slot] >= 0 do
+    { SKILL31 §3: PK'lar kesin artan ise ayni ifade icinde yinelenen
+      olamaz; hash tablosu kurulmadan/aranmadan gecilir. Artan degilse
+      eski tam denetim aynen calisir (hata mesajlari/sirasi ayni). }
+    for ri := 1 to nrows - 1 do
+      if pkVals[ri] <= pkVals[ri - 1] then
       begin
-        if keys[dupSlots[slot]] = keys[ri] then
-        begin
-          dupIdx[ri] := dupSlots[slot];
-          Break;
-        end;
-        slot := (slot + 1) and (dupSize - 1);
+        pkMono := False;
+        Break;
       end;
-      if dupIdx[ri] < 0 then dupSlots[slot] := ri;
+    if not pkMono then
+    begin
+      hasDup := True;
+      SetLength(dupIdx, nrows);
+      for ri := 0 to nrows - 1 do dupIdx[ri] := -1;
+      dupSize := 4;
+      while dupSize < nrows * 2 do dupSize := dupSize * 2;
+      SetLength(dupSlots, dupSize);
+      FillChar(dupSlots[0], dupSize * SizeOf(Integer), $FF);
+      for ri := 0 to nrows - 1 do
+      begin
+        hMix := keys[ri] * QWord($9E3779B97F4A7C15);
+        hMix := hMix xor (hMix shr 29);
+        slot := Integer(hMix and QWord(dupSize - 1));
+        while dupSlots[slot] >= 0 do
+        begin
+          if keys[dupSlots[slot]] = keys[ri] then
+          begin
+            dupIdx[ri] := dupSlots[slot];
+            Break;
+          end;
+          slot := (slot + 1) and (dupSize - 1);
+        end;
+        if dupIdx[ri] < 0 then dupSlots[slot] := ri;
+      end;
     end;
   end;
 
   haveBatch := Supports(FKvB, IVdbBatchExists, bx);
   haveFlatBatch := Supports(FKvB, IVdbBatchFlatAppend, fa);
-  if haveBatch then
+  skipExists := False;
+  { SKILL31 §3: acik islem yazar rezervasyonunu tutuyorsa, PkOrd onbellegi
+    gecerli ve bu ifadenin tum PK'lari onbellegin son (en buyuk) PK'sindan
+    buyuk + kendi icinde kesin artan ise hicbir anahtar yazma kumesinde veya
+    motorda yoktur. Varlik taramasi ve hash tekrari atlanir; kosullari
+    backend da dogrular (IVdbBatchFlatNew). }
+  if haveBatch and haveFlatBatch and FKvB.InBatch and pkMono and
+     (nrows > 0) and Supports(FKvB, IVdbBatchFlatNew, faNew) then
+  begin
+    oc := nil;
+    if FPkOrd.TryGetValue(T.TableId, oc) and oc.Valid and
+       oc.StoreGenValid and
+       ((oc.Count = 0) or (pkVals[0] > oc.Keys[oc.Count - 1])) then
+    begin
+      skipExists := faNew.MarkFlatBatchKnownNew(keys, oc.StoreGen);
+    end;
+  end;
+  if haveBatch and (not skipExists) then
   begin
     SetLength(existsFlags, nrows);
     bx.ExistsMany(keys, existsFlags);
@@ -19249,7 +19367,7 @@ begin
       for ri := 0 to nrows - 1 do
       begin
         if Assigned(ACancel) then ACancel;
-        if nrows > 1 then dupAt := dupIdx[ri] else dupAt := -1;
+        if hasDup then dupAt := dupIdx[ri] else dupAt := -1;
         if dupAt >= 0 then
         begin
           pkStr := IntToStr(pkVals[ri]);
@@ -19260,8 +19378,9 @@ begin
             raise EVDbException.CreateFmt(ecHashCollision,
               'VDb: hash carpismasi (%s, %s)', [T.Name, pkStr]);
         end;
-        if (haveBatch and existsFlags[ri]) or
-           ((not haveBatch) and FKvB.Exists(keys[ri])) then
+        if (not skipExists) and
+           ((haveBatch and existsFlags[ri]) or
+            ((not haveBatch) and FKvB.Exists(keys[ri]))) then
         begin
           if FKvB.Get(keys[ri], b) then
           begin
@@ -19397,6 +19516,14 @@ begin
       try AbortBatch; except end;
     raise;
   end;
+  FFlStage := stage;
+  FFlKeys := keys;
+  FFlOffs := offs;
+  FFlLens := lens;
+  FFlPkVals := pkVals;
+  FFlExistsFlags := existsFlags;
+  FFlDupIdx := dupIdx;
+  FFlDupSlots := dupSlots;
   RowsDone := nrows;
   Result := True;
 end;

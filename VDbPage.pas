@@ -119,6 +119,11 @@ function PageInsertCell(P: PVdbPage; const Data; Len: Integer;
 function PageInsertKV(P: PVdbPage; Key: QWord; Data: PByte; DataLen: Integer;
   out Slot: Integer): Boolean;
 
+{ SKILL31 §3: saf-ekleme (FragBytes=0) hizli yolu. Yer yoksa veya bos slot
+  parcasi varsa False doner; cagiran PageInsertKV'ye duser. }
+function PageInsertKVFast(P: PVdbPage; Key: QWord; Data: PByte;
+  DataLen: Integer; out Slot: Integer): Boolean; inline;
+
 { Ayni boyutta yerinde yazar. Farkli boyutta once yeni hucre ekler,
   basarili olursa eskisini siler (veri kaybi olmaz). }
 function PageUpdateCell(P: PVdbPage; Slot: Integer; const Data; Len: Integer;
@@ -576,6 +581,37 @@ begin
   PageSlotPtr(P, Slot)^.Off := newOff;
   PageSlotPtr(P, Slot)^.Len := need;
   H^.FreeSpace := H^.ContentOff - (VDB_PAGE_HDR + H^.SlotCount * SLOT_SIZE);
+  Result := True;
+end;
+
+function PageInsertKVFast(P: PVdbPage; Key: QWord; Data: PByte;
+  DataLen: Integer; out Slot: Integer): Boolean;
+var
+  H: PVdbPageHdr;
+  need, newOff, gapEnd: Integer;
+  lenField: LongWord;
+begin
+  Result := False;
+  Slot := -1;
+  if P = nil then Exit;
+  H := PageHdr(P);
+  if H^.FragBytes <> 0 then Exit;
+  need := 12 + DataLen;
+  if (need <= 0) or (need > VDB_PAGE_CELL_MAX) then Exit;
+  gapEnd := VDB_PAGE_HDR + (H^.SlotCount + 1) * SLOT_SIZE;
+  if (H^.ContentOff < gapEnd) or (H^.ContentOff - gapEnd < need) then Exit;
+  newOff := H^.ContentOff - need;
+  lenField := LongWord(DataLen);
+  Move(Key, (PByte(P) + newOff)^, 8);
+  Move(lenField, (PByte(P) + newOff + 8)^, 4);
+  if (DataLen > 0) and (Data <> nil) then
+    Move(Data^, (PByte(P) + newOff + 12)^, DataLen);
+  H^.ContentOff := newOff;
+  Slot := H^.SlotCount;
+  Inc(H^.SlotCount);
+  PageSlotPtr(P, Slot)^.Off := newOff;
+  PageSlotPtr(P, Slot)^.Len := need;
+  H^.FreeSpace := newOff - (VDB_PAGE_HDR + H^.SlotCount * SLOT_SIZE);
   Result := True;
 end;
 
