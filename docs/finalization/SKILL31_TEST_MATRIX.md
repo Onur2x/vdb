@@ -104,7 +104,7 @@ Windows i386'da `s30_scale64` 5M/10M tek-tx ve 10M chunk1m `EOutOfMemory` (rc=21
 ### Post-fix doğrulama
 
 - 1M `bulk_pkonly` reopen yarışı: ön-fix 2/3 koşu `yanlis sayfa imaji` rc=217; post-fix 3/3 PASS (`build/s31/s7/repro_fix/work/r*.log`, özet yukarıda).
-- WSL W=8/T=10000 post-fix: `build/s31/s9/wsl/w8_fixed.log` (bu raporun yazıldığı anda çalışıyor; sonuç geldiğinde bu satır güncellenecek). **Sonuç gelmeden PASS sayılmaz.**
+- WSL W=8/T=10000 post-fix: **PASS** (`build/s31/s9/wsl/w8_fixed.log`): `ok=80000/80000 failed=0 retries=0 dup_rejected=8 dup_false_success=0 elapsed_ms=11508515 throughput_tx_per_s=7.0`; reopen `VerifyEx` pages=713 keys=80001 lsn=80002, `count=80000/80000`, `sumw=280000/280000`, `sumseq=400040000/400040000`; `SONUC: 11 PASS, 0 FAIL`, `EXITCODE=0`. Bu, ön-fix 3 satır kaybının aynı parametrelerle giderildiğini gösterir; kalan hücreler aşağıdaki gibi NOT-RUN'dır.
 
 ### Group-commit matrisi
 
