@@ -73,7 +73,7 @@ build/s31/s9/win/... # ilgili build çıktısı; ayrıntı build/s31/s9/win/pk.l
 - Windows i386 `gates31` 10/10 PASS (`build\s32\gates_final\31\final\summary.txt`): `s31_index_lifecycle` 0.5 s, `stale_idx` 1.7 s, `disk_index_crash` (`heap`) 2.4 s dahil.
 - Windows i386 15 kapı 15/15 PASS (`build\s32\gates_final\15\final\summary.txt`).
 - WSL x86_64: 15 kapı **15/15 PASS** (`build\s32\gates_wsl\15_final.log`, `OVERALL PASS`); s2extra 7 kapı PASS 7/7 (`build\s32\gates_wsl\s2_final.log`); gates31 10 kapı PASS 10/10 (`build\s32\gates_wsl\31_final.log`).
-- §1 / §3 / §2 testleri indeks yaşam döngüsünü etkilemedi: WTL 29/29 Win+WSL; `s31_group_commit` Win 12/12, WSL 4/12 (kalan NOT-RUN); `s30_scale64` WSL `idx1m_nowal` PASS (DB 48.63 MB, RSS 624,724 KB, reopen 2.00 s, verify 2.08 s), `upd10m_idx_nowal_chunk1m` PASS (DB 515.14 MB, RSS 4,128,012 KB).
+- §1 / §3 / §2 testleri indeks yaşam döngüsünü etkilemedi: WTL 29/29 Win+WSL; `s31_group_commit` Win 12/12, WSL 7/12 PASS + W=32/T=1000 FAIL (rc=124 timeout) + 4 NOT-RUN; `s30_scale64` WSL `idx1m_nowal` PASS (DB 48.63 MB, RSS 624,724 KB, reopen 2.00 s, verify 2.08 s), `upd10m_idx_nowal_chunk1m` PASS (DB 515.14 MB, RSS 4,128,012 KB).
 
 ## Değişikliklerin indeks yaşam döngüsüne etkisi
 

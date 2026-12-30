@@ -106,9 +106,9 @@ Test: `tests/s31_group_commit` — her yazar kendi backend/TVSql bağlantısı; 
 - `CheckConstraints` UNIQUE `mapReady`/`hasUniq` ve `ScanRowsPartEx` korumaları; `FMemStamp/IndexStamp` geçici guard kaldırıldı.
 - `FMemStamp` kaldırılmasının nedeni: final3 W=2/T=10000 takılması; `FWrittenBytes` düzeltmesinin nedeni: final5 W=32/T=1000'de w=11 `seq=2..32` 31 satır kaybı (kayıp diag koşularında tekrar üretilemedi, orijinal kanıt `build\s32\final5\test_w32_t1000` korunuyor). Final6 Win 12/12 ve WSL W=1/2 hücreleri temiz geçti; WSL kalan hücreler aşağıda.
 
-### WSL x86_64 — kısmi (tamamlanmayanlar NOT-RUN)
+### WSL x86_64 — kısmi: 7/12 PASS, 1 FAIL, 4 NOT-RUN
 
-`build\s32\gcwsl_final6\matrix\matrix_wsl.txt` (binary SHA `0e28c3ab...`):
+`build\s32\gcwsl_final6\matrix\matrix_wsl.txt` (T=10000 dahil edilenler) ve `matrix_wsl_t1000.txt` (T=1000 devam koşusu; binary SHA `0e28c3ab...`):
 
 | W | T | ok | retries | dup_rejected | elapsed_ms | tx/s | Sonuç |
 |---:|---:|---:|---:|---:|---:|---:|---|
@@ -116,10 +116,14 @@ Test: `tests/s31_group_commit` — her yazar kendi backend/TVSql bağlantısı; 
 | 1 | 10000 | 10000 | 0 | 1 | 137269 | 72.8 | PASS (23/0) |
 | 2 | 1000 | 2000 | 0 | 2 | 16472 | 121.4 | PASS (23/0) |
 | 2 | 10000 | 20000 | 0 | 2 | 457930 | 43.7 | PASS (23/0) |
-| 4/8/16/32 × 1000/10000 | — | — | — | — | — | — | **NOT-RUN** (tamamlanmadı; PASS sayılmaz) |
+| 4 | 1000 | 4000 | 0 | 4 | 116708 | 34.3 | PASS (23/0) |
+| 8 | 1000 | 8000 | 1 | 8 | 609903 | 13.1 | PASS (23/0) |
+| 16 | 1000 | 16000 | 0 | 16 | 1889019 | 8.5 | PASS (23/0) |
+| 32 | 1000 | — | — | — | — | — | **FAIL** (rc=124, 2400 s zaman aşımı; PASS sayılmaz) |
+| 4/8/16/32 × 10000 | — | — | — | — | — | — | **NOT-RUN** (tamamlanmadı) |
 
-- WSL x86_64 performansı çok düşük (W=2/T=10000 43.7 tx/s; her bağlantı kendi fsync'ini yapar, WSL 9p/disk gecikmesi baskın). Kalan 8 hücre bu turda tamamlanmadı; PASS iddia edilmez.
-- SKILL31 W=8/T=10000 veri kaybı ön-fix kaydı ve post-fix PASS (`build\s31\s9\wsl\w8_fixed.log`) tarihseldir; final6 koduyla W=8 hücresi bu turda koşulmadı (NOT-RUN).
+- WSL x86_64 performansı çok düşük (W=2/T=10000 43.7 tx/s, W=16/T=1000 8.5 tx/s; her bağlantı kendi fsync'ini yapar, WSL 9p/disk gecikmesi baskın). W=32/T=1000 2400 s içinde tamamlanamadı (rc=124) → FAIL; W=4/8/16/32 × T=10000 NOT-RUN.
+- SKILL31 W=8/T=10000 veri kaybı ön-fix kaydı ve post-fix PASS (`build\s31\s9\wsl\w8_fixed.log`) tarihseldir; final6 koduyla W=8/T=10000 bu turda koşulmadı (NOT-RUN). W=8/T=1000 final6 PASS: ok=8000, failed=0, retries=1, dup_false_success=0.
 
 ## §6 Çok-yazarlı autocommit (paylaşılan engine, `tests/s30_group_commit`)
 
@@ -151,5 +155,5 @@ Test: `tests/s31_group_commit` — her yazar kendi backend/TVSql bağlantısı; 
 ## Bilinen sınırlar (SKILL32)
 
 - Windows x64 FPC yok → tüm Windows x64 doğrulaması **NOT-RUN**; WSL x86_64 sonucu Windows x64 sayılmaz.
-- WSL final6 matrisinde W=4/8/16/32 × 1000/10000 hücreleri NOT-RUN; tamamlanmadan PASS iddia edilmez.
+- WSL final6 matrisinde W=32/T=1000 zaman aşımı (rc=124) → FAIL; W=4/8/16/32 × T=10000 hücreleri NOT-RUN; tamamlanmadan PASS iddia edilmez.
 - WSL yüksek eşzamanlılıkta her bağımsız bağlantı kendi fsync'ini yapar; throughput düşüktür (W=2/T=10000 43.7 tx/s).

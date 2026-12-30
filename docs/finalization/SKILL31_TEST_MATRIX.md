@@ -157,7 +157,7 @@ WSL x86_64 (`build/s31/s9/wsl/matrix_wsl.txt` + `matrix_wsl_rest.txt`, ön-fix):
 | s2extra 7 kapı | PASS 7/7 (`build\s32\gates_wsl\s2_final.log`) | `build\s32\gates_wsl\s2_final.log` |
 | gates31 10 kapı | PASS 10/10 (`build\s32\gates_wsl\31_final.log`) | `build\s32\gates_wsl\31_final.log` |
 | WTL WAL tx limit | **29 PASS / 0 FAIL** | `build\s32\wtl_wsl2\run.log` |
-| §1 group-commit | 4/12 PASS; kalan 8 hücre **NOT-RUN** | `build\s32\gcwsl_final6\matrix\matrix_wsl.txt` |
+| §1 group-commit | 7/12 PASS; W=32/T=1000 FAIL (rc=124, 2400 s timeout); W=4/8/16/32 × T=10000 **NOT-RUN** | `build\s32\gcwsl_final6\matrix\matrix_wsl.txt`, `matrix_wsl_t1000.txt` |
 | §6 s30 çok-yazarlı | **6/6 PASS** | `build\s32\gc_multi_wsl\results.log` |
 | §3 ölçek testleri | Karma; başarısızlar WAL limiti/ring | `build\s32\scale_wsl\results.log` |
 | Resmi Profil A benchmark | Karma (FAIL hedefler var; 5M/10M ve autocommit 100K NOT-RUN) | `build\s32\bench_wsl_runs\{deletes,pkonly_small,pkonly_1m,chunk1m,autocommit10k}\out\write_gates_summary.csv` |
@@ -169,7 +169,7 @@ WSL x86_64 (`build/s31/s9/wsl/matrix_wsl.txt` + `matrix_wsl_rest.txt`, ön-fix):
 ## 2. §1 Group-commit matrisi (özet)
 
 - Win i386 12/12 PASS (W=1/2/4/8/16/32 × 1000/10000); her hücre `failed=0`, `dup_false_success=0`, 23/23 oracle PASS. W=32/T=10000 retries=69, 320000 ok, 603.8 tx/s. Ayrıntı `SKILL31_MULTI_SESSION_REPORT.md` SKILL32 bölümü.
-- WSL x86_64: W=1/2 × 1000/10000 PASS (4 hücre); W=4/8/16/32 × 1000/10000 **NOT-RUN** (tamamlanmadı).
+- WSL x86_64: W=1/2 × 1000/10000 PASS (4 hücre); W=4/8/16 × 1000 PASS (3 hücre; her biri 23/0 oracle); W=32/T=1000 **FAIL** (rc=124, 2400 s zaman aşımı; PASS sayılmaz); W=4/8/16/32 × 10000 **NOT-RUN** (tamamlanmadı). Toplam 7/12 PASS, 1 FAIL, 4 NOT-RUN.
 
 ## 3. §3 WTL ve büyük tx kanıtı
 
