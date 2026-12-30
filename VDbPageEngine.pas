@@ -750,7 +750,19 @@ begin
     tasiyabiliyor, ViewLsn < HeaderLsn kontrolu bunu her zaman
     yakalamiyor). Tam tazeleme bu yuzden ZORUNLU kalir; maliyeti ve yan
     etkisi (FHeap.Open) performans/ayri ariza olarak izlenir. }
-  needFull := True;
+  { SKILL33: tam tazeleme yalniz WAL'in budadigi/onbellek tabaninin
+    kapsamadigi durumda zorunludur:
+      * AS OF (FRecoverLimit > 0) -> tam;
+      * ViewLsn < HeaderLsn -> veri dosyasindaki checkpoint bu oturumun
+        gorunumunun otesinde; WAL'de o aralik yok -> tam;
+      * ViewLsn = 0 -> gorunum hic kurulmamis -> tam.
+    Diger durumda onbellek ViewLsn'e kadar tutarlidir ve WAL govdesi
+    ViewLsn'den sonraki tum commit'leri icerir (Truncate yalniz
+    CheckpointLSN'e kadar olan kayitlari siler ve bu durumda
+    HeaderLsn = CheckpointLSN > ViewLsn olur). Artimsal yol guvenlidir;
+    FScanPos yalniz commit sinirina ilerler (VDbPageWal.Recover). }
+  needFull := (FRecoverLimit > 0) or (FStore.ViewLsn = 0) or
+    (FStore.ViewLsn < FWal.HeaderLsn);
 
   if needFull then
   begin
@@ -889,7 +901,8 @@ begin
     SetWalStats(st);
     if st.Commits > 0 then
     begin
-      FStore.SetLSN(FWal.WrittenLsn);
+      if st.AppliedLsn > FStore.LSN then
+        FStore.SetLSN(st.AppliedLsn);
       { SKILL9 (Fix 9i): gorunum yalnizca GERCEKTEN uygulanan commit'lerin
         en buyugune esitlenir (AppliedLsn). WrittenLsn commit kaydi
         okunmamis cerceveleri de kapsayabilir; gorunumu onlarin otesine
@@ -902,13 +915,26 @@ begin
       bagimsiz). Yalnizca gercekten uygulanan cerceve varsa gerekir. }
     if (FHeap <> nil) and (st.Frames > 0) then
     begin
-      if FInTxn or (FPendingCount > 0) then
+      if FInTxn then
         raise EVdbPageEngine.Create(
           'baska bir surec commit etti; acik islem varken onbellek ' +
           'tazelenemez (islem kilidi tutulmamis)');
+      if FPendingCount > 0 then
+        InstallPending(True);
       FHeap.ReindexPages(FWal.AppliedPages);
     end;
   end;
+  { Tam yoldaki taban senkronizasyonu (SKILL9 Fix 9m): checkpoint budamasi
+    basligi one tasimis olabilir; gorunum/durabil taban asla geride kalmaz. }
+  if FStore.LSN < FWal.HeaderLsn then
+    FStore.SetLSN(FWal.HeaderLsn);
+  if FStore.DurableLsn > FStore.LSN then
+    FStore.SetLSN(FStore.DurableLsn);
+  if FStore.ViewLsn < FStore.LSN then
+    FStore.SetViewLsn(FStore.LSN);
+  NextDataStamp;
+  if Assigned(FOnFullRefresh) then
+    FOnFullRefresh(FOnFullRefreshUser);
 end;
 
 procedure TVdbPageEngine.Open(ACreate: Boolean; AReadOnly: Boolean;

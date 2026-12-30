@@ -1607,7 +1607,8 @@ function TVdbPageWal.Recover(Apply: TVdbWalApplyProc;
   out Stats: TVdbWalStats; MaxCommits: Integer; MinLSN: LongWord;
   AIncremental: Boolean): Boolean;
 var
-  startPos, goodPos: Int64;
+  startPos, goodPos, safePos: Int64;
+  isCommit, boundary: Boolean;
   scanEnd: Int64;
   fileSize: Int64;
   remaining: Int64;
@@ -1698,6 +1699,11 @@ begin
      (FScanHdrLsn = hdrLsn) and (FScanPos <= fileSize) then
     startPos := FScanPos;
   goodPos := startPos;
+  { SKILL33: artimsal tarama imleci YALNIZ commit sinirina kadar ilerler.
+    Commit kaydi henuz yazilmamis cercevelerin otesine ilerlemek, sonraki
+    taramada o cerceveleri atlayip commit kaydini gorup 0 cerceve
+    uygulamaya (sessiz veri kaybi) yol aciyordu. }
+  safePos := startPos;
   Stats.Bytes := fileSize - startPos;
   FStream.Position := startPos;
   { SKILL22 (P3): `THandleStream.Size` ozeligi HER okumada
@@ -1717,6 +1723,8 @@ begin
     SetLength(buf, 131072);
   while remaining > 0 do
   begin
+    isCommit := False;
+    boundary := False;
     if remaining < VDB_WAL_REC_HDR then
     begin
       Stats.TornTail := True;
@@ -1774,6 +1782,7 @@ begin
         Dec(remaining, Int64(payLen));
       end;
       goodPos := scanEnd - remaining;
+      safePos := goodPos;
       Continue;
     end;
     calc := WalCrc(hdr[0], 16, hdr[0], 0);
@@ -1849,6 +1858,7 @@ begin
     end
     else
     begin
+      isCommit := True;
       { Commit: bekleyenleri onaylanmis kumeye tasi. Ilk commit'te (tipik
         tek-commit'li WAL) bekleyen dizi/hash dogrudan devralinir; her sayfa
         icin 4 KB kopya + hash yeniden ekleme yapilmaz. Sonraki commit'lerde
@@ -1891,6 +1901,7 @@ begin
         { C-15: kesilmeden once konumu kaydet; aksi halde sonraki artimsal
           tarama ayni commit kaydini yeniden okur. }
         goodPos := scanEnd - remaining;
+        safePos := goodPos;
         Break;
       end;
     end;
@@ -1903,6 +1914,8 @@ begin
       Dec(remaining, Int64(payLen));
     end;
     goodPos := scanEnd - remaining;
+    if isCommit then
+      safePos := goodPos;
   end;
 
   { Commit'siz kuyruk atilir. Meta sayfa (0) EN SON uygulanir: once veri
@@ -1931,7 +1944,7 @@ begin
   if appliedMaxLsn > FWrittenLsn then
     FWrittenLsn := appliedMaxLsn;
   Stats.AppliedLsn := appliedMaxLsn;
-  FScanPos := goodPos;
+  FScanPos := safePos;
   FScanHdrLsn := hdrLsn;
   { v3.35: kurtarma govdeyi bastan sona (veya artimsal olarak) taradi;
     kuyruk konumu da buradan ogrenilir. Yalniz ileri: bozuk kuyrukta
