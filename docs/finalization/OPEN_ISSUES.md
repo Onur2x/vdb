@@ -1458,3 +1458,102 @@ sonuç değil, ölçüm fotoğrafıdır.
 - Ölçüm yalnız Windows FPC 3.2.4 i386 içindir; WSL/Win64 performans ölçümü
   YAPILMADI. 10M tam benchmark, 6h/24h soak, gerçek PostgreSQL ve 1M subquery/upsert
   hâlâ NOT-RUN/açık.
+
+
+---
+
+# SKILL32 — Açık Konular ve Nihai Karar (2026-12-30)
+
+> **Güncel kaynak tabanı:** `67df999fbc16a0976bce7062d16810903bf16af1` (`main`) + SKILL32 çalışma ağacı
+> değişiklikleri (commit/push bu raporun kapsamında yapılmadı). Önceki **Reviewed HEAD**
+> `239e471e2e75e6b96c55e2f7e01e7ded1a3a790f` ve SKILL31 `c069b0a` kayıtları yukarıda tarihsel
+> olarak korunmuştur; bu bölümdeki ölçümler önceki commit'lerin sonucu olarak sunulmamıştır.
+
+## Güncel kanıt özeti (PASS/FAIL/SKIP/NOT-RUN)
+
+| Alan | Win i386 | WSL x86_64 | Windows x64 |
+|---|---|---|---|
+| SKILL31 15 kapı | PASS 15/15 (`build\s32\gates_final\15\final\summary.txt`) | PASS 15/15 (`build\s32\gates_wsl\15_final.log`) | **NOT-RUN** |
+| s2extra 7 kapı | PASS 7/7 (`build\s32\gates_final\s2\final\summary.txt`) | PASS 7/7 (`build\s32\gates_wsl\s2_final.log`) | **NOT-RUN** |
+| gates31 10 kapı | PASS 10/10 (`build\s32\gates_final\31\final\summary.txt`) | PASS 10/10 (`build\s32\gates_wsl\31_final.log`) | **NOT-RUN** |
+| WTL WAL limit/crash/OOM | PASS 29/29 (`build\s32\wtl_win\run4.log`) | PASS 29/29 (`build\s32\wtl_wsl2\run.log`) | **NOT-RUN** |
+| §1 group-commit 12 hücre | PASS 12/12 (`build\s32\final6\matrix\matrix_win.txt`) | PASS 4/12; kalan 8 **NOT-RUN** | **NOT-RUN** |
+| §6 s30 çok-yazarlı autocommit | PASS 6/6 (`build\s32\gc_multi_win\results.log`) | PASS 6/6 (`build\s32\gc_multi_wsl\results.log`) | **NOT-RUN** |
+| §3 ölçek (s30_scale64) | 1M PASS; 5M/10M OOM rc=217 | 1M PASS; 5M defaultcap ecLimit; 10M chunk1M PASS; 10M single/del10m 256MB cap; kısmi | **NOT-RUN** |
+| §2 bellek profili | 8 PASS + 1 OOM (2M) | 11 PASS + 1 ecLimit (5M tek tx) | **NOT-RUN** |
+| §4/§5 resmi benchmark | Karma; hedef aşanlar FAIL | Karma; DELETE/PK-only/autocommit 10K hedefleri aşıldı, 5M/10M ve autocommit 100K NOT-RUN (`build\s32\bench_wsl_runs\chain.log`) | **NOT-RUN** |
+
+- Ayrıntı ve SHA'lar: `SKILL31_SOURCE_AUDIT.md`, `SKILL31_TEST_MATRIX.md`, `SKILL31_PERFORMANCE_REPORT.md`,
+  `SKILL31_MULTI_SESSION_REPORT.md`, `SKILL31_INDEX_LIFECYCLE_REPORT.md` SKILL32 bölümleri.
+- Kanıt dosyaları: `build\s32\bench\bench_summary.txt`, `build\s32\scale_wsl\results.log`,
+  `build\s32\scale_win2\`, `build\s32\mem\win_summary.txt`, `build\s32\memwsl\wsl_summary.txt`,
+  `build\s32\gates_final\`, `build\s32\gates_wsl\`, `build\s32\gc_multi_win\results.log`,
+  `build\s32\gc_multi_wsl\results.log`, `build\s32\final6\matrix\matrix_win.txt`,
+  `build\s32\gcwsl_final6\matrix\matrix_wsl.txt`, `build\s32\sha256_final.json`.
+
+## §8 VerifyEx kapsamı ve sınırları (özet)
+
+- VerifyEx yalnız yapısal bütünlük kontrol eder: freelist zinciri, sayfa magic/CRC (CRC yalnız `vmFull`),
+  sayfa numarası/tipi, heap hücre başlığı/anahtar tekilliği/tasma zinciri toplam baytı/sahipsiz tasma yok,
+  `keys = Heap.Count`, sonunda `Checkpoint(True)` (dry-run'da atlanır). `vmWal` yalnız WAL başlık/CRC
+  incelemesi yapar; torn tail bozulma sayılmaz. `vmQuick` heap hücre yürüyüşü yapmaz.
+- Kapsamadığı: mantıksal COUNT/SUM/satır değerleri, ikincil indeks içeriği, SQL görünümü, UNIQUE/CHECK/benzersizlik
+  kısıtları, atlanan `PageGetCell` slotları; final5'te 3 kayıt kaybında PASS vermişti.
+- Bu nedenle her crash/concurrency testinde kalıcı bağımsız oracle'lar kullanılır: COUNT/SUM/SUMSEQ/MIN/MAX/checksum/probe,
+  ikincil indeks sonuçlarının heap ile karşılaştırılması, PK ve UNIQUE kısıtlarının ayrı testi, checkpoint+reopen sonrası
+  aynı doğrulamalar (`tests/s31_group_commit`, `tests/s32_wal_tx_limit`).
+
+## SKILL32 §10 — Nihai kararlar
+
+1. **Crash recovery ve durability güvenilir mi? → Koşullu; tam güvenilir değil.**
+   - Kanıt: WTL 29/29 PASS Win+WSL (`COMMIT_PRE_SYNC` crash sonrası işlem yok ya da tam, `COMMIT_POST_SYNC`
+     crash sonrası durabil satır korunur, `CP_BEFORE_FLUSH` checkpoint crash sonrası commit korunur,
+     `ecLimit` ret sonrası hayalet/yarım commit yok, OOM enjeksiyonu rollback + canlı oracle + WAL tamponu 0,
+     reopen COUNT/SUM + VerifyEx); Win+WSL gates15 `wal_crash`/`wal_recovery`/`s29_faults`/`oom` PASS.
+   - Sınır: geçmişte final5 W=32/T=1000'de 31 satır kaybı (VerifyEx PASS verdi; `FWrittenBytes` düzeltmesi
+     sonrası final6 Win 12/12 ve WSL W=1/2 PASS), SKILL31 W=8/T=10000 ön-fix 3 kayıt kaybı (post-fix PASS);
+     WSL yüksek hücreler NOT-RUN; yalnız süreç ölümü simülasyonu (gerçek güç kesintisi testi yok).
+2. **Çoklu oturum güvenilir mi? → Kısmen doğrulandı; üretim için yeterli kanıt yok.**
+   - Kanıt: Win 15+7+10 kapı PASS; Win 12/12 bağımsız bağlantılı matris PASS (`failed=0`, `dup_false_success=0`,
+     tüm oracle'lar); WSL 4/12 PASS, kalan 8 hücre NOT-RUN; yapılan düzeltmeler (`Flush(False,True)`, rezervasyon
+     sahibi, `RunBackgroundCheckpoint` kilit sırası, threadvar) sonrası Win matrisi temiz.
+3. **Büyük transaction desteği yeterli mi? → Hayır; Design B limitleriyle sınırlı.**
+   - Design B: 64 MB WAL/tx (`VDB_WAL_MAX_BYTES`), commit öncesi `ecLimit` ret
+     (`WAL boyu siniri asildi (175296324 bayt > 67108864 bayt)`), temiz rollback, önceki commit'ler korunur,
+     otomatik bölme yok; ayrıca 256 MB WAL tampon sert tavanı (`WAL tampon siniri asildi (268437308 > 268435456)`).
+   - Kanıt: WTL 29/29; WSL `pk5m_defaultcap` rc=217, `pk10m_nowal_single`/`del10m_nowal` rc=217, `nowalcap`
+     `pk5m_nowal_single` PASS, `pk10m_nowal_chunk1m`/`upd10m_idx_nowal_chunk1m` PASS; Win 2M pkonly OOM.
+4. **32-bit bellek sınırı nedir? → Tek tx ~1M satır / ~350 MB tepe; 2M'de OOM.**
+   - Kanıt: Win i386 1M pkonly peak RSS 352.7 MB (heap 138.8 MB, WAL buf 33.46 MB, index 37.75 MB) PASS;
+     2M tek tx `rc=217 EOutOfMemory`; 5M/10M benchmark OOM (`0/30`). Hesaplanan zorunlu ihtiyaç: heap ~139 MB +
+     WAL 33.5 MB + checkpoint geçici ~67 MB.
+5. **64-bit bellek sınırı nedir? → 1M 356 MB; 5M chunk=500k 836 MB; update 1M 1076 MB; 10M update 4.13 GB; 10M rollback ~6 GB.**
+   - Kanıt: WSL `s32_mem_profile` (peak RSS: 356.0 MB, 835.8 MB, 1076.4 MB; 5M single default `ecLimit`);
+     WSL `s30_scale64` `upd10m_idx_nowal_chunk1m` RSS 4,128,012 KB, `pk10m_nowal_chunk1m` 1,483,136 KB;
+     SKILL31 10M delete_rollback ~6.07 GB; 10M tek tx 256 MB tampon tavanı.
+6. **PK-only INSERT hedefi karşılandı mı? → Hayır.**
+   - Win 1M p50 1.273× (OK), **p95 1.649× (>1.5 FAIL)**, p99 1.325× (OK); 5M/10M OOM; chunk1m 100K/500K/1M
+     hedef içi (1.220–1.447×); WSL resmi Profil A 1M tek tx p50/p95/p99 1.714/1.720/1.864× → **FAIL**
+     (p50/p95 > 1.5); chunk1m 1M 1.708/1.676/1.723× → **FAIL** (p50/p95); 5M/10M NOT-RUN.
+   - Darboğaz (Win 1M): WAL/checkpoint/commit baskın; WSL'de 9p/disk gecikmesi (1M commit 2.24 s,
+     checkpoint 1.50 s, reopen 1.52 s, verify 1.61 s; chunk'lı commit 0.19 s).
+7. **DELETE hedefleri karşılandı mı? → Hayır (Win i386 resmi 30+5).**
+   - `point_delete_tx` p50 1.266× (>1.25); `range_delete_500` p95 1.735×, p99 3.191×; `range_delete_10k`
+     p50 1.586×, p95 1.703×; `range_delete_idx_500` p50 1.652×; `point_delete`, `range_delete_100k`,
+     `range_delete_idx_10k/100k` hedef içi. WSL: `point_delete` p50/p95/p99 1.562/1.528/1.568× FAIL,
+     `point_delete_tx` 1.051/1.191/0.782× PASS, `range_delete_500` 1.451/1.348/1.264× PASS,
+     `range_delete_10k` 1.908/1.713/1.973× FAIL, `range_delete_100k` 2.024/2.081/2.042× FAIL,
+     `range_delete_idx_500` 2.617/2.755/2.937× FAIL, `range_delete_idx_10k` 1.041/1.021/1.024× PASS,
+     `range_delete_idx_100k` 0.473/0.479/0.470× PASS (WSL SQLite 3.37.2; Win 3.50.4).
+8. **Autocommit hedefi karşılandı mı? → Win i386'da Evet; WSL'de Hayır (10K p50 1.653× FAIL, 100K NOT-RUN); çok-yazarlı grup commit Win/WSL PASS.**
+   - Win 10K p50 1.055×, 100K p50 1.067× (≤1.1×), COUNT/SUM/checksum eşit; tek yazar `fsync/tx=1.0`,
+     `avg_group=1.0` (yapay gruplama yok); s30 çok-yazarlı Win/WSL 6/6 PASS (W=32 Win 19550 tx/s, WSL 2457 tx/s).
+9. **Windows x64 doğrulaması tamamlandı mı? → Hayır, NOT-RUN.**
+   - FPC 3.2.4 `x86_64-win64` bu ortamda yok; 15+7+10 kapı, 12 hücre, 1M/5M/10M, crash/checkpoint/index/OOM/WAL
+     testleri Windows x64'te NOT-RUN. WSL x86_64 sonuçları Windows x64 sonucu olarak kullanılmadı.
+10. **VDB V3 production-ready mi? → Hayır.**
+    - Gerekçe: Windows x64 doğrulaması yok; WSL group-commit matrisi 4/12 (8 NOT-RUN); DELETE ve 1M PK-only
+      p95 hedefleri aşıldı; 32-bit 2M OOM, 5M/10M tek tx WAL limiti/tampon tavanı, 64-bit 10M RSS ~4–6 GB;
+      geçmiş veri kaybı olayları (final5 31 satır; SKILL31 W=8/T=10000 3 kayıt) ve yalnız süreç ölümü
+      simülasyonu; tüm bunlar bir arada değerlendirildiğinde veri bütünlüğü, recovery, çoklu oturum ve performans
+      hedefleri ayrı ayrı kanıtlanmamıştır.

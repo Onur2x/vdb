@@ -101,3 +101,106 @@ Bu raporun hazırlandığı HEAD'den (`c069b0a`) sonra çalışma ağacında ekl
 - WSL group-commit matrisinde W=8/T=10000 ön-fix FAIL; diğer yüksek hücreler (W=8/T=1000, W=16/32 × 1K/10K) tamamlanmadı/NOT-RUN. Tamamlanmayan hücreler PASS sayılmaz.
 - `VDB_V3_SKILL31.md` ve untracked kök raporlar commit edilmemiştir; `VDbExecutor.pas` yalnızca önceden var olan CRLF farkı nedeniyle stage edilmemiştir.
 - §7 bellek/10M ölçümleri, §8 binary SHA kaydı ve WSL group-commit matrisi tamamlanma durumu `SKILL31_TEST_MATRIX.md` ve `SKILL31_PERFORMANCE_REPORT.md` içinde güncel kanıtlarla belirtilmiştir.
+
+
+---
+
+# SKILL32 — Kaynak ve Kanıt Denetimi (2026-12-30)
+
+> Bu bölüm `VDB_V3_SKILL32.md` turunun kaynak/kanıt kaydıdır. Yukarıdaki
+> `c069b0a` / SKILL31 bölümleri tarihsel kayıt olarak korunmuştur.
+
+## Kaynak HEAD
+
+- Çalışma ağacı tabanı: `67df999fbc16a0976bce7062d16810903bf16af1` (`main`).
+- SKILL32 çalışma ağacı değişiklikleri (bu turda commit/push yapılmadı):
+  - `VDbPageWal.pas`: `TVdbPageWal.Commit` içinde `Inc(FWrittenBytes, off)` yerine `FWrittenBytes := startPos + off;` (kısmi commit/append sonrası yazılan bayt sayacı düzeltmesi).
+  - `VDbTable.pas`: `CheckConstraints` UNIQUE dallarında `mapReady`/`hasUniq` ayrımı ve bileşik UNIQUE map kurulumu; `ScanRowsPartEx` korumaları; `VdbIntToStrTo` süreç-global `LastIntVal/LastIntStr` önbelleği `threadvar` yapıldı (W=32 AV kök nedeni).
+  - `VDbSync.pas`: `GLockCs/GOpenCs/GStoreCs` eager initialization/finalization.
+  - `tests/s30_scale64/s30_scale64.lpr`: `FileBytes` açık WAL dosyasında `FileMode := fmShareDenyNone`.
+  - `tests/s31_group_commit/s31_group_commit.lpr`: bağımsız SQL oracle'ları (COUNT/SUM/SUMSEQ/MIN/MAX/checksum/probe/secondary-index/reopen/VerifyEx), `DBG_AV` bloğu kaldırıldı.
+  - Yeni testler: `tests/s32_wal_tx_limit/s32_wal_tx_limit.lpr` (WTL1–12, 13–18, 22–31; 29 test), `tests/s32_mem_profile/s32_mem_profile.lpr` (§2 bellek profili).
+- `VDbExecutor.pas` yalnız önceden var olan CRLF farkı nedeniyle değişik görünür; SKILL32'de düzenlenmedi ve stage edilmedi.
+- `VDbPageEngine.pas`, `VDbPageHeap.pas`, `VDbPageStore.pas`, `VDbBackendV3.pas` SKILL32'de değiştirilmedi (SHA'lar aşağıda).
+
+## Ortam ve derleyiciler
+
+| Ortam | Derleyici | Amaç | Durum |
+|---|---|---|---|
+| Windows 11 (AMD Ryzen 7 7730U, 16 CPU) | FPC 3.2.4-rc1 `i386-win32` (`C:\lazarus\fpc\3.2.4\bin\i386-win32\fpc.exe`) | Win i386 tüm test/benchmark | PASS/FAIL aşağıda |
+| WSL x86_64 Linux | FPC 3.2.4 `x86_64-linux` | WSL x86_64 test/benchmark | PASS/FAIL aşağıda |
+| Windows x64 | FPC `x86_64-win64` yok | §7 doğrulaması | **NOT-RUN** |
+
+- SQLite: Python 3.14.0 stdlib `sqlite3` sürüm **3.50.4**.
+- Profil A: VDB `DurableOnFlush=1` ↔ SQLite `journal_mode=WAL` + `synchronous=FULL`; Profile B / durability-off kullanılmadı.
+- Profiller ayrı raporlanır; Win i386 ve WSL x86_64 sonuçları karıştırılmadı.
+
+## Binary SHA256
+
+| Binary | SHA256 | Bayt |
+|---|---|---:|
+| `build\s32\bench\bin\write_gates.exe` (Win i386 resmi benchmark) | `141a45846eced13691c4225820045de9d9046e8654284ea6f449e9eeab45946d` | 24140472 |
+| `build\s32\final6\bin\s31_group_commit.exe` (Win i386 matris) | `6255d37e27436a6b8d69b11017f37f20c774be62eb0c466133308ce128ac09b4` | 23931239 |
+| `build\s32\gcwsl_final6\bin\s31_group_commit` (WSL x86_64 matris) | `0e28c3abb1724817b2ae4ad59cebac0fecb7302a5ea0649f54635fba9cf26e5a` | 37013744 |
+| `build\s32\bench_wsl\bin\write_gates` (WSL x86_64 resmi benchmark) | `d0d4f528a12fb0ddd32eb6cd0cd3ef9fd4cf87e599f6acdba67a74622563340e` | 37073408 |
+| `build\s32\wtl_win\bin4\s32_wal_tx_limit.exe` (Win WTL) | `0ebdae89f7839e7f88fde1adcd9b95323c43eb57e60753b70ea3d5b62c61b16f` | 23768971 |
+| `build\s32\wtl_wsl2\bin\s32_wal_tx_limit` (WSL WTL) | `72d1ad84af1fd470fb0121b8a9d8d653eb220e92be6b84c6dc05fa0d74d9cef9` | 37059064 |
+| `build\s32\scale_win2\bin\s30_scale64.exe` (Win olcek) | `31f24cdeb55c5bfaa5f8b1e310d692273b22fb8506d3dc2f53e3bcc2fe829c57` | 24135512 |
+| `build\s32\scale_wsl\bin\s30_scale64` (WSL olcek) | `194f433533130be85ac5cb8a52ff480b14810459a2e61d9a302fa273d87e5cd3` | 37066536 |
+| `build\s32\gc_multi_wsl\bin\s30_group_commit` (WSL §6) | `ec6c7688d25e908dca99fc36eb8293da960e11456bddaee512aa210d263eccef` | 13924592 |
+
+## Kaynak SHA256 (güncel çalışma ağacı)
+
+| Dosya | SHA256 |
+|---|---|
+| `tests\bench_scale\write_gates.lpr` | `44e2799178fd6c21762195ca1f1d89b850439a9b19661a8029813475afa18b14` |
+| `tests\bench_scale\write_gates.py` | `365c5a3d202d473f0f2e98ddd59d097031afaee4a2c1e64978a26011f68d0c51` |
+| `tests\s31_group_commit\s31_group_commit.lpr` | `3e6cd37923b29c8c67c604c25e30c734dd7bc679a5690d49acd0d3a19e94cc3d` |
+| `tests\s32_wal_tx_limit\s32_wal_tx_limit.lpr` | `1735a289b8a483578197f48531b1acfc8fc70abb6d9303f81660d3c296d92e77` |
+| `tests\s32_mem_profile\s32_mem_profile.lpr` | `1f5f03d59e35071b27638d3dd46932fb8800b862bdf82ba5aa5fa874abb50a73` |
+| `tests\s30_scale64\s30_scale64.lpr` | `3c15eb8c94b4848604f1e0a399d8c85676612b869e941068bd1026735e741def` |
+| `tests\s30_group_commit\s30_group_commit.lpr` | `5c9efec3f9fd63796734673bd819bb805527a239567b27ef0cada0f02a405f5e` |
+| `VDbPageEngine.pas` | `54e593bcaaaf485f29eaa4c97092134c185c7fbea74992d8630ef71961ab99e0` |
+| `VDbPageWal.pas` | `be8d77da19739f2fd579f98aa373f6db90e9889f18a725550094f62403a7cea5` |
+| `VDbPageHeap.pas` | `39839e9a021326340fbe7015619aee28cabd8ab5562722207895720600c902d0` |
+| `VDbPageStore.pas` | `1925df37fdc47f7640c347b2686a1f1fc7cf6f4638bd78e4f747cca52366a579` |
+| `VDbBackendV3.pas` | `bc7f548635129505c332ad4fb75c70a76b893ef180090965ddbbf49ae046d77b` |
+| `VDbTable.pas` | `1ffc47a210bad173326214b417ef28aa09574192a24a8e341d955ece6107adcb` |
+| `VDbSync.pas` | `93d03e276e4f7210e05b05e4a91ec696eae13659ef69d5da77c179013912cc50` |
+| `VDB_V3_SKILL32.md` | `ccf289644a243c4317ec34e35be47016791a5747bc8c5dcd5008740fefa12bb5` |
+
+## §3 WAL limit / Design B kararı
+
+- Mevcut `TVdbPageEngine.DoCommit` (`VDbPageEngine.pas` 2093–2107): tüm `TxnPages` + pending + meta çerçeveleri `FWal` tamponuna eklendikten sonra `FWalMaxBytes > 0` ise `walNeed := FWal.Bytes; if walNeed > FWalMaxBytes then raise EVDbException.CreateFmt(ecLimit, 'WAL boyu siniri asildi (%d bayt > %d bayt)', [walNeed, FWalMaxBytes]);`. Commit kaydı yazılmaz; temizlik `RecoverAfterDurabilityFailure` ile yapılır; önceki onaylı commit'ler korunur. Varsayılan `VDB_WAL_MAX_BYTES = 64*1024*1024` (64 MB); `WalMaxBytes := 0` kapatır. Otomatik parçalama yoktur.
+- Ayrıca `TVdbPageWal.AppendBuffer` içindeki sert tampon tavanı (`VdbWalDebugCommitBufMax` veya `VDB_WAL_BUF_MAX`, varsayılan 256 MB) aşılırsa `ecLimit` `WAL tampon siniri asildi (%d bayt > %d bayt)` üretir.
+- **Karar: Design B** (belgelenmiş max WAL/tx sınırı; commit öncesi net `ecLimit` ret; temiz rollback; önceki commit'ler korunur; otomatik bölme yok). Design A (güvenli segmentli büyük tx) bu turda uygulanmadı; riski yüksek ve kapsam dışı.
+- Kanıt (WTL, `tests/s32_wal_tx_limit`, 29 PASS / 0 FAIL):
+  - Win i386: `build\s32\wtl_win\bin4\s32_wal_tx_limit.exe` → `build\s32\wtl_win\run4.log` `SONUC: 29 PASS, 0 FAIL`.
+  - WSL x86_64: `build\s32\wtl_wsl2\bin\s32_wal_tx_limit` → `build\s32\wtl_wsl2\run.log` `SONUC: 29 PASS, 0 FAIL`.
+  - Kapsam: WTL1–12 sınır altı/üstü indeksli INSERT/DELETE/UPDATE, `ecLimit` ret, hayalet satır yok, WAL tamponu temiz, sınır kaldırılınca commit, checkpoint, reopen oracle+VerifyEx; WTL13–18 `COMMIT_PRE_SYNC` crash (yok ya da tam + VerifyEx) ve `COMMIT_POST_SYNC` crash (durabil satır korunur); WTL22–24 checkpoint `CP_BEFORE_FLUSH` crash sonrası commit korunur + VerifyEx; WTL25–26 WAL tampon limit aşımı ret + hayalet yok + rollback; WTL27–29 commit sırasında `MMInjectFault(4096, skip)` OOM enjeksiyonu (skip=0 vurdu) → rollback + canlı COUNT/SUM tutarlı + WAL tamponu 0; WTL30–31 reopen COUNT/SUM + VerifyEx.
+- Büyük tx ölçek kanıtı (`tests/s30_scale64`, `nowalcap` WAL boyu limitini kapatır; WAL tampon sert tavanı 256 MB kalır):
+  - Win i386 (`build\s32\scale_win2`): 1M pkonly/idx/update/delete/delete_rollback PASS; 5M/10M tek tx OOM (`EOutOfMemory` rc=217, önceki turdan).
+  - WSL x86_64 (`build\s32\scale_wsl\results.log`): pk1m/idx1m/upd1m_idx/del1m/delrb1m PASS; `pk5m_defaultcap` `ecLimit WAL boyu siniri asildi (175296324 > 67108864)` rc=217; `pk5m_nowal_single` PASS (RSS 1,973,352 KB); `pk5m_nowal_chunk1m` PASS; `pk10m_nowal_chunk1m` PASS (RSS 1,483,136 KB); `pk10m_nowal_single` `ecLimit WAL tampon siniri asildi (268437308 > 268435456)` rc=217; `upd10m_idx_nowal_chunk1m` PASS (RSS 4,128,012 KB); `del10m_nowal` tek tx `ecLimit WAL tampon siniri asildi (268437308 > 268435456)` rc=217.
+- Sonuç: 64 MB WAL/tx sınırı 5M PK-only'yi (175 MB) ve 10M PK-only/indeksli işlemleri (268 MB) reddeder; `WalMaxBytes:=0` ile 5M tek tx ve 10M chunk=1M çalışır, ancak 10M tek tx 256 MB tampon tavanına takılır ve 32-bit'te 2M civarı OOM görülür.
+
+## §2 Bellek profili özeti (gerçek ölçüm)
+
+Yaklaşım: `tests/s32_mem_profile` (PageStore/PageEngine/PageHeap/Page/WAL/dirty/indeks/heap/RSS/checkpoint/reopen/VerifyEx/oracle; Windows `GetProcessMemoryInfo`, Linux `VmRSS/VmHWM`), Win `build\s32\mem\win_summary.txt`, WSL `build\s32\memwsl\wsl_summary.txt`.
+
+| Ölçüm | Win i386 (peak RSS) | WSL x86_64 (peak RSS) |
+|---|---:|---:|
+| pkonly 1M tek tx | 352.7 MB (post-op 285.4; heap 138.8; WAL buf 33.46; index 37.75; dirty 512; cp 86 ms; reopen 231 ms; verify 295 ms; oracle 262 ms; commit 252 ms; elapsed 1.21 s; DB 33.29 MB) | 356.0 MB (post-op 288.8; heap 143.4; WAL buf 33.46; index 37.75; dirty 512; cp 1.50 s; reopen 1.52 s; verify 1.61 s; oracle 2.49 s; commit 2.24 s; elapsed 5.40 s; DB 33.29 MB) |
+| pkonly 1M chunk=100k | 198.7 MB (heap 115; WAL buf 33.54; cp 83 ms) | 209.2 MB (heap 116.0; WAL buf 33.5; cp 1.49 s) |
+| idx_insert 500k tek tx | 303.9 MB (heap 79.1; WAL buf 24.38; index 18.87; DB 24.24 MB) | 354.9 MB (heap 62.6; WAL buf 24.38; index 18.87) |
+| idx_insert 500k chunk=100k | 216.8 MB (heap 71) | 191.2 MB |
+| update_all 200k tek tx | 207.5 MB (heap 47.3; WAL buf 4096; commit 1179 ms) | 241.7 MB (heap 52.3; WAL buf 9.66; commit 1.73 s) |
+| update_all 200k chunk=50k | 145.4 MB (heap 125 post; WAL buf 9.68) | 175.4 MB |
+| delete_range 200k/100k | 140.8 MB (heap 31.7; WAL buf 4.87; keys 100001) | 151.8 MB (heap 32.6; WAL buf 4.87) |
+| delete_rollback 200k/100k | 142.8 MB (heap 31.6; keys 200001 korundu; PASS) | 166.9 MB (heap 42.4; keys 200001; PASS) |
+| pkonly 2M (Win) / 5M tek tx (WSL) | rc=217 `EOutOfMemory` | rc=217 `ecLimit WAL boyu siniri asildi (175296324 > 67108864)` |
+| pkonly 5M chunk=500k | — | 835.8 MB (post 735.1; heap 468.5; index 151.0; keys 5M; reopen RSS 282.4; reopen 8.76 s; verify 8.32 s; oracle 13.9 s; DB 174.4 MB) |
+| update_all 1M chunk=1M | — | 1076.4 MB (pre 505.5; post 746.7; heap 201.3; reopen RSS 432.5; commit 11.57 s) |
+| delete_rollback 1M/1M | — | 746.9 MB (pre 505.5; heap 197.3; keys 1M korundu; PASS) |
+
+- Zorunlu bellek hesabı (1M pkonly tek tx): heap used ~139–143 MB (anahtar dizini 37.75 MB: 32 MB dir + 4 MB Bloom + kapasite; satır/dizin yapıları) + WAL tamponu 33.46 MB (WAL = 33.29 MB) + checkpoint sırasında ~67 MB geçici tepe (FOutBuf/WAL/InstallPending) → tepe RSS ~353–356 MB. Win 2M tek tx 32-bit adres alanında `EOutOfMemory`; 32-bit pratik sınır ~1M–2M satır (tam tx) olarak gözlenir.
+- Gereksiz kopya azaltma: kod incelemesinde (`FOutBuf` commit sonrası >4 MB ise bırakılıyor; `TxnPages` yalnız değişen sayfalar; `BatchPutWithOld` eski satır kopyası WAL/undo için gerekli; checkpoint `InstallPending` geçici kopyaları gerekli) düşük riskli, kanıtlı bir kopya azaltma bulunamadı; bu turda bellek kodu değiştirilmedi. Açık: WSL 5M chunk=500k 836 MB, update_all 1M 1076 MB, 10M update 4.13 GB — bellek tavanı ciddi risk.

@@ -123,3 +123,98 @@ WSL x86_64 (`build/s31/s9/wsl/matrix_wsl.txt` + `matrix_wsl_rest.txt`, ön-fix):
 
 - `build/s31/s9` dizini bir dönem dışarıdan silindiği için post-fix W=8 koşusunun ilk denemesi/logu kullanılamadı ve test yeniden derlenip çalıştırıldı; bu matriste yalnız mevcut loglara dayanılır.
 - `build/` ve kök untracked raporlar commit edilmez; bu belgedeki yollar çalışma ortamındaki kanıt dosyalarını gösterir.
+
+
+---
+
+# SKILL32 — Test Matrisi Güncellemesi (2026-12-30)
+
+> Yukarıdaki SKILL31 test matrisi tarihsel kayıt olarak korunmuştur. Bu bölüm
+> SKILL32'nin final kaynakla üretilen kanıtlarını PASS/FAIL/SKIP/NOT-RUN olarak ekler.
+> Güncel HEAD tabanı `67df999fbc16a0976bce7062d16810903bf16af1` (SKILL32 değişiklikleri
+> çalışma ağacında; commit/push bu raporun kapsamında yapılmadı).
+
+## 1. Kapı tabloları (final kaynak)
+
+### Windows i386 (FPC 3.2.4-rc1 i386-win32)
+
+| Set | Sonuç | Kanıt |
+|---|---|---|
+| SKILL31 15 kapı | **15/15 PASS** | `build\s32\gates_final\15\final\summary.txt` (skill25_dml 14.8s, wal_crash 2.0s, wal_recovery 1.8s, multi_writer 1.9s, stale_idx 1.6s, write_path 2.0s, index_rollback 3.0s, btree_integrity 1.9s, page_integrity 14.5s, sql_atomicity 2.9s, freelist 1.9s, dirty_refresh 2.2s, oom 2.6s, s29_scale 64.1s, s29_faults 2.7s) |
+| s2extra 7 kapı | **7/7 PASS** | `build\s32\gates_final\s2\final\summary.txt` (disk_index_integration 2.7s, disk_index_crash 3.9s, disk_index_scale 5.9s, bulk_insert 2.4s, multi_idx_cmp 2.7s, s31_multi_session 33.4s, s31_index_lifecycle 0.7s) |
+| gates31 10 kapı | **10/10 PASS** | `build\s32\gates_final\31\final\summary.txt` (s31_multi_session 23.8s, stale_idx 1.7s, s31_index_lifecycle 0.5s, s31_pkonly_insert 0.4s, s31_range_delete_boundaries 26.6s, s31_point_delete 4.8s, s31_group_commit 2.0s, s30_group_commit 1.5s, checkpoint_view_consistency 1.9s, disk_index_crash 2.4s) |
+| WTL WAL tx limit | **29 PASS / 0 FAIL** | `build\s32\wtl_win\run4.log` |
+| §1 group-commit 12 hücre | **12/12 PASS** | `build\s32\final6\matrix\matrix_win.txt` |
+| §6 s30 çok-yazarlı | **6/6 PASS** | `build\s32\gc_multi_win\results.log` |
+| Resmi Profil A benchmark | Karma (FAIL hedefler var) | `build\s32\bench\bench_summary.txt` |
+| §3 ölçek testleri (nowalcap) | 1M testleri PASS; 5M/10M tek tx OOM rc=217 | `build\s32\scale_win2\*.log` |
+
+### WSL x86_64 (FPC 3.2.4 x86_64-linux)
+
+| Set | Sonuç | Kanıt |
+|---|---|---|
+| SKILL31 15 kapı | PASS 15/15 (`build\s32\gates_wsl\15_final.log`) | `build\s32\gates_wsl\15_final.log` |
+| s2extra 7 kapı | PASS 7/7 (`build\s32\gates_wsl\s2_final.log`) | `build\s32\gates_wsl\s2_final.log` |
+| gates31 10 kapı | PASS 10/10 (`build\s32\gates_wsl\31_final.log`) | `build\s32\gates_wsl\31_final.log` |
+| WTL WAL tx limit | **29 PASS / 0 FAIL** | `build\s32\wtl_wsl2\run.log` |
+| §1 group-commit | 4/12 PASS; kalan 8 hücre **NOT-RUN** | `build\s32\gcwsl_final6\matrix\matrix_wsl.txt` |
+| §6 s30 çok-yazarlı | **6/6 PASS** | `build\s32\gc_multi_wsl\results.log` |
+| §3 ölçek testleri | Karma; başarısızlar WAL limiti/ring | `build\s32\scale_wsl\results.log` |
+| Resmi Profil A benchmark | Karma (FAIL hedefler var; 5M/10M ve autocommit 100K NOT-RUN) | `build\s32\bench_wsl_runs\{deletes,pkonly_small,pkonly_1m,chunk1m,autocommit10k}\out\write_gates_summary.csv` |
+
+### Windows x64
+
+**NOT-RUN** — FPC 3.2.4 `x86_64-win64` bu ortamda yok (`C:\lazarus\fpc\3.2.4\bin` altında yalnız i386-linux, i386-win32, x86_64-linux). WSL x86_64 sonuçları Windows x64 sayılmaz.
+
+## 2. §1 Group-commit matrisi (özet)
+
+- Win i386 12/12 PASS (W=1/2/4/8/16/32 × 1000/10000); her hücre `failed=0`, `dup_false_success=0`, 23/23 oracle PASS. W=32/T=10000 retries=69, 320000 ok, 603.8 tx/s. Ayrıntı `SKILL31_MULTI_SESSION_REPORT.md` SKILL32 bölümü.
+- WSL x86_64: W=1/2 × 1000/10000 PASS (4 hücre); W=4/8/16/32 × 1000/10000 **NOT-RUN** (tamamlanmadı).
+
+## 3. §3 WTL ve büyük tx kanıtı
+
+- WTL (Win + WSL 29/29 PASS): `ecLimit` ret (`WAL boyu siniri asildi` / `WAL tampon siniri asildi`), otomatik parçalama yok, hayalet/yarım commit yok, `COMMIT_PRE_SYNC` crash (yok ya da tam), `COMMIT_POST_SYNC` crash (durabil), `CP_BEFORE_FLUSH` checkpoint crash sonrası commit korunur, OOM enjeksiyonu (skip=0) rollback + canlı oracle + WAL tamponu 0, reopen COUNT/SUM + VerifyEx. `COMMIT_AFTER_LOG` testi kaldırıldı: crash noktası yalnız replikasyon `FLog` etkinken `LogFinish` içinde tetikleniyor; test çocuğunda FLog kapalı.
+- WSL x86_64 `s30_scale64` (`build\s32\scale_wsl\results.log`):
+  - PASS: pk1m_nowal (COUNT 1M, SUM 499999500000, DB 33.29 MB, RSS 347,944 KB, reopen 1.48 s, verify 1.56 s); idx1m_nowal (DB 48.63 MB, RSS 624,724 KB); upd1m_idx_nowal (RSS 1,051,036 KB); del1m_nowal (COUNT 0); delrb1m_nowal (COUNT 1M korundu); pk5m_nowal_single (WalMaxBytes=0; COUNT 5M, RSS 1,973,352 KB); pk5m_nowal_chunk1m (FSYNCS=5, RSS 893,316 KB); pk10m_nowal_chunk1m (COUNT 10M, DB 350.99 MB, RSS 1,483,136 KB, reopen 18.62 s, verify 17.13 s); upd10m_idx_nowal_chunk1m (SUM_VAL 50000005000000, DB 515.14 MB, RSS 4,128,012 KB, reopen 24.70 s, verify 19.72 s).
+  - FAIL (rc=217): pk5m_defaultcap `WAL boyu siniri asildi (175296324 > 67108864)` — varsayılan 64 MB limit; pk10m_nowal_single ve del10m_nowal `WAL tampon siniri asildi (268437308 > 268435456)` — 256 MB WAL tampon sert tavanı.
+- Win i386: 1M pkonly/idx/update/delete/delete_rollback PASS (`build\s32\scale_win2`); 5M/10M tek tx ve 10M chunk1m `EOutOfMemory` rc=217 (önceki tur kanıtı; OOM başarı sayılmaz).
+
+## 4. §2 Bellek profili (özet)
+
+Ayrıntı `SKILL31_SOURCE_AUDIT.md` SKILL32 bölümü ve `build\s32\mem\win_summary.txt`, `build\s32\memwsl\wsl_summary.txt`.
+
+| Senaryo | Win i386 | WSL x86_64 |
+|---|---|---|
+| pkonly 1M tek tx | PASS rc=0, peak RSS 353.1 MB, heap 138.8 MB, WAL buf 33.46 MB, index 37.75 MB, cp 85 ms, reopen 241 ms, verify 295 ms | PASS rc=0, peak RSS 356.0 MB, heap 143.4 MB, WAL buf 33.46 MB, cp 1.50 s, reopen 1.52 s, verify 1.61 s |
+| pkonly 1M chunk=100k | PASS, peak 198.7 MB | PASS, peak 209.2 MB |
+| idx_insert 500k tek tx | PASS, peak 303.9 MB | PASS, peak 354.9 MB |
+| idx_insert 500k chunk=100k | PASS, peak 216.8 MB | PASS, peak 191.2 MB |
+| update_all 200k tek tx | PASS, peak 207.5 MB | PASS, peak 241.7 MB |
+| update_all 200k chunk=50k | PASS, peak 145.4 MB | PASS, peak 175.4 MB |
+| delete_range 200k/100k | PASS, peak 140.8 MB | PASS, peak 151.8 MB |
+| delete_rollback 200k/100k | PASS, peak 142.8 MB, keys 200001 korundu | PASS, peak 166.9 MB, keys 200001 korundu |
+| pkonly 2M tek tx (Win) | FAIL rc=217 `EOutOfMemory` (32-bit sınır) | — |
+| pkonly 5M tek tx | — | FAIL rc=217 `ecLimit WAL boyu siniri asildi (175296324 > 67108864)` |
+| pkonly 5M chunk=500k | — | PASS, peak 835.8 MB, heap 468.5 MB, index 151.0 MB, reopen RSS 282.4 MB, DB 174.4 MB |
+| update_all 1M chunk=1M | — | PASS, peak 1076.4 MB, reopen RSS 432.5 MB |
+| delete_rollback 1M/1M | — | PASS, peak 746.9 MB, keys 1M korundu |
+
+- Bellek kodu bu turda değiştirilmedi (düşük riskli kanıtlı kopya azaltma bulunamadı); zorunlu ihtiyaç hesabı: 1M pkonly heap ~139–143 MB + WAL 33.5 MB + checkpoint geçici ~67 MB → tepe RSS ~353–356 MB. Win 2M tek tx 32-bit OOM; WSL 5M chunk=500k 836 MB, update_all 1M 1076 MB, 10M update 4.13 GB.
+
+## 5. §8 VerifyEx kapsamı ve bağımsız oracle
+
+- VerifyEx (`VDbPageEngine.pas` 2488–2797) yalnız **yapısal** doğrulama yapar:
+  - Açık işlem varken reddedilir.
+  - `vmWal`: WAL başlık/CRC incelemesi; torn tail uyarıdır, bozulma sayılmaz; sayfalara/dosyaya dokunmaz.
+  - `vmFull`/`vmIndex`/`vmQuick`: okunur-yazılır oturumda ve WAL/pending varsa normal modda önce `Checkpoint(True)` çalışır (dry-run'da atlanır ve rapor `(dry-run: acik commit denetlenmedi)` ekler).
+  - Freelist zinciri (`VerifyFreeList`), tüm sayfalarda magic (`VDB_PAGE_MAGIC`), `PageNoOf=P` ve sayfa tipi (HEAP/OVERFLOW); CRC yalnız `vmFull` (`PageVerify`); trunk sayfaları atlanır.
+  - `vmFull`/`vmIndex`: heap slot yürüyüşü (başarısız `PageGetCell` slotları sessizce atlanır), hücre başlığı, 8 bayt anahtar tekliliği, tasma işareti/zinciri (geçerli aralık, döngü sınırı, `VDB_PAGE_OVERFLOW` tipi, aynı tasma sayfası iki zincirde yasak, toplam bayt ilan edilen uzunlukla eşit, sahipsiz tasma sayfası yok), `keys = FHeap.Count`.
+  - `vmQuick`: heap hücre/anahtar/tasma yürüyüşü YOK; yalnız sayfa kimliği/tipi + freelist.
+  - Rapor: `sayfa=... serbest=... heap=... tasma=... trunk=... anahtar=... lsn=...`.
+- **Kapsamadığı**: mantıksal COUNT/SUM/satır değerleri/ikincil indeks içeriği/SQL görünümü/UNIQUE/CHECK/benzersizlik kısıtları; atlanan slotlar; gerçek güç kesintisi (yalnız süreç ölümü simülasyonu). final5'te 3 kayıt kaybını VerifyEx PASS olarak geçirmişti.
+- Kalıcı bağımsız oracle'lar `tests/s31_group_commit` içinde: her hücrede COUNT/SUM/SUMSEQ/MIN/MAX/checksum/probe, ikincil indeks (w-group count+sumseq) heap ile karşılaştırma, PK örnekleme, PK ve UNIQUE kısıt reddi ayrı, checkpoint+reopen sonrası aynı doğrulamalar, `VerifyEx(vmFull,True)`. WTL crash/limit/OOM testlerinde de COUNT/SUM/VerifyEx birlikte kullanılır.
+
+## 6. Kayıp/eskimiş kanıt notu
+
+- `build/` ve kök untracked raporlar ile WTL ilk hatalı koşudan kalan kök `child_*` dizinleri commit edilmez.
+- `VDbExecutor.pas` CRLF farkı stage edilmez.

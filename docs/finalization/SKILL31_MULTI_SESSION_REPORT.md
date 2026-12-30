@@ -67,3 +67,89 @@ build/s31/s9/wsl/gc/s31_group_commit /mnt/d/veritabani/build/s31/s9/work/wsl_gc 
 - `s31_multi_session` transient hatalarda sınırlı retry kullanır; retry dışı kalıcı hata testi PASS sayılmaz.
 - WSL'de bağımsız bağlantılı yüksek eşzamanlılık testlerinde her bağlantının kendi fsync'i nedeniyle süre uzundur; kalan hücreler tamamlanmadan PASS iddia edilmez.
 - §12 çoklu oturum kararı için tüm platformlarda kanıt ve yeni kapı sonuçları birlikte değerlendirilmelidir.
+
+
+---
+
+# SKILL32 — Çoklu Oturum ve Group Commit Güncellemesi (2026-12-30)
+
+> Yukarıdaki SKILL31 (`c069b0a`/`67df999` öncesi) kayıtları tarihsel olarak korunmuştur.
+> Bu bölüm SKILL32 §1 ve §6 ölçümlerini güncel kanıtla ekler.
+
+## §1 12 hücreli group-commit matrisi (bağımsız SQL bağlantıları)
+
+Test: `tests/s31_group_commit` — her yazar kendi backend/TVSql bağlantısı; her hücrede ok/failed/retries/duplicate rejection/false success/COUNT/SUM/SUMSEQ/MIN/MAX/PK probe/secondary-index/reopen/VerifyEx/checkpoint oracle. `VerifyEx` tek başına yeterli sayılmadı.
+
+### Windows i386 — final6 TAMAM (12/12 PASS)
+
+`build\s32\final6\matrix\matrix_win.txt`; her hücre `SONUC: 23 PASS, 0 FAIL`, `EXITCODE=0`, `failed=0`, `dup_false_success=0`.
+
+| W | T | ok | retries | dup_rejected | elapsed_ms | tx/s | Sonuç |
+|---:|---:|---:|---:|---:|---:|---:|---|
+| 1 | 1000 | 1000 | 0 | 1 | 594 | 1680.7 | PASS |
+| 1 | 10000 | 10000 | 0 | 1 | 5750 | 1738.8 | PASS |
+| 2 | 1000 | 2000 | 0 | 2 | 1047 | 1908.4 | PASS |
+| 2 | 10000 | 20000 | 0 | 2 | 9125 | 2191.5 | PASS |
+| 4 | 1000 | 4000 | 0 | 4 | 2203 | 1814.9 | PASS |
+| 4 | 10000 | 40000 | 0 | 4 | 19171 | 2086.4 | PASS |
+| 8 | 1000 | 8000 | 0 | 8 | 4547 | 1759.0 | PASS |
+| 8 | 10000 | 80000 | 0 | 8 | 41906 | 1909.0 | PASS |
+| 16 | 1000 | 16000 | 0 | 16 | 9719 | 1646.1 | PASS |
+| 16 | 10000 | 160000 | 0 | 16 | 122704 | 1303.9 | PASS |
+| 32 | 1000 | 32000 | 0 | 32 | 22453 | 1425.1 | PASS |
+| 32 | 10000 | 320000 | 69 | 32 | 529953 | 603.8 | PASS |
+
+### Windows i386'da SKILL32 öncesi düzeltme
+
+- W=32 AV kök nedeni `VdbIntToStrTo` içindeki süreç-global `LastIntVal/LastIntStr` önbelleğiydi → `threadvar` yapıldı.
+- `VDbPageWal.Commit`: `Inc(FWrittenBytes, off)` → `FWrittenBytes := startPos + off;`.
+- `CheckConstraints` UNIQUE `mapReady`/`hasUniq` ve `ScanRowsPartEx` korumaları; `FMemStamp/IndexStamp` geçici guard kaldırıldı.
+- `FMemStamp` kaldırılmasının nedeni: final3 W=2/T=10000 takılması; `FWrittenBytes` düzeltmesinin nedeni: final5 W=32/T=1000'de w=11 `seq=2..32` 31 satır kaybı (kayıp diag koşularında tekrar üretilemedi, orijinal kanıt `build\s32\final5\test_w32_t1000` korunuyor). Final6 Win 12/12 ve WSL W=1/2 hücreleri temiz geçti; WSL kalan hücreler aşağıda.
+
+### WSL x86_64 — kısmi (tamamlanmayanlar NOT-RUN)
+
+`build\s32\gcwsl_final6\matrix\matrix_wsl.txt` (binary SHA `0e28c3ab...`):
+
+| W | T | ok | retries | dup_rejected | elapsed_ms | tx/s | Sonuç |
+|---:|---:|---:|---:|---:|---:|---:|---|
+| 1 | 1000 | 1000 | 0 | 1 | 12262 | 81.5 | PASS (23/0) |
+| 1 | 10000 | 10000 | 0 | 1 | 137269 | 72.8 | PASS (23/0) |
+| 2 | 1000 | 2000 | 0 | 2 | 16472 | 121.4 | PASS (23/0) |
+| 2 | 10000 | 20000 | 0 | 2 | 457930 | 43.7 | PASS (23/0) |
+| 4/8/16/32 × 1000/10000 | — | — | — | — | — | — | **NOT-RUN** (tamamlanmadı; PASS sayılmaz) |
+
+- WSL x86_64 performansı çok düşük (W=2/T=10000 43.7 tx/s; her bağlantı kendi fsync'ini yapar, WSL 9p/disk gecikmesi baskın). Kalan 8 hücre bu turda tamamlanmadı; PASS iddia edilmez.
+- SKILL31 W=8/T=10000 veri kaybı ön-fix kaydı ve post-fix PASS (`build\s31\s9\wsl\w8_fixed.log`) tarihseldir; final6 koduyla W=8 hücresi bu turda koşulmadı (NOT-RUN).
+
+## §6 Çok-yazarlı autocommit (paylaşılan engine, `tests/s30_group_commit`)
+
+- Win i386 (`build\s32\gc_multi_win\results.log`; hepsi rc=0, failed=0, 5 PASS):
+
+| W | tx/yazar | ok | tx/s | p50/p95/p99 commit_us | lock p50/p95/p99_us | fsync/tx | avg_group |
+|---:|---:|---:|---:|---|---|---:|---:|
+| 1 | 200 | 200 | 2754.3 | 305/378/856 | 0/0/1 | 1.0000 | 1.0 |
+| 2 | 200 | 400 | 4594.9 | 382/507/983 | 0/0/1 | 0.9975 | 1.0 |
+| 4 | 200 | 800 | 5700.3 | 594/771/1142 | 1/89/155 | 0.5012 | 2.0 |
+| 8 | 200 | 1600 | 9984.2 | 596/801/1306 | 100/262/356 | 0.2519 | 4.0 |
+| 16 | 100 | 1600 | 17497.0 | 595/907/1146 | 222/427/754 | 0.1325 | 7.5 |
+| 32 | 100 | 3200 | 19550.0 | 624/998/2089 | 746/2034/3031 | 0.1087 | 9.2 |
+
+- WSL x86_64 (`build\s32\gc_multi_wsl\results.log`; hepsi rc=0, failed=0, 5 PASS):
+
+| W | tx/yazar | ok | tx/s | p50/p95/p99 commit_us | lock p50/p95/p99_us | fsync/tx | avg_group |
+|---:|---:|---:|---:|---|---|---:|---:|
+| 1 | 200 | 200 | 998.7 | 437/516/714 | 0/0/1 | 1.0000 | 1.0 |
+| 2 | 200 | 400 | 1331.5 | 452/570/20087 | 0/0/138 | 0.9825 | 1.0 |
+| 4 | 200 | 800 | 1598.2 | 1093/4399/20089 | 0/185/371 | 0.8075 | 1.2 |
+| 8 | 200 | 1600 | 1998.0 | 1067/20070/20294 | 0/199/480 | 0.7769 | 1.3 |
+| 16 | 100 | 1600 | 1996.4 | 1306/20330/20538 | 0/399/2024 | 0.5619 | 1.8 |
+| 32 | 100 | 3200 | 2457.1 | 20044/20744/20968 | 0/489/3551 | 0.3816 | 2.6 |
+
+- Tek yazar (1 writer): `fsync/tx=1.0`, `avg_group=1.0` (Win ve WSL) → ardışık tek-yazar autocommit tx'leri yapay olarak birleştirilmez; her tx kendi fsync'i ile dayanıklıdır.
+- WSL'de `AwaitDurable` follower kuyruğu nedeniyle p95/p99 commit ~20 ms (20 ms'lik bekleme kuantumu); hata/kayıp yok.
+
+## Bilinen sınırlar (SKILL32)
+
+- Windows x64 FPC yok → tüm Windows x64 doğrulaması **NOT-RUN**; WSL x86_64 sonucu Windows x64 sayılmaz.
+- WSL final6 matrisinde W=4/8/16/32 × 1000/10000 hücreleri NOT-RUN; tamamlanmadan PASS iddia edilmez.
+- WSL yüksek eşzamanlılıkta her bağımsız bağlantı kendi fsync'ini yapar; throughput düşüktür (W=2/T=10000 43.7 tx/s).

@@ -58,3 +58,27 @@ build/s31/s9/win/... # ilgili build çıktısı; ayrıntı build/s31/s9/win/pk.l
 - Disk indeks hata enjeksiyonu sınırlı sayıda kırılma noktası içerir; gerçek güç kesintisi testi `dixcrash` süreç sonlandırma simülasyonudur (Windows `TerminateProcess`, WSL `SIGKILL`), fiziksel disk hata simulasyonu değildir.
 - Performans değişikliklerinin indeks yaşam döngüsünü bozmadığı yeni kapılar ve s2extra ile doğrulandı: post-fix `gates15` 15/0, `s2extra` 7/0, `gates31` 10/0 Win/WSL PASS (`build/s31/*.log`); ayrıntılar `SKILL31_TEST_MATRIX.md` içindedir.
 - §9 düzeltmesi (`VDbPageStore` bayat flush/rezervasyon sahipliği ve `VDbBackendV3.RunBackgroundCheckpoint` kilit sırası) sonrasında tüm kapılar yeniden koşuldu; WSL 1M PK-only reopen bozulması post-fix 3/3 PASS. Post-fix WSL W=8/T=10000 PASS (`ok=80000/80000`, failed=0, reopen VerifyEx+COUNT/SUM/SUMSEQ, 11 PASS/0 FAIL, EXITCODE=0; `build/s31/s9/wsl/w8_fixed.log`); ayrıntı `SKILL31_TEST_MATRIX.md` içindedir.
+
+
+---
+
+# SKILL32 — İndeks Yaşam Döngüsü Güncellemesi (2026-12-30)
+
+> Yukarıdaki SKILL31 indeks yaşam döngüsü kaydı tarihsel olarak korunmuştur; bu bölüm
+> SKILL32 final kaynağıyla (taban HEAD `67df999f`, SKILL32 çalışma ağacı) kapı sonuçlarını ekler.
+
+## Kapı sonuçları
+
+- Windows i386 `s2extra` 7/7 PASS (`build\s32\gates_final\s2\final\summary.txt`): `disk_index_integration` 2.7 s, `disk_index_crash` 3.9 s, `disk_index_scale` 5.9 s, `bulk_insert` 2.4 s, `multi_idx_cmp` 2.7 s, `s31_multi_session` 33.4 s, `s31_index_lifecycle` 0.7 s.
+- Windows i386 `gates31` 10/10 PASS (`build\s32\gates_final\31\final\summary.txt`): `s31_index_lifecycle` 0.5 s, `stale_idx` 1.7 s, `disk_index_crash` (`heap`) 2.4 s dahil.
+- Windows i386 15 kapı 15/15 PASS (`build\s32\gates_final\15\final\summary.txt`).
+- WSL x86_64: 15 kapı **15/15 PASS** (`build\s32\gates_wsl\15_final.log`, `OVERALL PASS`); s2extra 7 kapı PASS 7/7 (`build\s32\gates_wsl\s2_final.log`); gates31 10 kapı PASS 10/10 (`build\s32\gates_wsl\31_final.log`).
+- §1 / §3 / §2 testleri indeks yaşam döngüsünü etkilemedi: WTL 29/29 Win+WSL; `s31_group_commit` Win 12/12, WSL 4/12 (kalan NOT-RUN); `s30_scale64` WSL `idx1m_nowal` PASS (DB 48.63 MB, RSS 624,724 KB, reopen 2.00 s, verify 2.08 s), `upd10m_idx_nowal_chunk1m` PASS (DB 515.14 MB, RSS 4,128,012 KB).
+
+## Değişikliklerin indeks yaşam döngüsüne etkisi
+
+- `VDbTable.pas`: `CheckConstraints` UNIQUE dallarında `mapReady`/`hasUniq` ayrımı, bileşik UNIQUE map kurulumu, `ScanRowsPartEx` korumaları; anahtar yoksa yeniden `BuildOneIndex`/tam tarama yapılmaz. UNIQUE kısıt reddi `s31_group_commit` hücrelerinde `gc_unique_constraint_reject`/`gc_constraint_no_row_added` ile doğrulandı (`UNIQUE ihlali: ux_gc_wseq`).
+- `VDbPageWal.pas`: `FWrittenBytes := startPos + off` düzeltmesi; WAL limit/rollback/crash testleri (WTL 29/29) indeksli DELETE/UPDATE/INSERT senaryolarını kapsar.
+- `VDbSync.pas`: eager kritik bölüm başlatma/sonlandırma; çoklu oturum kapılarında (`s31_multi_session`, `multi_writer`, `disk_index_crash`) PASS.
+- Disk indeks hata enjeksiyonu `dixcrash` süreç sonlandırma simülasyonudur (Win `TerminateProcess`, WSL `SIGKILL`); fiziksel disk hata simülasyonu değildir. Kalıcı sınırlar SKILL31 bölümünde korunmuştur.
+- Windows x64: **NOT-RUN** (FPC `x86_64-win64` yok).

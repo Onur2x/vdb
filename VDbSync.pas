@@ -1737,5 +1737,23 @@ begin
   end;
 end;
 
+initialization
+  { SKILL32: kritik bolgeler tek thread'de, kullanimdan ONCE kurulur.
+    Eskiden ilk cagri yarisliydi: iki yazici ayni anda `...Init=False`
+    gorup ayni TRTLCriticalSection'i iki kez baslatiyor, ikinci init
+    kullanimdaki defteri sifirliyor ve rastgele string/heap bozulmasina
+    (ScanRowsPartEx icinde AV) yol aciyordu. }
+  InitCriticalSection(GLockCs);
+  GLockInit := True;
+  InitCriticalSection(GOpenCs);
+  GOpenInit := True;
+  InitCriticalSection(GStoreCs);
+  GStoreCsInit := True;
+  GPathLocksInit := True;
+finalization
+  DoneCriticalSection(GLockCs);
+  DoneCriticalSection(GOpenCs);
+  DoneCriticalSection(GStoreCs);
+
 end.
 

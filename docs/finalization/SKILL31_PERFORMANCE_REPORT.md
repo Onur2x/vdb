@@ -99,3 +99,127 @@ write_gates.py --profile A --vdb-exe build\s31\s4\bench\write_gates.exe --out ..
 - §6 tek writer hedefi karşılandı; fsync/AwaitDurable tek writer maliyetinin baskın kısmıdır ve fırsatçı optimizasyonlar dayanıklılık semantiği bozulmadan sınırlıdır.
 - WSL group commit testleri uzun sürer; tamamlanmayan hücreler PASS sayılmaz.
 - Performans hedefleri bir bütün olarak sağlanmadığından §12 performans kararı "hedefler tam karşılandı" olamaz.
+
+
+---
+
+# SKILL32 — Performans ve Nihai Ölçüm Güncellemesi (2026-12-30)
+
+> Yukarıdaki SKILL31 (`c069b0a` dönemi) performans bölümleri tarihsel kayıt olarak korunmuştur.
+> Bu bölüm güncel kaynakla (taban HEAD `67df999f`, SKILL32 çalışma ağacı), yalnız Profile A
+> (VDB `DurableOnFlush=1` ↔ SQLite `journal_mode=WAL` + `synchronous=FULL`), 30 tekrar + 5 warmup,
+> dönüşümlü sıra ile alınan sonuçları içerir. Win i386 ve WSL x86_64 ayrıdır.
+
+## Ortam / SHA
+
+- Win i386: FPC 3.2.4-rc1 i386-win32, Windows 11, AMD Ryzen 7 7730U (16 CPU); Python 3.14.0 `sqlite3` 3.50.4.
+- WSL x86_64: FPC 3.2.4 x86_64-linux, Linux (WSL); ayrı ölçüm.
+- Binary SHA256: `write_gates.exe` (Win) `141a45846eced13691c4225820045de9d9046e8654284ea6f449e9eeab45946d` (24,140,472 B); kaynak SHA'lar `SKILL31_SOURCE_AUDIT.md` SKILL32 bölümü ve `build\s32\sha256_final.json`.
+- Windows x64: FPC `x86_64-win64` yok → **NOT-RUN**.
+
+## §4/§5 Windows i386 resmi Profil A (30 rep + 5 warmup)
+
+Kanıt: `build\s32\bench\bench_summary.txt`, `run_bench_final.log`, `out_deletes/`, `out_pkonly_single_small/`, `out_pkonly_single_large/`, `out_pkonly_chunk1m/`, `out_autocommit/`. Tüm tamamlanan setlerde `PROFILE_MATCH=yes`, `ERRORS=0`, COUNT/SUM/checksum eşit.
+
+### DELETE (hedef: Range p50/p95 ≤1.5×, p99 ≤2×; Point p50 ≤1.25×, p95 ≤1.5×, p99 ≤2×)
+
+| İş yükü | p50 vdb/sql us (×) | p95 (×) | p99 (×) | Değerlendirme |
+|---|---:|---:|---:|---|
+| point_delete 100K | 79909/71648 (1.115) | 90329/83193 (1.086) | 92727/90164 (1.028) | PASS |
+| point_delete_tx 100K | 2225/1758 (**1.266**) | 3100/2966 (1.045) | 3623/3282 (1.104) | **FAIL** (p50 > 1.25) |
+| range_delete_500 | 625/469 (1.333) | 1282/739 (**1.735**) | 3185/998 (**3.191**) | **FAIL** (p95/p99) |
+| range_delete_10k | 1775/1119 (**1.586**) | 3274/1922 (**1.703**) | 3373/1936 (1.742) | **FAIL** (p50/p95) |
+| range_delete_100k | 9762/7492 (1.303) | 14246/12553 (1.135) | 20940/13798 (1.518) | PASS |
+| range_delete_idx_500 | 2105/1274 (**1.652**) | 2660/1990 (1.337) | 2791/2830 (0.986) | **FAIL** (p50) |
+| range_delete_idx_10k | 4616/7155 (0.645) | 6316/13016 (0.485) | 8911/14100 (0.632) | PASS |
+| range_delete_idx_100k | 18512/44221 (0.419) | 32648/87677 (0.372) | 56238/349967 (0.161) | PASS |
+
+### PK-only INSERT (hedef: 1M p50/p95 ≤1.5×, p99 ≤2×; 100K/500K/1M/5M/10M tek tx ve chunk=1M ayrı)
+
+| İş yükü | N | p50 (×) | p95 (×) | p99 (×) | Değerlendirme |
+|---|---:|---:|---:|---:|---|
+| bulk_pkonly tek tx | 100K | 56836/47011 (1.209) | 65929/82009 (0.804) | 87140/86638 (1.006) | PASS (hedef yalnız 1M) |
+| bulk_pkonly tek tx | 500K | 358644/299692 (1.197) | 477468/349047 (1.368) | 529482/417315 (1.269) | PASS |
+| bulk_pkonly tek tx | 1M | 757648/595347 (1.273) | 1030725/625232 (**1.649**) | 1064349/803344 (1.325) | **FAIL** (p95 > 1.5) |
+| bulk_pkonly tek tx | 5M | rc=217 OOM (0/30 VDB) | — | — | **FAIL/INCOMPLETE** |
+| bulk_pkonly tek tx | 10M | rc=217 OOM (0/30 VDB) | — | — | **FAIL/INCOMPLETE** |
+| bulk_pkonly_chunk1m | 100K | 52542/43052 (1.220) | 55335/44577 (1.241) | 56820/45143 (1.259) | PASS |
+| bulk_pkonly_chunk1m | 500K | 280177/243175 (1.152) | 286932/247884 (1.158) | 360012/248809 (1.447) | PASS |
+| bulk_pkonly_chunk1m | 1M | 609906/491735 (1.240) | 622894/505054 (1.233) | 627143/509686 (1.230) | PASS |
+| bulk_pkonly_chunk1m | 5M/10M | rc=217 OOM (0/30 VDB) | — | — | **FAIL/INCOMPLETE** |
+
+- Chunk=1M her commit ayrı tx olduğundan tek tx benchmark'ı ile eşdeğer değildir; ayrı raporlandı.
+- 5M/10M VDB rep/warmup tümü `rc=217 EOutOfMemory`; SQLite 30/30 tamamlandı; `ERROR=INCOMPLETE bulk_pkonly N=5000000 vdb=0/30 sqlite=30/30`.
+
+### Autocommit (§6 tek yazar, hedef p50 ≤1.1×)
+
+| İş yükü | p50 (×) | p95 (×) | p99 (×) | Değerlendirme |
+|---|---:|---:|---:|---|
+| autocommit_insert 10K | 3698898/3506436 (1.055) | 3736222/3595606 (1.039) | 3755403/3596556 (1.044) | PASS |
+| autocommit_insert 100K | 38568458/36131693 (1.067) | 38901051/36416094 (1.068) | 38920942/36491075 (1.067) | PASS |
+
+- Çok-yazarlı autocommit (paylaşılan engine, `s30_group_commit`) Win ve WSL sonuçları `SKILL31_MULTI_SESSION_REPORT.md` SKILL32 bölümündedir; tek yazarda fsync/tx=1.0, avg_group=1.0 (yapay gruplama yok).
+
+## §4/§5 WSL x86_64 resmi Profil A
+
+WSL x86_64'te 30 tekrar + 5 warmup ile koşulan setler (hepsi `RC=0`, `reps=30/30`, COUNT/SUM/checksum eşit; kanıt `build/s32/bench_wsl_runs/chain.log` ve `{deletes,pkonly_small,pkonly_1m,chunk1m,autocommit10k}/out/write_gates_summary.csv`):
+
+- Ortam: FPC 3.2.4 x86_64-linux, WSL2 Linux 6.6.87.2, AMD Ryzen 7 7730U (16 CPU); Python 3.10.12 `sqlite3` **3.37.2** (Windows SQLite 3.50.4'ten farklı sürüm — karşılaştırma bu farkla sınırlıdır).
+- `write_gates_meta.json`: head `67df999f...`, compiler `FPC 3.2.4 x86_64-linux`, platform `Linux;python=3.10.12;sqlite=3.37.2;vdb=linux/x86_64`, order alternating, profile A.
+
+### WSL DELETE (hedef: Range p50/p95 ≤1.5×, p99 ≤2×; Point p50 ≤1.25×, p95 ≤1.5×, p99 ≤2×)
+
+| İş yükü | p50 (×) | p95 (×) | p99 (×) | Değerlendirme |
+|---|---:|---:|---:|---|
+| point_delete 100K | 1.562 | 1.528 | 1.568 | **FAIL** (p50/p95) |
+| point_delete_tx 100K | 1.051 | 1.191 | 0.782 | PASS |
+| range_delete_500 | 1.451 | 1.348 | 1.264 | PASS |
+| range_delete_10k | 1.908 | 1.713 | 1.973 | **FAIL** (p50/p95) |
+| range_delete_100k | 2.024 | 2.081 | 2.042 | **FAIL** (p50/p95/p99) |
+| range_delete_idx_500 | 2.617 | 2.755 | 2.937 | **FAIL** (p50/p95/p99) |
+| range_delete_idx_10k | 1.041 | 1.021 | 1.024 | PASS |
+| range_delete_idx_100k | 0.473 | 0.479 | 0.470 | PASS |
+
+### WSL PK-only INSERT ve chunk=1M (hedef 1M: p50/p95 ≤1.5×, p99 ≤2×)
+
+| İş yükü | N | p50 (×) | p95 (×) | p99 (×) | Değerlendirme |
+|---|---:|---:|---:|---:|---|
+| bulk_pkonly tek tx | 100K | 2.624 | 2.572 | 2.554 | PASS (hedef yalnız 1M; bilgi) |
+| bulk_pkonly tek tx | 500K | 1.681 | 1.692 | 1.692 | PASS (hedef yalnız 1M; bilgi) |
+| bulk_pkonly tek tx | 1M | 1.714 | 1.720 | 1.864 | **FAIL** (p50/p95) |
+| bulk_pkonly tek tx | 5M/10M | — | — | — | **NOT-RUN** (WSL varsayılan WAL limiti/256 MB tampon tavanı; benchmark koşulmadı) |
+| bulk_pkonly_chunk1m | 100K | 2.649 | 2.641 | 2.727 | PASS (hedef yalnız 1M; bilgi) |
+| bulk_pkonly_chunk1m | 500K | 1.696 | 1.693 | 1.704 | PASS (hedef yalnız 1M; bilgi) |
+| bulk_pkonly_chunk1m | 1M | 1.708 | 1.676 | 1.723 | **FAIL** (p50/p95) |
+| bulk_pkonly_chunk1m | 5M/10M | — | — | — | **NOT-RUN** (WAL limiti) |
+
+- 1M tek tx WSL: VDB p50 3,598,923 us / SQLite 2,099,873 us; WAL yazımı 33,450,752 B, 8127 çerçeve, fsync=1, checkpoint 0. 1M chunk1m: VDB 3,582,971 us / SQLite 2,098,073 us.
+- 5M/10M WSL benchmark NOT-RUN'dır; `s30_scale64` kanıtı 5M tek tx'in varsayılan 64 MB WAL limitinde `ecLimit`, 10M tek tx'in 256 MB tampon tavanında reddedildiğini gösterir (bkz. §3).
+
+### WSL Autocommit (hedef p50 ≤1.1×)
+
+| İş yükü | p50 (×) | p95 (×) | p99 (×) | Değerlendirme |
+|---|---:|---:|---:|---|
+| autocommit_insert 10K | 1.653 | 1.663 | 1.649 | **FAIL** (p50 > 1.1) |
+| autocommit_insert 100K | — | — | — | **NOT-RUN** |
+
+- WSL 10K autocommit: VDB p50 26,752,383 us / SQLite 16,182,468 us; fsync=10000, WAL 8,267,364 B, 10109 çerçeve, checkpoint 1 (302 ms).
+
+## §4 WSL x86_64 1M PK-only darboğaz profili
+
+- `s32_mem_profile` 1M pkonly tek tx (WSL): OP_ELAPSED 5.40 s; OP_COMMIT_US 2.24 s; CHECKPOINT_US 1.50 s; REOPEN_US 1.52 s; VERIFY_US 1.61 s; ORACLE_US 2.49 s (komut satırı toplamı ayrı ölçülür; çakışan kısımlar vardır). chunk=100k: OP_COMMIT_US 0.19 s, elapsed 4.37 s, checkpoint 1.49 s, reopen 1.57 s, verify 1.47 s → tek tx'te commit+sıkıştırma (WAL 33.5 MB, 8127 çerçeve) tek tx'te 2.24 s, chunk'lıda 0.19 s; tek tx farkı ~2 s.
+- `s30_scale64` WSL pk1m_nowal: ELAPSED 4.52 s, COMMIT 1.94 s, FSYNCS=1, WAL_FRAMES=8127 (WAL ~33.3 MB), REOPEN 1.48 s, VERIFY 1.56 s, RSS 347,944 KB. Keşif: WAL/commit ve disk I/O (WSL 9p) baskın; heap 143 MB, indeks 37.75 MB, Bloom kaydı index_mem içinde; parser/PK/heap kova/Bloom için ayrı ayrıştırma yapılmadı — toplam içi residual (elapsed − commit − checkpoint) ~2.2–3.0 s arasındadır; bu bileşenlerin tek tek süreleri ölçülmedi (NOT-RUN/ölçülmedi olarak belirtilir).
+- Win i386 1M: OP_ELAPSED 1.21 s, OP_COMMIT_US 252 ms, checkpoint 86 ms, reopen 231 ms, verify 295 ms, oracle 262 ms → WSL'de commit (2.24 s), checkpoint (1.50 s), reopen (1.52 s) ve verify (1.61 s) belirgin şekilde yavaş; disk/fsync/9p gecikmesi ana darboğaz.
+
+## §3 büyük tx sonuçları (özet)
+
+- Design B: 64 MB WAL/tx limiti (`VDB_WAL_MAX_BYTES`), `ecLimit` ret, otomatik bölme yok; 256 MB WAL tampon sert tavanı (`VDB_WAL_BUF_MAX`). Ayrıntı `SKILL31_SOURCE_AUDIT.md` SKILL32 bölümü.
+- WSL: 5M tek tx varsayılan limitte `WAL boyu siniri asildi (175296324 > 67108864)` rc=217; `nowalcap` ile 5M tek tx PASS; 10M tek tx `WAL tampon siniri asildi (268437308 > 268435456)` rc=217; 10M chunk=1M PK-only/indeksli UPDATE PASS; 10M indeksli DELETE tek tx tampon sınırı rc=217; 10M update_all RSS 4.13 GB.
+- Win i386: 2M pkonly tek tx `EOutOfMemory` rc=217; 5M/10M tek tx ve chunk1m OOM rc=217.
+
+## Bilinen sınırlar
+
+- Windows x64 NOT-RUN; Win i386 ve WSL x86_64 sonuçları karıştırılmadı.
+- Win resmi benchmark'ta DELETE hedefleri (point_delete_tx p50, range_delete_500 p95/p99, range_delete_10k p50/p95, range_delete_idx_500 p50) ve 1M PK-only p95 hedefi aşıldı; 5M/10M OOM. Performans hedefleri bir bütün olarak karşılanmadı.
+- WSL resmi benchmark için 30 rep tüm workload seti tamamlanamadı; tamamlananlar aşağıda/tabloda, tamamlanmayanlar NOT-RUN'dur (aşağıdaki bölüm).
+- Ölçüm yalnız bu makinededir; garanti değildir.

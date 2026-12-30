@@ -60,6 +60,7 @@ var
 begin
   Result := 0;
   if not FileExists(APath) then Exit;
+  FileMode := fmShareDenyNone;
   AssignFile(f, APath);
   Reset(f, 1);
   try

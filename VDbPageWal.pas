@@ -1511,9 +1511,15 @@ begin
       raise;
     end;
     FAtEnd := True;   // P-57: konum artik dosya sonunda
-    Inc(FWrittenBytes, off);   // P-61: boyut sayaci
+    { v3.42: FWrittenBytes GERCEK dosya sonu olmalidir. Ayni WAL dosyasina
+      baska oturumlar da yazabilir ve checkpoint dosyayi kirpabilir; bayat
+      tabana `Inc(FWrittenBytes, off)` eklemek sayaci gercek sondan
+      koparir. Fsync hatasindaki geri kirpma noktasi bu sayaci kullandigi
+      icin bu sapma baska oturumlarin durabil commit'lerini de silebilir. }
+    FWrittenBytes := startPos + off;
     Inc(FTotalBytesWritten, off);
     Inc(FTotalFramesWritten, FBufferCount);
+    { fsync basarili olursa fsync'in kapsadigi gercek dosya sonu }
     writeEnd := FWrittenBytes;
   finally
     FWriteCs.Leave;

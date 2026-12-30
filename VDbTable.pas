@@ -5848,8 +5848,8 @@ end;
 
 // P-121: INT scratch buffer — ayni tam sayi degeri art arda gelirse
 //   string tahsisi atlaniyor (B metriginde id=k=y=i, 2/3 tasarruf).
-var
-  LastIntVal: Int64 = Low(Int64);
+threadvar
+  LastIntVal: Int64;
   LastIntStr: string;
 
 procedure VdbIntToStrTo(var S: string; v: Int64); inline;
@@ -9190,6 +9190,7 @@ var
   um: TDictionary<string, string>;
   sahip: string;
   hasUniq: Boolean;   // B-02
+  mapReady: Boolean;  // SKILL32: harita hazir mi, anahtar var mi ayri
 begin
   { B-5: bolme kolonu konumu satir basina degil, cagri basina bir kez
     cozulur. ONCEDEN her kolonda `T.PartType <> ''` ve
@@ -9243,15 +9244,15 @@ begin
       // B-02: harita aramasi yaprak kilit altinda
       FIdxCs.Enter;
       try
-        hasUniq := FIdxUniq.TryGetValue(ik, um);
-        if hasUniq then
+        mapReady := FIdxUniq.TryGetValue(ik, um);
+        if mapReady then
           hasUniq := um.TryGetValue(Vals[i], sahip);
       finally
         FIdxCs.Leave;
       end;
-      if hasUniq then
+      if mapReady then
       begin
-        if sahip <> ExcludePk then
+        if hasUniq and (sahip <> ExcludePk) then
           raise EVDbException.Create(ecUniqueViolation, 'UNIQUE ihlali: ' + T.Cols[i].Name);
         Continue;
       end;
@@ -9266,15 +9267,15 @@ begin
         end;
       FIdxCs.Enter;   // B-02
       try
-        hasUniq := FIdxUniq.TryGetValue(ik, um);
-        if hasUniq then
+        mapReady := FIdxUniq.TryGetValue(ik, um);
+        if mapReady then
           hasUniq := um.TryGetValue(Vals[i], sahip);
       finally
         FIdxCs.Leave;
       end;
-      if hasUniq then
+      if mapReady then
       begin
-        if sahip <> ExcludePk then
+        if hasUniq and (sahip <> ExcludePk) then
           raise EVDbException.Create(ecUniqueViolation, 'UNIQUE ihlali: ' + T.Cols[i].Name);
         Continue;
       end;
@@ -9313,15 +9314,15 @@ begin
       ik := IdxKeyPos(T, i);
       FIdxCs.Enter;   // B-02
       try
-        hasUniq := FIdxUniq.TryGetValue(ik, um);
-        if hasUniq then
+        mapReady := FIdxUniq.TryGetValue(ik, um);
+        if mapReady then
           hasUniq := um.TryGetValue(ikey, sahip);
       finally
         FIdxCs.Leave;
       end;
-      if hasUniq then
+      if mapReady then
       begin
-        if sahip <> ExcludePk then
+        if hasUniq and (sahip <> ExcludePk) then
           raise EVDbException.Create(ecUniqueViolation,
             'UNIQUE ihlali: ' + T.Idx[i].Name);
         Continue;
@@ -9331,15 +9332,15 @@ begin
         BuildOneIndex(T, i);
       FIdxCs.Enter;   // B-02
       try
-        hasUniq := FIdxUniq.TryGetValue(ik, um);
-        if hasUniq then
+        mapReady := FIdxUniq.TryGetValue(ik, um);
+        if mapReady then
           hasUniq := um.TryGetValue(ikey, sahip);
       finally
         FIdxCs.Leave;
       end;
-      if hasUniq then
+      if mapReady then
       begin
-        if sahip <> ExcludePk then
+        if hasUniq and (sahip <> ExcludePk) then
           raise EVDbException.Create(ecUniqueViolation,
             'UNIQUE ihlali: ' + T.Idx[i].Name);
         Continue;
@@ -9376,6 +9377,43 @@ begin
         ikey := '';
     end;
     if ikey = '' then Continue;
+    // SKILL32: bilesik UNIQUE indeksin de deger->pk haritasi tutulur.
+    // ONCEDEN yalniz tek kolonlu UNIQUE icin harita kuruluyordu; bilesik
+    // UNIQUE her INSERT'te tam tablo taramasi yapiyor ve FIdxUniq
+    // guncellenmedigi icin indeks yardimi da kalici olmuyordu.
+    ik := IdxKeyPos(T, i);
+    FIdxCs.Enter;
+    try
+      mapReady := FIdxUniq.TryGetValue(ik, um);
+      if mapReady then
+        hasUniq := um.TryGetValue(ikey, sahip);
+    finally
+      FIdxCs.Leave;
+    end;
+    if mapReady then
+    begin
+      if hasUniq and (sahip <> ExcludePk) then
+        raise EVDbException.Create(ecUniqueViolation,
+          'UNIQUE ihlali: ' + T.Idx[i].Name);
+      Continue;
+    end;
+    if not T.Idx[i].Invalid then
+      BuildOneIndex(T, i);
+    FIdxCs.Enter;
+    try
+      mapReady := FIdxUniq.TryGetValue(ik, um);
+      if mapReady then
+        hasUniq := um.TryGetValue(ikey, sahip);
+    finally
+      FIdxCs.Leave;
+    end;
+    if mapReady then
+    begin
+      if hasUniq and (sahip <> ExcludePk) then
+        raise EVDbException.Create(ecUniqueViolation,
+          'UNIQUE ihlali: ' + T.Idx[i].Name);
+      Continue;
+    end;
     // hizli yol: indeks dizisinden ilk kolonun TUM karsiliklarini al
     // (cok kolonlu indeks girdileri PARCA PARCA sirali oldugu icin ham
     // dize uzerinde ikili arama GECERSIZDIR; once ilk parca blogu
@@ -13656,7 +13694,8 @@ begin
   um := nil;
   if (pred = '') and
      ((expr <> '') and T.Idx[IdxPos].Uniq or
-      (expr = '') and (ci >= 0) and T.Cols[ci].Unique) then
+      (expr = '') and (T.Idx[IdxPos].Uniq or
+        ((ci >= 0) and T.Cols[ci].Unique))) then
   begin
     um := TDictionary<string, string>.Create;
     for i := 0 to High(e) do
@@ -13846,7 +13885,8 @@ begin
       // 3) UNIQUE haritasi (BuildOneIndex ile ayni kural)
       if (t.Idx[pos].Predicate = '') and
          ((t.Idx[pos].ExprText <> '') and t.Idx[pos].Uniq or
-          (t.Idx[pos].ExprText = '') and (ci >= 0) and t.Cols[ci].Unique) then
+          (t.Idx[pos].ExprText = '') and (t.Idx[pos].Uniq or
+            ((ci >= 0) and t.Cols[ci].Unique))) then
       begin
         SetLength(a, 0);
         FIdxCs.Enter;
@@ -20178,7 +20218,11 @@ begin
   if Targets.HasFilter and (t.PartType <> '') then
     for i := 0 to High(t.Cols) do
       if t.Cols[i].Name = t.PartCol then begin pci := i; Break; end;
-    FKvB.ScanAll(keys, raw, t.TableId);   // R-26: diger tablolar okunmaz
+  FKvB.ScanAll(keys, raw, t.TableId);   // R-26: diger tablolar okunmaz
+  if Length(keys) <> Length(raw) then
+    raise EVDbException.CreateFmt(ecCorrupt,
+      'ScanAll keys/raw uyusmazligi: tablo=%s keys=%d raw=%d',
+      [t.Name, Length(keys), Length(raw)]);
   // keys/raw zaten aday satir sayisi kadar ayrildi. Sonuc dizilerini de
   // basta bir kez ayir; her satirda SetLength yapmak O(N^2) kopyalamaya
   // yol aciyordu.
@@ -20195,6 +20239,10 @@ begin
     // olabilecek tek bir bozuk kayit, SELECT/UPDATE/DELETE sonuclarini
     // sessizce eksik donduruyordu ("satir kayip" ama hata yok).
     // Artik net hata: veri bozulmus, yedekten geri yuklenmeli.
+    if Length(raw[i]) < 2 then
+      raise EVDbException.CreateFmt(ecCorrupt,
+        'ScanAll bos kayit: tablo=%s i=%d n=%d len=%d anahtar=%d',
+        [t.Name, i, Length(keys), Length(raw[i]), k]);
     if not DecodeRowEx(raw[i], tid, pk, vals, nls) then
       raise EVDbException.CreateFmt(ecCorrupt,
         'VDb: kayit cozulemedi (tablo=%s, anahtar=%d). Veritabani bozulmus; ' +

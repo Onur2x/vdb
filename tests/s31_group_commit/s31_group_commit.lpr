@@ -16,7 +16,7 @@ uses
   {$IFDEF WINDOWS}Windows,{$ENDIF}
   SysUtils, Classes, SyncObjs,
   VDbTypes, VDbFactory, VDbBackendApi, VDbBackendV3, VDbPageEngine,
-  VDbTable, VDbSql, VDbErr;
+  VDbTable, VDbSql, VDbErr, VDbSync;
 
 const
   MAX_RETRY = 500;
@@ -139,7 +139,8 @@ begin
       on E: Exception do
       begin
         AMsg := E.ClassName + ': ' + E.Message;
-        if not IsTransient(E.Message) then Exit;
+        if not IsTransient(E.Message) then
+          Exit;
         Inc(ARetries);
         Sleep(1);
       end;
@@ -240,6 +241,10 @@ var
   threads: array of TWriterThread;
   i, totalOk, totalFailed, totalRetries, totalDupOk, totalDupFalse: Integer;
   totalTx, expectedSumW, expectedSumSeq, gotCnt, gotSumW, gotSumSeq: Int64;
+  gotMinId, gotMaxId, gotSumId, expectedSumId, gotMinSeq, gotMaxSeq: Int64;
+  gotW, gotSW, sampleSeq: Int64;
+  idxOk, sampleOk, pkReject, uniqReject: Boolean;
+  uniqMsg: string;
   be: IVdbBackend;
   tb: TVTableDb;
   sq: TVSql;
@@ -278,6 +283,7 @@ begin
     sq := TVSql.Create(tb);
     try
       sq.Exec('CREATE TABLE gc (id INTEGER PRIMARY KEY, w INTEGER, seq INTEGER)');
+      sq.Exec('CREATE UNIQUE INDEX ux_gc_wseq ON gc(w, seq)');
     finally
       FreeAndNil(sq);
       FreeAndNil(tb);
@@ -291,9 +297,7 @@ begin
     t0 := GetTickCount64;
     GStart.SetEvent;
     for i := 0 to GWriters - 1 do
-    begin
       threads[i].WaitFor;
-    end;
     t1 := GetTickCount64;
 
     totalOk := 0;
@@ -382,6 +386,126 @@ begin
         end;
       end;
       Chk('gc_dup_not_overwrite', probeOk, 'first-seq=1');
+
+      { SKILL32 §8: bagimsiz oracle'lar — MIN/MAX/SUM(id), ikincil indeks
+        sorgulari, ornek PK probe'lari. VerifyEx mantiksal kaybi yakalamaz. }
+      gotMinId := QInt(sq, 'SELECT MIN(id) FROM gc');
+      gotMaxId := QInt(sq, 'SELECT MAX(id) FROM gc');
+      gotSumId := QInt(sq, 'SELECT SUM(id) FROM gc');
+      gotMinSeq := QInt(sq, 'SELECT MIN(seq) FROM gc');
+      gotMaxSeq := QInt(sq, 'SELECT MAX(seq) FROM gc');
+      expectedSumId := Int64(GTxPerWriter) *
+        (Int64(GWriters) * (GWriters + 1) div 2) * 1000000 +
+        Int64(GWriters) * (Int64(GTxPerWriter) * (GTxPerWriter + 1) div 2);
+      Chk('gc_reopen_min_id', gotMinId = 1000001,
+        Format('minid=%d/%d', [gotMinId, 1000001]));
+      Chk('gc_reopen_max_id',
+        gotMaxId = Int64(GWriters) * 1000000 + GTxPerWriter,
+        Format('maxid=%d/%d', [gotMaxId,
+          Int64(GWriters) * 1000000 + GTxPerWriter]));
+      Chk('gc_reopen_sum_id', gotSumId = expectedSumId,
+        Format('sumid=%d/%d', [gotSumId, expectedSumId]));
+      Chk('gc_reopen_min_seq', gotMinSeq = 1,
+        Format('minseq=%d/%d', [gotMinSeq, 1]));
+      Chk('gc_reopen_max_seq', gotMaxSeq = GTxPerWriter,
+        Format('maxseq=%d/%d', [gotMaxSeq, GTxPerWriter]));
+
+      idxOk := True;
+      for i := 0 to GWriters - 1 do
+      begin
+        gotW := QInt(sq, Format('SELECT COUNT(*) FROM gc WHERE w = %d', [i]));
+        gotSW := QInt(sq, Format('SELECT SUM(seq) FROM gc WHERE w = %d', [i]));
+        if (gotW <> GTxPerWriter) or
+           (gotSW <> Int64(GTxPerWriter) * (GTxPerWriter + 1) div 2) then
+        begin
+          idxOk := False;
+          WriteLn('IDX_ERR w=', i, ' cnt=', gotW, ' sumseq=', gotSW);
+        end;
+      end;
+      Chk('gc_reopen_secondary_index', idxOk, 'w-group count+sumseq');
+
+      sampleOk := True;
+      for i := 0 to GWriters - 1 do
+      begin
+        sampleSeq := (GTxPerWriter div 2) + 1;
+        if sampleSeq > GTxPerWriter then sampleSeq := GTxPerWriter;
+        keyProbe := Int64(i + 1) * 1000000 + sampleSeq;
+        err := QStr(sq, Format('SELECT seq FROM gc WHERE id = %d', [keyProbe]));
+        if err <> IntToStr(sampleSeq) then
+        begin
+          sampleOk := False;
+          WriteLn('SAMPLE_ERR w=', i, ' id=', keyProbe, ' seq=', err);
+        end;
+      end;
+      Chk('gc_reopen_pk_sample', sampleOk, '');
+
+      { PK ve UNIQUE ihlalleri AYRI: reddedilmeli ve satir sayisi degismemeli. }
+      pkReject := False;
+      try
+        sq.Exec(Format('INSERT INTO gc (id, w, seq) VALUES (%d, 0, 999999999)',
+          [1000001]));
+      except
+        on E: Exception do
+          pkReject := Pos('duplicate', LowerCase(E.Message)) > 0;
+      end;
+      Chk('gc_pk_constraint_reject', pkReject, '');
+      uniqReject := False;
+      uniqMsg := '';
+      try
+        sq.Exec(Format('INSERT INTO gc (id, w, seq) VALUES (%d, 0, 1)',
+          [Int64(GWriters) * 1000000 + GTxPerWriter + 100]));
+      except
+        on E: Exception do
+        begin
+          uniqMsg := E.Message;
+          uniqReject := (Pos('unique', LowerCase(E.Message)) > 0) or
+            (Pos('duplicate', LowerCase(E.Message)) > 0);
+        end;
+      end;
+      Chk('gc_unique_constraint_reject', uniqReject, uniqMsg);
+      gotCnt := QInt(sq, 'SELECT COUNT(*) FROM gc');
+      Chk('gc_constraint_no_row_added', gotCnt = totalTx,
+        Format('cnt=%d/%d', [gotCnt, totalTx]));
+    finally
+      FreeAndNil(sq);
+      FreeAndNil(tb);
+      be := nil;
+    end;
+
+    { Checkpoint sonrasi tekrar reopen + VerifyEx + COUNT/SUM. }
+    try
+      be := TVdbBackendV3.Create(GDb);
+      be.DurableOnFlush := True;
+      (be as TVdbBackendV3).Engine.Checkpoint(True);
+    finally
+      be := nil;
+    end;
+    verifyOk := False;
+    rep := '';
+    try
+      be := TVdbBackendV3.CreateReadOnly(GDb);
+      verifyOk := (be as TVdbBackendV3).Engine.VerifyEx(vmFull, True, rep);
+    except
+      on E: Exception do
+        rep := E.ClassName + ': ' + E.Message;
+    end;
+    be := nil;
+    Chk('gc_checkpoint_reopen_verify', verifyOk, rep);
+    VdbOpenWithBusyTimeout(GDb, be, LOCK_WAIT_MS, False, 512);
+    be.DurableOnFlush := True;
+    tb := TVTableDb.CreateBackend(be);
+    tb.Open(GDir);
+    sq := TVSql.Create(tb);
+    try
+      gotCnt := QInt(sq, 'SELECT COUNT(*) FROM gc');
+      gotSumW := QInt(sq, 'SELECT SUM(w) FROM gc');
+      gotSumSeq := QInt(sq, 'SELECT SUM(seq) FROM gc');
+      gotSumId := QInt(sq, 'SELECT SUM(id) FROM gc');
+      Chk('gc_checkpoint_oracle',
+        (gotCnt = totalTx) and (gotSumW = expectedSumW) and
+        (gotSumSeq = expectedSumSeq) and (gotSumId = expectedSumId),
+        Format('cnt=%d sumw=%d sumseq=%d sumid=%d',
+          [gotCnt, gotSumW, gotSumSeq, gotSumId]));
     finally
       FreeAndNil(sq);
       FreeAndNil(tb);
