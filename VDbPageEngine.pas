@@ -2528,7 +2528,7 @@ var
   key: QWord;
   len: LongWord;
   ovf: Boolean;
-  heapPages, ovfPages, ovfWalk, keys, trunkPages: Integer;
+  heapPages, ovfPages, ovfWalk, keys, trunkPages, deadSlots: Integer;
   chain, ovfNo, nextNo, cur: LongWord;
   fi: Integer;
   got: Int64;
@@ -2606,6 +2606,7 @@ begin
   ovfPages := 0;
   keys := 0;
   trunkPages := 0;
+  deadSlots := 0;
   freeSet := TDictionary<LongWord, Boolean>.Create;
   keySet := TDictionary<QWord, Boolean>.Create;
   chainSet := TDictionary<LongWord, Boolean>.Create;
@@ -2678,7 +2679,20 @@ begin
               n := PageSlotCount(P);
               for i := 0 to n - 1 do
               begin
-                if not PageGetCell(P, i, d, dl) then Continue;
+                { SKILL33 F: olu slot (Off=0) ile gecersiz canli slot ayrimi.
+                  Eskiden PageGetCell False donunce sessizce atlaniyordu;
+                  Off=0 disindaki bozuk slot da ayni dala dusup kaybolurdu. }
+                if not PageSlotIsLive(P, i) then
+                begin
+                  Inc(deadSlots);
+                  Continue;
+                end;
+                if not PageGetCell(P, i, d, dl) then
+                begin
+                  Report := Format('sayfa %d slot %d: canli slot okunamadi',
+                    [pno, i]);
+                  Exit(False);
+                end;
                 if dl < VDB_CELL_HDR then
                 begin
                   Report := Format('sayfa %d slot %d: hucre cok kisa (%d)',
@@ -2804,9 +2818,9 @@ begin
     end;
 
     if doHeap then
-      Report := Format('sayfa=%d serbest=%d heap=%d tasma=%d trunk=%d anahtar=%d lsn=%d',
+      Report := Format('sayfa=%d serbest=%d heap=%d tasma=%d trunk=%d anahtar=%d lsn=%d olu=%d',
         [FStore.PageCount, Length(freePages), heapPages, ovfPages, trunkPages, keys,
-         FStore.LSN])
+         FStore.LSN, deadSlots])
     else
       Report := Format('sayfa=%d serbest=%d heap=%d trunk=%d anahtar=denetlenmedi lsn=%d',
         [FStore.PageCount, Length(freePages), heapPages, trunkPages, FStore.LSN]);
