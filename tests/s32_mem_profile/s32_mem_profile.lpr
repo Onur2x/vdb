@@ -203,6 +203,7 @@ var
   GN, GChunk, GOpRows: Int64;
   GDurable: Boolean;
   GPass, GFail: Integer;
+  GPhase: string;
 
 procedure EmitS(const AKey: string; AValue: Int64);
 begin
@@ -307,7 +308,9 @@ begin
   hs := Eng.Heap.Stats;
   st := Eng.Store.Stats;
   dirMem := Int64(hs.DirCapacity) * 16;   // TDirEntry: 16 bayt/girdi
-  bloomMem := Int64(hs.DirCapacity) * 2;  // 16 bit/yuva
+  { SKILL33 B: FBloom = FCap shr 2 adet LongWord = FCap bayt = 8 bit/yuva.
+    Eski *2 (16 bit/yuva) hesabi Bloom bellegini 2 kat sisiriyordu. }
+  bloomMem := Int64(hs.DirCapacity) * 1;  // 8 bit/yuva
   EmitS(APrefix + '_RSS_BYTES', CurrentRssBytes);
   EmitS(APrefix + '_PEAK_RSS_BYTES', PeakRssBytes);
   EmitS(APrefix + '_HEAP_USED_BYTES', HeapUsedBytes);
@@ -362,6 +365,8 @@ begin
   if ParamCount >= 4 then GDurable := ParamStr(4) <> '0';
   GArg5 := '';
   if ParamCount >= 5 then GArg5 := ParamStr(5);
+  if ParamCount >= 6 then
+    WriteLn('WALMAX_ARG=', ParamStr(6));
   GChunk := 0;
   GOpRows := 0;
   useChunk := False;
@@ -377,12 +382,16 @@ begin
   WipeDb(GDb);
   mode := GMode;
 
+  GPhase := 'setup';
+  try
   EmitS('RSS_BYTES_START', CurrentRssBytes);
   EmitS('HEAP_USED_BYTES_START', HeapUsedBytes);
 
   VdbOpen(GDb, Be, True, False);
   Be.DurableOnFlush := GDurable;
   BeC := Be as TVdbBackendV3;
+  if ParamCount >= 6 then
+    BeC.WalMaxBytes := StrToInt64(ParamStr(6));
   Eng := BeC.Engine;
   EmitStatSnapshot('OPEN', Eng);
 
@@ -410,6 +419,7 @@ begin
       fsync0 := Eng.Wal.TotalFsyncCount;
       frames0 := Eng.Wal.TotalFramesWritten;
       t0 := NowUs;
+      GPhase := 'insert_begin';
       Exec1(Sq, 'BEGIN');
       base := 0;
       while base < GN do
@@ -421,14 +431,27 @@ begin
         else
           Exec1(Sq, BatchSqlStd(base, k));
         Inc(base, k);
+        if (base mod 250000) = 0 then
+        begin
+          EmitS('PROGRESS_ROWS', base);
+          EmitS('PROGRESS_RSS_BYTES', CurrentRssBytes);
+          EmitS('PROGRESS_HEAP_USED_BYTES', HeapUsedBytes);
+          EmitS('PROGRESS_WAL_BUF_BYTES', Eng.Wal.Bytes);
+          EmitS('PROGRESS_HEAP_DIR_CAP', Eng.Heap.Stats.DirCapacity);
+          EmitS('PROGRESS_HEAP_KEYS', Eng.Heap.Stats.Keys);
+          EmitS('PROGRESS_DIRTY_PAGES', Eng.Store.Stats.DirtyPages);
+        end;
         if useChunk and (GChunk > 0) and (base < GN) and ((base mod GChunk) = 0) then
         begin
+          GPhase := 'chunk_commit';
           tCommit := NowUs;
           Exec1(Sq, 'COMMIT');
           Inc(commits);
+          GPhase := 'insert_begin';
           Exec1(Sq, 'BEGIN');
         end;
       end;
+      GPhase := 'insert_commit';
       tCommit := NowUs;
       Exec1(Sq, 'COMMIT');
       Inc(commits);
@@ -442,6 +465,7 @@ begin
             (mode = 'delete_rollback') then
     begin
       { Prefill ayri: 1M'lik commit'ler (veya tek tx chunk=0). }
+      GPhase := 'prefill_begin';
       t0 := NowUs;
       base := 0;
       Exec1(Sq, 'BEGIN');
@@ -462,10 +486,12 @@ begin
           Exec1(Sq, 'BEGIN');
         end;
       end;
+      GPhase := 'prefill_commit';
       Exec1(Sq, 'COMMIT');
       t1 := NowUs;
       EmitS('PREFILL_US', t1 - t0);
       { Prefill sonrasi tampon/checkpoint temiz; islem oncesi gercek RSS. }
+      GPhase := 'prefill_checkpoint';
       if Eng.Checkpoint(True) then
         EmitS('PREFILL_CP_OK', 1)
       else
@@ -477,6 +503,7 @@ begin
       lo := 0;
       fsync0 := Eng.Wal.TotalFsyncCount;
       frames0 := Eng.Wal.TotalFramesWritten;
+      GPhase := 'op_begin';
       Exec1(Sq, 'BEGIN');
       t0 := NowUs;
       if mode = 'update_all' then
@@ -503,8 +530,10 @@ begin
         end
         else
         begin
+          GPhase := 'update_exec';
           Exec1(Sq, Format('UPDATE bench SET val = val + 1 WHERE id >= %d AND id < %d',
             [0, opRows]));
+          GPhase := 'update_commit';
           tCommit := NowUs;
           Exec1(Sq, 'COMMIT');
           Inc(commits);
@@ -517,16 +546,19 @@ begin
       begin
         if opRows <= 0 then opRows := 100000;
         lo := GN div 3;
+        GPhase := 'delete_exec';
         Exec1(Sq, Format('DELETE FROM bench WHERE id BETWEEN %d AND %d',
           [lo, lo + opRows - 1]));
         tCommit := NowUs;
         if mode = 'delete_rollback' then
         begin
+          GPhase := 'delete_rollback';
           Exec1(Sq, 'ROLLBACK');
           commits := 0;
         end
         else
         begin
+          GPhase := 'delete_commit';
           Exec1(Sq, 'COMMIT');
           commits := 1;
         end;
@@ -553,6 +585,7 @@ begin
       EmitS('OP_ELAPSED_US', 0);
     EmitStatSnapshot('POST_OP', Eng);
 
+    GPhase := 'checkpoint';
     t0 := NowUs;
     if Eng.Checkpoint(True) then
       EmitS('CHECKPOINT_OK', 1)
@@ -570,6 +603,7 @@ begin
   end;
 
   { Reopen + VerifyEx + bagimsiz COUNT/SUM oracle. }
+  GPhase := 'reopen';
   t0 := NowUs;
   VdbOpen(GDb, Be, False, False);
   t1 := NowUs;
@@ -578,6 +612,7 @@ begin
   EmitS('RSS_BYTES_REOPEN', CurrentRssBytes);
   try
     Eng := (Be as TVdbBackendV3).Engine;
+    GPhase := 'verify';
     t0 := NowUs;
     verifyOk := Eng.VerifyEx(vmFull, True, rep);
     t1 := NowUs;
@@ -588,6 +623,7 @@ begin
     Tb.Open(dir);
     Sq := TVSql.Create(Tb);
     try
+      GPhase := 'oracle';
       t0 := NowUs;
       cntS := Scalar(Sq, 'SELECT COUNT(*) FROM bench');
       cnt := StrToInt64Def(cntS, -1);
@@ -607,7 +643,14 @@ begin
     else if mode = 'update_all' then
       expSum := (GN * (GN - 1) div 2) + GN
     else if mode = 'delete_range' then
+    begin
+      if lo + opRows > GN then
+      begin
+        opRows := GN - lo;  // aralik tablo sonunda kirpilir
+        if opRows < 0 then opRows := 0;
+      end;
       expSum := (GN * (GN - 1) div 2) - ((lo + (lo + opRows - 1)) * opRows div 2)
+    end
     else
       expSum := GN * (GN - 1) div 2;
     if (mode = 'delete_range') then expCnt := GN - opRows else expCnt := GN;
@@ -630,4 +673,29 @@ begin
   WriteLn(Format('SONUC: %d PASS, %d FAIL', [GPass, GFail]));
   Flush(Output);
   if GFail > 0 then Halt(1);
+  except
+    on E: EOutOfMemory do
+    begin
+      EmitS('OOM', 1);
+      EmitStr('OOM_PHASE', GPhase);
+      EmitStr('OOM_CLASS', E.ClassName);
+      EmitStr('OOM_MSG', E.Message);
+      EmitS('OOM_RSS_BYTES', CurrentRssBytes);
+      EmitS('OOM_PEAK_RSS_BYTES', PeakRssBytes);
+      WriteLn('SONUC: 0 PASS, 1 FAIL (OOM)');
+      Flush(Output);
+      Halt(3);
+    end;
+    on E: Exception do
+    begin
+      EmitS('EXCEPTION', 1);
+      EmitStr('EXC_PHASE', GPhase);
+      EmitStr('EXC_CLASS', E.ClassName);
+      EmitStr('EXC_MSG', E.Message);
+      EmitS('EXC_RSS_BYTES', CurrentRssBytes);
+      WriteLn('SONUC: 0 PASS, 1 FAIL (EXC)');
+      Flush(Output);
+      Halt(4);
+    end;
+  end;
 end.
