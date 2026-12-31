@@ -32,7 +32,9 @@ interface
 
 uses
   SysUtils, Classes, DateUtils, Generics.Collections, VDbCrc32, VDbPage, VDbSync,
-  {$IFDEF WINDOWS}Windows,{$ENDIF} VDbCrypt, VDbPageCrypto, VDbParallel, VDbErr;
+  {$IFDEF WINDOWS}Windows,{$ENDIF}
+  {$IFDEF UNIX}BaseUnix,{$ENDIF}
+  VDbCrypt, VDbPageCrypto, VDbParallel, VDbErr;
 
 const
   VDB_FILE_MAGIC   = $33424456;   // 'VDB3' (little endian)
@@ -3839,6 +3841,10 @@ var
   ok: Boolean;
   err: string;
   t0: Int64;
+{$IFDEF UNIX}
+  n: ssize_t;
+  e: cint;
+{$ENDIF}
 begin
   tries := 0;
   selfShared := False;
@@ -3852,8 +3858,29 @@ begin
       err := '';
       try
         t0 := VdbPfNowUs;   // P-177: ham okuma gecikmesi ornegi
+{$IFDEF UNIX}
+        { SKILL33 D: POSIX pread konumsal tek syscall; FileSeek+ReadFile
+          paylasilan konumu kullanir ve 9p/DrvFs'te iki syscall yapar.
+          Kisa/hatali okumada ayni istisna yoluyla yeniden denenir. }
+        if Len > 0 then
+        begin
+          repeat
+            n := FpPRead(cint(FStream.Handle), @Buf, Len, Pos);
+            if n < 0 then
+            begin
+              e := fpgeterrno;
+              if e = ESysEINTR then Continue;
+              raise Exception.CreateFmt('pread hatasi (%d)', [e]);
+            end;
+            Break;
+          until False;
+          if n <> Len then
+            raise Exception.CreateFmt('eksik okuma: %d/%d bayt', [n, Len]);
+        end;
+{$ELSE}
         FStream.Position := Pos;
         FStream.ReadBuffer(Buf, Len);
+{$ENDIF}
         { EWMA: on-okuma karari bu degere bakar (bkz. PrefetchWindow). }
         FPfReadUs := (FPfReadUs * 7 + (VdbPfNowUs - t0)) div 8;
         Inc(FPfReadSamples);
