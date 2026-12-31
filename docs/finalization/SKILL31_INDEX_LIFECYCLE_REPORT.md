@@ -135,3 +135,18 @@ Kod durumu: HEAD `8779d05703852a43c903b3f72f5381799e1b38e4` (`8779d05`); A `2ba7
 ## D indeksli DELETE performans notu
 
 - Win final `range_delete_idx_500` p50 1.599× (hedef üstü), `idx_10k` 0.678× ve `idx_100k` 0.441× (hedefte); WSL `idx_500` 2.612× / p95 3.258× / p99 4.321× (hedef üstü), `idx_10k` 1.013×, `idx_100k` 0.469×. WSL baseline→final `idx_10k` ~%3.9 ve `idx_100k` ~%3.2 yavaşladı; `idx_500` ~%7.9 hızlandı. İndeks doğruluğu PASS; indeksli DELETE hedefleri kısmen.
+
+
+
+---
+
+# SKILL33 — H-x64 Windows x64 İndeks Yaşam Döngüsü Regresyonu (2026-12-31)
+
+> Önceki kayıtlar tarihsel olarak korunmuştur.
+
+Kod durumu: HEAD `5e5ac835096d14b9e5eda5a490fa3ef0f26df3b2` (`5e5ac83`); çalışma ağacında kullanıcı `VDbExecutor.pas` CRLF değişikliği var (dokunulmadı, stage edilmedi). Windows x64 FPC bulundu: `C:\lazarus\fpc\3.2.4\bin\i386-win32\ppcx64.exe`, banner `Free Pascal Compiler version 3.2.2 [2026/02/20] for x86_64`, `Target OS: Win64 for x64`; RTL için `-FuC:\lazarus\fpc\3.2.4\units\x86_64-win64` ve `...\*` verildi. Ayrıntı: `build/s33/H/x64_report.md`; build özeti `build/s33/H/x64_build_summary.json`; test logları `build/s33/H/x64_gates.log`, `x64_oracle/run.log`, `x64_wtl/run.log`; benchmark `build/s33/H/x64_bench/runs/*/out/`.
+
+## H2/H3 x64 taze indeks testleri
+
+- `s31_index_lifecycle` 33 PASS 0 FAIL; `index_rollback` 53 PASS 0 FAIL; `btree_integrity` 152 PASS 0 FAIL; `multi_idx_cmp` 117 PASS 0 FAIL; `disk_index_integration` 50 PASS 0 FAIL; `disk_index_crash` 56 PASS 0 FAIL; `disk_index_scale` 17 PASS 0 FAIL; `s33_integrity_oracle` 20/20 PASS (ikincil indeks/UNIQUE/PK ret ve reopen dahil).
+- Doğruluk tam PASS; indeksli DELETE performans oranları Win i386 benzeri (x64'te SKILL32 tabanı yok; `range_delete_idx_100k` 0.505×, `idx_10k` 0.755×, `idx_500` 1.756× p50). x64 performans hedef değerlendirmesi ayrı ve koşulludur.

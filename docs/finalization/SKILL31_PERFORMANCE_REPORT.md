@@ -486,3 +486,36 @@ SKILL32 Win binary SHA256 `141a4584...`; güncel C/D `ERRORS=0`, `PROFILE_MATCH=
 - D `pread` WSL baseline→final p50 VDB: point 711,483→585,880 (-17.7%), point_tx 7,360→5,827 (-20.8%), range_500 6,833→5,634 (-17.5%), range_10k 48,163→39,024 (-19.0%), range_100k 288,111→239,606 (-16.8%), idx_500 36,567→33,696 (-7.9%), idx_10k 66,870→69,497 (+3.9% yavaş), idx_100k 267,503→276,175 (+3.2% yavaş). Win D baseline ham verisi kayıp olduğundan Win baseline→final mutlak fark hesaplanamadı.
 - **UPDATE performansı:** Profil A UPDATE benchmark'ı SKILL32 ve SKILL33'te yok → **NOT-RUN**; UPDATE doğruluğu PASS.
 - **H5 performans kararı:** INSERT **CONDITIONALLY READY** (Win 1M hedefi PASS; WSL 1M/chunk1M p50/p95 FAIL; Win autocommit 100K ve WSL 10K FAIL; 5M/10M NOT-RUN; darboğazlar açıklandı); DELETE **CONDITIONALLY READY** (Win/WSL birçok hücre hedef üstü, tüm gate PASS, fsync/heap/indeks darboğazları açıklandı); UPDATE **NOT-RUN**.
+
+
+
+---
+
+# SKILL33 — H-x64 Windows x64 Profil A Temel Ölçümleri (2026-12-31)
+
+> Önceki SKILL31/SKILL32/SKILL33-G/SKILL33-H kayıtları tarihsel olarak korunmuştur. SKILL32'de Windows x64 sonucu yoktu; bu bölüm x64 için yeni Profil A temelini ekler (regresyon karşılaştırması değildir).
+
+Kod durumu: HEAD `5e5ac835096d14b9e5eda5a490fa3ef0f26df3b2` (`5e5ac83`); çalışma ağacında kullanıcı `VDbExecutor.pas` CRLF değişikliği var (dokunulmadı, stage edilmedi). Windows x64 FPC bulundu: `C:\lazarus\fpc\3.2.4\bin\i386-win32\ppcx64.exe`, banner `Free Pascal Compiler version 3.2.2 [2026/02/20] for x86_64`, `Target OS: Win64 for x64`; RTL için `-FuC:\lazarus\fpc\3.2.4\units\x86_64-win64` ve `...\*` verildi. Ayrıntı: `build/s33/H/x64_report.md`; build özeti `build/s33/H/x64_build_summary.json`; test logları `build/s33/H/x64_gates.log`, `x64_oracle/run.log`, `x64_wtl/run.log`; benchmark `build/s33/H/x64_bench/runs/*/out/`.
+
+## H4 x64 — Profil A, 30 tekrar + 5 warmup, alternating (oran = VDB/SQLite; küçük iyi)
+
+| İş yükü | N | VDB p50/p95/p99 us | SQLite p50/p95/p99 us | Oran p50/p95/p99 | gate |
+|---|---:|---:|---:|---|---|
+| autocommit_insert | 10000 | 3749313/3845112/3846885 | 3511661/3606656/3695629 | 1.068/1.066/1.041 | PASS |
+| bulk_pkonly | 100000 | 56137/58535/60458 | 42399/43116/43633 | 1.324/1.358/1.386 | PASS |
+| bulk_pkonly | 500000 | 290032/316012/318272 | 242689/248791/258979 | 1.195/1.270/1.229 | PASS |
+| bulk_pkonly | 1000000 | 638586/663411/711859 | 485396/494961/500310 | 1.316/1.340/1.423 | PASS |
+| bulk_pkonly_chunk1m | 100000 | 56184/57898/58529 | 42836/45008/45819 | 1.312/1.286/1.277 | PASS |
+| bulk_pkonly_chunk1m | 500000 | 293823/338674/442721 | 241672/252798/265969 | 1.216/1.340/1.665 | PASS |
+| bulk_pkonly_chunk1m | 1000000 | 640547/660380/668326 | 491081/500095/505855 | 1.304/1.321/1.321 | PASS |
+| point_delete | 100000 | 80239/90949/91266 | 70212/75983/79560 | 1.143/1.197/1.147 | PASS |
+| point_delete_tx | 100000 | 2724/2996/3057 | 1651/2013/2298 | 1.650/1.488/1.330 | PASS |
+| range_delete_500 | 100000 | 599/1114/1152 | 425/486/599 | 1.409/2.292/1.923 | PASS |
+| range_delete_10k | 100000 | 2079/3049/3215 | 1079/1274/1356 | 1.927/2.393/2.371 | PASS |
+| range_delete_100k | 100000 | 10901/11606/13523 | 6980/7606/8707 | 1.562/1.526/1.553 | PASS |
+| range_delete_idx_500 | 100000 | 2269/2571/2596 | 1292/2476/2485 | 1.756/1.038/1.045 | PASS |
+| range_delete_idx_10k | 100000 | 4785/5466/6388 | 6336/6754/7186 | 0.755/0.809/0.889 | PASS |
+| range_delete_idx_100k | 100000 | 19317/20451/20688 | 38283/40647/41534 | 0.505/0.503/0.498 | PASS |
+
+- x64 `autocommit_insert 100K` resmi 30+5 **NOT-RUN**; x64 `5M/10M` Profil A **NOT-RUN**; UPDATE performans benchmark'ı **NOT-RUN**.
+- x64'te SKILL32 karşılaştırma tabanı olmadığından "hızlanma/yavaşlama" iddiası yapılmaz; temel ölçüm olarak raporlanır. DELETE oranları birçok iş yükünde Win i386'dakine benzer şekilde hedef üstüdür; PK-only 1M p50/p95/p99 1.316/1.340/1.423'tür. Genel H4/H5 kararı değişmez: **CONDITIONALLY READY**.

@@ -272,3 +272,20 @@ Kod durumu: HEAD `8779d05703852a43c903b3f72f5381799e1b38e4` (`8779d05`); A `2ba7
 
 - H'de üretim kodu değişmedi; `git diff` yalnız kullanıcı `VDbExecutor.pas` CRLF ve belge eklerini içerir. D final benchmark koşuları `e59ce2c` + commit edilmemiş Unix `pread` dirty ağacında yapıldı; `pread` `8779d05` olarak commit edildi. H taze testleri `8779d05` ağacında koşuldu.
 - G'den devralınan provenance açıkları sürüyor: `write_gates_meta.json` dirty/gerçek compiler/reps/hata/şema/binary hash kaydetmiyor; Win D baseline ham dosyaları ezilmiş; Win C pkonly/chunk ham dosyaları `change_C.md` değerlerinden farklı. Ayrıntı `OPEN_ISSUES.md` SKILL33 H bölümü.
+
+
+
+---
+
+# SKILL33 — H-x64 Kaynak, Build ve x64 Doğrulaması (2026-12-31)
+
+> Önceki SKILL31/SKILL32/SKILL33-G/SKILL33-H kayıtları tarihsel olarak korunmuştur. Bu ek Windows x64 build/test/benchmark tamamlamasını ekler; önceki "Windows x64 FPC yok → NOT-RUN" satırı bu ek ile güncellenir (tarihsel metin silinmedi).
+
+Kod durumu: HEAD `5e5ac835096d14b9e5eda5a490fa3ef0f26df3b2` (`5e5ac83`); çalışma ağacında kullanıcı `VDbExecutor.pas` CRLF değişikliği var (dokunulmadı, stage edilmedi). Windows x64 FPC bulundu: `C:\lazarus\fpc\3.2.4\bin\i386-win32\ppcx64.exe`, banner `Free Pascal Compiler version 3.2.2 [2026/02/20] for x86_64`, `Target OS: Win64 for x64`; RTL için `-FuC:\lazarus\fpc\3.2.4\units\x86_64-win64` ve `...\*` verildi. Ayrıntı: `build/s33/H/x64_report.md`; build özeti `build/s33/H/x64_build_summary.json`; test logları `build/s33/H/x64_gates.log`, `x64_oracle/run.log`, `x64_wtl/run.log`; benchmark `build/s33/H/x64_bench/runs/*/out/`.
+
+## H1 x64 build
+
+- 31 build log'u (28 gate + oracle + WTL + benchmark): toplam **10,285 warning, 0 error**, 15,322 note; hiçbir logda error/fatal yok. Oracle 405 W/0 E, WTL 405 W/0 E. Gate warning aralığı 1–405.
+- Uyarı sınıfları Win32/i386 ile aynıdır (managed result variable 55, UnicodeString→AnsiString 21, gizli inherited Create 11, range 6 vb.); hatalar 0.
+- Compiler sürümü Win32/i386 `3.2.4-rc1`, WSL `3.2.2+dfsg-9ubuntu1`, Win64 `3.2.2 [2026/02/20]`; sonuçlar karıştırılmadı.
+- x64 benchmark HEAD `5e5ac83` dirty (`VDbExecutor.pas` CRLF); `ERRORS=0`, `PROFILE_MATCH=yes`, `REPS_MIN_OK=yes`, 30/30 ölçüm, data signature eşleşiyor; binary hash metadata'da hâlâ yok (G açığı sürer).

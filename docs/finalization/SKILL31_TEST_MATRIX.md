@@ -299,3 +299,27 @@ skill25_dml 140/140; wal_crash PASS/PASS; wal_recovery 27/27; multi_writer 12/12
 ## H3 veri doğruluğu notu
 
 `s33_integrity_oracle` bağımsız SQL oracle'ı (COUNT/SUM/seq/v/FNV/VerifyEx/reopen) Win ve WSL'de 20/20 PASS; benchmark gate'leri COUNT/SUM/checksum PASS. Ancak 28 eski gate testinin her biri ayrı bağımsız oracle çağırmıyor; kendi assert'leri + COUNT/SUM/VerifyEx kullanıyor. H3 "her testte bağımsız oracle" kısmen karşılandı. Ham kayıtlar `build/s33/H/`; ayrıntı `build/s33/H/change_H.md`.
+
+
+
+---
+
+# SKILL33 — H-x64 Windows x64 Test Matrisi Eki (2026-12-31)
+
+> Önceki test matrisi tarihsel olarak korunmuştur. Bu ek Windows x64 satırlarını ekler; önceki "Windows x64 NOT-RUN" satırı bu ek ile güncellenir.
+
+Kod durumu: HEAD `5e5ac835096d14b9e5eda5a490fa3ef0f26df3b2` (`5e5ac83`); çalışma ağacında kullanıcı `VDbExecutor.pas` CRLF değişikliği var (dokunulmadı, stage edilmedi). Windows x64 FPC bulundu: `C:\lazarus\fpc\3.2.4\bin\i386-win32\ppcx64.exe`, banner `Free Pascal Compiler version 3.2.2 [2026/02/20] for x86_64`, `Target OS: Win64 for x64`; RTL için `-FuC:\lazarus\fpc\3.2.4\units\x86_64-win64` ve `...\*` verildi. Ayrıntı: `build/s33/H/x64_report.md`; build özeti `build/s33/H/x64_build_summary.json`; test logları `build/s33/H/x64_gates.log`, `x64_oracle/run.log`, `x64_wtl/run.log`; benchmark `build/s33/H/x64_bench/runs/*/out/`.
+
+| Kategori | Windows x64 (Win64/x64, HEAD 5e5ac83) |
+|---|---|
+| Build (31 log) | 10,285 warning / **0 error**; oracle 405 W, WTL 405 W |
+| s33_integrity_oracle | **20/20 PASS** (Win i386/WSL ile aynı hashes) |
+| s32_wal_tx_limit (WTL) | **29/29 PASS** |
+| 28 gate testi | **28/28 PASS** |
+| H2 kategorileri | Temel, crash recovery, WAL, checkpoint, multi-session, UNIQUE, PK, INSERT, DELETE, UPDATE, rollback, reopen PASS; büyük tx WTL limit/OOM PASS |
+| 5M/10M resmi Profil A | **NOT-RUN** |
+| autocommit 100K resmi 30+5 | **NOT-RUN** (autocommit 10K 30+5 PASS, 1.068/1.066/1.041) |
+| UPDATE performans benchmark | **NOT-RUN** |
+| Windows x64 performans SKILL32 karşılaştırması | SKILL32 x64 verisi yok → karşılaştırma yok; yeni temel ölçüm `SKILL31_PERFORMANCE_REPORT.md` H-x64 bölümünde |
+
+NOT-RUN hücreler PASS sayılmadı. Gate logları `build/s33/H/x64_gates/<test>/{build,run}.log`; 28 gate özet `build/s33/H/x64_gates.log`.

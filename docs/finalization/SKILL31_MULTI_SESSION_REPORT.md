@@ -211,3 +211,20 @@ Kod durumu: HEAD `8779d05703852a43c903b3f72f5381799e1b38e4` (`8779d05`); A `2ba7
 ## Değerlendirme
 
 Multi-session correctness test edilen senaryolarda **PASS**; ancak WSL §1 matrisinin T=10000 uzun hücreleri ve WSL 100K autocommit resmi 30+5 koşusu **NOT-RUN**. Bu nedenle alan kararı **CONDITIONALLY READY**. Group commit matrisi kriteri [ ] kısmi; `s31_group_commit`/`s30_group_commit` PASS olsa da matrisin tamamı koşulmadı.
+
+
+
+---
+
+# SKILL33 — H-x64 Windows x64 Çoklu Oturum Regresyonu (2026-12-31)
+
+> Önceki kayıtlar tarihsel olarak korunmuştur.
+
+Kod durumu: HEAD `5e5ac835096d14b9e5eda5a490fa3ef0f26df3b2` (`5e5ac83`); çalışma ağacında kullanıcı `VDbExecutor.pas` CRLF değişikliği var (dokunulmadı, stage edilmedi). Windows x64 FPC bulundu: `C:\lazarus\fpc\3.2.4\bin\i386-win32\ppcx64.exe`, banner `Free Pascal Compiler version 3.2.2 [2026/02/20] for x86_64`, `Target OS: Win64 for x64`; RTL için `-FuC:\lazarus\fpc\3.2.4\units\x86_64-win64` ve `...\*` verildi. Ayrıntı: `build/s33/H/x64_report.md`; build özeti `build/s33/H/x64_build_summary.json`; test logları `build/s33/H/x64_gates.log`, `x64_oracle/run.log`, `x64_wtl/run.log`; benchmark `build/s33/H/x64_bench/runs/*/out/`.
+
+## H2/H3 x64 taze testler (Win64/x64)
+
+- `s33_integrity_oracle`: **20 PASS, 0 FAIL**; eşzamanlı INSERT 100 (`fnv=F5501C6B`), UPDATE 100 (`fnv=AD48E996`), DELETE 40/kalan 60 (`fnv=2B879C44`, `olu=40`), rollback, crash/checkpoint reopen, WAL limit ret, dead slot ve bozuk sayfa reddi PASS. Win i386/WSL ile aynı hash'ler.
+- `s31_multi_session` PASS; `multi_writer` 12 PASS; `s31_group_commit` 23 PASS; `s30_group_commit` 5 PASS; `s32_wal_tx_limit` (WTL) 29 PASS 0 FAIL (commit/checkpoint crash rc=17, limit/OOM ret + reopen oracle + VerifyEx).
+- 28 gate: **28/28 PASS**; 0 fail/timeout. Sonuçlar Win i386 ve WSL x86_64'ten ayrıdır; x64 için SKILL32 karşılaştırma tabanı yoktur.
+- WSL T=10000 uzun matris hücreleri ve WSL 100K autocommit resmi koşusu hâlâ NOT-RUN; multi-session alan kararı bu nedenle **CONDITIONALLY READY**.

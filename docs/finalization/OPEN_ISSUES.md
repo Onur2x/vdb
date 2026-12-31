@@ -1638,3 +1638,31 @@ Kod durumu: HEAD `8779d05703852a43c903b3f72f5381799e1b38e4` (`8779d05`); A `2ba7
 - [ ] Benchmark raporları doğru commit SHA taşıyor (G/H provenance açıkları; metadata dirty/wrong compiler).
 - [x] Windows x64 sonucu PASS veya açık NOT-RUN (açık NOT-RUN).
 - [x] Final readiness raporu hazırlandı (H raporu + belge ekleri).
+
+
+
+---
+
+# SKILL33 — H-x64 Windows x64 Kapanışı ve Kalan Açıklar (2026-12-31)
+
+> Önceki SKILL31/SKILL32/SKILL33-G/SKILL33-H kayıtları tarihsel olarak korunmuştur. Bu ek, H'de "Windows x64 FPC yok → NOT-RUN" olarak açık tutulan kalemi kısmen kapatır.
+
+Kod durumu: HEAD `5e5ac835096d14b9e5eda5a490fa3ef0f26df3b2` (`5e5ac83`); çalışma ağacında kullanıcı `VDbExecutor.pas` CRLF değişikliği var (dokunulmadı, stage edilmedi). Windows x64 FPC bulundu: `C:\lazarus\fpc\3.2.4\bin\i386-win32\ppcx64.exe`, banner `Free Pascal Compiler version 3.2.2 [2026/02/20] for x86_64`, `Target OS: Win64 for x64`; RTL için `-FuC:\lazarus\fpc\3.2.4\units\x86_64-win64` ve `...\*` verildi. Ayrıntı: `build/s33/H/x64_report.md`; build özeti `build/s33/H/x64_build_summary.json`; test logları `build/s33/H/x64_gates.log`, `x64_oracle/run.log`, `x64_wtl/run.log`; benchmark `build/s33/H/x64_bench/runs/*/out/`.
+
+## Kısmen kapanan
+
+1. **Windows x64 derleme/regresyon:** `ppcx64.exe` (FPC 3.2.2 [2026/02/20], Win64/x64) ile 31 log: 10,285 warning / 0 error; oracle 20/20, WTL 29/29, 28 gate 28/28 PASS. Bu kalem artık test/build açısından kapandı; Win i386/WSL'den bağımsız kaydedildi.
+2. **Windows x64 performans:** Profil A yeni temel ölçüm alındı (autocommit 10K, PK-only 100K/500K/1M, chunk1m 100K/500K/1M, DELETE 8 iş yükü; 30+5 alternating, ERRORS=0, gate PASS). SKILL32'de x64 tabanı yoktu; bu nedenle regresyon karşılaştırması değildir.
+
+## Açık kalan (final karar CONDITIONALLY READY)
+
+1. Windows x64 `autocommit_insert 100K` resmi 30+5 **NOT-RUN**; x64 `5M/10M` Profil A **NOT-RUN**.
+2. UPDATE performans benchmark'ı tüm platformlarda **NOT-RUN**.
+3. WSL §1 matrisi T=10000 uzun hücreleri ve WSL 100K autocommit resmi 30+5 **NOT-RUN**.
+4. Performans hedefleri bütün olarak karşılanmadı (Win/WSL/x64 DELETE birçok hücrede; WSL PK 1M; Win autocommit 100K; WSL autocommit 10K). Win 1M PK p95 hedefi PASS.
+5. Verifier `VerifyEx` tek başına mantıksal veri kaybını/ikincil indeks/UNIQUE/LSN'i doğrulamaz; veri bütünlüğü kanıtı bağımsız SQL oracle + VerifyEx birlikte PASS'tır.
+6. H3: eski 28 gate'in her biri ayrı bağımsız SQL oracle çağırmıyor; gate assert'leri + COUNT/SUM/checksum/VerifyEx kullanılıyor.
+7. Provenance: `write_gates_meta.json` dirty/gerçek compiler/reps/hata/şema/binary hash kaydetmiyor; WSL metadata FPC 3.2.4 yanlış (gerçek 3.2.2); Win D baseline ham dosyaları ezilmiş; Win C pkonly/chunk ham dosyaları raporla uyuşmuyor. x64 benchmark HEAD `5e5ac83` dirty (`VDbExecutor.pas` CRLF).
+8. Büyük transaction: Design D (artımlı WAL flush) uygulanmadı; Win i386 2M varsayılan limitte `ecLimit`, 4M nowal checkpoint OOM; WSL 5M nowal PASS, 10M 256 MB tampon tavanı; otomatik bölme yok.
+9. Build warning'leri (Win i386 540, WSL 404, x64 405 tam derleme) temizlenmedi; error 0.
+10. x64 için `autocommit_insert 100K`, 5M/10M ve UPDATE ölçülmeden x64 performans READY denemez.
