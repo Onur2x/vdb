@@ -204,3 +204,71 @@ Yaklaşım: `tests/s32_mem_profile` (PageStore/PageEngine/PageHeap/Page/WAL/dirt
 
 - Zorunlu bellek hesabı (1M pkonly tek tx): heap used ~139–143 MB (anahtar dizini 37.75 MB: 32 MB dir + 4 MB Bloom + kapasite; satır/dizin yapıları) + WAL tamponu 33.46 MB (WAL = 33.29 MB) + checkpoint sırasında ~67 MB geçici tepe (FOutBuf/WAL/InstallPending) → tepe RSS ~353–356 MB. Win 2M tek tx 32-bit adres alanında `EOutOfMemory`; 32-bit pratik sınır ~1M–2M satır (tam tx) olarak gözlenir.
 - Gereksiz kopya azaltma: kod incelemesinde (`FOutBuf` commit sonrası >4 MB ise bırakılıyor; `TxnPages` yalnız değişen sayfalar; `BatchPutWithOld` eski satır kopyası WAL/undo için gerekli; checkpoint `InstallPending` geçici kopyaları gerekli) düşük riskli, kanıtlı bir kopya azaltma bulunamadı; bu turda bellek kodu değiştirilmedi. Açık: WSL 5M chunk=500k 836 MB, update_all 1M 1076 MB, 10M update 4.13 GB — bellek tavanı ciddi risk.
+
+# SKILL33 — Kaynak Denetimi ve Benchmark Kimliği (2026-12-31)
+
+> Yukarıdaki SKILL31/SKILL32 kayıtları tarihsel olarak korunmuştur. Bu bölüm SKILL33
+> A–G çalışma ağacının kaynak/commit durumunu ve G benchmark rapor denetimini ekler.
+
+## Kod ve commit durumu
+
+- HEAD `8779d05703852a43c903b3f72f5381799e1b38e4` (`8779d05 perf(page): use POSIX pread for page reads on Unix`).
+- Commit zinciri: `0ed6029` (SKILL32 raporu) → `2ba797f` (A: incremental WAL recover + concurrency refresh fix) → `ae78ecc` (F: VerifyEx dead-slot reporting/live-slot rejection) → `e59ce2c` (B/E: bellek profili tanıları ve WAL limit doğrulaması) → `8779d05` (D: Unix `ReadBytesAt` tek konumsal `pread`, EINTR retry, kısa okumada istisna; Windows yolu değişmedi).
+- C aşaması üretim kodu değiştirmedi (geçici CINSERTPROF enstrümantasyonu tamamen çıkarıldı). G aşaması üretim kodu değiştirmedi; yalnız `build/s33/G/` denetim çıktıları ve bu rapor ekleri üretildi.
+- `VDbExecutor.pas` kullanıcı CRLF değişikliği dokunulmadan bırakıldı, stage/commit edilmedi. `build/`, kök untracked raporlar ve `VDB_V3_SKILL*.md` commit edilmez.
+
+## G denetimi bulguları
+
+- Benchmark koşuları derlenmiş binary ile metadata HEAD'lerinden farklı çalışma ağacı durumunda yapıldı: D koşuları `e59ce2c` + commit edilmemiş `VDbPageStore.pas` `pread` değişikliği (Windows'ta bu dal derlenmez; WSL'de derlenir) + kullanıcı `VDbExecutor.pas` CRLF farkı ile dirty idi. C koşularında dirty durumu metadata'ya yazılmadı.
+- **WSL compiler etiketi hatası:** `write_gates_meta.json` ve `write_gates.out` içinde WSL `COMPILER=FPC 3.2.4 x86_64-linux` yazıyor; oysa `build/s33/bench_wsl/build.log` ilk satırı `Free Pascal Compiler version 3.2.2+dfsg-9ubuntu1 [2022/04/11] for x86_64`. Bu etiket çağıranın verdiği string'dir. Windows build logu `3.2.4-rc1 [2025/11/08] for i386` der; metadata `FPC 3.2.4 i386` der. Eski SKILL32 metinlerindeki WSL 3.2.4 ifadeleri de bu nedenle hatalıdır; tarihsel metin değiştirilmeden bu düzeltme notu eklenmiştir.
+- **Ham dosya bütünlüğü:** `build/s33/bench_win_runs/deletes/out` orijinal D baseline değil, `e59ce2c` HEAD'li erken bir D1 koşusudur; Win D baseline ham ölçümleri yoktur, yalnız `build/s33/D_all_baseline.txt` özeti korunur. `bench_win_runs/pkonly_small|pkonly_1m|chunk1m/out` dosyaları `change_C.md` yazıldıktan sonra (mtime 06:33–06:45) ezilmiş ve rapor tablosuyla uyuşmamaktadır; bu rapordaki tablolar mevcut ham dosyalardan üretilmiştir. Bu bir provenance açığıdır.
+- **Ölçüm kalitesi:** 12 koşunun tamamında `ERRORS=0`, `PROFILE_MATCH=yes`, `REPS_MIN_OK=yes`, hücre başına 30 ölçülen + 5 warmup; p50/p95/p99 ham `elapsed_us` değerlerinden yeniden hesaplanıp özet CSV ile doğrulandı (`pct_all_match_summary=True`). Aykırı değerler (ör. Win `point_delete` VDB p99 312,055 us / 3.896×; WSL chunk 1M geniş kuyruk) gizlenmedi.
+- **Platform ayrımı:** Windows i386 (SQLite 3.50.4, Python 3.14.0), WSL x86_64 (SQLite 3.37.2, Python 3.10.12); Windows x64 FPC yok → NOT-RUN. Sonuçlar `SKILL31_PERFORMANCE_REPORT.md` SKILL33 bölümünde ayrı tablolardadır.
+
+## SKILL33 benchmark kimliği (G1/G3, 2026-12-31)
+
+| Alan | Değer |
+|---|---|
+| Repo / branch | `D:\veritabani` / `main` |
+| Güncel HEAD | `8779d05703852a43c903b3f72f5381799e1b38e4` (`8779d05` D; zincir `0ed6029` → `2ba797f` A → `ae78ecc` F → `e59ce2c` B/E → `8779d05` D) |
+| Benchmark metadata HEAD | D koşuları `e59ce2c`; C koşuları `0ed6029` veya `e59ce2c` |
+| Dirty working tree | D koşuları **dirty**: `VDbPageStore.pas` Unix `pread` (commit öncesi) + `VDbExecutor.pas` kullanıcı CRLF değişikliği; Windows'ta `pread` derlenmez, WSL'de derlenir. C koşularında dirty durumu metadata'da yok (kayıtlı değil); C'de üretim kodu değişmedi. |
+| Compiler (Windows) | **FPC 3.2.4-rc1 [2025/11/08] i386-win32** (metadata `FPC 3.2.4 i386`) |
+| Compiler (WSL) | **FPC 3.2.2+dfsg-9ubuntu1 [2022/04/11] x86_64-linux**; metadata'daki `FPC 3.2.4 x86_64-linux` etiketi yanlıştır (çağıran string); build logu belirleyicidir |
+| Compiler flags | `-Mdelphi -Sh -Fu. -FU<çıktı dizini> -o<exe>`; optimizasyon bayrağı yok |
+| CPU / RAM | Win: AMD Ryzen 7 7730U, 16 CPU; 16,474,505,216 B RAM. WSL: 16 CPU (metadata `x86_64`); 7,975,665,664 B RAM |
+| OS / FS | Win 11 10.0.26300, AMD64, `D:` NTFS; WSL Linux 6.6.87.2-microsoft-standard-WSL2, kök `ext4`, `/mnt/d` `9p` (DrvFs) |
+| SQLite / Python | Win SQLite 3.50.4 / Python 3.14.0; WSL SQLite 3.37.2 / Python 3.10.12 (karıştırılmaz) |
+| Durability | Profil A: VDB `DurableOnFlush=1`; SQLite `journal_mode=WAL` + `synchronous=FULL`; tüm koşular `PROFILE_MATCH=yes` |
+| Dataset / schema | `bench (id INTEGER PRIMARY KEY, val INTEGER)` (pkonly/chunk); `bench (id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER, txt TEXT)` (autocommit/DELETE), `grp=i mod 10`, `val=i`, `txt='row-i'`; indeksli DELETE'te `ix_bench_grp(grp)` + `ix_bench_val(val)`; id=0..N-1 |
+| Transaction boyutu | `single_tx`, `autocommit_200`, `autocommit_10000`, `autocommit_100000`, `chunks_1m_1` (tablolarda `tx`) |
+| Warmup / tekrar | Tüm hücreler 5 warmup + 30 ölçülen tekrar; `REPS_MIN_OK=yes`; başarılı 30/30, başarısız 0, `ERRORS=0` |
+| Benchmark hash | `write_gates.py` SHA256 `365c5a3d202d473f0f2e98ddd59d097031afaee4a2c1e64978a26011f68d0c51`; `write_gates.lpr` SHA256 `44e2799178fd6c21762195ca1f1d89b850439a9b19661a8029813475afa18b14` |
+| Sıra | `alternating`; her tekrar taze DB; iki motor aynı koşu düzeninde |
+
+Ayrıntılı G denetimi: `build/s33/G/G_report.md`, ham istatistikler `build/s33/G/bench_audit.json` ve `build/s33/G/bench_audit.txt`.
+---
+
+# SKILL33 — H Kaynak ve Build Denetimi (2026-12-31)
+
+> Önceki SKILL31/SKILL32/SKILL33-G kayıtları tarihsel olarak korunmuştur. Bu ek H aşamasının build/uygulama kayıtlarını ve izlenebilirlik sınırlarını ekler.
+
+Kod durumu: HEAD `8779d05703852a43c903b3f72f5381799e1b38e4` (`8779d05`); A `2ba797f`, F `ae78ecc`, B/E `e59ce2c`, D `8779d05`. H'de üretim kodu değiştirilmedi; `VDbExecutor.pas` kullanıcı CRLF değişikliği dokunulmadı. Tüm H testleri Win32/i386 ve WSL x86_64'te taze derlenip koşuldu; Windows x64 FPC yok → NOT-RUN. Rapor: `build/s33/H/change_H.md`.
+
+## H1 build kayıtları
+
+| Platform | Compiler banner | Target | Taze tam derleme | Warning / Error / Note |
+|---|---|---|---|---:|
+| Win32/i386 | `Free Pascal Compiler version 3.2.4-rc1 [2025/11/08] for i386` | Win32 for i386 | `build/s33/H/build_oracle_win.log` | 540 / 0 / 616 |
+| Win32/i386 | aynı | aynı | `build/s33/H/wtl_win/build.log` | 540 / 0 / 608 |
+| Linux x86_64 | `Free Pascal Compiler version 3.2.2+dfsg-9ubuntu1 [2022/04/11] for x86_64` | Linux for x86-64 | `build/s33/H/build_oracle_wsl.log` | 404 / 0 / 625 |
+| Linux x86_64 | aynı | aynı | `build/s33/H/wtl_wsl/build.log` | 404 / 0 / 617 |
+
+- H ağacındaki 30 Win build log'unda toplam 13,207 warning ve **0 error**; 30 WSL log'unda 9,857 warning ve **0 error** (`build/s33/H/gate_build_summary.json`). Gate başına warning 1–541 (Win), 1–405 (WSL).
+- Uyarı türleri (`warning_summary.json`): `function result variable of a managed type does not seem to be initialized` (55), `Implicit string type conversion UnicodeString→AnsiString` (21), gizlenen inherited `Create`/`Equals`/`GetHashCode`, aralık nedeniyle hep doğru karşılaştırma (6) ve diğer mevcut uyarılar. Uyarılar temizlenmedi; hata yok.
+- Flags: `-Mdelphi -Sh -Fu. -FU<ayrı dizin> -o<exe>`; optimizasyon bayrağı yok. FPC 3.2.4/3.2.2 farkı korunmuştur; metadata'daki WSL `FPC 3.2.4` etiketi yanlıştır.
+
+## H aşaması kaynak/izlenebilirlik bulguları
+
+- H'de üretim kodu değişmedi; `git diff` yalnız kullanıcı `VDbExecutor.pas` CRLF ve belge eklerini içerir. D final benchmark koşuları `e59ce2c` + commit edilmemiş Unix `pread` dirty ağacında yapıldı; `pread` `8779d05` olarak commit edildi. H taze testleri `8779d05` ağacında koşuldu.
+- G'den devralınan provenance açıkları sürüyor: `write_gates_meta.json` dirty/gerçek compiler/reps/hata/şema/binary hash kaydetmiyor; Win D baseline ham dosyaları ezilmiş; Win C pkonly/chunk ham dosyaları `change_C.md` değerlerinden farklı. Ayrıntı `OPEN_ISSUES.md` SKILL33 H bölümü.

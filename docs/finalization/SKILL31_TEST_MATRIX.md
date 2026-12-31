@@ -218,3 +218,84 @@ Ayrıntı `SKILL31_SOURCE_AUDIT.md` SKILL32 bölümü ve `build\s32\mem\win_summ
 
 - `build/` ve kök untracked raporlar ile WTL ilk hatalı koşudan kalan kök `child_*` dizinleri commit edilmez.
 - `VDbExecutor.pas` CRLF farkı stage edilmez.
+
+# SKILL33 — G Aşaması Test ve Kanıt Matrisi Eki (2026-12-31)
+
+> Yukarıdaki SKILL31/SKILL32 test matrisi tarihsel olarak korunmuştur. G aşaması yeni test
+> koşmadı; SKILL33 kapsamında üretilen/denetlenen kanıtları ve açık durumları ekler.
+
+## G aşaması denetim kanıtları
+
+- `build/s33/G/bench_audit.py` → `build/s33/G/bench_audit.json`, `bench_audit.txt`: 12 benchmark koşusunun ham `write_gates.csv` kayıtlarını denetler; tüm koşularda `ERRORS=0`, `PROFILE_MATCH=yes`, `REPS_MIN_OK=yes`, hücre başına 30 ölçülen + 5 warmup, `pct_all_match_summary=True`; 12 koşuda `error_markers_in_out=[]`.
+- `build/s33/G/G_report.md`: G1 kimlik tablosu, G2 min/max/mean/std ve hata/başarılı tekrar, G3 platform ayrımı ve G4 rapor güncelleme kaydı.
+- `build/s33/G/stats_tables.md`: C ve D için tam istatistik tabloları; `build/s33/G/fsinfo.py`: Windows RAM/FS kanıtı (16,474,505,216 B; `D:` NTFS).
+- Build log kanıtları: `build/s33/bench_win/build.log` (FPC 3.2.4-rc1 i386), `build/s33/bench_wsl/build.log` (FPC 3.2.2+dfsg-9ubuntu1 x86_64); metadata'daki WSL 3.2.4 etiketi hatalıdır.
+- G'de testler yeniden koşulmadı. D aşamasından devralınan ve G'de yalnız raporlanan test kanıtları: Win 28/28 kapı, WSL 28/28 kapı, WTL 29/29 Win+WSL, bağımsız oracle 20/20 Win+WSL; D3 silme kapsamı (`s31_point_delete` 614 PASS; `s31_range_delete_boundaries` FAIL_COUNT=0; `skill25_dml`/`index_rollback`/`multi_idx_cmp` 117/117/`checkpoint_view_consistency` 34/34). Bu sayılar H aşamasında yeniden doğrulanacaktır.
+
+## SKILL33 durum tablosu (G itibarıyla)
+
+| Alan | Durum | Kanıt / not |
+|---|---|---|
+| Win32/i386 derleme | PASS (önceki D kanıtı) | `build/s33/bench_win/build.log`; G'de yeni derleme yok |
+| Linux x86_64 derleme | PASS (önceki D kanıtı) | `build/s33/bench_wsl/build.log`; FPC 3.2.2 |
+| Windows x64 | **NOT-RUN** | FPC x86_64-win64 yok |
+| Benchmark ölçüm kalitesi | PASS (denetim) | 12 koşu, 30+5, ERRORS=0, gate PASS; aykırılar raporlandı |
+| Win D baseline ham veri | **KAYIP/EZİLMİŞ** | yalnız `D_all_baseline.txt` özeti; provenance açığı |
+| C Win pkonly/chunk ham veri | **TUTARSIZ/EZİLMİŞ** | `change_C.md` değerleri ham dosyalarla uyuşmuyor |
+| WSL D baseline/final ham veri | PASS (denetim) | `bench_wsl_runs/deletes` ve `deletes_D1` korunmuş |
+| D performans hedefleri | **Kısmen / hedef dışı** | `change_D.md`; final readiness H'de |
+| 5M/10M Profil A benchmark | **NOT-RUN** | WAL limiti/256 MB tampon tavanı |
+| WSL 100K autocommit resmi 30+5 | **NOT-RUN** | C'de 10K koşuldu; 100K resmi tablo yok |
+
+## SKILL33 benchmark kimliği (G1/G3, 2026-12-31)
+
+| Alan | Değer |
+|---|---|
+| Repo / branch | `D:\veritabani` / `main` |
+| Güncel HEAD | `8779d05703852a43c903b3f72f5381799e1b38e4` (`8779d05` D; zincir `0ed6029` → `2ba797f` A → `ae78ecc` F → `e59ce2c` B/E → `8779d05` D) |
+| Benchmark metadata HEAD | D koşuları `e59ce2c`; C koşuları `0ed6029` veya `e59ce2c` |
+| Dirty working tree | D koşuları **dirty**: `VDbPageStore.pas` Unix `pread` (commit öncesi) + `VDbExecutor.pas` kullanıcı CRLF değişikliği; Windows'ta `pread` derlenmez, WSL'de derlenir. C koşularında dirty durumu metadata'da yok (kayıtlı değil); C'de üretim kodu değişmedi. |
+| Compiler (Windows) | **FPC 3.2.4-rc1 [2025/11/08] i386-win32** (metadata `FPC 3.2.4 i386`) |
+| Compiler (WSL) | **FPC 3.2.2+dfsg-9ubuntu1 [2022/04/11] x86_64-linux**; metadata'daki `FPC 3.2.4 x86_64-linux` etiketi yanlıştır (çağıran string); build logu belirleyicidir |
+| Compiler flags | `-Mdelphi -Sh -Fu. -FU<çıktı dizini> -o<exe>`; optimizasyon bayrağı yok |
+| CPU / RAM | Win: AMD Ryzen 7 7730U, 16 CPU; 16,474,505,216 B RAM. WSL: 16 CPU (metadata `x86_64`); 7,975,665,664 B RAM |
+| OS / FS | Win 11 10.0.26300, AMD64, `D:` NTFS; WSL Linux 6.6.87.2-microsoft-standard-WSL2, kök `ext4`, `/mnt/d` `9p` (DrvFs) |
+| SQLite / Python | Win SQLite 3.50.4 / Python 3.14.0; WSL SQLite 3.37.2 / Python 3.10.12 (karıştırılmaz) |
+| Durability | Profil A: VDB `DurableOnFlush=1`; SQLite `journal_mode=WAL` + `synchronous=FULL`; tüm koşular `PROFILE_MATCH=yes` |
+| Dataset / schema | `bench (id INTEGER PRIMARY KEY, val INTEGER)` (pkonly/chunk); `bench (id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER, txt TEXT)` (autocommit/DELETE), `grp=i mod 10`, `val=i`, `txt='row-i'`; indeksli DELETE'te `ix_bench_grp(grp)` + `ix_bench_val(val)`; id=0..N-1 |
+| Transaction boyutu | `single_tx`, `autocommit_200`, `autocommit_10000`, `autocommit_100000`, `chunks_1m_1` (tablolarda `tx`) |
+| Warmup / tekrar | Tüm hücreler 5 warmup + 30 ölçülen tekrar; `REPS_MIN_OK=yes`; başarılı 30/30, başarısız 0, `ERRORS=0` |
+| Benchmark hash | `write_gates.py` SHA256 `365c5a3d202d473f0f2e98ddd59d097031afaee4a2c1e64978a26011f68d0c51`; `write_gates.lpr` SHA256 `44e2799178fd6c21762195ca1f1d89b850439a9b19661a8029813475afa18b14` |
+| Sıra | `alternating`; her tekrar taze DB; iki motor aynı koşu düzeninde |
+
+Ayrıntılı G denetimi: `build/s33/G/G_report.md`, ham istatistikler `build/s33/G/bench_audit.json` ve `build/s33/G/bench_audit.txt`.
+---
+
+# SKILL33 — H Test ve Kanıt Matrisi (2026-12-31)
+
+> Önceki SKILL31/SKILL32/SKILL33-G test matrisi tarihsel olarak korunmuştur. Bu ek H aşamasının taze test sonuçlarını ekler.
+
+Kod durumu: HEAD `8779d05703852a43c903b3f72f5381799e1b38e4` (`8779d05`); A `2ba797f`, F `ae78ecc`, B/E `e59ce2c`, D `8779d05`. H'de üretim kodu değiştirilmedi; `VDbExecutor.pas` kullanıcı CRLF değişikliği dokunulmadı. Tüm H testleri Win32/i386 ve WSL x86_64'te taze derlenip koşuldu; Windows x64 FPC yok → NOT-RUN. Rapor: `build/s33/H/change_H.md`.
+
+## H taze test matrisi
+
+| Kategori | Win32/i386 | Linux x86_64 | Windows x64 |
+|---|---|---|---|
+| Build (oracle tam derleme) | RC=0; 540 W / 0 E / 616 N | RC=0; 404 W / 0 E / 625 N | NOT-RUN |
+| Build (30 log toplamı) | 13,207 W / 0 E | 9,857 W / 0 E | NOT-RUN |
+| s33_integrity_oracle | 20/20 PASS | 20/20 PASS | NOT-RUN |
+| s32_wal_tx_limit (WTL) | 29/29 PASS | 29/29 PASS | NOT-RUN |
+| 28 gate testi | 28/28 PASS | 28/28 PASS | NOT-RUN |
+| Temel/crash/WAL/checkpoint/multi-session/UNIQUE/PK/INSERT/DELETE/UPDATE/rollback/reopen | PASS | PASS | NOT-RUN |
+| Büyük transaction WTL/B/E sınırları | PASS sınırlarda; 4M OOM | PASS sınırlarda; 10M buffer tavanı | NOT-RUN |
+| 5M/10M resmi Profil A benchmark | NOT-RUN (SKILL32 OOM) | NOT-RUN | NOT-RUN |
+| UPDATE performans benchmark | NOT-RUN | NOT-RUN | NOT-RUN |
+| WSL T=10000 uzun matris hücreleri | — | NOT-RUN | — |
+
+## 28 gate testi ayrıntısı (Win / WSL)
+
+skill25_dml 140/140; wal_crash PASS/PASS; wal_recovery 27/27; multi_writer 12/12; stale_idx 22/22; write_path 20/20; index_rollback 53/53; btree_integrity 152/152; page_integrity 21/21; sql_atomicity 138/138; freelist 32/32; dirty_refresh 5/5; oom 15/15; s29_scale_durability 19/19; s29_faults 19/19; disk_index_integration 50/50; disk_index_crash 56/56; disk_index_scale 17/17; bulk_insert 47/47; multi_idx_cmp 117/117; s31_multi_session PASS/PASS; s31_index_lifecycle 33/34; s31_pkonly_insert 23/23; s31_range_delete_boundaries FAIL_COUNT=0/0; s31_point_delete 614/614; s31_group_commit 23/23; s30_group_commit 5/5; checkpoint_view_consistency 34/34 (tümü PASS, FAIL=0).
+
+## H3 veri doğruluğu notu
+
+`s33_integrity_oracle` bağımsız SQL oracle'ı (COUNT/SUM/seq/v/FNV/VerifyEx/reopen) Win ve WSL'de 20/20 PASS; benchmark gate'leri COUNT/SUM/checksum PASS. Ancak 28 eski gate testinin her biri ayrı bağımsız oracle çağırmıyor; kendi assert'leri + COUNT/SUM/VerifyEx kullanıyor. H3 "her testte bağımsız oracle" kısmen karşılandı. Ham kayıtlar `build/s33/H/`; ayrıntı `build/s33/H/change_H.md`.

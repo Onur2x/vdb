@@ -1557,3 +1557,84 @@ sonuç değil, ölçüm fotoğrafıdır.
       geçmiş veri kaybı olayları (final5 31 satır; SKILL31 W=8/T=10000 3 kayıt) ve yalnız süreç ölümü
       simülasyonu; tüm bunlar bir arada değerlendirildiğinde veri bütünlüğü, recovery, çoklu oturum ve performans
       hedefleri ayrı ayrı kanıtlanmamıştır.
+
+# SKILL33 — G Benchmark Denetimi Açık Sorunları (2026-12-31)
+
+> Üstteki SKILL31/SKILL32 açık sorun kayıtları tarihsel olarak korunmuştur. Bu bölüm
+> `8779d05` HEAD'li SKILL33 A–G kaynak durumu ve G benchmark denetimi için açık sorunları ekler.
+
+1. **Benchmark kimliği izlenebilirlik açığı.**
+   - `write_gates_meta.json` dirty working tree durumunu, gerçek compiler sürümünü (çağıran string yazılıyor), reps/warmup/hata sayısını, şemayı ve binary hash'ini kaydetmiyor. Dirty durum/ERRORS/reps yalnız `write_gates.out` ve build loglarından doğrulanabiliyor; binary SHA256 kaydı yok.
+   - WSL koşularında metadata `COMPILER=FPC 3.2.4 x86_64-linux` diyor; gerçek `build/s33/bench_wsl/build.log` **FPC 3.2.2+dfsg-9ubuntu1**. Win gerçek banner `3.2.4-rc1 [2025/11/08] i386`. Eski SKILL32 ve `change_C.md` metinlerindeki WSL 3.2.4 ifadeleri de yanlış; düzeltme notu eklendi, tarihsel metin silinmedi.
+   - G kapsamında runner'a otomatik dirty/compiler/binary-hash alanları eklenmedi (ölçüm aracı değiştirilmedi); bu açık H/final readiness değerlendirmesinde dikkate alınmalıdır.
+
+2. **Ham ölçüm dosyası kaybı/ezilmesi (provenance).**
+   - `build/s33/bench_win_runs/deletes/out` orijinal D baseline değil, `e59ce2c` HEAD'li erken bir D1 koşusudur; Win D baseline ham `write_gates.csv/json` kaybolmuştur. Yalnız `build/s33/D_all_baseline.txt` özeti ve `change_D.md` tablosu vardır; Win D baseline için min/max/std doğrulanamaz.
+   - `bench_win_runs/pkonly_small|pkonly_1m|chunk1m/out` dosyaları `change_C.md` (03:01) sonrasında (06:33–06:45) ezilmiştir; mevcut ham dosyalar `change_C.md` Win pkonly/chunk tablosuyla uyuşmuyor (ör. 100K pkonly rapor 1.219/1.276/1.175, ham 1.245/1.326/1.457; 1M rapor 1.219/1.199/1.167, ham 1.255/1.258/1.361). C raporunun o hücreleri doğrulanamaz; aşağıdaki G raporu mevcut ham dosyaları esas alır.
+   - Win C autocommit ve tüm WSL C/D dosyaları korunmuştur; WSL D baseline/final karşılaştırması geçerlidir.
+
+3. **Dirty ağaçta ölçüm.**
+   - D koşuları `e59ce2c` + commit edilmemiş `VDbPageStore.pas` Unix `pread` değişikliği + kullanıcı `VDbExecutor.pas` CRLF farkı ile yapıldı; `8779d05` commit'i ölçümden sonra atıldı. Windows'ta `pread` dalı derlenmediğinden Windows D ikilisi kaynak olarak `8779d05` ile aynı işlevsel yolu kullanır; WSL'de `pread` dalı derlenmiştir. C koşularında dirty durumu metadata'da kayıtlı değildir.
+
+4. **Aykırı değerler ve ölçüm varyansı (gizlenmedi).**
+   - Win `point_delete` VDB p99 312,055 us (p50 77,272; max 312,055; std 42,811; SQLite p99 80,099) tek aykırı tekrarla 3.896×; ortalamayı da yukarı çekiyor.
+   - WSL `autocommit_insert` 10K VDB p99/max 47,927,146 us (p50 30,142,283; std 3,250,426); WSL `range_delete_500` SQLite p99 16,783 us (p50 3,809); WSL `bulk_pkonly_chunk1m` 1M SQLite max 10,720,697 / VDB max 17,687,231 (std 2,408,612 / 3,966,512). Bu hücrelerde tekrar sayısı 30+5 olsa da kuyruk/varyans yüksektir.
+
+5. **Platform ve performans sınırları (H'ye devreden).**
+   - Windows x64 FPC yok → tüm Windows x64 test/benchmark'ları **NOT-RUN**; WSL x86_64 sonuçları Windows x64 yerine kullanılmaz.
+   - SQLite sürümleri farklı: Win 3.50.4, WSL 3.37.2; karşılaştırma aynı platform içinde anlamlıdır, sürümlere göre ayrı yorumlanır.
+   - D DELETE hedefleri iki platformda da tam karşılanmadı (Win'de 3, WSL'de 5 iş yükü p50 hedef dışı; ayrıntı `change_D.md`). WSL 5M/10M Profil A, WSL 100K autocommit resmi 30+5 koşusu ve Windows x64 kapsamı NOT-RUN'dır.
+   - G aşaması yeni test kapısı koşmadı; D'nin test kanıtları H'de yeniden doğrulanmalıdır. Final readiness kararı (READY / CONDITIONALLY READY / NOT READY) H aşamasında ve §11 kriterleriyle verilecektir; bu bölüm tek başına production-ready iddiası değildir.
+---
+
+# SKILL33 — H Açık Sorunlar ve Nihai Karar (2026-12-31)
+
+> Önceki SKILL31/SKILL32/SKILL33-G açık sorun kayıtları tarihsel olarak korunmuştur. Bu bölüm H final regression/readiness açık sorunlarını ve nihai kararı ekler.
+
+Kod durumu: HEAD `8779d05703852a43c903b3f72f5381799e1b38e4` (`8779d05`); A `2ba797f`, F `ae78ecc`, B/E `e59ce2c`, D `8779d05`. H'de üretim kodu değiştirilmedi; `VDbExecutor.pas` kullanıcı CRLF değişikliği dokunulmadı. Tüm H testleri Win32/i386 ve WSL x86_64'te taze derlenip koşuldu; Windows x64 FPC yok → NOT-RUN. Rapor: `build/s33/H/change_H.md`.
+
+## H açık sorunları
+
+1. **Windows x64 NOT-RUN.** FPC `x86_64-win64` yok; Windows x64 build/test/benchmark yapılmadı; PASS değil ve READY'i engelliyor.
+2. **Büyük transaction sınırları.** Win i386 2M varsayılan WAL limiti `ecLimit`, 3M nowal PASS, 4M nowal checkpoint `EOutOfMemory` (tepe 1.525 GB); WSL 5M nowal PASS (tepe 2.02 GB), 10M 256 MB WAL tampon tavanı; Design D uygulanmadı; 5M/10M resmi Profile A NOT-RUN.
+3. **Performans hedefleri tam karşılanmadı.** Win DELETE point p99 3.896×, point_tx p50 1.282×, range10k p50 1.571×, idx500 p50 1.599×; WSL point/range10k/range100k/idx500 hedef üstü; WSL 1M PK-only/chunk1M p50/p95 hedef üstü; Win autocommit 100K p50 1.182×, WSL 10K p50 1.663×; Win 1M PK-only p95 1.258× PASS. WSL baseline→final idx10k/idx100k %3–4 yavaşladı.
+4. **UPDATE performansı NOT-RUN.** Profile A UPDATE benchmark'ı yok (SKILL32'de de yok); doğruluk testleri PASS.
+5. **Verifier tek başına mantıksal kayıp tespit etmiyor.** `VerifyEx` yapısal + ölü slot raporu; dataset/ikincil indeks/UNIQUE/LSN doğrulaması bağımsız oracle ile yapılıyor; §11 kriteri karşılanmadı.
+6. **WSL multi-session/group commit matrisi eksik.** `s31_multi_session`, `s31_group_commit`, `s30_group_commit` Win/WSL PASS; WSL §1 T=10000 uzun hücreleri ve WSL 100K autocommit resmi 30+5 NOT-RUN.
+7. **Provenance açıkları.** `write_gates_meta.json` dirty/gerçek compiler/reps/hata/şema/binary hash yok; WSL metadata `FPC 3.2.4` yanlış (gerçek 3.2.2); Win D baseline ham dosyaları kayıp; Win C pkonly/chunk ham verisi `change_C.md` ile tutarsız; D final `e59ce2c` + commit edilmemiş `pread` dirty ağaçta ölçüldü (sonradan `8779d05` commit). Benchmark raporlarının doğru commit SHA taşıması kriteri bu nedenle [ ].
+8. **H3 kapsamı.** Bağımsız oracle 20/20 Win/WSL PASS; 28 eski gate testinin her biri ayrı bağımsız oracle çağırmıyor; H3 kısmen.
+9. **Build warning'leri.** Win 540 / WSL 404 warning, 0 error; uyarılar temizlenmedi, kaydedildi.
+
+## H5 final readiness
+
+| Alan | Karar |
+|---|---|
+| 1 Crash recovery | PASS / READY (test edilen yazılım crash kapsamı) |
+| 2 Transaction durability | PASS / READY (Profile A) |
+| 3 Multi-session correctness | CONDITIONALLY READY |
+| 4 Large transaction support | CONDITIONALLY READY |
+| 5 Memory scalability | CONDITIONALLY READY |
+| 6 INSERT performance | CONDITIONALLY READY (hedefler kısmen) |
+| 7 DELETE performance | CONDITIONALLY READY (hedefler kısmen) |
+| 8 UPDATE performance | NOT-RUN |
+| 9 Windows i386 | CONDITIONALLY READY |
+| 10 Windows x64 | NOT-RUN |
+| 11 Linux x86_64 | CONDITIONALLY READY |
+
+**Nihai karar: CONDITIONALLY READY.** Win32/i386 ve Linux x86_64'te taze build 0 error, oracle 20/20, WTL 29/29, 28/28 gate PASS; veri bütünlüğü/crash regresyonu başarısızlığı yok. READY değildir: Windows x64 NOT-RUN; 5M/10M resmi Profile A NOT-RUN/limit/OOM; UPDATE performansı NOT-RUN; performans hedefleri tam değil; WSL matrisi kısmen NOT-RUN; H3 her testte bağımsız oracle kapsamı eksik; VerifyEx tek başına mantıksal kayıp tespit etmiyor; provenance açıkları sürüyor. Ayrıntı `build/s33/H/change_H.md`.
+
+## §11 on üç kriter (H sonu)
+
+- [x] WSL W=32 timeout kök nedeni bulundu ve giderildi (A `2ba797f`; taze `s31_multi_session` PASS; T=10000 NOT-RUN notu).
+- [ ] Group commit matrisi tamamlandı (Win/WSL s30/s31 PASS; WSL T=10000 hücreleri NOT-RUN).
+- [x] Bağımsız veri oracle testleri mevcut (Win/WSL 20/20).
+- [ ] Verifier mantıksal veri kaybını tespit edebiliyor (yapısal; oracle gerekli).
+- [x] 32-bit bellek sınırları ölçüldü (2M/3M/4M; ~281–283 B/satır).
+- [x] 64-bit bellek tüketimi iyileştirildi veya kanıtlı mimari sınırı belgelendi (iyileştirme yok; 5M/10M sınırları belgeli).
+- [x] WAL büyük transaction davranışı doğrulandı (WTL 29/29; 5M/10M resmi Profile A NOT-RUN).
+- [x] PK-only INSERT benchmark hedefleri karşılandı veya darboğaz açıklandı (Win 1M PASS; WSL hedef üstü, darboğaz açıklandı; 5M/10M OOM/NOT-RUN).
+- [x] DELETE benchmark hedefleri karşılandı veya darboğaz açıklandı (kısmen; darboğazlar D'de açıklandı).
+- [x] Crash ve recovery testleri son kaynakta tekrarlandı (H taze HEAD `8779d05`).
+- [ ] Benchmark raporları doğru commit SHA taşıyor (G/H provenance açıkları; metadata dirty/wrong compiler).
+- [x] Windows x64 sonucu PASS veya açık NOT-RUN (açık NOT-RUN).
+- [x] Final readiness raporu hazırlandı (H raporu + belge ekleri).

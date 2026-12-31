@@ -223,3 +223,266 @@ WSL x86_64'te 30 tekrar + 5 warmup ile koşulan setler (hepsi `RC=0`, `reps=30/3
 - Win resmi benchmark'ta DELETE hedefleri (point_delete_tx p50, range_delete_500 p95/p99, range_delete_10k p50/p95, range_delete_idx_500 p50) ve 1M PK-only p95 hedefi aşıldı; 5M/10M OOM. Performans hedefleri bir bütün olarak karşılanmadı.
 - WSL resmi benchmark için 30 rep tüm workload seti tamamlanamadı; tamamlananlar aşağıda/tabloda, tamamlanmayanlar NOT-RUN'dur (aşağıdaki bölüm).
 - Ölçüm yalnız bu makinededir; garanti değildir.
+
+# SKILL33 — G Benchmark Denetimi ve İstatistikler (2026-12-31)
+
+> Yukarıdaki SKILL31/SKILL32 performans kayıtları tarihsel olarak korunmuştur. Bu bölüm
+> SKILL33 A–G kaynak durumunu, benchmark kimliğini ve ham ölçümlerden üretilen tam
+> istatistikleri ekler.
+
+## SKILL33 benchmark kimliği (G1/G3, 2026-12-31)
+
+| Alan | Değer |
+|---|---|
+| Repo / branch | `D:\veritabani` / `main` |
+| Güncel HEAD | `8779d05703852a43c903b3f72f5381799e1b38e4` (`8779d05` D; zincir `0ed6029` → `2ba797f` A → `ae78ecc` F → `e59ce2c` B/E → `8779d05` D) |
+| Benchmark metadata HEAD | D koşuları `e59ce2c`; C koşuları `0ed6029` veya `e59ce2c` |
+| Dirty working tree | D koşuları **dirty**: `VDbPageStore.pas` Unix `pread` (commit öncesi) + `VDbExecutor.pas` kullanıcı CRLF değişikliği; Windows'ta `pread` derlenmez, WSL'de derlenir. C koşularında dirty durumu metadata'da yok (kayıtlı değil); C'de üretim kodu değişmedi. |
+| Compiler (Windows) | **FPC 3.2.4-rc1 [2025/11/08] i386-win32** (metadata `FPC 3.2.4 i386`) |
+| Compiler (WSL) | **FPC 3.2.2+dfsg-9ubuntu1 [2022/04/11] x86_64-linux**; metadata'daki `FPC 3.2.4 x86_64-linux` etiketi yanlıştır (çağıran string); build logu belirleyicidir |
+| Compiler flags | `-Mdelphi -Sh -Fu. -FU<çıktı dizini> -o<exe>`; optimizasyon bayrağı yok |
+| CPU / RAM | Win: AMD Ryzen 7 7730U, 16 CPU; 16,474,505,216 B RAM. WSL: 16 CPU (metadata `x86_64`); 7,975,665,664 B RAM |
+| OS / FS | Win 11 10.0.26300, AMD64, `D:` NTFS; WSL Linux 6.6.87.2-microsoft-standard-WSL2, kök `ext4`, `/mnt/d` `9p` (DrvFs) |
+| SQLite / Python | Win SQLite 3.50.4 / Python 3.14.0; WSL SQLite 3.37.2 / Python 3.10.12 (karıştırılmaz) |
+| Durability | Profil A: VDB `DurableOnFlush=1`; SQLite `journal_mode=WAL` + `synchronous=FULL`; tüm koşular `PROFILE_MATCH=yes` |
+| Dataset / schema | `bench (id INTEGER PRIMARY KEY, val INTEGER)` (pkonly/chunk); `bench (id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER, txt TEXT)` (autocommit/DELETE), `grp=i mod 10`, `val=i`, `txt='row-i'`; indeksli DELETE'te `ix_bench_grp(grp)` + `ix_bench_val(val)`; id=0..N-1 |
+| Transaction boyutu | `single_tx`, `autocommit_200`, `autocommit_10000`, `autocommit_100000`, `chunks_1m_1` (tablolarda `tx`) |
+| Warmup / tekrar | Tüm hücreler 5 warmup + 30 ölçülen tekrar; `REPS_MIN_OK=yes`; başarılı 30/30, başarısız 0, `ERRORS=0` |
+| Benchmark hash | `write_gates.py` SHA256 `365c5a3d202d473f0f2e98ddd59d097031afaee4a2c1e64978a26011f68d0c51`; `write_gates.lpr` SHA256 `44e2799178fd6c21762195ca1f1d89b850439a9b19661a8029813475afa18b14` |
+| Sıra | `alternating`; her tekrar taze DB; iki motor aynı koşu düzeninde |
+
+Ayrıntılı G denetimi: `build/s33/G/G_report.md`, ham istatistikler `build/s33/G/bench_audit.json` ve `build/s33/G/bench_audit.txt`.
+
+
+## Yöntem ve veri kalitesi
+
+- Resmi benchmark: `tests/bench_scale/write_gates.py` (Profil A, dönüşümlü sıra, her rep taze DB, 5 warmup + 30 ölçüm, iki motor aynı süreçte sıralı). Tüm koşularda `ERRORS=0`, `PROFILE_MATCH=yes`, `REPS_MIN_OK=yes`.
+- `p50/p95/p99` ham `elapsed_us` değerlerinden `sorted[round((n-1)*p/100)]` ile yeniden hesaplandı ve `write_gates_summary.csv` ile tüm hücrelerde eşleşti (`build/s33/G/bench_audit.py`, `bench_audit.json`). `min`, `max`, `mean`, `std` (örnek, n−1) aynı ham ölçümlerden hesaplandı; n=30, fail=0, warmup=5 tablolarda ayrıca görünür.
+- Oran = VDB / SQLite; `gate` runner'ın 3× güvenlik kapısıdır, SKILL33 D hedeflerinin (p50 ≤1.10×, p95 ≤1.20×, p99 ≤1.25×) yerine geçmez. D hedef değerlendirmesi `build/s33/change_D.md` içindedir.
+- **Aykırı değerler açık:** Win `point_delete` VDB p99 312,055 us (p50 77,272; max 312,055; std 42,811) tek aykırı tekrarla 3.896×; WSL `autocommit_insert` 10K VDB p99 47,927,146 us; WSL `range_delete_500` SQLite p99 16,783 us (p50 3,809); WSL `bulk_pkonly_chunk1m` 1M'de her iki motorda geniş kuyruk (SQLite max 10,720,697; VDB max 17,687,231).
+- **Ham dosya provenance:** Win D baseline ham dosyaları (`bench_win_runs/deletes/out`) ezilmiş, yalnız `build/s33/D_all_baseline.txt` özeti var. Win C pkonly/chunk ham dosyaları (`bench_win_runs/pkonly_small|pkonly_1m|chunk1m/out`, mtime 06:33–06:45, HEAD `e59ce2c`) `change_C.md` (mtime 03:01) değerleriyle uyuşmuyor; aşağıdaki tablolar mevcut ham dosyalardan üretilmiştir, tarihsel C rapor değerleri doğrulanamaz (provenance açığı). WSL D baseline (`bench_wsl_runs/deletes/out`) korunmuştur.
+- **WSL compiler düzeltmesi:** metadata `FPC 3.2.4 x86_64-linux` yazar; gerçek build logu `FPC 3.2.2+dfsg-9ubuntu1` (Windows: `3.2.4-rc1` i386). Eski SKILL32/C metinlerindeki 3.2.4 ifadesi bu nedenle yanlıştır.
+- Windows i386 (SQLite 3.50.4) ve WSL x86_64 (SQLite 3.37.2) tabloları ayrıdır; Windows x64 NOT-RUN. 5M/10M Profil A benchmark'ları WAL limiti/tampon tavanı nedeniyle NOT-RUN.
+
+## C aşaması ham ölçüm istatistikleri (produksiyon kodu değişmedi)
+
+### Windows i386 — C autocommit (small) (`bench_win_runs\autocommit_small\out`)
+
+HEAD metadata: `0ed6029a37f4f3248c85fac31efbe422a2fea92d`; compiler metadata: `FPC 3.2.4 i386`; platform: `Windows;python=3.14.0;sqlite=3.50.4;vdb=win32/i386`; durability: `vdb_durable=1;sqlite_wal_sync=FULL`; order: `alternating`; ERRORS=0; REPS/WARMUP=30/5; PROFILE_MATCH=yes; REPS_MIN_OK=yes.
+
+| İş yükü | N | Motor | n | fail | p50 us | p95 us | p99 us | min us | max us | mean us | std us | Oran p50/p95/p99 | gate | tx |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|
+| autocommit_insert | 10000 | sqlite | 30 | 0 | 3522358 | 3629422 | 3668027 | 3431502 | 3668027 | 3533846.3 | 55605.1 | // |  | autocommit_10000 |
+| autocommit_insert | 10000 | vdb | 30 | 0 | 3761897 | 3899836 | 4018050 | 3694179 | 4018050 | 3776614.3 | 71585.4 | 1.068/1.075/1.095 | PASS | autocommit_10000 |
+| autocommit_insert | 100000 | sqlite | 30 | 0 | 35639146 | 42141223 | 43020307 | 33597983 | 43020307 | 37043265.7 | 2658436.1 | // |  | autocommit_100000 |
+| autocommit_insert | 100000 | vdb | 30 | 0 | 42132925 | 48110825 | 50215257 | 38796254 | 50215257 | 42884491.1 | 3189591.7 | 1.182/1.142/1.167 | PASS | autocommit_100000 |
+
+### Windows i386 — C PK-only (100K/500K) (`bench_win_runs\pkonly_small\out`)
+
+HEAD metadata: `e59ce2cb932d94cc255e5a826ca06bf82a70c5d0`; compiler metadata: `FPC 3.2.4 i386`; platform: `Windows;python=3.14.0;sqlite=3.50.4;vdb=win32/i386`; durability: `vdb_durable=1;sqlite_wal_sync=FULL`; order: `alternating`; ERRORS=0; REPS/WARMUP=30/5; PROFILE_MATCH=yes; REPS_MIN_OK=yes.
+
+| İş yükü | N | Motor | n | fail | p50 us | p95 us | p99 us | min us | max us | mean us | std us | Oran p50/p95/p99 | gate | tx |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|
+| bulk_pkonly | 100000 | sqlite | 30 | 0 | 42631 | 44112 | 44293 | 42030 | 44293 | 42834.3 | 661.7 | // |  | single_tx |
+| bulk_pkonly | 100000 | vdb | 30 | 0 | 53067 | 58488 | 64534 | 51535 | 64534 | 53838.2 | 2509.3 | 1.245/1.326/1.457 | PASS | single_tx |
+| bulk_pkonly | 500000 | sqlite | 30 | 0 | 241077 | 261988 | 266386 | 233598 | 266386 | 242099.8 | 6651.2 | // |  | single_tx |
+| bulk_pkonly | 500000 | vdb | 30 | 0 | 278094 | 286998 | 288970 | 273496 | 288970 | 279574.8 | 3736.7 | 1.154/1.095/1.085 | PASS | single_tx |
+
+### Windows i386 — C PK-only 1M (`bench_win_runs\pkonly_1m\out`)
+
+HEAD metadata: `e59ce2cb932d94cc255e5a826ca06bf82a70c5d0`; compiler metadata: `FPC 3.2.4 i386`; platform: `Windows;python=3.14.0;sqlite=3.50.4;vdb=win32/i386`; durability: `vdb_durable=1;sqlite_wal_sync=FULL`; order: `alternating`; ERRORS=0; REPS/WARMUP=30/5; PROFILE_MATCH=yes; REPS_MIN_OK=yes.
+
+| İş yükü | N | Motor | n | fail | p50 us | p95 us | p99 us | min us | max us | mean us | std us | Oran p50/p95/p99 | gate | tx |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|
+| bulk_pkonly | 1000000 | sqlite | 30 | 0 | 483961 | 494835 | 509907 | 473264 | 509907 | 486043.3 | 7478.2 | // |  | single_tx |
+| bulk_pkonly | 1000000 | vdb | 30 | 0 | 607521 | 622630 | 693993 | 600658 | 693993 | 611268.6 | 16342.3 | 1.255/1.258/1.361 | PASS | single_tx |
+
+### Windows i386 — C chunk=1M (`bench_win_runs\chunk1m\out`)
+
+HEAD metadata: `e59ce2cb932d94cc255e5a826ca06bf82a70c5d0`; compiler metadata: `FPC 3.2.4 i386`; platform: `Windows;python=3.14.0;sqlite=3.50.4;vdb=win32/i386`; durability: `vdb_durable=1;sqlite_wal_sync=FULL`; order: `alternating`; ERRORS=0; REPS/WARMUP=30/5; PROFILE_MATCH=yes; REPS_MIN_OK=yes.
+
+| İş yükü | N | Motor | n | fail | p50 us | p95 us | p99 us | min us | max us | mean us | std us | Oran p50/p95/p99 | gate | tx |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|
+| bulk_pkonly_chunk1m | 100000 | sqlite | 30 | 0 | 43488 | 47422 | 48451 | 41971 | 48451 | 43911.5 | 1519.3 | // |  | chunks_1m_1 |
+| bulk_pkonly_chunk1m | 100000 | vdb | 30 | 0 | 53384 | 56923 | 57936 | 51784 | 57936 | 53774.6 | 1550.9 | 1.228/1.2/1.196 | PASS | chunks_1m_1 |
+| bulk_pkonly_chunk1m | 500000 | sqlite | 30 | 0 | 243489 | 250622 | 281812 | 235334 | 281812 | 244769.5 | 8040.3 | // |  | chunks_1m_1 |
+| bulk_pkonly_chunk1m | 500000 | vdb | 30 | 0 | 287416 | 297109 | 336367 | 280309 | 336367 | 288398 | 9899.2 | 1.18/1.185/1.194 | PASS | chunks_1m_1 |
+| bulk_pkonly_chunk1m | 1000000 | sqlite | 30 | 0 | 491837 | 513377 | 519925 | 480835 | 519925 | 493214.9 | 9163.2 | // |  | chunks_1m_1 |
+| bulk_pkonly_chunk1m | 1000000 | vdb | 30 | 0 | 612023 | 637790 | 651361 | 604636 | 651361 | 615813.7 | 10229.9 | 1.244/1.242/1.253 | PASS | chunks_1m_1 |
+
+### Windows i386 — D final (deletes_final) (`bench_win_runs\deletes_final\out`)
+
+HEAD metadata: `e59ce2cb932d94cc255e5a826ca06bf82a70c5d0`; compiler metadata: `FPC 3.2.4 i386`; platform: `Windows;python=3.14.0;sqlite=3.50.4;vdb=win32/i386`; durability: `vdb_durable=1;sqlite_wal_sync=FULL`; order: `alternating`; ERRORS=0; REPS/WARMUP=30/5; PROFILE_MATCH=yes; REPS_MIN_OK=yes.
+
+| İş yükü | N | Motor | n | fail | p50 us | p95 us | p99 us | min us | max us | mean us | std us | Oran p50/p95/p99 | gate | tx |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|
+| point_delete | 100000 | sqlite | 30 | 0 | 71053 | 79833 | 80099 | 66766 | 80099 | 71590.7 | 2989.3 | // |  | autocommit_200 |
+| point_delete | 100000 | vdb | 30 | 0 | 77272 | 89489 | 312055 | 72775 | 312055 | 86453.0 | 42811.1 | 1.088/1.121/3.896 | PASS | autocommit_200 |
+| point_delete_tx | 100000 | sqlite | 30 | 0 | 1651 | 2018 | 2183 | 1584 | 2183 | 1718.2 | 144.0 | // |  | single_tx |
+| point_delete_tx | 100000 | vdb | 30 | 0 | 2117 | 2204 | 2218 | 2079 | 2218 | 2131.1 | 37.5 | 1.282/1.092/1.016 | PASS | single_tx |
+| range_delete_100k | 100000 | sqlite | 30 | 0 | 6980 | 7472 | 8127 | 6749 | 8127 | 7041.1 | 288.2 | // |  | single_tx |
+| range_delete_100k | 100000 | vdb | 30 | 0 | 9022 | 9541 | 9546 | 8798 | 9546 | 9089.7 | 239.9 | 1.293/1.277/1.175 | PASS | single_tx |
+| range_delete_10k | 100000 | sqlite | 30 | 0 | 1058 | 1386 | 1434 | 1027 | 1434 | 1110 | 108.6 | // |  | single_tx |
+| range_delete_10k | 100000 | vdb | 30 | 0 | 1662 | 1809 | 1905 | 1596 | 1905 | 1681 | 77.1 | 1.571/1.305/1.328 | PASS | single_tx |
+| range_delete_500 | 100000 | sqlite | 30 | 0 | 455 | 600 | 995 | 389 | 995 | 476.5 | 107.8 | // |  | single_tx |
+| range_delete_500 | 100000 | vdb | 30 | 0 | 550 | 672 | 826 | 520 | 826 | 569.4 | 62.3 | 1.209/1.12/0.83 | PASS | single_tx |
+| range_delete_idx_100k | 100000 | sqlite | 30 | 0 | 38091 | 39229 | 39256 | 37132 | 39256 | 38039.8 | 535.5 | // |  | single_tx |
+| range_delete_idx_100k | 100000 | vdb | 30 | 0 | 16796 | 18016 | 20067 | 16198 | 20067 | 16984.6 | 700.7 | 0.441/0.459/0.511 | PASS | single_tx |
+| range_delete_idx_10k | 100000 | sqlite | 30 | 0 | 6388 | 6968 | 7401 | 6243 | 7401 | 6476.1 | 252.9 | // |  | single_tx |
+| range_delete_idx_10k | 100000 | vdb | 30 | 0 | 4329 | 4639 | 4750 | 4058 | 4750 | 4348.7 | 180.5 | 0.678/0.666/0.642 | PASS | single_tx |
+| range_delete_idx_500 | 100000 | sqlite | 30 | 0 | 1244 | 1790 | 1948 | 1163 | 1948 | 1289.3 | 172.0 | // |  | single_tx |
+| range_delete_idx_500 | 100000 | vdb | 30 | 0 | 1989 | 2314 | 2388 | 1674 | 2388 | 2021.7 | 160.3 | 1.599/1.293/1.226 | PASS | single_tx |
+
+### WSL x86_64 — C autocommit 10K (`bench_wsl_runs\autocommit10k\out`)
+
+HEAD metadata: `0ed6029a37f4f3248c85fac31efbe422a2fea92d`; compiler metadata: `FPC 3.2.4 x86_64-linux`; platform: `Linux;python=3.10.12;sqlite=3.37.2;vdb=linux/x86_64`; durability: `vdb_durable=1;sqlite_wal_sync=FULL`; order: `alternating`; ERRORS=0; REPS/WARMUP=30/5; PROFILE_MATCH=yes; REPS_MIN_OK=yes.
+
+| İş yükü | N | Motor | n | fail | p50 us | p95 us | p99 us | min us | max us | mean us | std us | Oran p50/p95/p99 | gate | tx |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|
+| autocommit_insert | 10000 | sqlite | 30 | 0 | 18125409 | 18932164 | 19011456 | 16035189 | 19011456 | 18181692.6 | 497112.7 | // |  | autocommit_10000 |
+| autocommit_insert | 10000 | vdb | 30 | 0 | 30142283 | 31703083 | 47927146 | 29809443 | 47927146 | 30923996.5 | 3250426.0 | 1.663/1.675/2.521 | PASS | autocommit_10000 |
+
+### WSL x86_64 — C PK-only (100K/500K) (`bench_wsl_runs\pkonly_small\out`)
+
+HEAD metadata: `0ed6029a37f4f3248c85fac31efbe422a2fea92d`; compiler metadata: `FPC 3.2.4 x86_64-linux`; platform: `Linux;python=3.10.12;sqlite=3.37.2;vdb=linux/x86_64`; durability: `vdb_durable=1;sqlite_wal_sync=FULL`; order: `alternating`; ERRORS=0; REPS/WARMUP=30/5; PROFILE_MATCH=yes; REPS_MIN_OK=yes.
+
+| İş yükü | N | Motor | n | fail | p50 us | p95 us | p99 us | min us | max us | mean us | std us | Oran p50/p95/p99 | gate | tx |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|
+| bulk_pkonly | 100000 | sqlite | 30 | 0 | 148465 | 159495 | 162275 | 144164 | 162275 | 149518 | 4683.1 | // |  | single_tx |
+| bulk_pkonly | 100000 | vdb | 30 | 0 | 391013 | 435567 | 444760 | 377007 | 444760 | 395542.2 | 16158.3 | 2.634/2.731/2.741 | PASS | single_tx |
+| bulk_pkonly | 500000 | sqlite | 30 | 0 | 1467931 | 1595100 | 1628133 | 1430087 | 1628133 | 1496235.3 | 57022.4 | // |  | single_tx |
+| bulk_pkonly | 500000 | vdb | 30 | 0 | 2581467 | 2722108 | 2758186 | 2492066 | 2758186 | 2595019.0 | 75981.2 | 1.759/1.707/1.694 | PASS | single_tx |
+
+### WSL x86_64 — C PK-only 1M (`bench_wsl_runs\pkonly_1m\out`)
+
+HEAD metadata: `0ed6029a37f4f3248c85fac31efbe422a2fea92d`; compiler metadata: `FPC 3.2.4 x86_64-linux`; platform: `Linux;python=3.10.12;sqlite=3.37.2;vdb=linux/x86_64`; durability: `vdb_durable=1;sqlite_wal_sync=FULL`; order: `alternating`; ERRORS=0; REPS/WARMUP=30/5; PROFILE_MATCH=yes; REPS_MIN_OK=yes.
+
+| İş yükü | N | Motor | n | fail | p50 us | p95 us | p99 us | min us | max us | mean us | std us | Oran p50/p95/p99 | gate | tx |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|
+| bulk_pkonly | 1000000 | sqlite | 30 | 0 | 2376271 | 3101622 | 3582225 | 2316960 | 3582225 | 2525392.4 | 308241.0 | // |  | single_tx |
+| bulk_pkonly | 1000000 | vdb | 30 | 0 | 4094645 | 5596883 | 5710553 | 3991264 | 5710553 | 4316354.6 | 520248.8 | 1.723/1.805/1.594 | PASS | single_tx |
+
+### WSL x86_64 — C chunk=1M (`bench_wsl_runs\chunk1m\out`)
+
+HEAD metadata: `0ed6029a37f4f3248c85fac31efbe422a2fea92d`; compiler metadata: `FPC 3.2.4 x86_64-linux`; platform: `Linux;python=3.10.12;sqlite=3.37.2;vdb=linux/x86_64`; durability: `vdb_durable=1;sqlite_wal_sync=FULL`; order: `alternating`; ERRORS=0; REPS/WARMUP=30/5; PROFILE_MATCH=yes; REPS_MIN_OK=yes.
+
+| İş yükü | N | Motor | n | fail | p50 us | p95 us | p99 us | min us | max us | mean us | std us | Oran p50/p95/p99 | gate | tx |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|
+| bulk_pkonly_chunk1m | 100000 | sqlite | 30 | 0 | 150323 | 155370 | 160902 | 146326 | 160902 | 151217.9 | 2972.5 | // |  | chunks_1m_1 |
+| bulk_pkonly_chunk1m | 100000 | vdb | 30 | 0 | 387541 | 396674 | 397318 | 379834 | 397318 | 388336.4 | 5269.4 | 2.578/2.553/2.469 | PASS | chunks_1m_1 |
+| bulk_pkonly_chunk1m | 500000 | sqlite | 30 | 0 | 1184204 | 1918607 | 2060693 | 1164253 | 2060693 | 1276958.2 | 215985.5 | // |  | chunks_1m_1 |
+| bulk_pkonly_chunk1m | 500000 | vdb | 30 | 0 | 2016695 | 2863538 | 5922936 | 1924099 | 5922936 | 2218945.5 | 732606.1 | 1.703/1.493/2.874 | PASS | chunks_1m_1 |
+| bulk_pkonly_chunk1m | 1000000 | sqlite | 30 | 0 | 2379290 | 10325659 | 10720697 | 2352446 | 10720697 | 3222716.5 | 2408611.9 | // |  | chunks_1m_1 |
+| bulk_pkonly_chunk1m | 1000000 | vdb | 30 | 0 | 4088707 | 16912260 | 17687231 | 4008001 | 17687231 | 5456295.7 | 3966511.6 | 1.718/1.638/1.65 | PASS | chunks_1m_1 |
+
+### WSL x86_64 — D son (deletes_D1) (`bench_wsl_runs\deletes_D1\out`)
+
+HEAD metadata: `e59ce2cb932d94cc255e5a826ca06bf82a70c5d0`; compiler metadata: `FPC 3.2.4 x86_64-linux`; platform: `Linux;python=3.10.12;sqlite=3.37.2;vdb=linux/x86_64`; durability: `vdb_durable=1;sqlite_wal_sync=FULL`; order: `alternating`; ERRORS=0; REPS/WARMUP=30/5; PROFILE_MATCH=yes; REPS_MIN_OK=yes.
+
+| İş yükü | N | Motor | n | fail | p50 us | p95 us | p99 us | min us | max us | mean us | std us | Oran p50/p95/p99 | gate | tx |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|
+| point_delete | 100000 | sqlite | 30 | 0 | 373990 | 385040 | 386849 | 348329 | 386849 | 370373.5 | 12178.4 | // |  | autocommit_200 |
+| point_delete | 100000 | vdb | 30 | 0 | 585880 | 614343 | 623490 | 537118 | 623490 | 580097 | 20391.3 | 1.567/1.596/1.612 | PASS | autocommit_200 |
+| point_delete_tx | 100000 | sqlite | 30 | 0 | 5686 | 6262 | 6351 | 5220 | 6351 | 5681.9 | 225.7 | // |  | single_tx |
+| point_delete_tx | 100000 | vdb | 30 | 0 | 5827 | 6244 | 6396 | 5441 | 6396 | 5846.1 | 235.6 | 1.025/0.997/1.007 | PASS | single_tx |
+| range_delete_100k | 100000 | sqlite | 30 | 0 | 117414 | 119919 | 120199 | 107757 | 120199 | 116233.9 | 3617.0 | // |  | single_tx |
+| range_delete_100k | 100000 | vdb | 30 | 0 | 239606 | 252214 | 255552 | 217814 | 255552 | 237884.3 | 11017.5 | 2.041/2.103/2.126 | PASS | single_tx |
+| range_delete_10k | 100000 | sqlite | 30 | 0 | 20225 | 21038 | 21056 | 18499 | 21056 | 20110.0 | 661.2 | // |  | single_tx |
+| range_delete_10k | 100000 | vdb | 30 | 0 | 39024 | 40830 | 41972 | 35724 | 41972 | 38698.2 | 1526.9 | 1.929/1.941/1.993 | PASS | single_tx |
+| range_delete_500 | 100000 | sqlite | 30 | 0 | 3809 | 4840 | 16783 | 3555 | 16783 | 4296.0 | 2370.1 | // |  | single_tx |
+| range_delete_500 | 100000 | vdb | 30 | 0 | 5634 | 6424 | 6618 | 5072 | 6618 | 5743.4 | 400.3 | 1.479/1.327/0.394 | PASS | single_tx |
+| range_delete_idx_100k | 100000 | sqlite | 30 | 0 | 589194 | 604035 | 612154 | 571799 | 612154 | 590041.8 | 8107.6 | // |  | single_tx |
+| range_delete_idx_100k | 100000 | vdb | 30 | 0 | 276175 | 286135 | 287959 | 253668 | 287959 | 273443.2 | 10240.0 | 0.469/0.474/0.47 | PASS | single_tx |
+| range_delete_idx_10k | 100000 | sqlite | 30 | 0 | 68594 | 72188 | 77482 | 50587 | 77482 | 67352.0 | 4602.1 | // |  | single_tx |
+| range_delete_idx_10k | 100000 | vdb | 30 | 0 | 69497 | 77819 | 77900 | 61726 | 77900 | 69715.3 | 3841.8 | 1.013/1.078/1.005 | PASS | single_tx |
+| range_delete_idx_500 | 100000 | sqlite | 30 | 0 | 12901 | 13445 | 13475 | 11613 | 13475 | 12755.6 | 521.7 | // |  | single_tx |
+| range_delete_idx_500 | 100000 | vdb | 30 | 0 | 33696 | 43804 | 58230 | 28471 | 58230 | 35107.7 | 5359.3 | 2.612/3.258/4.321 | PASS | single_tx |
+
+### WSL x86_64 — D baseline (deletes) (`bench_wsl_runs\deletes\out`)
+
+HEAD metadata: `0ed6029a37f4f3248c85fac31efbe422a2fea92d`; compiler metadata: `FPC 3.2.4 x86_64-linux`; platform: `Linux;python=3.10.12;sqlite=3.37.2;vdb=linux/x86_64`; durability: `vdb_durable=1;sqlite_wal_sync=FULL`; order: `alternating`; ERRORS=0; REPS/WARMUP=30/5; PROFILE_MATCH=yes; REPS_MIN_OK=yes.
+
+| İş yükü | N | Motor | n | fail | p50 us | p95 us | p99 us | min us | max us | mean us | std us | Oran p50/p95/p99 | gate | tx |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|
+| point_delete | 100000 | sqlite | 30 | 0 | 459341 | 531800 | 573225 | 409337 | 573225 | 470909.8 | 35645.2 | // |  | autocommit_200 |
+| point_delete | 100000 | vdb | 30 | 0 | 711483 | 838594 | 894125 | 655584 | 894125 | 736792.9 | 54315.2 | 1.549/1.577/1.56 | PASS | autocommit_200 |
+| point_delete_tx | 100000 | sqlite | 30 | 0 | 6710 | 9274 | 11441 | 5625 | 11441 | 6963.4 | 1180.0 | // |  | single_tx |
+| point_delete_tx | 100000 | vdb | 30 | 0 | 7360 | 9264 | 9913 | 6141 | 9913 | 7480.8 | 958.1 | 1.097/0.999/0.866 | PASS | single_tx |
+| range_delete_100k | 100000 | sqlite | 30 | 0 | 144823 | 164335 | 188623 | 131501 | 188623 | 145913.0 | 9800.6 | // |  | single_tx |
+| range_delete_100k | 100000 | vdb | 30 | 0 | 288111 | 349395 | 351418 | 278136 | 351418 | 293951.1 | 17573.4 | 1.989/2.126/1.863 | PASS | single_tx |
+| range_delete_10k | 100000 | sqlite | 30 | 0 | 24717 | 28900 | 30848 | 21414 | 30848 | 24904.3 | 2189.0 | // |  | single_tx |
+| range_delete_10k | 100000 | vdb | 30 | 0 | 48163 | 64052 | 70618 | 43275 | 70618 | 49135.4 | 5782.4 | 1.949/2.216/2.289 | PASS | single_tx |
+| range_delete_500 | 100000 | sqlite | 30 | 0 | 4467 | 6151 | 6786 | 3777 | 6786 | 4752 | 821.0 | // |  | single_tx |
+| range_delete_500 | 100000 | vdb | 30 | 0 | 6833 | 11426 | 13053 | 5560 | 13053 | 7595.8 | 1834.7 | 1.53/1.858/1.924 | PASS | single_tx |
+| range_delete_idx_100k | 100000 | sqlite | 30 | 0 | 565614 | 663306 | 667189 | 557394 | 667189 | 576447.4 | 27196.8 | // |  | single_tx |
+| range_delete_idx_100k | 100000 | vdb | 30 | 0 | 267503 | 282249 | 316861 | 262117 | 316861 | 270357.1 | 10159.8 | 0.473/0.426/0.475 | PASS | single_tx |
+| range_delete_idx_10k | 100000 | sqlite | 30 | 0 | 66659 | 86054 | 87845 | 63747 | 87845 | 72086.7 | 8512.3 | // |  | single_tx |
+| range_delete_idx_10k | 100000 | vdb | 30 | 0 | 66870 | 88998 | 90266 | 64222 | 90266 | 72323.3 | 8763.9 | 1.003/1.034/1.028 | PASS | single_tx |
+| range_delete_idx_500 | 100000 | sqlite | 30 | 0 | 14183 | 17218 | 23727 | 13063 | 23727 | 14886.3 | 1950.7 | // |  | single_tx |
+| range_delete_idx_500 | 100000 | vdb | 30 | 0 | 36567 | 41274 | 44288 | 32365 | 44288 | 36890.2 | 2817.1 | 2.578/2.397/1.867 | PASS | single_tx |
+
+
+## D aşaması ve D baseline (DELETE) özeti
+
+- D final Win (`deletes_final`) ve WSL (`deletes_D1`) tabloları yukarıda tam istatistiklerle yer alır; WSL baseline (`deletes`) da tam istatistiklerle yer alır. D hedefleri tam karşılanmamıştır: Win'de `point_delete_tx` p50 1.282×, `range_delete_10k` p50 1.571×, `range_delete_idx_500` p50 1.599×; WSL'de `point_delete` p50 1.567×, `range_delete_500` 1.479×, `range_delete_10k` 1.929×, `range_delete_100k` 2.041×, `range_delete_idx_500` 2.612× hedef dışıdır. `range_delete_idx_10k` WSL 1.013× ve `range_delete_idx_100k` WSL 0.469× hedef içidir. Tüm hücrelerde veri oracle/COUNT/SUM/checksum ve runner gate PASS'tir.
+- D kaynak değişikliği `VDbPageStore.pas` Unix `pread` WSL'de mutlak p50 kazancı sağlamıştır (baseline → D son: `point_delete` 711,483 → 585,880 us; `range_delete_10k` 48,163 → 39,024 us; `range_delete_100k` 288,111 → 239,606 us); Win D koşuları dirty ağaçta yapılmış olsa da Windows `pread` dalı derlenmez. D ayrıntıları ve kök nedenleri `build/s33/change_D.md` içindedir.
+- Win D baseline ham ölçümleri ezildiği için bu raporda Win D baseline min/max/mean/std tablosu yoktur; yalnız özet oranlar `build/s33/D_all_baseline.txt` ve `change_D.md` içinde korunur. Bu, G3/G4 kapsamında açık bir izlenebilirlik sorunudur.
+---
+
+# SKILL33 — H Performans Regression Karşılaştırması (2026-12-31)
+
+> Önceki SKILL31/SKILL32/SKILL33-G kayıtları tarihsel olarak korunmuştur. Bu ek H4'ün SKILL32 ↔ SKILL33 (C/D) aynı Profil A karşılaştırmasını ve H5 performans kararını ekler.
+
+Kod durumu: HEAD `8779d05703852a43c903b3f72f5381799e1b38e4` (`8779d05`); A `2ba797f`, F `ae78ecc`, B/E `e59ce2c`, D `8779d05`. H'de üretim kodu değiştirilmedi; `VDbExecutor.pas` kullanıcı CRLF değişikliği dokunulmadı. Tüm H testleri Win32/i386 ve WSL x86_64'te taze derlenip koşuldu; Windows x64 FPC yok → NOT-RUN. Rapor: `build/s33/H/change_H.md`.
+
+## H4 karşılaştırması (oran = VDB/SQLite, küçük iyi; 30 tekrar + 5 warmup, alternating)
+
+SKILL32 Win binary SHA256 `141a4584...`; güncel C/D `ERRORS=0`, `PROFILE_MATCH=yes`, gate PASS. Tam istatistikler `build/s33/G/stats_tables.md`; H raporu `build/s33/H/change_H.md` §4 H4.
+
+### Windows i386
+
+| İş yükü | SKILL32 p50/p95/p99 | Güncel p50/p95/p99 | Sonuç |
+|---|---|---|---|
+| DELETE point 100K | 1.115/1.086/1.028 PASS | 1.088/1.121/3.896 FAIL p99 | p99 tek aykırı 312 ms |
+| DELETE point_tx 100K | 1.266/1.045/1.104 FAIL p50 | 1.282/1.092/1.016 FAIL p50 | p50 oranı kötü (VDB 2225→2117 us; SQLite daha hızlı) |
+| DELETE range_500 | 1.333/1.735/3.191 FAIL | 1.209/1.120/0.830 PASS | iyileşme |
+| DELETE range_10k | 1.586/1.703/1.742 FAIL | 1.571/1.305/1.328 FAIL p50 | p50 hâlâ hedef üstü |
+| DELETE range_100k | 1.303/1.135/1.518 PASS | 1.293/1.277/1.175 PASS | p95 oranı kötü |
+| DELETE idx_500 | 1.652/1.337/0.986 FAIL p50 | 1.599/1.293/1.226 FAIL p50 | hâlâ hedef üstü |
+| DELETE idx_10k | 0.645/0.485/0.632 PASS | 0.678/0.666/0.642 PASS | oranlar kötüleşti |
+| DELETE idx_100k | 0.419/0.372/0.161 PASS | 0.441/0.459/0.511 PASS | oranlar kötüleşti |
+| PK 100K | 1.209/0.804/1.006 | 1.245/1.326/1.457 | oranlar kötü |
+| PK 500K | 1.197/1.368/1.269 | 1.154/1.095/1.085 | iyileşme |
+| PK 1M | 1.273/1.649/1.325 FAIL p95 | 1.255/1.258/1.361 PASS | p95 hedefi kapandı; p99 oranı hafif kötü |
+| PK 5M/10M | FAIL OOM | NOT-RUN (resmi) | PASS değil |
+| chunk 100K | 1.220/1.241/1.259 | 1.228/1.200/1.196 | p50 hafif kötü |
+| chunk 500K | 1.152/1.158/1.447 | 1.180/1.185/1.194 | p50/p95 kötü |
+| chunk 1M | 1.240/1.233/1.230 | 1.244/1.242/1.253 | hafif kötü |
+| autocommit 10K | 1.055/1.039/1.044 PASS | 1.068/1.075/1.095 PASS | hafif kötü, hedefte |
+| autocommit 100K | 1.067/1.068/1.067 PASS | 1.182/1.142/1.167 FAIL p50 | VDB ~%9.2 yavaş, SQLite ~%1.4 hızlı; C'de üretim değişikliği yok |
+
+### WSL x86_64
+
+| İş yükü | SKILL32 p50/p95/p99 | Güncel p50/p95/p99 | Sonuç |
+|---|---|---|---|
+| DELETE point 100K | 1.562/1.528/1.568 FAIL | 1.567/1.596/1.612 FAIL | hafif kötü |
+| DELETE point_tx 100K | 1.051/1.191/0.782 PASS | 1.025/0.997/1.007 PASS | p50/p95 iyi, p99 kötü |
+| DELETE range_500 | 1.451/1.348/1.264 PASS | 1.479/1.327/0.394 PASS | p50 hafif kötü |
+| DELETE range_10k | 1.908/1.713/1.973 FAIL | 1.929/1.941/1.993 FAIL | hafif kötü |
+| DELETE range_100k | 2.024/2.081/2.042 FAIL | 2.041/2.103/2.126 FAIL | hafif kötü |
+| DELETE idx_500 | 2.617/2.755/2.937 FAIL | 2.612/3.258/4.321 FAIL | p95/p99 kötü |
+| DELETE idx_10k | 1.041/1.021/1.024 PASS | 1.013/1.078/1.005 PASS | p95 kötü |
+| DELETE idx_100k | 0.473/0.479/0.470 PASS | 0.469/0.474/0.470 PASS | hafif iyi |
+| PK 100K | 2.624/2.572/2.554 | 2.634/2.731/2.741 | kötü |
+| PK 500K | 1.681/1.692/1.692 | 1.759/1.707/1.694 | p50/p95 kötü |
+| PK 1M | 1.714/1.720/1.864 FAIL p50/p95 | 1.723/1.805/1.594 FAIL p50/p95 | p50/p95 kötü, p99 iyi |
+| chunk 100K | 2.649/2.641/2.727 | 2.578/2.553/2.469 | iyileşme |
+| chunk 500K | 1.696/1.693/1.704 | 1.703/1.493/2.874 | p99 varyans/aykırı |
+| chunk 1M | 1.708/1.676/1.723 FAIL p50/p95 | 1.718/1.638/1.650 FAIL p50 | p95/p99 iyi, p50 hâlâ üstü |
+| autocommit 10K | 1.653/1.663/1.649 FAIL | 1.663/1.675/2.521 FAIL | p99 aykırı |
+| PK/chunk 5M/10M | NOT-RUN | NOT-RUN | PASS değil |
+| autocommit 100K | NOT-RUN | NOT-RUN | PASS değil |
+
+- D `pread` WSL baseline→final p50 VDB: point 711,483→585,880 (-17.7%), point_tx 7,360→5,827 (-20.8%), range_500 6,833→5,634 (-17.5%), range_10k 48,163→39,024 (-19.0%), range_100k 288,111→239,606 (-16.8%), idx_500 36,567→33,696 (-7.9%), idx_10k 66,870→69,497 (+3.9% yavaş), idx_100k 267,503→276,175 (+3.2% yavaş). Win D baseline ham verisi kayıp olduğundan Win baseline→final mutlak fark hesaplanamadı.
+- **UPDATE performansı:** Profil A UPDATE benchmark'ı SKILL32 ve SKILL33'te yok → **NOT-RUN**; UPDATE doğruluğu PASS.
+- **H5 performans kararı:** INSERT **CONDITIONALLY READY** (Win 1M hedefi PASS; WSL 1M/chunk1M p50/p95 FAIL; Win autocommit 100K ve WSL 10K FAIL; 5M/10M NOT-RUN; darboğazlar açıklandı); DELETE **CONDITIONALLY READY** (Win/WSL birçok hücre hedef üstü, tüm gate PASS, fsync/heap/indeks darboğazları açıklandı); UPDATE **NOT-RUN**.
