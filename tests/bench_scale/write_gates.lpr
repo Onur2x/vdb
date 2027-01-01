@@ -273,6 +273,8 @@ var
   stmts: TStringList;
   cnt, sum, sumGrp, minVal, maxVal, minId, maxId: Int64;
   dbBytes, walBytes, txCount, ops: Int64;
+  walEnv: string;
+  walMax: Int64;
   checksum: QWord;
   probe, kindName: string;
   Eng: TVdbPageEngine;
@@ -303,6 +305,19 @@ begin
 
   VdbOpen(GDb, Be, True, False);
   Be.DurableOnFlush := GDurable;
+  { SKILL33 Sira 3: yalniz olcum amacli WAL boyu tavani ayari. DurableOnFlush
+    ve diger kalicilik ayarlarina DOKUNMAZ; bos birakilirsa uretim varsayilani
+    (backend VDB_WAL_MAX_BYTES) korunur. }
+  walEnv := Trim(GetEnvironmentVariable('VDB_BENCH_WAL_MAX_BYTES'));
+  if walEnv <> '' then
+  begin
+    if not TryStrToInt64(walEnv, walMax) then
+    begin
+      WriteLn(ErrOutput, 'gecersiz VDB_BENCH_WAL_MAX_BYTES: ', walEnv);
+      Halt(2);
+    end;
+    (Be as TVdbBackendV3).WalMaxBytes := walMax;
+  end;
   Eng := (Be as TVdbBackendV3).Engine;
   Tb := TVTableDb.CreateBackend(Be);
   Sq := nil;

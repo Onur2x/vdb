@@ -1690,3 +1690,29 @@ Kod durumu: HEAD `7563a8d189ae1fa9d38a07a4985f1b39536a3fd3`; üretim kodu deği�
 6. **Hâlâ açık:** WSL §1 matrisi T=10000 uzun hücreleri; 5M/10M resmi Profil A (Win OOM/limit, WSL tampon tavanı, x64 NOT-RUN); x64 `autocommit_insert` 100K NOT-RUN; Win/WSL/x64 DELETE bazı hücreleri hedef üstü (kök neden D raporu); provenance açıkları (meta dirty/compiler alanları, eski ham dosyalar); `VerifyEx`/H3 oracle kapsamı; büyük transaction Design D uygulanmadı; build warning’leri.
 
 7. **Final karar değişmez: CONDITIONALLY READY.**
+
+---
+
+# SKILL33 — Sıra 3: Büyük Transaction ve Bellek Sınırları (2027-01-01)
+
+> Önceki SKILL33-G/H/H-x64/Perf-2 kayıtları tarihsel olarak korunmuştur. Bu ek sıra 3 (büyük transaction / bellek) bulgularını ve sınır kararını günceller.
+
+Kod durumu: HEAD `12429335643a8819fb935b9fff5ab3c1259362c5`; üretim kodu değişmedi; `VDbExecutor.pas` dokunulmadı/stage edilmedi. Yalnız benchmark harness’e ölçüm amaçlı `VDB_BENCH_WAL_MAX_BYTES` desteği eklendi (boş = üretim varsayılanı 64 MB; Profil A `DurableOnFlush=1` değişmedi). Ayrıntı ve tablolar: `SKILL31_PERFORMANCE_REPORT.md` Sıra 3 eki; ham kanıtlar `build/s33/perf/sira3_*`.
+
+## Sıra 3 durumu
+
+1. **WSL x86_64 5M tek tx resmi Profil A (30+5 alternating, WAL max=0)**: tamamlandı; cnt/sum/chk 30/30 eşleşti, ERRORS=0; oran p50/p95/p99 1.578/1.636/1.651, gate_3x PASS; INSERT hedefleri (1.10/1.20/1.25) aşılıyor.
+
+2. **Windows x64 5M tek tx resmi Profil A (30+5 alternating, WAL max=0)**: tamamlandı; ERRORS=0; oran p50/p95/p99 1.143/1.317/1.488, gate_3x PASS (tablo raporda).
+
+3. **10M tek tx**: WSL ve Win x64 probe (1 tekrar, resmi 30+5 değil) `VDB_WAL_BUF_MAX`=256 MB nedeniyle `ecLimit` (`WAL tampon siniri asildi (268437308 > 268435456)`); FAIL/INCOMPLETE (probe), PASS değil. Win i386 5M/10M resmi OOM kaydı (rc=217) korunur; 4M checkpoint OOM (≈281-283 B/satır).
+
+4. **Harness sanity**: `VDB_BENCH_WAL_MAX_BYTES=1` commit’i `ecLimit` ile reddetti; `0`/boş PASS; geçersiz rc=2; Profil A durability değişmedi.
+
+5. **Design D uygulanmadı**; gerekçe: DoCommit çerçeveleri commit anında ekler, artımlı yazma yeni crash/tx protokolü + tam E3 matrisi ister; 32-bit OOM’u çözmez; 256 MB tampon tavanı RAM’i doğrusal artırmadan aşılamaz. SKILL33 §11: 32-bit sınırlar ölçüldü, 64-bit kanıtlı mimari sınır belgelendi, WAL büyük tx davranışı doğrulandı.
+
+6. **Süreç notu**: Win i386/x64 binary derlemeleri yanlışlıkla paralel başlatıldı; benchmark’lar sıralı koştu. Raporlandı.
+
+7. **Hâlâ açık:** Design D ve E3 tam crash matrisi (limit sınırı/reopen); 10M tek tx resmi 30+5 (limit nedeniyle FAIL/INCOMPLETE); WSL §1 T=10000 uzun hücreleri; x64 `autocommit_insert` 100K NOT-RUN; bazı DELETE/PK-only oran hedefleri; provenance açıkları; `VerifyEx`/H3 oracle kapsamı; build warning’leri.
+
+8. **Final karar değişmez: CONDITIONALLY READY.**

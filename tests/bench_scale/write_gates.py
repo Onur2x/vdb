@@ -659,6 +659,7 @@ def main():
         'DISK_FREE_BYTES=' + str(meta.get('disk_free_bytes', -1)),
         'BENCH_SHA256_PY=' + bench_sha['write_gates.py'],
         'BENCH_SHA256_LPR=' + bench_sha['write_gates.lpr'],
+        'VDB_BENCH_WAL_MAX_BYTES=' + os.environ.get('VDB_BENCH_WAL_MAX_BYTES', ''),
         'TAG=' + args.tag,
         'SQLITE_INTERNAL_METRICS=NA(-1): stdlib sqlite3 fsync/dirty/checkpoint counters sunmaz',
         'ERRORS=' + str(len(errors)),
@@ -676,6 +677,7 @@ def main():
             'head': head, 'compiler': args.compiler, 'platform': py_platform,
             'order': args.order, 'profile': args.profile, 'durability': durability,
             'bench_sha256': bench_sha, 'system': meta,
+            'vdb_bench_wal_max_bytes': os.environ.get('VDB_BENCH_WAL_MAX_BYTES', ''),
         }, f, indent=1)
 
     if errors:

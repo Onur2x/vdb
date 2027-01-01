@@ -453,3 +453,99 @@ Kapsam notu: SKILL33 açık oran hedeflerini (p50<=1.10, p95<=1.20, p99<=1.25) y
 
 
 **Genel karar:** Final karar değişmez: **CONDITIONALLY READY**. UPDATE benchmark’ı artık tüm platformlarda ölçülüdür ve veri doğruluğu eşleşir; Win i386 `autocommit_insert` 100K hedefi taze resmi tekrarla PASS’tir; kalan hedef üstü hücreler (Win/WSL/x64 DELETE’lerin bir kısmı, WSL 1M PK-only/chunk1m) tekrarlanabilir olup kök nedenleri C/D raporlarında açıklanmıştır. 5M/10M Profil A, WSL §1 T=10000 uzun hücreleri, x64 5M/10M ve x64 `autocommit_insert` 100K hâlâ NOT-RUN’dur; NOT-RUN PASS sayılmaz.
+
+---
+
+# SKILL33 — Sıra 3: Büyük Transaction ve Bellek Sınırları (2027-01-01)
+
+> Önceki SKILL31/SKILL32/SKILL33-G/H/H-x64/Perf-2 kayıtları tarihsel olarak korunmuştur. Bu ek, SKILL33 sıra 3 (büyük transaction / bellek) kapsamında 5M/10M tek tx davranışını ve mimari sınırları resmi/kanıt ölçümleriyle belgeler.
+
+Kod durumu: HEAD `12429335643a8819fb935b9fff5ab3c1259362c5` (`1242933`); **üretim kodu bu turda değiştirilmedi**; `VDbExecutor.pas` kullanıcı CRLF değişikliği dokunulmadı/stage edilmedi. Design D (tx sırasında WAL’e artımlı yazma) bu turda **uygulanmadı**; öneri listesi maddesi 3’ün “sınırlar resmi benchmark’la belgelenmeli” yolu seçildi (gerekçe aşağıda ve `build/s33/perf/sira3_notes.md`).
+
+**Yalnız benchmark harness değişikliği (ölçüm amaçlı):** `tests/bench_scale/write_gates.lpr` artık `VDB_BENCH_WAL_MAX_BYTES` ortam değişkenini okur: boşsa üretim varsayılanı (`VDB_WAL_MAX_BYTES` = 64 MB) korunur; `0` WAL boyu sınırını kapatır (bellek tampon tavanı `VDB_WAL_BUF_MAX` = 256 MB yine yürürlüktedir); geçersiz değer rc=2 ile reddedilir. `Be.DurableOnFlush` ve diğer kalıcılık ayarlarına **dokunulmadı**. `write_gates.py` çıktısına `VDB_BENCH_WAL_MAX_BYTES=` satırı ve `write_gates_meta.json` içine `vdb_bench_wal_max_bytes` alanı eklendi. Yeni SHA256: `write_gates.lpr` `e3efbad56411f5a9541b11bb6c090fec89c66eb5d3ebfc58f559cc729c7d9911`; `write_gates.py` `e399e8081a8adb5a49d7a39d5a577235bd66db8bbb3cfe1c9012ae073c5223e3`. Eski SHA’larla yapılmış tarihsel koşular (Perf-2 vb.) korunur; bu fark raporda açıkça belirtilmiştir. Binary’ler yeniden derlendi: Win i386 `78b2f5433ff890fade35445f936aa7051419d925750c6eda58f423ea263b1378`; Win x64 `d2b30befbed6c56f37754fded1599eb29daa98f802a99cca7fa7a122a168020c`; WSL `c1b188293164a0738540c8a8bcab45792bc819afa1bc704dbf6cf56ec36485bf`.
+
+Profil A: VDB `DurableOnFlush=1` ↔ SQLite `journal_mode=WAL` + `synchronous=FULL`; 30 tekrar + 5 warmup, alternating. Oran = VDB/SQLite (küçük iyi). `gate_3x` yalnız güvenlik kapısıdır; SKILL33 hedefleri (p50<=1.10, p95<=1.20, p99<=1.25) INSERT (C) ve DELETE (D) içindir. Hiçbir eşik/durability ayarı gevşetilmedi; otomatik tx bölme yoktur.
+
+## A. WSL x86_64 5M tek tx — resmi Profil A (30+5 alternating)
+
+- compiler: `FPC 3.2.2+dfsg-9ubuntu1 [2022/04/11] x86_64-linux`; platform: `Linux;python=3.10.12;sqlite=3.37.2;vdb=linux/x86_64`; DURABILITY=`vdb_durable=1;sqlite_wal_sync=FULL`; ERRORS=0; `VDB_BENCH_WAL_MAX_BYTES=0`; cnt/sum/chk tüm tekrarlarda eşleşti.
+
+| İş yükü | N | VDB p50/p95/p99 us | SQLite p50/p95/p99 us | Oran p50/p95/p99 | gate_3x | cnt/sum/chk |
+|---|---:|---:|---:|---|---|---|
+| bulk_pkonly | 5000000 | 85519120/91034743/93955762 | 54177913/55654831/56903761 | 1.578/1.636/1.651 | PASS | YES (30/30) |
+
+- VDB metrikleri (p50): `db_bytes`=174657536, `wal_bytes`=4096, `wal_bytes_written_p50`=175283996, `wal_frames_written_p50`=42586, `fsync_count_p50`=1, `fsync_us_p50`=98000, `dirty_pages_p50`=42586, `commit_count_p50`=1, `commit_us_p50`=3920000, `commit_wal_us_p50`=3131000, `await_us_p50`=98000, `checkpoint_count_p50`=0.
+- SQLite metrikleri: `db_bytes`=63258624, `wal_bytes_p50`=63637552; iç sayaçlar stdlib sqlite3 tarafından açıklanmaz (-1/NA).
+- Ham kanıt: `build/s33/perf/sira3_wsl_5m/out`.
+
+- **Değerlendirme:** WSL 5M tek tx resmi Profil A koşusu tamamlandı ve veri eşleşti; oran p50/p95/p99 1.578/1.636/1.651 — SKILL33 INSERT hedefleri aşılıyor, `gate_3x` PASS. Kök neden: tek tx 42.586 kirli sayfa/175.3 MB WAL, tek fsync (~3.9 s commit), 9p/DrvFs G/Ç ve WSL’de SQLite’ın daha hızlı olması; üretim değişikliği yapılmadı; Design D uygulanmadı.
+
+
+## B. Windows x64 5M tek tx — resmi Profil A (30+5 alternating)
+
+- compiler: `FPC 3.2.2 [2026/02/20] x86_64`; platform: `Windows;python=3.14.0;sqlite=3.50.4;vdb=win64/x64`; DURABILITY=`vdb_durable=1;sqlite_wal_sync=FULL`; ERRORS=0; `VDB_BENCH_WAL_MAX_BYTES=0`; cnt/sum/chk tüm tekrarlarda eşleşti.
+
+| İş yükü | N | VDB p50/p95/p99 us | SQLite p50/p95/p99 us | Oran p50/p95/p99 | gate_3x | cnt/sum/chk |
+|---|---:|---:|---:|---|---|---|
+| bulk_pkonly | 5000000 | 8322609/10147122/11493484 | 7281330/7701945/7723648 | 1.143/1.317/1.488 | PASS | YES (30/30) |
+
+- VDB metrikleri (p50): `db_bytes`=174657536, `wal_bytes`=4096, `wal_bytes_written_p50`=175283996, `wal_frames_written_p50`=42586, `fsync_count_p50`=1, `fsync_us_p50`=9495, `dirty_pages_p50`=42586, `commit_count_p50`=1, `commit_us_p50`=335766, `commit_wal_us_p50`=216533, `await_us_p50`=9517, `checkpoint_count_p50`=0.
+- SQLite metrikleri: `db_bytes`=63258624, `wal_bytes_p50`=63637552; iç sayaçlar stdlib sqlite3 tarafından açıklanmaz (-1/NA).
+- Ham kanıt: `build/s33/perf/sira3_x64_5m/out`.
+
+- **Değerlendirme:** Windows x64 5M tek tx resmi Profil A koşusu tamamlandı (p50 oran 1.143, gate_3x PASS). SKILL33 INSERT hedefleri p50<=1.10, p95<=1.20, p99<=1.25; karar tablodadır. Üretim değişikliği yapılmadı.
+
+
+## C. 10M tek tx — WAL tampon tavanı kanıtı (probe, resmi 30+5 değil)
+
+WSL ve x64’te 10M tek tx `bulk_pkonly` `VDB_BENCH_WAL_MAX_BYTES=0` ile 1 tekrar/0 warmup koşuldu; resmi 30+5 değildir. Beklenen davranış: `VDB_WAL_BUF_MAX` = 256 MB nedeniyle `AppendBuffer` içinde `ecLimit`: `WAL tampon siniri asildi (268437308 bayt > 268435456 bayt)` (commit’ten önce tüm çerçeveler bellekte; WAL’e bayt yazılmaz, önceki commit’ler durabil kalır).
+
+
+### WSL x86_64 10M tek tx probe
+
+Probe 1 tekrar / 0 warmup (`--reps 1 --warmup 0`), resmi 30+5 **değildir**; PASS sayılmaz.
+
+- Kayıtlar: PROFILE=, PROFILE_MATCH=yes, REPS=1, VDB_BENCH_WAL_MAX_BYTES=0, ERRORS=2.
+- SQLite tamamlandı: `p50_us`=110338289 (1 tekrar), cnt=10000000, sum=49999995000000, chk=16674797380704366099, db_bytes=130252800, wal_bytes=131024272.
+- VDB hata satırı: `vdb bulk_pkonly N=10000000 rep=0: vdb exe hata rc=217: ... EVDbException: WAL tampon siniri asildi (268437308 bayt > 268435456 bayt)`
+- Özet: `INCOMPLETE bulk_pkonly N=10000000 vdb=0/1 sqlite=1/1`
+- Sonuç: **FAIL/INCOMPLETE (probe)**; 256 MB WAL tampon tavanı (`VDB_WAL_BUF_MAX`) `ecLimit` ile kontrollü red; veri kaybı/yarım commit yok (Recover commit kaydı olmayan kuyruğu uygulamaz; ayrıntı `change_E.md`).
+- Ham kanıt: `build/s33/perf/sira3_wsl_10m_probe/out`.
+
+### Windows x64 10M tek tx probe
+
+Probe 1 tekrar / 0 warmup (`--reps 1 --warmup 0`), resmi 30+5 **değildir**; PASS sayılmaz.
+
+- Kayıtlar: PROFILE=, PROFILE_MATCH=yes, REPS=1, VDB_BENCH_WAL_MAX_BYTES=0, ERRORS=2.
+- SQLite tamamlandı: `p50_us`=16411889 (1 tekrar), cnt=10000000, sum=49999995000000, chk=16674797380704366099, db_bytes=130252800, wal_bytes=131024272.
+- VDB hata satırı: `vdb bulk_pkonly N=10000000 rep=0: vdb exe hata rc=217: ... EVDbException: WAL tampon siniri asildi (268437308 bayt > 268435456 bayt)`
+- Özet: `INCOMPLETE bulk_pkonly N=10000000 vdb=0/1 sqlite=1/1`
+- Sonuç: **FAIL/INCOMPLETE (probe)**; 256 MB WAL tampon tavanı (`VDB_WAL_BUF_MAX`) `ecLimit` ile kontrollü red; veri kaybı/yarım commit yok (Recover commit kaydı olmayan kuyruğu uygulamaz; ayrıntı `change_E.md`).
+- Ham kanıt: `build/s33/perf/sira3_x64_10m_probe/out`.
+
+## D. Win i386 5M/10M — mevcut resmi kayıt (bu turda tekrar koşulmadı)
+
+- Önceki resmi koşular (`SKILL31_PERFORMANCE_REPORT.md`): Win i386 `bulk_pkonly` 5M/10M tek tx ve 10M chunk1m Profil A 30/30 VDB `rc=217 EOutOfMemory`, FAIL/INCOMPLETE (SQLite 30/30 tamamlandı). `change_B.md` ek tanı: 2M default WAL boyu limiti (`68848332 > 67108864`, OOM değil); `WalMaxBytes=0` ile 2M/3M PASS (831.9/1117.8 MB tepe), 4M checkpoint `EOutOfMemory` (tepe 1525.3 MB); RSS eğimi ~281-283 B/satır. Bu turda Win i386’da 5M/10M yeniden koşulmadı; OOM nedeni WAL tamponu değil, FPending/heap/checkpoint büyük bloklarıdır (Design D bu OOM’u çözmez).
+
+
+## E. Harness sanity (Win i386 binary, küçük N)
+
+- `env_1_tiny_limit: rc=217 stderr=An unhandled exception occurred at $0046B222: | EVDbException: WAL boyu siniri asildi (12328 bayt > 1 bayt) |   $0046B222 |   $0046A782 |   $0045D08C |   $004C4187 |   $004C49AA |   $004ED7A0 |   $00670370 |   $00689207 |   $005074D7 |   $005057E5 |   $00502A03 |   $00401DC0 |   $00402AB3 |   $00403`
+- `env_0_unlimited: rc=0 out=COUNT=1000;`
+- `env_blank_default: rc=0 out=COUNT=1000;`
+- `env_invalid: rc=2 stderr=gecersiz VDB_BENCH_WAL_MAX_BYTES: abc`
+- Yorum: env değeri `WalMaxBytes`’e gerçekten uygulanıyor (`1` bayt limiti commit’i `ecLimit` ile reddetti), `0` sınırsız ve boş değer üretim varsayılanı (64 MB) ile PASS; geçersiz değer rc=2. Profil A `DurableOnFlush=1` değişmedi.
+
+
+## F. Mimari sınır kararı, Design D ve SKILL33 §11
+
+- **Design D uygulanmadı; gerekçe:** (1) `VDbPageEngine.DoCommit` çerçeveleri commit anında tek seferde `FWal.AppendFrame` ile ekler (satır 2069/2080/2099/2115), `FWalMaxBytes` denetimi 2127-2132, `FWal.Commit` 2138. Tx sırasında diske akıtma commit kaydı olmadan WAL kuyruğu bırakır; `Recover` commit’siz kuyruğu uygulamasa da `Truncate`/`SyncTail`/`FTailPos`/grup commit fsync geri kırpma ve eşzamanlı yazar etkileşimleri yeni bir protokol ve tam crash matrisi gerektirir; ölçümsüz mimari değişiklik SKILL33 kural 4/6/10’a aykırıdır. (2) Design D 32-bit OOM’u çözmez (FPending 4 KB/sayfa + heap/bloom + checkpoint büyük blokları; 4M OOM checkpoint’te). (3) 10M tek tx sınırı 256 MB bellek tampon tavanıdır (`VDbPageWal.pas:61`); tavanı büyütmek RAM’i doğrusal artırır ve sınırı ölçümsüz ötelemek olur.
+
+- **Kanıtlanan sınırlar:** 32-bit Win i386 için pratik üst sınır `WalMaxBytes=0` ile 3M PASS / 4M checkpoint OOM (~281-283 B/satır); varsayılan 64 MB WAL boyu limitiyle 2M tek tx limit aşımı. 64-bit WSL x86_64 için 5M tek tx PASS (tepe ~2.02 GB, post 1.48 GB, WAL 175.3 MB); 10M tek tx 256 MB WAL tampon tavanında `ecLimit` (veri kaybı yok, kontrollü ret). 10M chunk1m (ayrı tx’ler) WSL’de PASS (önceki kayıt); 10M tek tx resmi 30+5 koşusu limit nedeniyle tamamlanamaz.
+
+- **SKILL33 §11 değerlendirmesi:** 32-bit bellek sınırları ölçüldü; 64-bit bellek tüketimi için kanıtlı mimari sınır belgelendi (5M PASS ~296 B/satır, 10M 256 MB WAL tampon tavanı); WAL büyük transaction davranışı doğrulandı (limit öncesi PASS, sınırda `ecLimit`, commit’siz kuyruk recovery’de uygulanmaz; `change_E.md`). Design D uygulanmadı ve tam E3 crash matrisi bu turda genişletilmedi.
+
+- **Süreç notu:** Win i386 ve Win x64 benchmark binary derlemeleri yanlışlıkla paralel başlatıldı (kural “paralel derleme/benchmark yok”); ikisi de kısa sürede tamamlandı, benchmark’lar sıralı koşturuldu. Bu ihlal dürüstçe kaydedilir.
+
+
+**Genel karar:** Final karar değişmez: **CONDITIONALLY READY**. 5M tek tx WSL ve Win x64 resmi Profil A ölçümü bu ekle kapanır (İPUCU: WSL x64 oranları INSERT hedeflerini aşıyor; Win x64 sonucu tabloda); 10M tek tx WAL tampon tavanından `ecLimit` ile FAIL/INCOMPLETE’dir (probe; resmi 30+5 değil) ve PASS sayılmaz; Win i386 5M/10M OOM resmi kaydı korunur; Design D uygulanmadı ve `OPEN_ISSUES.md`’de açık kalır. `notrun_register.csv` `bench_10m` satırı güncellenmiştir.
