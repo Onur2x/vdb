@@ -1746,3 +1746,23 @@ Kod durumu: HEAD `295a72b5eb9984eb9a603f11f33c0a10955fb350`; üretim kodu deği�
 3. **Hâlâ açık:** WSL W=8/16/32 T=10000 hücreleri (NOT-RUN); 10M tek tx resmi 30+5 (256 MB tampon tavanı, FAIL/INCOMPLETE); Win i386 5M/10M OOM; DELETE/PK-only bazı oran hedefleri; `VerifyEx`/H3 oracle kapsamı; Design D uygulanmadı; build warning’leri.
 
 4. **Final karar değişmez: CONDITIONALLY READY.**
+
+---
+
+# SKILL33 — Sıra 6: WSL W=8/T=10000 Group Commit Ölçümü (2027-01-01)
+
+> Önceki SKILL33-G/H/H-x64/Perf-2/Sıra 3-5 kayıtları tarihsel olarak korunmuştur.
+
+Kod durumu: HEAD `bad2be601a3ed900df09f7fc0f3b9b217b089bd0`; üretim kodu değişmedi; `VDbExecutor.pas` kullanıcı değişikliği dokunulmadı/stage edilmedi. Ayrıntı ve tablo: `SKILL31_PERFORMANCE_REPORT.md` Sıra 6 eki; ham log `build/s33/perf/sira6_wsl_w8_t10000/run.log`.
+
+## Bulgular
+
+1. **WSL W=8/T=10000 taze kodda FAIL:** `s31_group_commit work 8 10000` → 14 PASS/9 FAIL, `ok=79956 failed=44 retries=22000 dup_rejected=8 dup_false_success=0`, elapsed 1.984.272 ms (~40.3 tx/s). Hata: `EVdbPageStore: sayfa 712 okunamadi (konum 2916352, dosya boyu 2916352, mantiksal sayfa 713, kilit paylasimli=0 tam=1, deneme 1): eksik okuma: 0/4096 bayt` (yazar w=6, eşzamanlı dosya büyütme sırasında sayfa dosya sonunun ötesinde).
+
+2. **Veri bütünlüğü:** `gc_false_success_zero` PASS (false=0) — 44 başarısız tx veriye yansımadı/kayıp yalnız reddedilen tx'lerde; ancak mantıksal oracle FAIL (count 79956/80000, sumw 279736/280000, sumseq 399600946/400040000, w=6 ikincil indeks 9956/10000) ve `VerifyEx` bu eksikliği tek başına yakalamadı.
+
+3. **Tarihsel:** eski final6 binary post-fix W=8 PASS kaydı (`0e28c3ab...`) vardı; aynı test kaynağıyla taze HEAD binary (`21d6663c...`) FAIL → regresyon sinyali, ayrı kök-neden çalışması gerekir. PASS sayılmaz.
+
+4. **WSL §1 matrisi:** W=4/T=10000 PASS (Sıra 5); W=8/T=10000 FAIL (bu ek); W=16/32 T=10000 NOT-RUN. `notrun_register.csv` güncellendi.
+
+5. **Final karar değişmez: CONDITIONALLY READY.** Yeni açık: W=8/T=10000 sayfa okuma/büyütme yarışı (kök neden açık); önceki açıklar (W=16/32, 10M tek tx, Win i386 5M/10M OOM, DELETE/PK-only oranları, VerifyEx/H3, Design D, build warning’leri, provenance) korunur.

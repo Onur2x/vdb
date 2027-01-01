@@ -8,4 +8,4 @@ platform_linux32_bigendian,1,32-bit Linux ve buyuk-endian ortami yok
 bench_10m,1,"10M odakli test seti kosuldu (B10M_10000000_r4, 13 PASS/0 FAIL, Win64); 10M tam 42 fazli SQLite karsilastirmali benchmark NOT-RUN; Sira 3 (2027-01-01): 10M tek tx Profil A resmi 30+5 kosulmadi; WSL/x64 1-tekrar probe 256MB WAL tampon tavaninda ecLimit (268437308 > 268435456), Win i386 OOM rc=217; FAIL/INCOMPLETE, PASS degil"
 bench_subquery_upsert_1m,1,1M subquery/upsert: 100k'da OOM kaniti nedeniyle atlandi (BENCH_EXTRA_SKIP)
 soak_long_6h_24h,1,6h / 24h uzun sureli soak yapilmadi (15 dk + 1 saat soak kosuldu)
-wsl_matrix_t10000,3,"WSL §1 matrisi T=10000 hucrelerinden W=4 Sira 5'te PASS (40k tx, 23 PASS/0 FAIL); W=8/16/32 kosulmadi (NOT-RUN)"
+wsl_matrix_t10000,3,"WSL §1 matrisi T=10000: W=4 PASS (Sira 5, 40k tx); W=8 FAIL (Sira 6, 44 tx kontrollu eksik okuma 0/4096, veri kaybi/yanlis basari yok, kok neden acik); W=16/32 NOT-RUN"

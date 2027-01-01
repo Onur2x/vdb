@@ -611,3 +611,35 @@ Kod durumu: HEAD `295a72b5eb9984eb9a603f11f33c0a10955fb350` (`295a72b`); üretim
 
 
 **Genel karar:** Final karar değişmez: **CONDITIONALLY READY**. Bu ek iki kalemi kapatır/günceller: provenance meta v2 alanları ve WSL W=4/T=10000 PASS. Hâlâ açık: WSL W=8/16/32 T=10000 hücreleri (NOT-RUN), 10M tek tx resmi 30+5 (256 MB tampon tavanı, FAIL/INCOMPLETE), Win i386 5M/10M OOM, DELETE/PK-only bazı oran hedefleri, `VerifyEx`/H3 oracle kapsamı, Design D uygulanmadı, build warning’leri, eski ham dosya provenance uyuşmazlıkları.
+
+---
+
+# SKILL33 — Sıra 6: WSL W=8/T=10000 Group Commit Ölçümü (2027-01-01)
+
+> Önceki SKILL31/SKILL32/SKILL33-G/H/H-x64/Perf-2/Sıra 3-5 kayıtları tarihsel olarak korunmuştur. Bu ek WSL §1 matrisinin W=8/T=10000 hücresinin taze ölçümünü ekler.
+
+Kod durumu: HEAD `bad2be601a3ed900df09f7fc0f3b9b217b089bd0` (`bad2be6`); üretim kodu bu turda değiştirilmedi; çalışma ağacında yalnız kullanıcı `VDbExecutor.pas` CRLF değişikliği var (dokunulmadı, stage edilmedi). Test kaynağı `tests/s31_group_commit/s31_group_commit.lpr` SHA256 `3e6cd37923b29c8c67c604c25e30c734dd7bc679a5690d49acd0d3a19e94cc3d` (değişmedi); WSL binary `build/s33/wsl/bin/s31_group_commit` SHA256 `21d6663c768ec193f1dec336a0d2555567a7915a54f5dabe2739601a810a1828` (FPC 3.2.2, taze derleme). Çalışma dizini `/mnt/d` (9p/DrvFs).
+
+## A. WSL x86_64 W=8/T=10000 (`s31_group_commit work 8 10000`)
+
+- Komut: `s31_group_commit work 8 10000` (8 yazar × 10.000 tx = 80.000 tx), WSL2 Linux x86_64. Ham log: `build/s33/perf/sira6_wsl_w8_t10000/run.log`.
+
+- **SONUÇ: FAIL** — `SONUC: 14 PASS, 9 FAIL`, `RC=1`. `RESULT writers=8 tx_per_writer=10000 total_tx=80000 ok=79956 failed=44 retries=22000 dup_rejected=8 dup_false_success=0 elapsed_ms=1984272 throughput_tx_per_s=40.3`.
+
+- Hata (yazar w=6, 44 başarısız tx): `EVdbPageStore: sayfa 712 okunamadi (konum 2916352, dosya boyu 2916352, mantiksal sayfa 713, kilit paylasimli=0 tam=1, deneme 1): eksik okuma: 0/4096 bayt`. Yani eşzamanlı yazıcılar dosyayı büyütürken mantıksal sayfa 713 dosya sonunun ötesinde okunmaya çalışıldı; tx kontrollü hata ile geri döndü (0 bayt kısa okuma).
+
+- Veri sonuçları: `gc_reopen_verify` ve `gc_checkpoint_reopen_verify` PASS (sayfa=712, serbest=0, heap=711, anahtar=79957, lsn=79959, olu=0) ancak mantıksal oracle **FAIL**: `gc_reopen_count` 79956/80000, `gc_reopen_sum_w` 279736/280000, `gc_reopen_sum_seq` 399600946/400040000, `gc_reopen_sum_id` 360091600946/360400040000, ikincil indeks w=6 cnt=9956/10000, `gc_reopen_secondary_index` FAIL, `gc_constraint_no_row_added` FAIL (79956/80000), `gc_checkpoint_oracle` FAIL. `gc_tx_ok` (79956/80000) ve `gc_tx_fail_zero` (failed=44) FAIL. `gc_false_success_zero` PASS (false=0): başarısız 44 tx yanlışlıkla başarılı sayılmadı ve veriye yansımadı; kayıp yalnız başarısız txlere aittir. `gc_all_open`, `gc_dup_all_rejected` (8/8), `gc_dup_not_overwrite`, `gc_reopen_min/max_id`, `gc_reopen_min/max_seq`, `gc_reopen_pk_sample`, `gc_pk_constraint_reject`, `gc_unique_constraint_reject`, `gc_wal_and_duration` PASS.
+
+- Yorum: 44 tx kontrollü `EVdbPageStore` hatasıyla reddedildi; atomiklik/yanlış-başarı açısından veri bozulması veya hayalet satır yok, ancak W=8 eşzamanlı group-commit yükünde sayfa okuma/yeniden büyütme yarışı tx başarısızlığına yol açıyor (liveness/availability hatası). `VerifyEx` tek başına bu mantıksal eksikliği yakalamadı; oracle kontrolleri yakaladı. Kök neden bu turda giderilmedi, üretim kodu değiştirilmedi.
+
+- Tarihsel karşılaştırma: eski final6 binary (`build/s32/gcwsl_final6/bin/s31_group_commit`, SHA256 `0e28c3ab...`) ile post-fix W=8/T=10000 PASS kaydı vardır (`SKILL31_TEST_MATRIX.md` §4; `build/s31/s9/wsl/w8_fixed.log`). Aynı test kaynağı (SHA `3e6cd379...`) ile taze HEAD kodu + taze binary (`21d6663c...`) bu hücrede FAIL verdi; bu bir regresyon sinyalidir ve ayrı kök-neden çalışması gerektirir. PASS sayılmaz.
+
+## B. WSL §1 matrisi güncel durum
+
+| Hücre | Durum | Kanıt |
+|---|---|---|
+| W=4/T=10000 | PASS (önceki Sıra 5) | 23 PASS/0 FAIL, 40.000 tx, `build/s33/perf/sira5_wsl_w4_t10000/work/run.log` |
+| W=8/T=10000 | **FAIL** (bu ek) | 14 PASS/9 FAIL, failed=44, `eksik okuma: 0/4096 bayt`, `build/s33/perf/sira6_wsl_w8_t10000/run.log` |
+| W=16/T=10000, W=32/T=10000 | NOT-RUN | koşulmadı |
+
+**Genel karar:** Final karar değişmez: **CONDITIONALLY READY**. Bu ek W=8/T=10000 hücresini PASS olarak kapatmaz; taze kodda **FAIL** kaydı ve kök neden açığı eklenir. Açık kalanlar: W=8/T=10000 sayfa-okuma/eşzamanlı-büyütme yarışı (44 kontrollü tx hatası, veri kaybı/yanlış başarı yok; kök neden açık), W=16/32 T=10000 hücreleri (NOT-RUN), 10M tek tx resmi 30+5 (256 MB tampon tavanı, FAIL/INCOMPLETE), Win i386 5M/10M OOM, DELETE/PK-only bazı oran hedefleri, `VerifyEx`/H3 oracle kapsamı, Design D uygulanmadı, build warning’leri, provenance açıkları.
