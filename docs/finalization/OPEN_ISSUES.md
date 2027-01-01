@@ -1766,3 +1766,21 @@ Kod durumu: HEAD `bad2be601a3ed900df09f7fc0f3b9b217b089bd0`; üretim kodu deği�
 4. **WSL §1 matrisi:** W=4/T=10000 PASS (Sıra 5); W=8/T=10000 FAIL (bu ek); W=16/32 T=10000 NOT-RUN. `notrun_register.csv` güncellendi.
 
 5. **Final karar değişmez: CONDITIONALLY READY.** Yeni açık: W=8/T=10000 sayfa okuma/büyütme yarışı (kök neden açık); önceki açıklar (W=16/32, 10M tek tx, Win i386 5M/10M OOM, DELETE/PK-only oranları, VerifyEx/H3, Design D, build warning’leri, provenance) korunur.
+
+---
+
+# SKILL33 — Sıra 7: WSL W=8/T=10000 TrimToLogical Gen Düzeltmesi ve Yeniden Ölçüm (2027-01-01)
+
+> Önceki SKILL33-G/H/H-x64/Perf-2/Sıra 3-6 kayıtları tarihsel olarak korunmuştur.
+
+Kod durumu: önceki HEAD `5232b6e`; üretim kodu olarak yalnız `VDbPageStore.pas` değişti (`TrimToLogical` içinde `BumpGen`; SHA256 `581ec159...`); `VDbExecutor.pas` kullanıcı değişikliği dokunulmadı/stage edilmedi. Ayrıntı ve tablo: `SKILL31_PERFORMANCE_REPORT.md` Sıra 7 eki; ham loglar `build/s33/perf/sira7_wsl_w8_t10000/run.log` ve `build/s33/perf/sira7_wsl_w8_t1000/run.log`.
+
+## Bulgular
+
+1. **Sıra 6 WSL W=8/T=10000 FAIL kök nedeni bulundu ve düzeltildi:** `TVDBPageStore.TrimToLogical` dosyayı küçültürken `.gen` nesil sayacını artırmıyordu; diğer oturumlar `RefreshIfStaleForce` hızlı yolunda tazelemeyi atlayıp eski `FPhysSize` ile `GrowTo` erken çıkışına düşüyor, meta 713 sayfa derken dosya 712 sayfada kalıyor ve `eksik okuma: 0/4096 bayt` oluşuyordu. Düzeltme: küçültme sonrası `BumpGen` çağrılır (yalnız `Store.Close` içinde yazma rezervasyonu/tam kilit altında çağrılan yerde; WAL/fsync/checkpoint/tx garantileri değişmedi).
+
+2. **WSL W=8/T=10000 taze binary yeniden ölçümü PASS:** `s31_group_commit work 8 10000`, binary SHA `bd53a201...` → 23 PASS/0 FAIL, `ok=80000 failed=0 retries=0 dup_rejected=8 dup_false_success=0 elapsed_ms=1755401 throughput_tx_per_s=45.6`, RC=0. Tüm mantıksal oracle ve `VerifyEx` kontrolleri PASS (sayfa=713 heap=712 anahtar=80001). Hızlı W=8/T=1000 da PASS (23/0, 8000 tx, 138.147 ms, ~57,9 tx/s).
+
+3. **WSL §1 matrisi:** W=4/T=10000 PASS (Sıra 5); W=8/T=10000 PASS (Sıra 7 bu ek); W=16/32 T=10000 NOT-RUN. Sıra 6 FAIL kaydı tarihsel olarak korunur; `notrun_register.csv` `wsl_matrix_t10000` satırı güncellendi.
+
+4. **Final karar değişmez: CONDITIONALLY READY.** Açık kalanlar: W=16/32 T=10000 (NOT-RUN), 10M tek tx resmi 30+5 (256 MB tampon tavanı, FAIL/INCOMPLETE), Win i386 5M/10M OOM, DELETE/PK-only bazı oran hedefleri, `VerifyEx`/H3 oracle kapsamı, Design D uygulanmadı, build warning’leri, eski ham dosya provenance uyuşmazlıkları.

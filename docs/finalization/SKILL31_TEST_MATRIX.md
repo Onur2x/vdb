@@ -643,3 +643,42 @@ Kod durumu: HEAD `bad2be601a3ed900df09f7fc0f3b9b217b089bd0` (`bad2be6`); üretim
 | W=16/T=10000, W=32/T=10000 | NOT-RUN | koşulmadı |
 
 **Genel karar:** Final karar değişmez: **CONDITIONALLY READY**. Bu ek W=8/T=10000 hücresini PASS olarak kapatmaz; taze kodda **FAIL** kaydı ve kök neden açığı eklenir. Açık kalanlar: W=8/T=10000 sayfa-okuma/eşzamanlı-büyütme yarışı (44 kontrollü tx hatası, veri kaybı/yanlış başarı yok; kök neden açık), W=16/32 T=10000 hücreleri (NOT-RUN), 10M tek tx resmi 30+5 (256 MB tampon tavanı, FAIL/INCOMPLETE), Win i386 5M/10M OOM, DELETE/PK-only bazı oran hedefleri, `VerifyEx`/H3 oracle kapsamı, Design D uygulanmadı, build warning’leri, provenance açıkları.
+
+---
+
+# SKILL33 — Sıra 7: WSL W=8/T=10000 TrimToLogical Gen Düzeltmesi ve Yeniden Ölçüm (2027-01-01)
+
+> Önceki SKILL31/SKILL32/SKILL33-G/H/H-x64/Perf-2/Sıra 3-6 kayıtları tarihsel olarak korunmuştur. Bu ek Sıra 6'da FAIL veren WSL §1 W=8/T=10000 hücresinin kök nedenini, üretim kodundaki minimal düzeltmeyi ve taze binary ile yeniden ölçüm sonucunu ekler.
+
+Kod durumu: önceki HEAD `5232b6ef94aa02aeb8f07426f8067d2eb237c870` (`5232b6e`); bu turda üretim kodu olarak YALNIZ `VDbPageStore.pas` değiştirildi (`TVDbPageStore.TrimToLogical` içinde `BumpGen` eklendi; dosya SHA256 `581ec1598533eb961db8b583521509bac4a60eeff9e1fffed3d08226c5562225`). Çalışma ağacındaki kullanıcı `VDbExecutor.pas` CRLF değişikliğine dokunulmadı, stage edilmedi. Test kaynağı `tests/s31_group_commit/s31_group_commit.lpr` SHA256 `3e6cd37923b29c8c67c604c25e30c734dd7bc679a5690d49acd0d3a19e94cc3d` (değişmedi); WSL binary `build/s33/wsl/bin/s31_group_commit` SHA256 `bd53a2015b7eceddea14ddb45fb2e707f1b95f2b118904feaf356172a697e16a` (FPC 3.2.2, taze derleme; `s32_wal_tx_limit` SHA256 `bd07d97bc1f0d91c33ec8a08a83e3333f21c5c24b5493ea3bba0042528810b70`). Çalışma dizini `/mnt/d` (9p/DrvFs).
+
+## A. Kök neden (Sıra 6 FAIL: `eksik okuma: 0/4096 bayt`)
+
+- Bir yazar oturumu kapanırken (`TVdbPageEngine.Close` → `Checkpoint(True)` → `TVDBPageStore.Close` → `Flush(True)` → `TrimToLogical`) dosya mantıksal sayfa sayısına kırpılıyordu; `TrimToLogical` dosyayı küçültüyor (`FStream.Size := want; FPhysSize := want`) ancak `.gen` nesil sayacını (`BumpGen`) artırmıyordu. Store.Close da `ReleaseWrite` çağırmadan `FWriteDepth := 0` yaptığı için gen hiç artmıyordu.
+
+- Başka bir açık oturumun `FSigGen`i değişmediğinden `RefreshIfStaleForce` hızlı yolu (`g = FSigGen` ise çık) tazelemeyi atlıyor, oturumun önbellekteki eski (prealloc) `FPhysSize` değeri (ör. 768 sayfa) kalıyordu. Bu oturum yeni sayfa ayırdığında `ExtendFile` → `GrowTo(RequiredFileSize(FPageCount+1))` `if Required <= FPhysSize then Exit` kısayoluna düşüyor, dosya büyütülmüyor ama `FPageCount` artıyordu. Sonuç: meta 713 sayfa derken dosya 712 sayfaydı; sayfa 712 okununca EOF `eksik okuma: 0/4096 bayt`. Hata anında tam kilit oturumda olduğundan `ReadBytesAt` retry yapmadı; `TWriterThread.IsTransient` bu hatayı geçici saymadığından 44 tx reddedildi.
+
+- Düzeltmenin kapsamı: küçültme de yazar değişikliğidir; `TrimToLogical` dosyayı gerçekten kısalttıktan sonra `BumpGen` çağırır. `TrimToLogical` yalnız `Store.Close` içinde yazma rezervasyonu/tam kilit altında çağrılır. Böylece diğer oturumlar gen artışını görür, `RefreshIfStaleForce`/`RefreshUnderExclusive` ile `FPhysSize`i `FStream.Size`den yeniler ve `GrowTo` doğru fiziksel boyutla çalışır. WAL/fsync/checkpoint/transaction garantileri zayıflatılmadı; otomatik tx bölme veya hata yutma eklenmedi.
+
+## B. WSL x86_64 W=8/T=10000 yeniden ölçüm (`s31_group_commit work 8 10000`)
+
+- Komut: `s31_group_commit work 8 10000` (8 yazar × 10.000 tx = 80.000 tx), WSL2 Linux x86_64, taze binary `bd53a201...`. Ham log: `build/s33/perf/sira7_wsl_w8_t10000/run.log`.
+
+- **SONUÇ: PASS** — `SONUC: 23 PASS, 0 FAIL`, `RC=0`. `RESULT writers=8 tx_per_writer=10000 total_tx=80000 ok=80000 failed=0 retries=0 dup_rejected=8 dup_false_success=0 elapsed_ms=1755401 throughput_tx_per_s=45.6`. Ölçüm: 1.755,401 sn (~29,3 dk), ~45,6 tx/s.
+
+- Tüm kontroller PASS: `gc_all_open`, `gc_tx_ok` 80000/80000, `gc_tx_fail_zero` failed=0, `gc_dup_all_rejected` 8/8, `gc_false_success_zero` false=0, `gc_wal_and_duration`, `gc_reopen_verify` (sayfa=713 serbest=0 heap=712 tasma=0 trunk=0 anahtar=80001 lsn=80003 olu=0), `gc_reopen_count` 80000/80000, `gc_reopen_sum_w` 280000/280000, `gc_reopen_sum_seq` 400040000/400040000, `gc_dup_not_overwrite`, `gc_reopen_min_id`/`max_id`/`sum_id` (1000001/8010000/360400040000), `gc_reopen_min_seq`/`max_seq` (1/10000), `gc_reopen_secondary_index` (w-group count+sumseq), `gc_reopen_pk_sample`, `gc_pk_constraint_reject`, `gc_unique_constraint_reject` (UNIQUE ihlali: ux_gc_wseq), `gc_constraint_no_row_added` cnt=80000/80000, `gc_checkpoint_reopen_verify` (sayfa=713 heap=712 anahtar=80001 lsn=80003), `gc_checkpoint_oracle` (cnt=80000 sumw=280000 sumseq=400040000 sumid=360400040000).
+
+- Hızlı doğrulama (aynı taze binary): `s31_group_commit work 8 1000` → `SONUC: 23 PASS, 0 FAIL`, `RC=0`, `ok=8000/8000 failed=0 retries=0 dup_false_success=0 elapsed_ms=138147 throughput_tx_per_s=57.9`, `gc_reopen_verify` sayfa=72 heap=71 anahtar=8001; ham log `build/s33/perf/sira7_wsl_w8_t1000/run.log`.
+
+- Sıra 6 karşılaştırması: aynı test kaynağıyla (`3e6cd379...`) eski binary `21d6663c...` W=8/T=10000 FAIL (14 PASS/9 FAIL, `ok=79956 failed=44 retries=22000`, `elapsed_ms=1984272`, ~40,3 tx/s) idi; düzeltilmiş binary `bd53a201...` ile aynı hücre PASS. Hata yok, retry yok, oracle kaybı yok.
+
+## C. WSL §1 matrisi güncel durum
+
+| Hücre | Durum | Kanıt |
+|---|---|---|
+| W=4/T=10000 | PASS (Sıra 5) | 23 PASS/0 FAIL, 40.000 tx, `build/s33/perf/sira5_wsl_w4_t10000/work/run.log` |
+| W=8/T=1000 hızlı | PASS (Sıra 7) | 23 PASS/0 FAIL, 8.000 tx, retries=0, `build/s33/perf/sira7_wsl_w8_t1000/run.log` |
+| W=8/T=10000 | **PASS** (Sıra 7, bu ek; Sıra 6 FAIL düzeltildi) | 23 PASS/0 FAIL, 80.000 tx, failed=0, retries=0, `build/s33/perf/sira7_wsl_w8_t10000/run.log` |
+| W=16/T=10000, W=32/T=10000 | NOT-RUN | koşulmadı |
+
+**Genel karar:** Final karar değişmez: **CONDITIONALLY READY**. Bu ek W=8/T=10000 hücresini PASS olarak kapatır ve Sıra 6 FAIL kök nedenini giderir. Açık kalanlar: W=16/32 T=10000 hücreleri (NOT-RUN; W=32/T=1000 geçmişte timeout FAIL), 10M tek tx resmi 30+5 (256 MB tampon tavanı, FAIL/INCOMPLETE, probe kanıtlı), Win i386 5M/10M OOM, DELETE/PK-only bazı oran hedefleri, `VerifyEx`/H3 oracle kapsamı, Design D uygulanmadı, build warning’leri, eski ham dosya provenance uyuşmazlıkları.

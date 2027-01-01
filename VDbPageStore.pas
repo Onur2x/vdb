@@ -4833,6 +4833,17 @@ begin
   EnsureIoWrite;
   FStream.Size := want;
   FPhysSize := want;
+  { SKILL33 Sira 7 (olculen: WSL W=8/T=10000, 44 tx 'eksik okuma: 0/4096
+    bayt'; meta 713 sayfa, dosya 712 sayfa). TrimToLogical yalniz
+    Store.Close'da yazma rezervasyonu/tam kilit altinda cagrilir ve
+    dosyayi kucultur. Nesil sayaci ARTIRILMAZSA diger oturumlar eski
+    FPhysSize onbellegiyle (or. 768 sayfa) kalir; RefreshIfStaleForce
+    gen esit gorup atlar; ExtendFile -> GrowTo 'Required <= FPhysSize'
+    diyerek dosyayi buyutmeden gecer, meta yeni sayfayi duyurur ama
+    sayfa diskte yoktur. Kucultme de bir yazar degisikligidir: gen
+    artirilir, diger oturumlar tazelenip FPhysSize'i FStream.Size'den
+    yeniler. }
+  BumpGen;
 end;
 
 { ================================================================= freelist }
