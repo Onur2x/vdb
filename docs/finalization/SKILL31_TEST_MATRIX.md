@@ -682,3 +682,32 @@ Kod durumu: önceki HEAD `5232b6ef94aa02aeb8f07426f8067d2eb237c870` (`5232b6e`);
 | W=16/T=10000, W=32/T=10000 | NOT-RUN | koşulmadı |
 
 **Genel karar:** Final karar değişmez: **CONDITIONALLY READY**. Bu ek W=8/T=10000 hücresini PASS olarak kapatır ve Sıra 6 FAIL kök nedenini giderir. Açık kalanlar: W=16/32 T=10000 hücreleri (NOT-RUN; W=32/T=1000 geçmişte timeout FAIL), 10M tek tx resmi 30+5 (256 MB tampon tavanı, FAIL/INCOMPLETE, probe kanıtlı), Win i386 5M/10M OOM, DELETE/PK-only bazı oran hedefleri, `VerifyEx`/H3 oracle kapsamı, Design D uygulanmadı, build warning’leri, eski ham dosya provenance uyuşmazlıkları.
+
+---
+
+# SKILL33 — Sıra 8: WSL W=16/T=10000 Group Commit Ölçümü (2027-01-01)
+
+> Önceki SKILL31/SKILL32/SKILL33-G/H/H-x64/Perf-2/Sıra 3-7 kayıtları tarihsel olarak korunmuştur. Bu ek WSL §1 matrisinin W=16/T=10000 hücresinin ölçümünü ekler.
+
+Kod durumu: HEAD `e62eca6` (Sıra 7 `TrimToLogical` BumpGen düzeltmesi); bu turda üretim kodu değiştirilmedi. `VDbExecutor.pas` kullanıcı değişikliği dokunulmadı/stage edilmedi. Test kaynağı `tests/s31_group_commit/s31_group_commit.lpr` SHA256 `3e6cd37923b29c8c67c604c25e30c734dd7bc679a5690d49acd0d3a19e94cc3d`; WSL binary `build/s33/wsl/bin/s31_group_commit` SHA256 `bd53a2015b7eceddea14ddb45fb2e707f1b95f2b118904feaf356172a697e16a` (Sıra 7 taze derlemesi; bu turda yeniden derlenmedi). Çalışma dizini `/mnt/d` (9p/DrvFs).
+
+## A. WSL x86_64 W=16/T=10000 (`s31_group_commit work 16 10000`)
+
+- Hızlı doğrulama: `s31_group_commit work 16 1000` → 23 PASS/0 FAIL, RC=0, `ok=16000 failed=0 retries=0 dup_false_success=0 elapsed_ms=382252 throughput_tx_per_s=41.9`, `gc_reopen_verify` sayfa=143 heap=142 anahtar=16001; ham log `build/s33/perf/sira8_wsl_w16_t1000/run.log`.
+
+- Resmi hücre: `s31_group_commit work 16 10000` (16 yazar × 10.000 tx = 160.000 tx), `timeout 7200`. Ham log: `build/s33/perf/sira8_wsl_w16_t10000/run.log`.
+
+- **SONUÇ: PASS** — `SONUC: 23 PASS, 0 FAIL`, `RC=0`. `RESULT writers=16 tx_per_writer=10000 total_tx=160000 ok=160000 failed=0 retries=0 dup_rejected=16 dup_false_success=0 elapsed_ms=5193639 throughput_tx_per_s=30.8`. Ölçüm: 5.193,639 sn (~86,6 dk), ~30,8 tx/s.
+
+- Tüm kontroller PASS: `gc_all_open`, `gc_tx_ok` 160000/160000, `gc_tx_fail_zero` failed=0, `gc_dup_all_rejected` 16/16, `gc_false_success_zero` false=0, `gc_wal_and_duration`, `gc_reopen_verify` (sayfa=1424 serbest=0 heap=1423 tasma=0 trunk=0 anahtar=160001 lsn=160003 olu=0), `gc_reopen_count` 160000/160000, `gc_reopen_sum_w` 1200000/1200000, `gc_reopen_sum_seq` 800080000/800080000, `gc_dup_not_overwrite`, `gc_reopen_min_id`/`max_id`/`sum_id` (1000001/16010000/1360800080000), `gc_reopen_min_seq`/`max_seq` (1/10000), `gc_reopen_secondary_index` (w-group count+sumseq), `gc_reopen_pk_sample`, `gc_pk_constraint_reject`, `gc_unique_constraint_reject` (UNIQUE ihlali: ux_gc_wseq), `gc_constraint_no_row_added` cnt=160000/160000, `gc_checkpoint_reopen_verify` (sayfa=1424 heap=1423 anahtar=160001 lsn=160003), `gc_checkpoint_oracle` (cnt=160000 sumw=1200000 sumseq=800080000 sumid=1360800080000).
+
+## B. WSL §1 matrisi güncel durum
+
+| Hücre | Durum | Kanıt |
+|---|---|---|
+| W=4/T=10000 | PASS (Sıra 5) | 23 PASS/0 FAIL, 40.000 tx, `build/s33/perf/sira5_wsl_w4_t10000/work/run.log` |
+| W=8/T=10000 | PASS (Sıra 7) | 23 PASS/0 FAIL, 80.000 tx, failed=0, retries=0, ~45,6 tx/s, `build/s33/perf/sira7_wsl_w8_t10000/run.log` |
+| W=16/T=10000 | **PASS** (Sıra 8, bu ek) | 23 PASS/0 FAIL, 160.000 tx, failed=0, retries=0, ~30,8 tx/s, `build/s33/perf/sira8_wsl_w16_t10000/run.log` |
+| W=32/T=10000 | NOT-RUN | koşulmadı (W=32/T=1000 geçmişte timeout FAIL) |
+
+**Genel karar:** Final karar değişmez: **CONDITIONALLY READY**. Açık kalanlar: W=32/T=10000 (NOT-RUN; W=32/T=1000 geçmişte timeout FAIL), 10M tek tx resmi 30+5 (256 MB tampon tavanı, FAIL/INCOMPLETE, probe kanıtlı), Win i386 5M/10M OOM, DELETE/PK-only bazı oran hedefleri, `VerifyEx`/H3 oracle kapsamı, Design D uygulanmadı, build warning’leri, eski ham dosya provenance uyuşmazlıkları.

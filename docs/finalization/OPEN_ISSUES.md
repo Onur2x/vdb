@@ -1784,3 +1784,19 @@ Kod durumu: önceki HEAD `5232b6e`; üretim kodu olarak yalnız `VDbPageStore.pa
 3. **WSL §1 matrisi:** W=4/T=10000 PASS (Sıra 5); W=8/T=10000 PASS (Sıra 7 bu ek); W=16/32 T=10000 NOT-RUN. Sıra 6 FAIL kaydı tarihsel olarak korunur; `notrun_register.csv` `wsl_matrix_t10000` satırı güncellendi.
 
 4. **Final karar değişmez: CONDITIONALLY READY.** Açık kalanlar: W=16/32 T=10000 (NOT-RUN), 10M tek tx resmi 30+5 (256 MB tampon tavanı, FAIL/INCOMPLETE), Win i386 5M/10M OOM, DELETE/PK-only bazı oran hedefleri, `VerifyEx`/H3 oracle kapsamı, Design D uygulanmadı, build warning’leri, eski ham dosya provenance uyuşmazlıkları.
+
+---
+
+# SKILL33 — Sıra 8: WSL W=16/T=10000 Group Commit Ölçümü (2027-01-01)
+
+> Önceki SKILL33-G/H/H-x64/Perf-2/Sıra 3-7 kayıtları tarihsel olarak korunmuştur.
+
+Kod durumu: HEAD `e62eca6`; bu turda üretim kodu değişmedi; `VDbExecutor.pas` kullanıcı değişikliği dokunulmadı/stage edilmedi. Ayrıntı ve tablo: `SKILL31_PERFORMANCE_REPORT.md` Sıra 8 eki; ham loglar `build/s33/perf/sira8_wsl_w16_t10000/run.log` ve `build/s33/perf/sira8_wsl_w16_t1000/run.log`.
+
+## Bulgular
+
+1. **WSL W=16/T=10000 PASS:** `s31_group_commit work 16 10000` → 23 PASS/0 FAIL, RC=0, `ok=160000 failed=0 retries=0 dup_rejected=16 dup_false_success=0 elapsed_ms=5193639 throughput_tx_per_s=30.8`; tüm mantıksal oracle ve `VerifyEx` kontrolleri PASS (sayfa=1424 heap=1423 anahtar=160001). Hızlı W=16/T=1000 da PASS (23/0, 16000 tx, 382.252 ms, ~41,9 tx/s).
+
+2. **WSL §1 matrisi:** W=4/T=10000 PASS (Sıra 5); W=8/T=10000 PASS (Sıra 7); W=16/T=10000 PASS (Sıra 8); W=32/T=10000 NOT-RUN. `notrun_register.csv` `wsl_matrix_t10000` satırı güncellendi.
+
+3. **Final karar değişmez: CONDITIONALLY READY.** Açık kalanlar: W=32/T=10000 (NOT-RUN; W=32/T=1000 geçmişte timeout FAIL), 10M tek tx resmi 30+5 (256 MB tampon tavanı, FAIL/INCOMPLETE), Win i386 5M/10M OOM, DELETE/PK-only bazı oran hedefleri, `VerifyEx`/H3 oracle kapsamı, Design D uygulanmadı, build warning’leri, eski ham dosya provenance uyuşmazlıkları.
