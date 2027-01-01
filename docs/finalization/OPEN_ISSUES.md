@@ -1716,3 +1716,17 @@ Kod durumu: HEAD `12429335643a8819fb935b9fff5ab3c1259362c5`; üretim kodu deği�
 7. **Hâlâ açık:** Design D ve E3 tam crash matrisi (limit sınırı/reopen); 10M tek tx resmi 30+5 (limit nedeniyle FAIL/INCOMPLETE); WSL §1 T=10000 uzun hücreleri; x64 `autocommit_insert` 100K NOT-RUN; bazı DELETE/PK-only oran hedefleri; provenance açıkları; `VerifyEx`/H3 oracle kapsamı; build warning’leri.
 
 8. **Final karar değişmez: CONDITIONALLY READY.**
+
+---
+
+# SKILL33 — Sıra 4: Win x64 autocommit_insert 100K Profil A Ölçümü (2027-01-01)
+
+> Önceki SKILL33-G/H/H-x64/Perf-2/Sıra 3 kayıtları tarihsel olarak korunmuştur. Bu ek H/H-x64/Perf-2 "Windows x64 autocommit_insert 100K NOT-RUN" maddesini kapatır.
+
+Kod durumu: HEAD `763953f1c98ad14b227fb1be52b2bc7f94c6237e`; üretim kodu değişmedi; `VDbExecutor.pas` kullanıcı değişikliği dokunulmadı/stage edilmedi. Ayrıntı ve tablo: `SKILL31_PERFORMANCE_REPORT.md` Sıra 4 eki; ham kanıt `build/s33/perf/sira4_x64_auto100k/out/`.
+
+- **Kapanan madde:** Win x64 `autocommit_insert` 100K resmi Profil A 30+5 alternating tamamlandı (ERRORS=0, cnt/sum/chk YES 30/30, gate_3x PASS). Oran p50/p95/p99 = 1.202/1.144/0.341 (SQLite p99 aykırı değeri 193.0 s); p50 hedefi 1.10 üzerinde, hedef üstü olarak kayıtlı.
+
+- **Hâlâ açık:** WSL §1 matrisi T=10000 uzun hücreleri; 10M tek tx resmi 30+5 (limit); DELETE/PK-only bazı hücreleri hedef üstü; provenance; `VerifyEx`/H3 oracle kapsamı; Design D uygulanmadı; build warning'leri.
+
+- **Final karar değişmez: CONDITIONALLY READY.**

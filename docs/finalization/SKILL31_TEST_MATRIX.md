@@ -549,3 +549,30 @@ Probe 1 tekrar / 0 warmup (`--reps 1 --warmup 0`), resmi 30+5 **değildir**; PAS
 
 
 **Genel karar:** Final karar değişmez: **CONDITIONALLY READY**. 5M tek tx WSL ve Win x64 resmi Profil A ölçümü bu ekle kapanır (İPUCU: WSL x64 oranları INSERT hedeflerini aşıyor; Win x64 sonucu tabloda); 10M tek tx WAL tampon tavanından `ecLimit` ile FAIL/INCOMPLETE’dir (probe; resmi 30+5 değil) ve PASS sayılmaz; Win i386 5M/10M OOM resmi kaydı korunur; Design D uygulanmadı ve `OPEN_ISSUES.md`’de açık kalır. `notrun_register.csv` `bench_10m` satırı güncellenmiştir.
+
+---
+
+# SKILL33 — Sıra 4: Win x64 autocommit_insert 100K Profil A Ölçümü (2027-01-01)
+
+> Önceki SKILL31/SKILL32/SKILL33-G/H/H-x64/Perf-2/Sıra 3 kayıtları tarihsel olarak korunmuştur. Bu ek, H, H-x64 ve Perf-2 eklerinde "Windows x64 `autocommit_insert` 100K NOT-RUN" olarak açık kalan kalemi kapatır.
+
+Kod durumu: HEAD `763953f1c98ad14b227fb1be52b2bc7f94c6237e` (`763953f`); üretim kodu bu turda değiştirilmedi; çalışma ağacında yalnız kullanıcı `VDbExecutor.pas` CRLF değişikliği var (dokunulmadı, stage edilmedi). Benchmark kaynakları Sıra 3 sürümüyle aynı: `write_gates.py` SHA256 `e399e8081a8adb5a49d7a39d5a577235bd66db8bbb3cfe1c9012ae073c5223e3`, `write_gates.lpr` SHA256 `e3efbad56411f5a9541b11bb6c090fec89c66eb5d3ebfc58f559cc729c7d9911`. `write_gates.exe` (win64/x64) yeniden derlendi; SHA256 `d2b30befbed6c56f37754fded1599eb29daa98f802a99cca7fa7a122a168020c` (Sıra 3 x64 binary SHA256 ile aynı; derleme tekrarlanabilir). `VDB_BENCH_WAL_MAX_BYTES` ayarlanmadı (üretim varsayılanı 64 MB). Profil A: VDB `DurableOnFlush=1` ↔ SQLite `journal_mode=WAL` + `synchronous=FULL`; 30 tekrar + 5 warmup, alternating. Oran = VDB/SQLite (küçük iyi). Hiçbir eşik/test/durability gevşetilmedi.
+
+## Windows x64 (Win64/x64) `autocommit_insert` 100K — resmi Profil A 30+5 alternating
+
+- compiler: `FPC 3.2.2 [2026/02/20] x86_64`; platform: `Windows;python=3.14.0;sqlite=3.50.4;vdb=win64/x64`; ERRORS=0; cnt/sum/chk eşleşmesi YES (30/30).
+
+| İş yükü | N | VDB p50/p95/p99 us | SQLite p50/p95/p99 us | Oran p50/p95/p99 | gate_3x | cnt/sum/chk |
+|---|---:|---:|---:|---|---|---|
+| autocommit_insert | 100000 | 60349457/63930007/65788133 | 50211137/55865257/193036287 | 1.202/1.144/0.341 | PASS | YES (30/30) |
+
+- VDB: min 58072215 / max 65788133 us; rows/s p50 1657.0; db_bytes 4796416; wal_bytes 4096; `wal_bytes_written_p50` 418353980; `wal_frames_written_p50` 101155; `fsync_count_p50` 100000; `fsync_us_p50` 44946172; `commit_count_p50` 100000; `commit_us_p50` 4233722; `commit_wal_us_p50` 3330565; `await_us_p50` 45838980; `checkpoint_count_p50` 24.
+- SQLite: min 47808269 / max 193036287 us; rows/s p50 1991.6; db_bytes 2347008; wal_bytes 4128272; iç metrikler NA(-1). SQLite p99 (193036287 us) p95'in (55865257 us) üzerinde belirgin bir aykırı değer içeriyor (max 193036287 us); VDB p99 sabit. Oran p99 bu nedenle 0.341 görünüyor.
+- cnt=100000, sum=4999950000, checksum=5772200516085585595, probe=`50000|99999|1`; VDB ve SQLite 30/30 aynı. `write_gates.out`: PROFILE=A, PROFILE_MATCH=yes, DURABILITY=`vdb_durable=1;sqlite_wal_sync=FULL`, REPS=30, WARMUP=5, REPS_MIN_OK=yes, ORDER=alternating, `VDB_BENCH_WAL_MAX_BYTES=` (boş = varsayılan), TAG=sira4_x64_auto100k.
+- **Değerlendirme:** Win x64 `autocommit_insert` 100K artık resmi 30+5 alternating Profil A ile **ÖLÇÜLÜ**; `gate_3x` PASS ve veri eşleşmesi YES (30/30). Oran p50 1.202, p95 1.144, p99 0.341. SKILL33 explicit oran hedefleri (p50<=1.10, p95<=1.20, p99<=1.25) INSERT (C) ve DELETE (D) için tanımlıdır; bu INSERT hücresinde p50 (1.202) ve p95 (1.144) hedef sınırları içinde değildir (p99 SQLite aykırı değeri nedeniyle 0.341). 100000 ayrı autocommit fsync vardır; VDB fsync medyanı 44.95 s/100K, commit 4.23 s, await 45.84 s. p50/p95 hedef üstü olarak kaydedilir; üretim değişikliği bu turda yapılmadı. NOT-RUN kalemi kapanmıştır, hedef PASS iddiası yoktur.
+
+## Kalan açıklar
+- Win x64 `autocommit_insert` 100K NOT-RUN satırı bu ek ile kapanmıştır (tarihsel kayıt korunur).
+- Hâlâ açık: WSL §1 matrisi T=10000 uzun hücreleri; 10M tek tx resmi 30+5 (WAL tampon tavanı 256 MB → ecLimit; Sıra 3 probe kanıtı); Win/WSL/x64 DELETE bazı hücreleri ve WSL 1M PK-only/chunk1m oran hedefi üstü; provenance açıkları; `VerifyEx`/H3 oracle kapsamı; büyük transaction Design D uygulanmadı; build warning'leri.
+
+**Genel karar:** Final karar değişmez: **CONDITIONALLY READY**. NOT-RUN PASS sayılmaz.
