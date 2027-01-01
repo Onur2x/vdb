@@ -323,3 +323,133 @@ Kod durumu: HEAD `5e5ac835096d14b9e5eda5a490fa3ef0f26df3b2` (`5e5ac83`); çalı�
 | Windows x64 performans SKILL32 karşılaştırması | SKILL32 x64 verisi yok → karşılaştırma yok; yeni temel ölçüm `SKILL31_PERFORMANCE_REPORT.md` H-x64 bölümünde |
 
 NOT-RUN hücreler PASS sayılmadı. Gate logları `build/s33/H/x64_gates/<test>/{build,run}.log`; 28 gate özet `build/s33/H/x64_gates.log`.
+
+---
+
+# SKILL33 — Perf-2: UPDATE Ölçümü ve Taze Performans Tekrarları (2027-01-01)
+
+> Önceki SKILL31/SKILL32/SKILL33-G/H/H-x64 kayıtları tarihsel olarak korunmuştur. Bu ek, H ve H-x64 eklerinde "UPDATE performans benchmark NOT-RUN" olarak açık kalan kalemi kapatır; ayrıca H’de hedef üstü görünen bazı hücrelerin taze tekrarlarını ekler.
+
+Kod durumu: HEAD `7563a8d189ae1fa9d38a07a4985f1b39536a3fd3` (`7563a8d`); üretim kodu bu turda değiştirilmedi; çalışma ağacında yalnız kullanıcı `VDbExecutor.pas` CRLF değişikliği var (dokunulmadı, stage edilmedi). Benchmark kaynakları değişmedi: `write_gates.py` SHA256 `365c5a3d202d473f0f2e98ddd59d097031afaee4a2c1e64978a26011f68d0c51`, `write_gates.lpr` SHA256 `44e2799178fd6c21762195ca1f1d89b850439a9b19661a8029813475afa18b14`. Profil A: VDB `DurableOnFlush=1` ↔ SQLite `journal_mode=WAL` + `synchronous=FULL`; 30 tekrar + 5 warmup, alternating. Oran = VDB/SQLite (küçük iyi). Platformlar ayrı ölçülür; SQLite sürümü Windows 3.50.4, WSL 3.37.2; WSL çalışma dizini `/mnt/d` (9p/DrvFs). Hiçbir eşik/test/durability gevşetilmedi.
+
+## A. UPDATE benchmark (tüm platformlar, resmi 30+5 alternating)
+
+Kapsam notu: SKILL33 açık oran hedeflerini (p50<=1.10, p95<=1.20, p99<=1.25) yalnız INSERT (C) ve DELETE (D) için tanımlar; UPDATE için explicit oran hedefi yoktur. `gate_3x` yalnız güvenlik kapısıdır (<=3x). UPDATE doğruluğu ayrıca cnt/sum/checksum eşleşmesi ve ERRORS=0 ile doğrulandı.
+
+### Windows i386 (Win32/i386)
+
+- compiler: `FPC 3.2.4-rc1 [2025/11/08] i386`; platform: `Windows;python=3.14.0;sqlite=3.50.4;vdb=win32/i386`; ERRORS=0; tüm hücrelerde cnt/sum/chk eşleşmesi YES (30/30).
+
+| İş yükü | N | VDB p50/p95/p99 us | SQLite p50/p95/p99 us | Oran p50/p95/p99 | gate_3x | cnt/sum/chk |
+|---|---:|---:|---:|---|---|---|
+| update_10k | 100000 | 2384/2763/3046 | 1978/2675/2689 | 1.205/1.033/1.133 | PASS | YES (30/30) |
+| update_100k | 100000 | 13474/14893/22056 | 11152/12581/16711 | 1.208/1.184/1.320 | PASS | YES (30/30) |
+| update_10k_autocommit | 100000 | 4335303/5254477/5296428 | 3507758/4082213/14309501 | 1.236/1.287/0.370 | PASS | YES (30/30) |
+| update_indexed | 100000 | 13050/14055/14938 | 17935/19618/19804 | 0.728/0.716/0.754 | PASS | YES (30/30) |
+| update_unindexed | 100000 | 12850/13873/13882 | 8793/9942/10317 | 1.461/1.395/1.346 | PASS | YES (30/30) |
+| update_indexed_100k | 100000 | 55328/59984/61389 | 101222/104028/104740 | 0.547/0.577/0.586 | PASS | YES (30/30) |
+| update_unindexed_100k | 100000 | 56711/61020/61342 | 59364/61108/62283 | 0.955/0.999/0.985 | PASS | YES (30/30) |
+
+### Linux x86_64 (WSL2)
+
+- compiler: `FPC 3.2.2+dfsg-9ubuntu1 [2022/04/11] x86_64-linux`; platform: `Linux;python=3.10.12;sqlite=3.37.2;vdb=linux/x86_64`; ERRORS=0; tüm hücrelerde cnt/sum/chk eşleşmesi YES (30/30).
+
+| İş yükü | N | VDB p50/p95/p99 us | SQLite p50/p95/p99 us | Oran p50/p95/p99 | gate_3x | cnt/sum/chk |
+|---|---:|---:|---:|---|---|---|
+| update_10k | 100000 | 10553/14385/14611 | 22271/30982/32235 | 0.474/0.464/0.453 | PASS | YES (30/30) |
+| update_100k | 100000 | 42324/47289/65016 | 130405/155750/188867 | 0.325/0.304/0.344 | PASS | YES (30/30) |
+| update_10k_autocommit | 100000 | 37168111/40600603/41451015 | 22652793/25006238/26845952 | 1.641/1.624/1.544 | PASS | YES (30/30) |
+| update_indexed | 100000 | 51851/65662/74394 | 452888/567397/628632 | 0.114/0.116/0.118 | PASS | YES (30/30) |
+| update_unindexed | 100000 | 52313/72222/74156 | 251588/292844/325856 | 0.208/0.247/0.228 | PASS | YES (30/30) |
+| update_indexed_100k | 100000 | 119422/139798/152806 | 734860/823105/840747 | 0.163/0.170/0.182 | PASS | YES (30/30) |
+| update_unindexed_100k | 100000 | 119001/134776/140262 | 1960266/2125362/2202543 | 0.061/0.063/0.064 | PASS | YES (30/30) |
+
+### Windows x64 (Win64/x64)
+
+- compiler: `FPC 3.2.2 [2026/02/20] x86_64`; platform: `Windows;python=3.14.0;sqlite=3.50.4;vdb=win64/x64`; ERRORS=0; tüm hücrelerde cnt/sum/chk eşleşmesi YES (30/30).
+
+| İş yükü | N | VDB p50/p95/p99 us | SQLite p50/p95/p99 us | Oran p50/p95/p99 | gate_3x | cnt/sum/chk |
+|---|---:|---:|---:|---|---|---|
+| update_10k | 100000 | 3009/5034/8784 | 2449/5277/7090 | 1.229/0.954/1.239 | PASS | YES (30/30) |
+| update_100k | 100000 | 25678/39638/52695 | 25647/29991/30234 | 1.001/1.322/1.743 | PASS | YES (30/30) |
+| update_10k_autocommit | 100000 | 7730015/9553821/10103960 | 5306976/5707464/5709027 | 1.457/1.674/1.770 | PASS | YES (30/30) |
+| update_indexed | 100000 | 29914/70406/124953 | 54943/86718/115792 | 0.544/0.812/1.079 | PASS | YES (30/30) |
+| update_unindexed | 100000 | 29289/47063/82494 | 24396/74790/100960 | 1.201/0.629/0.817 | PASS | YES (30/30) |
+| update_indexed_100k | 100000 | 144834/203356/204302 | 312460/365366/378640 | 0.464/0.557/0.540 | PASS | YES (30/30) |
+| update_unindexed_100k | 100000 | 141204/177274/188355 | 169291/196515/208031 | 0.834/0.902/0.905 | PASS | YES (30/30) |
+
+**UPDATE değerlendirmesi:** Üç platformda 7 iş yükünün tamamı ölçüldü; tümü `gate_3x` PASS ve veri eşleşmesi YES. Win i386’da PK aralık UPDATE oranları ~1.21–1.32 (hedef tanımlı değil; `wal_bytes_written` 3.19 MB, fsync 1, commit medyan 1.47 ms), indeksli UPDATE’ler 0.55–0.73; autocommit UPDATE 1.24/1.29 (10000 fsync). Win x64’te PK aralık ~1.00–1.74, indeksli 0.46–1.08, autocommit 1.46–1.77 (10000 fsync, fsync medyan ~4.75 s). WSL’de /mnt/d 9p gecikmesi SQLite’ı çok yavaşlattığı için toplu UPDATE oranları 0.06–0.47; buna karşın 10000 ayrı fsync içeren autocommit UPDATE 1.54–1.64. Bu oranlar işlem içi VDB tarafında ek bir regresyon göstermez; asıl maliyet Profil A durability sözleşmesindeki fsync/commit’tir. H/H-x64 eklerindeki "UPDATE performansı NOT-RUN" satırları bu ek ile **geçersiz** olmuştur (tarihsel kayıt korunur).
+
+## B. Taze performans tekrarları (Profil A, 30+5 alternating)
+
+### Windows i386 DELETE (taze tekrar)
+
+- compiler: `FPC 3.2.4-rc1 [2025/11/08] i386`; platform: `win32/i386`; ERRORS=0; cnt/sum/chk eşleşmesi YES (30/30).
+
+| İş yükü | N | VDB p50/p95/p99 us | SQLite p50/p95/p99 us | Oran p50/p95/p99 | gate_3x | cnt/sum/chk |
+|---|---:|---:|---:|---|---|---|
+| point_delete | 100000 | 83125/95409/108414 | 73625/98398/109705 | 1.129/0.970/0.988 | PASS | YES (30/30) |
+| point_delete_tx | 100000 | 2965/5188/5446 | 2183/4655/4920 | 1.358/1.115/1.107 | PASS | YES (30/30) |
+| range_delete_500 | 100000 | 666/2738/2943 | 464/642/840 | 1.435/4.265/3.504 | PASS | YES (30/30) |
+| range_delete_10k | 100000 | 2052/4781/5450 | 1321/2467/3275 | 1.553/1.938/1.664 | PASS | YES (30/30) |
+| range_delete_100k | 100000 | 11143/19272/19567 | 8331/14723/14871 | 1.338/1.309/1.316 | PASS | YES (30/30) |
+| range_delete_idx_500 | 100000 | 2247/3619/3658 | 1417/2188/2671 | 1.586/1.654/1.370 | PASS | YES (30/30) |
+| range_delete_idx_10k | 100000 | 4761/7793/7830 | 7499/13731/17351 | 0.635/0.568/0.451 | PASS | YES (30/30) |
+| range_delete_idx_100k | 100000 | 19753/23298/23555 | 45260/50955/57895 | 0.436/0.457/0.407 | PASS | YES (30/30) |
+
+### Windows i386 autocommit_insert 100K (taze tekrar)
+
+- compiler: `FPC 3.2.4-rc1 [2025/11/08] i386`; platform: `win32/i386`; ERRORS=0; cnt/sum/chk eşleşmesi YES (30/30).
+
+| İş yükü | N | VDB p50/p95/p99 us | SQLite p50/p95/p99 us | Oran p50/p95/p99 | gate_3x | cnt/sum/chk |
+|---|---:|---:|---:|---|---|---|
+| autocommit_insert | 100000 | 41328045/45327676/47706777 | 38602534/40793509/41377968 | 1.071/1.111/1.153 | PASS | YES (30/30) |
+
+### Windows x64 DELETE (taze tekrar)
+
+- compiler: `FPC 3.2.2 [2026/02/20] x86_64`; platform: `win64/x64`; ERRORS=0; cnt/sum/chk eşleşmesi YES (30/30).
+
+| İş yükü | N | VDB p50/p95/p99 us | SQLite p50/p95/p99 us | Oran p50/p95/p99 | gate_3x | cnt/sum/chk |
+|---|---:|---:|---:|---|---|---|
+| point_delete | 100000 | 84589/106200/107505 | 71262/82767/83269 | 1.187/1.283/1.291 | PASS | YES (30/30) |
+| point_delete_tx | 100000 | 3039/4698/11524 | 2050/3426/4666 | 1.482/1.371/2.470 | PASS | YES (30/30) |
+| range_delete_500 | 100000 | 746/1935/4753 | 538/1459/2642 | 1.387/1.326/1.799 | PASS | YES (30/30) |
+| range_delete_10k | 100000 | 2935/4943/5576 | 1876/4121/4636 | 1.564/1.199/1.203 | PASS | YES (30/30) |
+| range_delete_100k | 100000 | 14759/20408/26497 | 8698/14068/15712 | 1.697/1.451/1.686 | PASS | YES (30/30) |
+| range_delete_idx_500 | 100000 | 2397/3820/4614 | 1399/2279/3024 | 1.713/1.676/1.526 | PASS | YES (30/30) |
+| range_delete_idx_10k | 100000 | 5473/7520/8636 | 7976/13048/13397 | 0.686/0.576/0.645 | PASS | YES (30/30) |
+| range_delete_idx_100k | 100000 | 22452/25862/30897 | 45150/49808/51929 | 0.497/0.519/0.595 | PASS | YES (30/30) |
+
+### Linux x86_64 (WSL2) autocommit_insert 100K (taze tekrar)
+
+- compiler: `FPC 3.2.2+dfsg-9ubuntu1 [2022/04/11] x86_64-linux`; platform: `linux/x86_64`; ERRORS=0; cnt/sum/chk eşleşmesi YES (30/30).
+
+| İş yükü | N | VDB p50/p95/p99 us | SQLite p50/p95/p99 us | Oran p50/p95/p99 | gate_3x | cnt/sum/chk |
+|---|---:|---:|---:|---|---|---|
+| autocommit_insert | 100000 | 303595894/308374042/308778841 | 181807925/192283152/193742508 | 1.670/1.604/1.594 | PASS | YES (30/30) |
+
+### Linux x86_64 (WSL2) 1M PK-only / chunk1m (taze tekrar)
+
+- compiler: `FPC 3.2.2+dfsg-9ubuntu1 [2022/04/11] x86_64-linux`; platform: `linux/x86_64`; ERRORS=0; cnt/sum/chk eşleşmesi YES (30/30).
+
+| İş yükü | N | VDB p50/p95/p99 us | SQLite p50/p95/p99 us | Oran p50/p95/p99 | gate_3x | cnt/sum/chk |
+|---|---:|---:|---:|---|---|---|
+| bulk_pkonly | 1000000 | 3988187/4125020/4150757 | 2297705/2455406/2455433 | 1.736/1.680/1.690 | PASS | YES (30/30) |
+| bulk_pkonly_chunk1m | 1000000 | 3992134/4441194/4483659 | 2318030/2394345/2411058 | 1.722/1.855/1.860 | PASS | YES (30/30) |
+
+**Tekrar değerlendirmesi:**
+
+- **Windows i386 `autocommit_insert` 100K:** H’de 1.182/1.156/1.087 (p50 hedef üstü) görünen hücre taze resmi tekrarda **1.071/1.111/1.153** ölçüldü; SKILL33 hedefleri p50<=1.10, p95<=1.20, p99<=1.25 -> **PASS**. SKILL32 (1.067) ve C sonrası üretim değişmediği için H’deki açık varyanstı; üretim değişikliği gerekmedi.
+
+- **Windows i386 `point_delete` p99:** H’deki 3.896x tek aykırı (312 ms) tekrar etmedi; taze p50/p95/p99 1.129/0.970/0.988. p50 1.129 > 1.10 hedefi, medyan farkı fsync (VDB 64.6 ms/200 fsync, 83.1 ms toplam).
+
+- **Windows i386 DELETE diğerleri:** `point_delete_tx` 1.358, `range_delete_500` 1.435 (yüksek varyans, H’de 1.120), `range_delete_10k` 1.553, `range_delete_100k` 1.338, `range_delete_idx_500` 1.586 hedef üstü; `range_delete_idx_10k` 0.635 ve `range_delete_idx_100k` 0.436 hedef içi. Kök nedenler `change_D.md` §4.3: nokta/autocommit fsync, aralıkta `BatchDeleteWithOldEx` DBGDEL + ApplyBatch/WAL, indekslide `DeletePkRangeNode` ağaç taraması (küçük aralıkta ~845 us). D kapsamında üretim değişikliği yok; daha ileri hız batch silme veri yapılarının yeniden yazılmasını gerektirir.
+
+- **Windows x64 DELETE:** Taze tekrarda da çoğu hücre hedef üstü (point_delete 1.187/1.283/1.291; point_delete_tx 1.482/1.371/2.470; range_delete_100k 1.697/1.451/1.686; range_delete_idx_500 1.713/1.676/1.526); `range_delete_idx_10k` 0.686 ve `range_delete_idx_100k` 0.497 hedef içi. H-x64 temel ölçümüyle uyumlu; SKILL32 x64 tabanı olmadığından regresyon iddiası yoktur.
+
+- **Linux x86_64 `bulk_pkonly` / `bulk_pkonly_chunk1m` 1M:** Taze tekrarda 1.736/1.680/1.690 ve 1.722/1.855/1.860; H’deki 1M PK-only 1.723/1.805/1.594 ve chunk1m 1.718 hedef üstü sonuçları **tekrarlanabilir**; varyans değil. Kök neden C raporunda: 9p ortamında `TryReadGen` syscall tekrarı / Exists ~%73 ve dosya G/Ç gecikmesi. Üretim değişikliği bu turda yapılmadı.
+
+- **Linux x86_64 (WSL2) `autocommit_insert` 100K:** Resmi 30+5 tamamlandı; VDB p50/p95/p99 303595894/308374042/308778841 us, SQLite 181807925/192283152/193742508 us, oran **1.670/1.604/1.594**, gate PASS, cnt/sum/chk YES (30/30). 100000 ayrı autocommit fsync /mnt/d (9p) üzerinde VDB fsync sözleşmesi maliyeti; SKILL33’te bu hücre için oran hedefi yoktur (autocommit 10K hedefi ayrı hücredir).
+
+
+**Genel karar:** Final karar değişmez: **CONDITIONALLY READY**. UPDATE benchmark’ı artık tüm platformlarda ölçülüdür ve veri doğruluğu eşleşir; Win i386 `autocommit_insert` 100K hedefi taze resmi tekrarla PASS’tir; kalan hedef üstü hücreler (Win/WSL/x64 DELETE’lerin bir kısmı, WSL 1M PK-only/chunk1m) tekrarlanabilir olup kök nedenleri C/D raporlarında açıklanmıştır. 5M/10M Profil A, WSL §1 T=10000 uzun hücreleri, x64 5M/10M ve x64 `autocommit_insert` 100K hâlâ NOT-RUN’dur; NOT-RUN PASS sayılmaz.

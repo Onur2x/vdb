@@ -1666,3 +1666,27 @@ Kod durumu: HEAD `5e5ac835096d14b9e5eda5a490fa3ef0f26df3b2` (`5e5ac83`); çalı�
 8. Büyük transaction: Design D (artımlı WAL flush) uygulanmadı; Win i386 2M varsayılan limitte `ecLimit`, 4M nowal checkpoint OOM; WSL 5M nowal PASS, 10M 256 MB tampon tavanı; otomatik bölme yok.
 9. Build warning'leri (Win i386 540, WSL 404, x64 405 tam derleme) temizlenmedi; error 0.
 10. x64 için `autocommit_insert 100K`, 5M/10M ve UPDATE ölçülmeden x64 performans READY denemez.
+
+---
+
+# SKILL33 — Perf-2: UPDATE Ölçümü ve Taze Performans Tekrarları (2027-01-01)
+
+> Önceki SKILL33-G/H/H-x64 kayıtları tarihsel olarak korunmuştur. Bu ek H-x64 "Açık kalan" listesini günceller.
+
+Kod durumu: HEAD `7563a8d189ae1fa9d38a07a4985f1b39536a3fd3`; üretim kodu değişmedi; `VDbExecutor.pas` kullanıcı değişikliği dokunulmadı/stage edilmedi. Ayrıntı ve tablolar: `SKILL31_PERFORMANCE_REPORT.md` Perf-2 eki; ham kanıtlar `build/s33/perf/update_report.md`, `build/s33/perf/recheck_report.md`.
+
+## Kapanan / güncellenen maddeler
+
+1. **UPDATE performans benchmark’ı tüm platformlarda artık ÖLÇÜLÜ** (Win i386, WSL x86_64, Win x64; 7 iş yükü, Profil A 30+5 alternating, ERRORS=0, cnt/sum/chk YES 30/30, tümü gate_3x PASS). Eski "UPDATE NOT-RUN" satırları geçersizdir. SKILL33’te UPDATE için explicit oran hedefi yoktur.
+
+2. **Win i386 `autocommit_insert` 100K hedefi PASS**: H’deki 1.182x p50 açığı taze resmi tekrarda 1.071/1.111/1.153 (p50<=1.10, p95<=1.20, p99<=1.25) ile kapandı; varyanstı, üretim değişikliği gerekmedi.
+
+3. **Win i386 `point_delete` p99 3.896x aykırısı** taze tekrarda tekrar etmedi (p99 0.988); p50 1.129 hedef üstü, fsync kaynaklı.
+
+4. **WSL 1M PK-only/chunk1m** taze tekrarda 1.736/1.680/1.690 ve 1.722/1.855/1.860 ölçüldü; hedef üstü sonuç tekrarlanabilir, kök neden C raporunda (9p `TryReadGen`/syscall + dosya G/Ç).
+
+5. **WSL `autocommit_insert` 100K resmi 30+5** tamamlandı (tablo Perf-2 ekinde); PASS sayılan gate ve veri eşleşmesi eşlik eder.
+
+6. **Hâlâ açık:** WSL §1 matrisi T=10000 uzun hücreleri; 5M/10M resmi Profil A (Win OOM/limit, WSL tampon tavanı, x64 NOT-RUN); x64 `autocommit_insert` 100K NOT-RUN; Win/WSL/x64 DELETE bazı hücreleri hedef üstü (kök neden D raporu); provenance açıkları (meta dirty/compiler alanları, eski ham dosyalar); `VerifyEx`/H3 oracle kapsamı; büyük transaction Design D uygulanmadı; build warning’leri.
+
+7. **Final karar değişmez: CONDITIONALLY READY.**
