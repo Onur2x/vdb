@@ -1800,3 +1800,21 @@ Kod durumu: HEAD `e62eca6`; bu turda üretim kodu değişmedi; `VDbExecutor.pas`
 2. **WSL §1 matrisi:** W=4/T=10000 PASS (Sıra 5); W=8/T=10000 PASS (Sıra 7); W=16/T=10000 PASS (Sıra 8); W=32/T=10000 NOT-RUN. `notrun_register.csv` `wsl_matrix_t10000` satırı güncellendi.
 
 3. **Final karar değişmez: CONDITIONALLY READY.** Açık kalanlar: W=32/T=10000 (NOT-RUN; W=32/T=1000 geçmişte timeout FAIL), 10M tek tx resmi 30+5 (256 MB tampon tavanı, FAIL/INCOMPLETE), Win i386 5M/10M OOM, DELETE/PK-only bazı oran hedefleri, `VerifyEx`/H3 oracle kapsamı, Design D uygulanmadı, build warning’leri, eski ham dosya provenance uyuşmazlıkları.
+
+---
+
+# SKILL33 — Sıra 9: WSL W=32/T=10000 Group Commit Ölçümü (2027-01-02)
+
+> Önceki SKILL33-G/H/H-x64/Perf-2/Sıra 3-8 kayıtları tarihsel olarak korunmuştur.
+
+Kod durumu: HEAD `b4f4b6b`; bu turda üretim kodu değişmedi; `VDbExecutor.pas` kullanıcı değişikliği dokunulmadı/stage edilmedi. Ayrıntı ve tablo: `SKILL31_PERFORMANCE_REPORT.md` Sıra 9 eki; ham loglar `build/s33/perf/sira9b_wsl_w32_t10000/run.log` ve `build/s33/perf/sira9_wsl_w32_t1000/run.log`.
+
+## Bulgular
+
+1. **WSL W=32/T=1000 hızlı doğrulama PASS:** `s31_group_commit work 32 1000` → 23 PASS/0 FAIL, RC=0, `ok=32000 failed=0 retries=0 elapsed_ms=984414 throughput_tx_per_s=32.5`; tarihsel final6 W=32/T=1000 timeout FAIL (rc=124, 2400 s) taze kodda tekrarlanmadı.
+
+2. **WSL W=32/T=10000 PASS:** `s31_group_commit work 32 10000` (taze binary `bd53a201...`, sağlam koşu `sira9b`) → 23 PASS/0 FAIL, RC=0, `ok=320000 failed=0 retries=0 dup_rejected=32 dup_false_success=0 elapsed_ms=5551864 throughput_tx_per_s=57.6`; tüm mantıksal oracle ve `VerifyEx` kontrolleri PASS (sayfa=2848 heap=2847 anahtar=320001). İlk deneme (`sira9`) ~67. dakikada WSL VM kapanmasıyla kesildi (ortam kesintisi; PASS/FAIL sayılmaz, kanıt korunur).
+
+3. **WSL §1 matrisi (T=10000) tamamlandı:** W=4 (Sıra 5), W=8 (Sıra 7), W=16 (Sıra 8), W=32 (Sıra 9) hepsi PASS. `notrun_register.csv` `wsl_matrix_t10000` satırı güncellendi.
+
+4. **Final karar değişmez: CONDITIONALLY READY.** Açık kalanlar: 10M tek tx resmi 30+5 (256 MB tampon tavanı, FAIL/INCOMPLETE), Win i386 5M/10M OOM, DELETE/PK-only bazı oran hedefleri, `VerifyEx`/H3 oracle kapsamı, Design D uygulanmadı, build warning’leri, eski ham dosya provenance uyuşmazlıkları, Windows x64 kapsamı.

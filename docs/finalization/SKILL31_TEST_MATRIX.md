@@ -711,3 +711,36 @@ Kod durumu: HEAD `e62eca6` (Sıra 7 `TrimToLogical` BumpGen düzeltmesi); bu tur
 | W=32/T=10000 | NOT-RUN | koşulmadı (W=32/T=1000 geçmişte timeout FAIL) |
 
 **Genel karar:** Final karar değişmez: **CONDITIONALLY READY**. Açık kalanlar: W=32/T=10000 (NOT-RUN; W=32/T=1000 geçmişte timeout FAIL), 10M tek tx resmi 30+5 (256 MB tampon tavanı, FAIL/INCOMPLETE, probe kanıtlı), Win i386 5M/10M OOM, DELETE/PK-only bazı oran hedefleri, `VerifyEx`/H3 oracle kapsamı, Design D uygulanmadı, build warning’leri, eski ham dosya provenance uyuşmazlıkları.
+
+---
+
+# SKILL33 — Sıra 9: WSL W=32/T=10000 Group Commit Ölçümü (2027-01-02)
+
+> Önceki SKILL31/SKILL32/SKILL33-G/H/H-x64/Perf-2/Sıra 3-8 kayıtları tarihsel olarak korunmuştur. Bu ek WSL §1 matrisinin son hücresi olan W=32/T=10000 ölçümünü ekler.
+
+Kod durumu: HEAD `b4f4b6b`; bu turda üretim kodu değiştirilmedi (`VDbPageStore.pas` Sıra 7 `TrimToLogical` BumpGen düzeltmesi `e62eca6`'da). `VDbExecutor.pas` kullanıcı değişikliği dokunulmadı/stage edilmedi. Test kaynağı `tests/s31_group_commit/s31_group_commit.lpr` SHA256 `3e6cd37923b29c8c67c604c25e30c734dd7bc679a5690d49acd0d3a19e94cc3d`; WSL binary `build/s33/wsl/bin/s31_group_commit` SHA256 `bd53a2015b7eceddea14ddb45fb2e707f1b95f2b118904feaf356172a697e16a` (Sıra 7 taze derlemesi; bu turda yeniden derlenmedi). Çalışma dizini `/mnt/d` (9p/DrvFs).
+
+## A. WSL x86_64 W=32/T=1000 hızlı doğrulama (`s31_group_commit work 32 1000`)
+
+- **SONUÇ: PASS** — 23 PASS/0 FAIL, RC=0, `ok=32000 failed=0 retries=0 dup_rejected=32 dup_false_success=0 elapsed_ms=984414 throughput_tx_per_s=32.5`; `gc_reopen_verify` sayfa=284 heap=283 anahtar=32001; ham log `build/s33/perf/sira9_wsl_w32_t1000/run.log`. Tarihsel final6 W=32/T=1000 timeout FAIL (rc=124, 2400 s) taze kodda tekrarlanmadı: 984 s (~16,4 dk) içinde tamamlandı.
+
+## B. WSL x86_64 W=32/T=10000 (`s31_group_commit work 32 10000`)
+
+- İlk deneme (`build/s33/perf/sira9_wsl_w32_t10000/`) ~67. dakikada WSL VM'nin kapanmasıyla kesildi (uptime 0, `run.log` 0 bayt, çıktı tamponlanmış); bu test FAIL'i değil ortam kesintisidir, PASS/FAIL sayılmaz ve minimize edilmiş kanıt olarak korunur.
+
+- Yeniden koşu (`build/s33/perf/sira9b_wsl_w32_t10000/`): `setsid`/`nohup` + `stdbuf -oL`, `timeout 14400`, 32 yazar × 10.000 tx = 320.000 tx. Ham log: `build/s33/perf/sira9b_wsl_w32_t10000/run.log`.
+
+- **SONUÇ: PASS** — `SONUC: 23 PASS, 0 FAIL`, `RC=0`. `RESULT writers=32 tx_per_writer=10000 total_tx=320000 ok=320000 failed=0 retries=0 dup_rejected=32 dup_false_success=0 elapsed_ms=5551864 throughput_tx_per_s=57.6`. Ölçüm: 5.551,864 sn (~92,5 dk), ~57,6 tx/s.
+
+- Tüm kontroller PASS: `gc_all_open`, `gc_tx_ok` 320000/320000, `gc_tx_fail_zero` failed=0, `gc_dup_all_rejected` 32/32, `gc_false_success_zero` false=0, `gc_wal_and_duration`, `gc_reopen_verify` (sayfa=2848 serbest=0 heap=2847 tasma=0 trunk=0 anahtar=320001 lsn=320003 olu=0), `gc_reopen_count` 320000/320000, `gc_reopen_sum_w` 4960000/4960000, `gc_reopen_sum_seq` 1600160000/1600160000, `gc_dup_not_overwrite`, `gc_reopen_min_id`/`max_id`/`sum_id` (1000001/32010000/5281600160000), `gc_reopen_min_seq`/`max_seq` (1/10000), `gc_reopen_secondary_index` (w-group count+sumseq), `gc_reopen_pk_sample`, `gc_pk_constraint_reject`, `gc_unique_constraint_reject` (UNIQUE ihlali: ux_gc_wseq), `gc_constraint_no_row_added` cnt=320000/320000, `gc_checkpoint_reopen_verify` (sayfa=2848 heap=2847 anahtar=320001 lsn=320003), `gc_checkpoint_oracle` (cnt=320000 sumw=4960000 sumseq=1600160000 sumid=5281600160000).
+
+## C. WSL §1 matrisi (T=10000) güncel durum
+
+| Hücre | Durum | Kanıt |
+|---|---|---|
+| W=4/T=10000 | PASS (Sıra 5) | 23 PASS/0 FAIL, 40.000 tx, `build/s33/perf/sira5_wsl_w4_t10000/work/run.log` |
+| W=8/T=10000 | PASS (Sıra 7) | 23 PASS/0 FAIL, 80.000 tx, failed=0, retries=0, ~45,6 tx/s, `build/s33/perf/sira7_wsl_w8_t10000/run.log` |
+| W=16/T=10000 | PASS (Sıra 8) | 23 PASS/0 FAIL, 160.000 tx, failed=0, retries=0, ~30,8 tx/s, `build/s33/perf/sira8_wsl_w16_t10000/run.log` |
+| W=32/T=10000 | **PASS** (Sıra 9, bu ek) | 23 PASS/0 FAIL, 320.000 tx, failed=0, retries=0, ~57,6 tx/s, `build/s33/perf/sira9b_wsl_w32_t10000/run.log` |
+
+**Genel karar:** Final karar değişmez: **CONDITIONALLY READY**. WSL §1 T=10000 hücreleri (W=4/8/16/32) tamamı PASS'tir. Açık kalanlar: 10M tek tx resmi 30+5 (256 MB tampon tavanı, FAIL/INCOMPLETE, probe kanıtlı), Win i386 5M/10M OOM, DELETE/PK-only bazı oran hedefleri, `VerifyEx`/H3 oracle kapsamı, Design D uygulanmadı, build warning’leri, eski ham dosya provenance uyuşmazlıkları, Windows x64 kapsamı.
