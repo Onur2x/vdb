@@ -576,3 +576,38 @@ Kod durumu: HEAD `763953f1c98ad14b227fb1be52b2bc7f94c6237e` (`763953f`); üretim
 - Hâlâ açık: WSL §1 matrisi T=10000 uzun hücreleri; 10M tek tx resmi 30+5 (WAL tampon tavanı 256 MB → ecLimit; Sıra 3 probe kanıtı); Win/WSL/x64 DELETE bazı hücreleri ve WSL 1M PK-only/chunk1m oran hedefi üstü; provenance açıkları; `VerifyEx`/H3 oracle kapsamı; büyük transaction Design D uygulanmadı; build warning'leri.
 
 **Genel karar:** Final karar değişmez: **CONDITIONALLY READY**. NOT-RUN PASS sayılmaz.
+
+---
+
+# SKILL33 — Sıra 5: Provenance Sertleştirmesi ve WSL W=4/T=10000 (2027-01-01)
+
+> Önceki SKILL31/SKILL32/SKILL33-G/H/H-x64/Perf-2/Sıra 3/Sıra 4 kayıtları tarihsel olarak korunmuştur. Bu ek iki kalemi kapatır: benchmark provenance açıklarının bir kısmı (meta v2 alanları) ve WSL §1 matrisindeki W=4/T=10000 hücresi.
+
+Kod durumu: HEAD `295a72b5eb9984eb9a603f11f33c0a10955fb350` (`295a72b`); üretim kodu bu turda değiştirilmedi; çalışma ağacında yalnız kullanıcı `VDbExecutor.pas` CRLF değişikliği var (dokunulmadı, stage edilmedi). Bu turda değiştirilen tek kaynak `tests/bench_scale/write_gates.py` (benchmark harness, üretim kodu değil): yeni SHA256 `5f32cdfd1e6eabf2e2b50d4998970881329eca2446d75498977772a8c91a67b0` (önceki `e399e8081a8adb5a49d7a39d5a577235bd66db8bbb3cfe1c9012ae073c5223e3`); `write_gates.lpr` değişmedi (`e3efbad56411f5a9541b11bb6c090fec89c66eb5d3ebfc58f559cc729c7d9911`). Hiçbir eşik/test/durability gevşetilmedi.
+
+## A. Benchmark provenance sertleştirmesi (write_gates.py, meta schema v2)
+
+- `write_gates.out` artık `GIT_DIRTY=yes|no|unknown`, `VDB_EXE_SHA256=<binary sha256>` ve `META_SCHEMA=2` satırlarını yazar.
+
+- `write_gates_meta.json` artık `schema_version: 2`, `git_dirty`, `git_status_porcelain` (tam `git status --porcelain` listesi), `reps`, `warmup`, `tag`, `workloads`, `sizes_override`, `vdb_exe`, `vdb_exe_sha256`, `errors`, `error_count` alanlarını içerir. Önceki meta dosyaları bu alanları içermez (tarihsel kayıt korunur, geriye dönük değiştirilmedi).
+
+- Sanity koşusu (`build/s33/perf/run_sira5_provenance_sanity.py`, `bulk_pkonly` N=1000, 1 tekrar, 0 warmup, Win x64 binary SHA256 `d2b30befbed6c56f37754fded1599eb29daa98f802a99cca7fa7a122a168020c`): RC=0, ERRORS=0, meta `schema_version=2`, `git_dirty=yes` (çalışma ağacında `VDbExecutor.pas` ve `write_gates.py` değişiklikleri vardı, açıkça raporlanır), `git_status_porcelain` listesi dolu, `head=295a72b...`, `vdb_exe_sha256` binary SHA ile eşleşti, `errors=[]`; VDB 2623 us, SQLite 1494 us; cnt/sum/chk eşleşti. Ham çıktı `build/s33/perf/sira5_provenance_sanity/out/`.
+
+- Not: `write_gates.py` CLI argümanlarında `--compiler` gibi boşluk içeren değerler Windows cmd kabuğunda bozulabilir; runner script dosyasından (Python `subprocess`) çağrılmalıdır.
+
+- Kapanan/azalan provenance açıkları: binary SHA, dirty bayrağı, git durumu, hata listesi, tekrar/warmup/tag/workload bilgisi artık her yeni koşunun meta dosyasında açıkça yer alır. Eski ham dosyaların (D/C uyuşmazlıkları, yanlış WSL FPC etiketi) geçmiş kayıtları geriye dönük düzeltilmedi.
+
+## B. WSL §1 matrisi W=4/T=10000 (s31_group_commit, Linux x86_64)
+
+- Derleme: `build/s33/wsl_build.sh`; WSL FPC 3.2.2, `s31_group_commit` + `s32_wal_tx_limit`, 145,513 satır, 63.7 s, 404 warning, 0 error; binary `build/s33/wsl/bin/s31_group_commit`.
+
+- Koşu: `s31_group_commit work 4 10000` (4 yazar × 10,000 tx = 40,000 tx), WSL2 Linux x86_64, çalışma dizini `/mnt/d` (9p/DrvFs); ham log `build/s33/perf/sira5_wsl_w4_t10000/work/run.log`.
+
+- Sonuç: **SONUC: 23 PASS, 0 FAIL**, RC=0; `RESULT writers=4 tx_per_writer=10000 total_tx=40000 ok=40000 failed=0 retries=0 dup_rejected=4 dup_false_success=0 elapsed_ms=692817 throughput_tx_per_s=57.7`.
+
+- Doğrulama: `gc_tx_ok ok=40000/40000 failed=0`, `gc_dup_all_rejected 4/4`, `gc_false_success_zero false=0`; reopen `VerifyEx` (`sayfa=357 serbest=0 heap=356 tasma=0 trunk=0 anahtar=40001 lsn=40003 olu=0`), COUNT 40000/40000, SUM(w)=60000/60000, SUM/SEQ toplamları 200020000/200020000, id toplamı 100200020000/100200020000, min/max id ve seq, ikincil indeks w-group count+sumseq, PK/UNIQUE ihlal reddi (`UNIQUE ihlali: ux_gc_wseq`, satır eklenmedi), checkpoint+reopen `VerifyEx` ve oracle (`cnt=40000 sumw=60000 sumseq=200020000 sumid=100200020000`) PASS.
+
+- WSL §1 matrisi durumu: W=4/T=10000 hücresi artık **PASS** (ölçüldü, 23/23 doğrulama). Kalan T=10000 hücreleri (W=8/16/32) bu turda koşulmadı -> NOT-RUN; PASS sayılmaz. Kalan hücreler çok uzun sürebilir (W=4 tek başına ~11.5 dk ölçüm penceresi).
+
+
+**Genel karar:** Final karar değişmez: **CONDITIONALLY READY**. Bu ek iki kalemi kapatır/günceller: provenance meta v2 alanları ve WSL W=4/T=10000 PASS. Hâlâ açık: WSL W=8/16/32 T=10000 hücreleri (NOT-RUN), 10M tek tx resmi 30+5 (256 MB tampon tavanı, FAIL/INCOMPLETE), Win i386 5M/10M OOM, DELETE/PK-only bazı oran hedefleri, `VerifyEx`/H3 oracle kapsamı, Design D uygulanmadı, build warning’leri, eski ham dosya provenance uyuşmazlıkları.

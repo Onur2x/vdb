@@ -429,10 +429,19 @@ def main():
             matrix.append((w, n))
 
     head = 'unknown'
+    git_dirty = 'unknown'
+    git_status_lines = []
     try:
         gp = subprocess.run(['git', 'rev-parse', 'HEAD'], capture_output=True, text=True)
         if gp.returncode == 0 and gp.stdout.strip():
             head = gp.stdout.strip()
+    except Exception:
+        pass
+    try:
+        gs = subprocess.run(['git', 'status', '--porcelain'], capture_output=True, text=True)
+        if gs.returncode == 0:
+            git_status_lines = [ln for ln in gs.stdout.splitlines() if ln.strip()]
+            git_dirty = 'yes' if git_status_lines else 'no'
     except Exception:
         pass
 
@@ -441,6 +450,7 @@ def main():
     os.makedirs(workroot, exist_ok=True)
     py_platform = '%s;python=%s;sqlite=%s;vdb=%s' % (platform.system(), platform.python_version(), sqlite3.sqlite_version, args.vdb_platform)
     vdb_exe = os.path.abspath(args.vdb_exe)
+    vdb_exe_sha = source_sha256(vdb_exe)
     meta = system_metadata()
     here = os.path.dirname(os.path.abspath(__file__))
     bench_sha = {
@@ -648,6 +658,9 @@ def main():
         'WARMUP=' + str(args.warmup),
         'REPS_MIN_OK=' + ('yes' if args.reps >= 30 else 'no'),
         'HEAD_SHA=' + head,
+        'GIT_DIRTY=' + git_dirty,
+        'VDB_EXE_SHA256=' + vdb_exe_sha,
+        'META_SCHEMA=2',
         'COMPILER=' + args.compiler,
         'PLATFORM=' + py_platform,
         'ORDER=' + args.order,
@@ -674,10 +687,20 @@ def main():
         f.write('\n'.join(out_lines) + '\n')
     with open(os.path.join(args.out, 'write_gates_meta.json'), 'w', encoding='utf-8') as f:
         json.dump({
-            'head': head, 'compiler': args.compiler, 'platform': py_platform,
+            'schema_version': 2,
+            'head': head,
+            'git_dirty': git_dirty,
+            'git_status_porcelain': git_status_lines,
+            'compiler': args.compiler, 'platform': py_platform,
             'order': args.order, 'profile': args.profile, 'durability': durability,
-            'bench_sha256': bench_sha, 'system': meta,
+            'reps': args.reps, 'warmup': args.warmup, 'tag': args.tag,
+            'workloads': wls, 'sizes_override': overridden_sizes,
+            'bench_sha256': bench_sha, 'vdb_exe': vdb_exe,
+            'vdb_exe_sha256': vdb_exe_sha,
+            'system': meta,
             'vdb_bench_wal_max_bytes': os.environ.get('VDB_BENCH_WAL_MAX_BYTES', ''),
+            'errors': errors,
+            'error_count': len(errors),
         }, f, indent=1)
 
     if errors:

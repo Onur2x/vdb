@@ -1730,3 +1730,19 @@ Kod durumu: HEAD `763953f1c98ad14b227fb1be52b2bc7f94c6237e`; üretim kodu deği�
 - **Hâlâ açık:** WSL §1 matrisi T=10000 uzun hücreleri; 10M tek tx resmi 30+5 (limit); DELETE/PK-only bazı hücreleri hedef üstü; provenance; `VerifyEx`/H3 oracle kapsamı; Design D uygulanmadı; build warning'leri.
 
 - **Final karar değişmez: CONDITIONALLY READY.**
+
+---
+
+# SKILL33 — Sıra 5: Provenance Sertleştirmesi ve WSL W=4/T=10000 (2027-01-01)
+
+> Önceki SKILL33-G/H/H-x64/Perf-2/Sıra 3/Sıra 4 kayıtları tarihsel olarak korunmuştur.
+
+Kod durumu: HEAD `295a72b5eb9984eb9a603f11f33c0a10955fb350`; üretim kodu değişmedi; `VDbExecutor.pas` kullanıcı değişikliği dokunulmadı/stage edilmedi. Ayrıntı: `SKILL31_PERFORMANCE_REPORT.md` Sıra 5 eki; ham kanıtlar `build/s33/perf/sira5_provenance_sanity/`, `build/s33/perf/sira5_wsl_w4_t10000/`.
+
+1. **Provenance (kısmen kapandı):** `write_gates.py` (SHA256 `5f32cdfd1e6eabf2e2b50d4998970881329eca2446d75498977772a8c91a67b0`) artık `GIT_DIRTY`, `VDB_EXE_SHA256`, `META_SCHEMA=2` ve meta v2 alanlarını (`schema_version`, `git_dirty`, `git_status_porcelain`, `reps`, `warmup`, `tag`, `workloads`, `sizes_override`, `vdb_exe`, `vdb_exe_sha256`, `errors`, `error_count`) yazar; sanity PASS (RC=0, ERRORS=0, cnt/sum/chk eşleşti; `git_dirty=yes` dürüstçe kayıtlı). Eski ham dosyaların geçmiş uyuşmazlıkları geriye dönük düzeltilmedi.
+
+2. **WSL §1 matrisi W=4/T=10000 PASS:** 40,000 tx (4×10,000), 23 PASS / 0 FAIL, `ok=40000/40000`, `failed=0`, `dup_false_success=0`, elapsed 692,817 ms (~57.7 tx/s), reopen + checkpoint `VerifyEx` ve COUNT/SUM/SUMSEQ/id/secondary index/PK/UNIQUE oracle PASS.
+
+3. **Hâlâ açık:** WSL W=8/16/32 T=10000 hücreleri (NOT-RUN); 10M tek tx resmi 30+5 (256 MB tampon tavanı, FAIL/INCOMPLETE); Win i386 5M/10M OOM; DELETE/PK-only bazı oran hedefleri; `VerifyEx`/H3 oracle kapsamı; Design D uygulanmadı; build warning’leri.
+
+4. **Final karar değişmez: CONDITIONALLY READY.**
