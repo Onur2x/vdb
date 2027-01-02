@@ -1066,3 +1066,40 @@ Kod durumu: HEAD `b4f4b6b`; bu turda üretim kodu değiştirilmedi (`VDbPageStor
 - SKILL33 INSERT (C) açık oran hedefleri (Sıra 10: 1.438-1.716×) karşılanmadı; DELETE/PK-only diğer oran hedefleri, `VerifyEx`/H3 oracle kapsamı, Design D uygulanmadı, build warning'leri, eski ham dosya provenance uyuşmazlıkları, 10M `update/delete/rollback` bellek profilleri ve tam 42 fazlı benchmark açık.
 
 **Genel karar:** Değişmez: **CONDITIONALLY READY**. Sıra 11, Win i386 5M tek tx OOM kök nedenini giderip 5M'yi PASS'e taşır; 4M de PASS'tir. 32-bit 10M artık kanıtlı mimari sınırdır (OOM). WSL x86_64 10M tek tx bellek profili PASS (tepe ~3,19 GB).
+
+---
+
+# SKILL33 — Sıra 12: 10M İndeksli DELETE Tek Transaction (512 MB CPU64 WAL Tampon Tavanı) (2027-01-02)
+
+> Önceki SKILL31/SKILL32/SKILL33-G/H/H-x64/Perf-2/Sıra 3-11 kayıtları tarihsel olarak korunmuştur. Bu ek, Sıra 10'da CPU64 için 512 MB'a yükseltilen WAL tampon tavanının 10M indeksli DELETE tek tx senaryosunu doğrular.
+
+## A. Bağlam
+
+- `SKILL31_PERFORMANCE_REPORT.md` §7: 10M `delete_idx` (prefill chunk=1M) **FAIL** `WAL tampon siniri asildi (268437308 > 268435456)` rc=217; 256 MB CPU64 tampon tavanı. Sıra 10'da `VDB_WAL_BUF_MAX` CPU64 için 512 MB yapıldı (CPU32 256 MB değişmedi), `ecLimit`/atomiklik/otomatik tx bölme yok.
+
+- Bu turda taze derlenen `s30_scale64` (`tests/s30_scale64/s30_scale64.lpr`, SHA `3c15eb8c94b4848604f1e0a399d8c85676612b869e941068bd1026735e741def`; binary SHA `dc61ca7dfb2274bf95114f94ac02677f4294d2adcc137952bf9b6a813e747d5b`) ile 10M `delete_idx` koşuldu. Kaynak `VDbPageWal.pas` SHA `c72630d64f3689eefd782b80c01c79e7894779995085c8709002250d16947af5` (Sıra 11 commit `7fffc69`); koşular HEAD `7fffc69`, çalışma ağacı temiz (yalnız kullanıcı `VDbExecutor.pas` değişikliği) ile yapıldı.
+
+## B. Ölçüm (WSL x86_64, Profil A Durable=1, `WalMaxBytes=0` / `nowalcap`, prefill 1M chunk)
+
+| Senaryo | opRows | Sonuç | ELAPSED_US | COMMIT_US | FSYNCS | WAL_FRAMES | WAL_WRITTEN (bayt) | PEAK RSS KB | COUNT | Kanıt |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---|
+| 10M indeksli DELETE (%10) | 1.000.000 | **PASS** | 8.930.280 | 8.351.936 | 1 | 12.660 | 52.108.580 | 4.866.668 (final) | 9.000.000 | `build/s33/perf/sira12/delete_idx_10m/run.log` |
+| 10M indeksli DELETE (tümü) | 10.000.000 | **PASS** | 87.186.004 | 82.339.784 | 1 | 125.766 | 517.652.876 | 3.529.352 (final) | 0 | `build/s33/perf/sira12/delete_idx_10m_all/run.log` |
+
+- Tümünü silme: prefill `PREFILL_US=315.015.883`, prefill tepe RSS `2.989.596 KB`; `ELAPSED_US=87.186.004`, `COMMIT_US=82.339.784`, `COMMIT_COUNT=1`, `FSYNCS=1`, `WAL_FRAMES=125.766`, `WAL_WRITTEN=517.652.876` bayt (~493,7 MB; 512 MB tavan 536.870.912 bayt altında, eski 256 MB tavanın üstünde). `CHECKPOINT_US=2.561`, `REOPEN_US=63.572`, `VERIFY_US=12.771.923`; VerifyEx `sayfa=125766 serbest=125639 heap=2 tasma=0 trunk=124 anahtar=1 lsn=15 olu=0`; `COUNT=0` beklenen 0, `SUM_VAL=-1` (boş tablo). `SONUC: 2 PASS, 0 FAIL`, `RC=0`.
+
+- %10 silme: `COUNT=9.000.000` beklenen 9.000.000; `SUM_VAL=46.166.662.500.000`; VerifyEx `sayfa=125766 serbest=12644 heap=113108 tasma=0 trunk=13 anahtar=9000001 lsn=15 olu=45`; `SONUC: 2 PASS, 0 FAIL`, `RC=0`.
+
+- Her iki koşuda da tek transaction, tek commit, tek fsync; WAL/fsync/checkpoint/durabilite garantileri aynen korunmuştur. `WAL_WRITTEN=517.652.876` bayt, Sıra 10'daki 512 MB CPU64 tampon tavanıyla kabul edilir; eski 256 MB tavan bu senaryoyu reddediyordu.
+
+- Sınır notu: Üretim varsayılanı `WalMaxBytes=64MB` olduğundan 10M tek tx bu varsayılanla yine reddedilir (bilinçli tasarım; otomatik tx bölme yok). Ölçüm `WalMaxBytes=0` iledir. CPU32 tavanı 256 MB olarak kalmıştır; Win i386 10M zaten 32-bit adres alanı nedeniyle `insert_commit` OOM sınırındadır (Sıra 11).
+
+## C. Regresyon / açık kalemler
+
+- Kod değişikliği yoktur (yalnız ölçüm + belge); Sıra 11 `VDbPageWal.pas` SHA `c72630d6...` ve Sıra 10 `s32_wal_tx_limit` 29/29 PASS geçerlidir.
+
+- Kapanan açık: 10M indeksli DELETE tek tx `ecLimit` (tampon sınırı) — 512 MB CPU64 tavanıyla WSL'de PASS.
+
+- Açık kalanlar: SKILL33 INSERT (C) açık oran hedefleri (1.438-1.716×), DELETE/PK-only diğer oran hedefleri, üretim `WalMaxBytes=64MB` varsayılanı ile 10M tek tx reddi, B4 10M bellek profili (update/delete/rollback; insert tamam), `VerifyEx`/H3 oracle kapsamı, Design D uygulanmadı, build warning'leri, eski ham dosya provenance uyuşmazlıkları, Win i386 6M+ tek tx mimari OOM sınırı, Windows x64 10M delete resmi koşusu.
+
+**Genel karar:** Değişmez: **CONDITIONALLY READY**. Sıra 12, 10M indeksli DELETE tek tx tampon sınırı engelini 512 MB CPU64 tavanıyla kaldırır (WSL PASS, oracle + VerifyEx).

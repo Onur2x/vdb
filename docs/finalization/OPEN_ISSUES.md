@@ -1858,3 +1858,17 @@ Kod durumu: HEAD `1565f6d` + bu turda `VDbPageWal.pas` WAL kurtarma `TPending.Da
 4. **WSL x86_64 10M bellek profili PASS:** tepe RSS 3.186.016.256, post 2.833.301.504, heap kullanımı 1.566.175.232, WAL 352.712.408, checkpoint 15.821.605 us, VerifyEx+oracle PASS.
 
 5. **Regresyon:** `s32_wal_tx_limit` WSL 29/29 ve Win i386 29/29 PASS; tüm derlemeler RC=0. Final karar değişmez: **CONDITIONALLY READY**.
+
+---
+
+# SKILL33 — Sıra 12: 10M İndeksli DELETE Tek Transaction (512 MB CPU64 WAL Tampon Tavanı) (2027-01-02)
+
+> Önceki SKILL33-G/H/H-x64/Perf-2/Sıra 3-11 kayıtları tarihsel olarak korunmuştur.
+
+Kod durumu: HEAD `7fffc69`, kod değişikliği yok; yalnız ölçüm + belge. `VDbExecutor.pas` kullanıcı değişikliği dokunulmadı.
+
+- **Kapanan açık:** 10M indeksli DELETE tek tx `ecLimit` (`WAL tampon siniri asildi 268437308 > 268435456`). Sıra 10 CPU64 tavanı 512 MB ile WSL x86_64 `s30_scale64 delete_idx 10000000 1 -1 nowalcap` **PASS**: WAL 517.652.876 B, 125.766 çerçeve, tek tx/tek commit/tek fsync, ELAPSED 87.186.004 us, COMMIT 82.339.784 us, PEAK RSS 3.529.352 KB, COUNT=0, VerifyEx PASS (`sayfa=125766 serbest=125639 heap=2 tasma=0 trunk=124 anahtar=1 olu=0`). Kısmi %10 silme (opRows=1M) PASS (COUNT=9.000.000, VerifyEx PASS).
+
+- **Dürüst sınır:** Ölçüm `WalMaxBytes=0` iledir; üretim varsayılanı `WalMaxBytes=64MB` 10M tek tx'i reddeder (otomatik tx bölme yok). Win i386 10M `insert_commit` OOM mimari sınır (Sıra 11).
+
+- **Açık kalanlar:** INSERT oran hedefleri (1.438-1.716×), DELETE/PK-only diğer oranlar, B4 10M update/delete/rollback bellek profili, VerifyEx/H3 oracle kapsamı, Design D, build warning'leri, provenance. Final karar değişmez: **CONDITIONALLY READY**.
