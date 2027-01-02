@@ -1103,3 +1103,61 @@ Kod durumu: HEAD `b4f4b6b`; bu turda üretim kodu değiştirilmedi (`VDbPageStor
 - Açık kalanlar: SKILL33 INSERT (C) açık oran hedefleri (1.438-1.716×), DELETE/PK-only diğer oran hedefleri, üretim `WalMaxBytes=64MB` varsayılanı ile 10M tek tx reddi, B4 10M bellek profili (update/delete/rollback; insert tamam), `VerifyEx`/H3 oracle kapsamı, Design D uygulanmadı, build warning'leri, eski ham dosya provenance uyuşmazlıkları, Win i386 6M+ tek tx mimari OOM sınırı, Windows x64 10M delete resmi koşusu.
 
 **Genel karar:** Değişmez: **CONDITIONALLY READY**. Sıra 12, 10M indeksli DELETE tek tx tampon sınırı engelini 512 MB CPU64 tavanıyla kaldırır (WSL PASS, oracle + VerifyEx).
+
+---
+
+# SKILL33 — Sıra 13: B4 10M Tam Bellek Profili — UPDATE / DELETE / ROLLBACK (WSL x86_64) (2027-01-02)
+
+> Önceki SKILL31/SKILL32/SKILL33-G/H/H-x64/Perf-2/Sıra 3-12 kayıtları tarihsel olarak korunmuştur. Bu ek, B4 10M tam bellek profilinin WSL x86_64 tarafında UPDATE / DELETE / ROLLBACK ayaklarını ölçer.
+
+## A. Ölçüm ortamı ve komut
+
+- Araç: `tests/s32_mem_profile/s32_mem_profile.lpr` (SHA `15f36c518f17096eb6107674bd0f02cd4d3c427c0eff375183d450f745f79865`), taze binary `build/s33/perf/sira11/wsl/bin/s32_mem_profile` SHA `9ce632733c22ca8bab3425b965e4750c9d4a309e05854c3b8a12568f8cb2320e` (Sıra 11). Kaynak `VDbPageWal.pas` `c72630d6...` (Sıra 11 düzeltmesi), `VDbPageStore.pas` `581ec159...` (Sıra 7). Koşular HEAD `d8e00a9` (kod değişikliği yok) ile yapıldı.
+
+- Ortam: WSL x86_64, RAM 7,6 GB + 2 GB swap, `/mnt/d` DrvFs; `WalMaxBytes=0` (üretim varsayılanı 64 MB bilinçli olarak kaldırıldı; ölçüm için), `Durable=1` (Profil A `DurableOnFlush=1`). Prefill `s32_mem_profile` içinde 1M chunk commit + checkpoint ile yapılır; işlem süresi yalnız UPDATE/DELETE tx'ini kapsar.
+
+- Komutlar: `s32_mem_profile <db> update_all 10000000 1 chunk=1000000 0`, `... delete_rollback 10000000 1 10000000 0`, `... delete_range 10000000 1 10000000 0`. Kanıt: `build/s33/perf/sira13/update_all_chunk1m/run.log`, `build/s33/perf/sira13/delete_rollback_10m/run.log`, `build/s33/perf/sira13/delete_range_10m/run.log`.
+
+## B. Sonuçlar
+
+| Senaryo | Sonuç | OP_ELAPSED_US | OP_COMMIT_US | COMMITS/FSYNCS | WAL_FRAMES | POST_OP_RSS (B) | PEAK_RSS (B) | POST_CP_RSS (B) | POST_OP_HEAP_USED (B) | WAL tamponu (B) |
+|---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|
+| `update_all` 10M, chunk=1M | **PASS** | 462.455.892 | 349.443.550 | 10/10 | 125.776 | 3.487.522.816 | 4.092.461.056 (END 4.763.336.704) | 3.487.522.816 | 1.482.211.520 | 4.096 |
+| `delete_rollback` 10M (tüm tablo) | **PASS** | 138.731.653 | 134.467.842 | 0/0 | 0 | 6.012.153.856 | 6.092.017.664 (END 6.092.017.664) | 6.012.153.856 | 1.611.692.288 | 4.096 |
+| `delete_range` 10M (tüm aralık, tek tx) | **PASS** | 43.785.752 | 39.743.717 | 1/1 | 84.390 | 3.606.843.392 | 3.683.946.496 (END 3.683.946.496) | 2.503.274.496 | 1.024.159.008 | 347.353.356 |
+
+### `update_all` 10M chunk=1M
+
+- Prefill `PREFILL_US=295.534.383`, prefill checkpoint OK; işlem öncesi `PRE_OP_RSS_BYTES=2.520.072.192`, `PRE_OP_PEAK_RSS_BYTES=2.976.108.544`, heap 983.746.656 B, heap indeks 285.212.672 B (dir 16.777.216 yuva × 16 B = 268.435.456 + Bloom 16.777.216), anahtar 10.000.001.
+
+- İşlem sonrası `POST_OP_RSS_BYTES=3.487.522.816`, `POST_OP_PEAK_RSS_BYTES=4.092.461.056`, heap 1.482.211.520 B; `CHECKPOINT_OK=1`, `CHECKPOINT_US=4.323`; `REOPEN_US=26.648.119`, `RSS_BYTES_REOPEN=1.729.359.872`; `VERIFY_US=24.235.225`, VerifyEx `sayfa=125766 serbest=0 heap=125765 tasma=0 trunk=0 anahtar=10000001 lsn=24 olu=3` PASS; oracle `COUNT=10.000.000`, `SUM=50.000.005.000.000` beklenenle eşit PASS. `PEAK_RSS_BYTES_END=4.763.336.704`.
+
+### `delete_rollback` 10M
+
+- Prefill `PREFILL_US=304.359.861`, `PRE_OP_RSS_BYTES=2.666.868.736`, `PRE_OP_PEAK_RSS_BYTES=3.122.958.336`, heap 983.746.688 B.
+
+- Tek tx DELETE tüm tablo + ROLLBACK: `OP_ELAPSED_US=138.731.653`; harness `OP_COMMIT_US` alanı bu modda ROLLBACK süresini ölçer = 134.467.842; `COMMITS=0`, `FSYNCS=0`, `WAL_FRAMES=0` (ROLLBACK WAL yazmadı/fsync yapmadı; kısmi commit yok). `POST_OP_RSS_BYTES=6.012.153.856`, `POST_OP_PEAK_RSS_BYTES=6.092.017.664`, heap 1.611.692.288 B. `CHECKPOINT_US=2.964`; `REOPEN_US=39.810.004`, `RSS_BYTES_REOPEN=4.235.714.560`; `VERIFY_US=39.829.372`, VerifyEx `sayfa=125766 serbest=0 heap=125765 tasma=0 trunk=0 anahtar=10000001 lsn=14 olu=0` PASS; `COUNT=10.000.000`, `SUM=49.999.995.000.000` ve `rollback_no_partial_commit` PASS. `PEAK_RSS_BYTES_END=6.092.017.664`.
+
+- **Dürüst gözlem:** ROLLBACK'te tepe RSS ~6,09 GB (Sıra 12 öncesi SKILL31 kaydı ~6,07 GB ile tutarlı); WSL ortamı 7,6 GB RAM + 2 GB swap ile sınırda çalıştı. Bu bir bellek açığı olarak raporlanır (aşağıya bakın).
+
+### `delete_range` 10M tek tx
+
+- Prefill `PREFILL_US=303.617.798`, `PRE_OP_RSS_BYTES=2.742.018.048`, `PRE_OP_PEAK_RSS_BYTES=3.198.017.536`, heap 983.746.304 B.
+
+- Tek tx DELETE (id 3.333.333..9.999.999, 6.666.667 satır): `OP_ELAPSED_US=43.785.752`, `OP_COMMIT_US=39.743.717`, `COMMITS=1`, `FSYNCS=1`, `WAL_FRAMES=84.390`, `POST_OP_WAL_BUF_BYTES=347.353.356` (~331 MB; 512 MB CPU64 tavanı altında). `POST_OP_RSS_BYTES=3.606.843.392`, `POST_OP_PEAK_RSS_BYTES=3.683.946.496`, heap 1.024.159.008 B; kalan anahtar 10M→3.333.334 (`POST_OP_HEAP_KEYS=3333334`), heap sayfası 41.378.
+
+- `CHECKPOINT_OK=1`, `CHECKPOINT_US=19.481.995`, `POST_CP_RSS_BYTES=2.503.274.496` (checkpoint sonrası RSS 3,61→2,50 GB), `POST_CP_HEAP_USED_BYTES=677.914.624`; `REOPEN_US=10.716.425`, `RSS_BYTES_REOPEN=969.285.632`; `VERIFY_US=22.702.338`, VerifyEx `sayfa=125766 serbest=84304 heap=41378 tasma=0 trunk=83 anahtar=3333334 lsn=15 olu=0` PASS; `COUNT=3.333.333`, `SUM=5.555.552.777.778` beklenenle eşit PASS. `PEAK_RSS_BYTES_END=3.683.946.496`.
+
+- Not: Harness `DB_BYTES=0`/`IDX_BYTES=0` yazdı (DB bir dizin; `FileBytes` dosya bekliyor — Sıra 3/B bilinen ölçüm eksiği). Ayrı `du -sk`: work dizini `update_all` 957.920 KB, `delete_rollback` 957.920 KB, `delete_range` 652.476 KB; `.dix` indeks dosyaları `vdbidx_4294967297.dix` 66.793.472 B ve `vdbidx_4294967298.dix` 86.204.416 B (delete_range sonrası).
+
+## C. B4 kapsamı
+
+- B4 10M insert bellek profili Sıra 11'de WSL x86_64 `s32_mem_profile pkonly 10000000` PASS ile tamamlanmıştı (tepe RSS 3.186.016.256, post 2.833.301.504 B, heap 1.566.175.232, WAL 352.712.408, checkpoint 15.821.605 us). Bu ekle update_all / delete_range / delete_rollback ayakları tamamlanır; WSL x86_64 10M B4 bellek profili **dört senaryoda da PASS** (oracle + VerifyEx).
+
+- **Dürüst sınırlar:** Ölçümler `WalMaxBytes=0` iledir (üretim varsayılanı `WalMaxBytes=64MB` 10M tek tx'i reddeder; otomatik tx bölme yok). `delete_rollback` tepe RSS ~6,09 GB — 7,6 GB RAM'li WSL ortamında yüksek bellek tüketimi açıktır; Win i386 10M zaten 32-bit adres alanı OOM sınırındadır (Sıra 11). Update/delete/rollback için Win x64 resmi SERP koşusu yapılmadı (yalnız bellek profili WSL).
+
+## D. Açık kalanlar
+
+- SKILL33 INSERT (C) açık oran hedefleri (1.438-1.716×), DELETE/PK-only diğer oran hedefleri, üretim `WalMaxBytes=64MB` varsayılanı, `delete_rollback` yüksek RSS (~6,09 GB), `VerifyEx`/H3 oracle kapsamı, Design D uygulanmadı, build warning'leri, eski ham dosya provenance uyuşmazlıkları, Windows x64 10M delete/update/rollback resmi koşusu.
+
+**Genel karar:** Değişmez: **CONDITIONALLY READY**. Sıra 13, B4 10M bellek profilinin UPDATE / DELETE / ROLLBACK ayaklarını ölçümlü PASS ile kapatır (WSL x86_64; `WalMaxBytes=0`).

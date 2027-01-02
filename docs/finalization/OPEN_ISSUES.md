@@ -1872,3 +1872,17 @@ Kod durumu: HEAD `7fffc69`, kod değişikliği yok; yalnız ölçüm + belge. `V
 - **Dürüst sınır:** Ölçüm `WalMaxBytes=0` iledir; üretim varsayılanı `WalMaxBytes=64MB` 10M tek tx'i reddeder (otomatik tx bölme yok). Win i386 10M `insert_commit` OOM mimari sınır (Sıra 11).
 
 - **Açık kalanlar:** INSERT oran hedefleri (1.438-1.716×), DELETE/PK-only diğer oranlar, B4 10M update/delete/rollback bellek profili, VerifyEx/H3 oracle kapsamı, Design D, build warning'leri, provenance. Final karar değişmez: **CONDITIONALLY READY**.
+
+---
+
+# SKILL33 — Sıra 13: B4 10M Tam Bellek Profili — UPDATE / DELETE / ROLLBACK (WSL x86_64) (2027-01-02)
+
+> Önceki SKILL33-G/H/H-x64/Perf-2/Sıra 3-12 kayıtları tarihsel olarak korunmuştur.
+
+Kod durumu: HEAD `d8e00a9`, kod değişikliği yok; yalnız ölçüm + belge. `VDbExecutor.pas` kullanıcı değişikliği dokunulmadı.
+
+- **Kapanan açık:** B4 10M tam bellek profili (WSL x86_64) — `update_all` chunk=1M, `delete_range` tek tx ve `delete_rollback` 10M **PASS** (oracle + VerifyEx); insert ayağı Sıra 11 PASS. Ayrıntılı sayılar `SKILL31_PERFORMANCE_REPORT.md` Sıra 13 eki.
+
+- **Dürüst açık:** `delete_rollback` tepe RSS 6.092.017.664 B (~6,09 GB; 7,6 GB RAM + 2 GB swap WSL sınırı); ölçümler `WalMaxBytes=0` iledir (üretim varsayılanı 64MB 10M tek tx'i reddeder); Win x64 10M delete/update/rollback resmi koşusu yapılmadı; harness `DB_BYTES=0` bilinen ölçüm eksiği (du -sk ile ayrıca ölçüldü).
+
+- **Diğer açık kalanlar:** INSERT oran hedefleri (1.438-1.716×), DELETE/PK-only diğer oranlar, VerifyEx/H3 oracle kapsamı, Design D, build warning'leri, provenance. Final karar değişmez: **CONDITIONALLY READY**.
