@@ -1818,3 +1818,23 @@ Kod durumu: HEAD `b4f4b6b`; bu turda üretim kodu değişmedi; `VDbExecutor.pas`
 3. **WSL §1 matrisi (T=10000) tamamlandı:** W=4 (Sıra 5), W=8 (Sıra 7), W=16 (Sıra 8), W=32 (Sıra 9) hepsi PASS. `notrun_register.csv` `wsl_matrix_t10000` satırı güncellendi.
 
 4. **Final karar değişmez: CONDITIONALLY READY.** Açık kalanlar: 10M tek tx resmi 30+5 (256 MB tampon tavanı, FAIL/INCOMPLETE), Win i386 5M/10M OOM, DELETE/PK-only bazı oran hedefleri, `VerifyEx`/H3 oracle kapsamı, Design D uygulanmadı, build warning’leri, eski ham dosya provenance uyuşmazlıkları, Windows x64 kapsamı.
+
+---
+
+# SKILL33 — Sıra 10: 10M Tek Transaction Resmi 30+5 Ölçümü ve 64-bit WAL Tampon Tavanı (2027-01-02)
+
+> Önceki SKILL33-G/H/H-x64/Perf-2/Sıra 3-9 kayıtları tarihsel olarak korunmuştur.
+
+Kod durumu: HEAD `0d40cfc` + bu turda `VDbPageWal.pas` `VDB_WAL_BUF_MAX` CPU64 512 MB / CPU32 256 MB değişikliği (resmi koşular commit öncesi `GIT_DIRTY=yes` ile yapıldı; binary SHA'ları `SKILL31_PERFORMANCE_REPORT.md` Sıra 10 eki). `VDbExecutor.pas` kullanıcı değişikliği dokunulmadı/stage edilmedi.
+
+## Bulgular
+
+1. **10M tek tx resmi 30+5 (WSL x86_64) PASS (gate_3x):** `bulk_pkonly` N=10M, Profil A, 30+5, `VDB_BENCH_WAL_MAX_BYTES=0`; `ERRORS=0`, 70/70 kayıt cnt/sum/chk aynı; VDB p50/p95/p99 51.543.000/54.157.428/54.208.546 us, SQLite 30.043.565/31.270.094/31.532.518 us, oran 1.716/1.732/1.719, `gate_3x=PASS`; WAL 85.690 çerçeve / 352.700.060 bayt.
+
+2. **10M tek tx resmi 30+5 (Win x64) PASS (gate_3x):** aynı koşul; `ERRORS=0`, 70/70 kayıt cnt/sum/chk aynı; VDB p50/p95/p99 8.470.356/8.661.862/9.221.013 us, SQLite 5.889.078/6.100.993/6.222.079 us, oran 1.438/1.420/1.482, `gate_3x=PASS`.
+
+3. **Üretim kodu:** `VDbPageWal.pas` 64-bit sert WAL tampon tavanı 256 MB → 512 MB (32-bit 256 MB kaldı; ecLimit/atomiklik değişmedi). Regresyon: `s32_wal_tx_limit` 29 PASS/0 FAIL; `s31_group_commit` smoke 23 PASS/0 FAIL; Win i386 derleme RC=0.
+
+4. **Dürüst sınırlar:** SKILL33 INSERT (C) açık oran hedefleri (1.10/1.20/1.25) karşılanmadı (ratio 1.438-1.716). Ölçüm `VDB_BENCH_WAL_MAX_BYTES=0` iledir; üretim varsayılanı `WalMaxBytes=64MB` iken 10M tek tx reddedilir — bu ayrı tasarım kararı açık. B4 tam 10M bellek profili (RSS/peak RSS, update/delete/rollback/checkpoint/reopen) açık; Win i386 5M/10M OOM, DELETE/PK-only oranları, VerifyEx/H3, Design D, build warning'leri açık.
+
+5. **Final karar değişmez: CONDITIONALLY READY.** `notrun_register.csv` `bench_10m` satırı güncellendi.

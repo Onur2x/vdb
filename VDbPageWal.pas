@@ -57,8 +57,18 @@ const
     bellek buyumesini sinirlar. Asilirsa commit'e tek bayt yazilmadan
     kontrollu `ecLimit` verilir; onceki commit'ler durabil kalir. Varsayilan
     WAL tavaninin (64 MB) 4 kati; `WalMaxBytes = 0` (tavan kapali) halinde
-    de bu mutlak sinir gecerlidir. }
+    de bu mutlak sinir gecerlidir.
+    SKILL33 Sira 10 (10M tek tx, olculen: 268437308 bayt > 268435456):
+    64-bit'te sert tavan 512 MB. 10M satirlik tek tx ~268 MB cerceve
+    uretir; 256 MB tavan bunu ecLimit ile reddediyordu. 64-bit'te adres
+    alani ve isaretli Int64 ofset hesabi 512 MB'i guvenle tasir; 32-bit
+    davranisi DEGISMEDI (256 MB). Asilirsa yine commit'e tek bayt
+    yazilmadan kontrollu `ecLimit` verilir. }
+  {$IFDEF CPU64}
+  VDB_WAL_BUF_MAX     = 512 * 1024 * 1024;
+  {$ELSE}
   VDB_WAL_BUF_MAX     = 256 * 1024 * 1024;
+  {$ENDIF}
 
   { Sprint 3.4: sifreli WAL basligi alanlari (meta sayfa yerlesimiyle ayni). }
   VDB_WAL_FLAGS       = 16;   // LongWord

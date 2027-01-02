@@ -940,3 +940,71 @@ Kod durumu: HEAD `b4f4b6b`; bu turda üretim kodu değiştirilmedi (`VDbPageStor
 | W=32/T=10000 | **PASS** (Sıra 9, bu ek) | 23 PASS/0 FAIL, 320.000 tx, failed=0, retries=0, ~57,6 tx/s, `build/s33/perf/sira9b_wsl_w32_t10000/run.log` |
 
 **Genel karar:** Final karar değişmez: **CONDITIONALLY READY**. WSL §1 T=10000 hücreleri (W=4/8/16/32) tamamı PASS'tir. Açık kalanlar: 10M tek tx resmi 30+5 (256 MB tampon tavanı, FAIL/INCOMPLETE, probe kanıtlı), Win i386 5M/10M OOM, DELETE/PK-only bazı oran hedefleri, `VerifyEx`/H3 oracle kapsamı, Design D uygulanmadı, build warning’leri, eski ham dosya provenance uyuşmazlıkları, Windows x64 kapsamı.
+
+---
+
+# SKILL33 — Sıra 10: 10M Tek Transaction Resmi 30+5 Ölçümü ve 64-bit WAL Tampon Tavanı (2027-01-02)
+
+> Önceki SKILL31/SKILL32/SKILL33-G/H/H-x64/Perf-2/Sıra 3-9 kayıtları tarihsel olarak korunmuştur. Bu ek Sıra 3'te açık kalan 10M tek transaction resmi 30+5 kalemini ve bunun için gereken 64-bit WAL tampon tavanı kararını belgeler.
+
+## A. Üretim kodu değişikliği (tek satır kararı)
+
+- `VDbPageWal.pas` `VDB_WAL_BUF_MAX`: `{$IFDEF CPU64}` için **512 MB**, diğer hedeflerde **256 MB** (değişmedi). Diğer her şey aynı: tampon `need > limit` olduğunda commit'e tek bayt yazılmadan kontrollü `ecLimit` (`WAL tampon siniri asildi`) verilir; otomatik tx bölme, WAL/fsync/checkpoint/transaction garantisi değişikliği YOK.
+
+- Gerekçe: 10M tek tx resmi koşusunda 85.690 WAL çerçevesi / 352.700.060 bayt WAL yazıldı; 256 MB sert tavan bunu `ecLimit` ile reddediyordu (Sıra 3 probe: 268.437.308 > 268.435.456). 64-bit'te tampon ofsetleri `Int64`, `SetLength` `SizeInt` iledir ve adres alanı 512 MB'ı taşır; 32-bit davranışı bilinçli olarak değiştirilmedi (i386 OOM sınırı açık).
+
+- Kaynak SHA256 `132e640e6c0aa3d50bbd29febf6e5dc2b6138bc8490deb966fc367a5d2f4a834` (`VDbPageWal.pas`); `VDbPageStore.pas` `581ec1598533eb961db8b583521509bac4a60eeff9e1fffed3d08226c5562225` (Sıra 7). `VDbExecutor.pas` kullanıcı CRLF değişikliği dokunulmadı/stage edilmedi.
+
+- **Provenance (dürüst kayıt):** resmi koşular commit öncesi HEAD `0d40cfc70b9ad0ad0fefb4ae5c112e0096cd15ad` üzerinde, `VDbPageWal.pas` değişikliği henüz commit edilmemişken koşuldu; `write_gates.out` içinde `GIT_DIRTY=yes`, `HEAD_SHA=0d40cfc...`. Binary'ler bu kaynakla taze derlendi: WSL `write_gates` SHA256 `721b29b6eed9cbea5f53a9fc297f6838fe48605e9ab90a0690433188f1c082aa`; Win x64 `write_gates.exe` SHA256 `9418bdc7686f68f6b35c869b533fe3271aba4d1bf0ef0c02a059d31975be8ae6`. Değişiklik bu commit'te push edilir; koşular commit sonrası tekrarlanmadı.
+
+### Regresyon ve derleme doğrulaması
+
+- WSL `s32_wal_tx_limit` (tampon sınırı/ecLimit/hayalet satır/crash/reopen/VerifyEx): **29 PASS / 0 FAIL**, RC=0, binary SHA256 `71d32c7e2aa27ec323d986e3501a248147c80fa19153e46f7395689e9fd5ac8e`; ham log `build/s33/perf/sira10/s32_wal_tx_limit/run.log`. Sınır altı commit edilir, sınırı aşan işlem `ecLimit` ile reddedilir, reddedilen işlem hayalet satır bırakmaz, sınır kaldırılınca commit edilir, OOM/limit sonrası reopen `VerifyEx` PASS.
+
+- WSL `s31_group_commit` hızlı smoke (`work 2 20`): 23 PASS / 0 FAIL, RC=0, `ok=40 failed=0 retries=0`, ham log `build/s33/perf/sira10/s31_smoke/run.log` (taze binary SHA256 `a99e2994e2bbe5e230b814992abb7d1295c0fd5398beb253ced2a63deed8d69b`).
+
+- Win i386 `write_gates.exe` taze derleme: `BUILD_RC=0`, derleme logunda Error/Fatal yok (`build/s33/bench_win/build.log`). 32-bit tavan 256 MB olarak kaldı.
+
+## B. WSL x86_64 10M tek tx resmi 30+5 (`bulk_pkonly`, N=10.000.000)
+
+- Koşul: Profil A (`DurableOnFlush=1` ↔ SQLite `journal_mode=WAL` + `synchronous=FULL`), 30 tekrar + 5 warmup, alternating; `VDB_BENCH_WAL_MAX_BYTES=0` (WAL dosya boyu tavanı kapalı; bellek tampon sert tavanı 512 MB **aktif**). Komut/ham log: `build/s33/perf/sira10/wsl_10m_official/run.log`, çıktılar `.../out/`.
+
+- **SONUÇ: PASS (gate_3x güvenlik kapısı)** — `ERRORS=0`, `REPS_MIN_OK=yes`, 70 kayıt (35 VDB + 35 SQLite; 5 warmup dahil) tamamında `cnt=10000000`, `sum=49999995000000`, `chk=16674797380704366099` birebir aynı.
+
+| Motor | p50 (us) | p95 (us) | p99 (us) |
+|---|---:|---:|---:|
+| VDB | 51.543.000 | 54.157.428 | 54.208.546 |
+| SQLite | 30.043.565 | 31.270.094 | 31.532.518 |
+
+- Oran VDB/SQLite: p50 **1.716**, p95 **1.732**, p99 **1.719**; `gate_3x=PASS` (≤3× güvenlik kapısı). **SKILL33 INSERT (C) açık oran hedefleri (p50 ≤1.10×, p95 ≤1.20×, p99 ≤1.25×) KARŞILANMADI**; bu koşu hedefi değil, tek tx 10M çalışabilirliğini ve güvenlik kapısını kanıtlar.
+
+- Sayaçlar (p50): WAL çerçevesi 85.690, WAL yazılan 352.700.060 bayt, fsync 1 (136.000 us), commit 2.712.000 us, commit_wal 2.015.000 us, dirty 85.690, checkpoint 0, DB 351.174.656 bayt, WAL 4.096 bayt. `VDB_BENCH_WAL_MAX_BYTES=0` meta dosyasında kayıtlı.
+
+- 1-tekrar probe (30+5 öncesi): VDB 43.525.373 us / SQLite 26.558.272 us, cnt/sum/chk eşleşti (`build/s33/perf/sira10/wsl_10m_probe/run.log`).
+
+## C. Windows x64 10M tek tx resmi 30+5 (`bulk_pkonly`, N=10.000.000)
+
+- Koşul: Profil A, 30 tekrar + 5 warmup, alternating; `VDB_BENCH_WAL_MAX_BYTES=0` (bellek tampon sert tavanı 512 MB aktif). Komut/ham log: `build/s33/perf/sira10/x64_10m_official/run.log` (sarmalayıcı `build/s33/perf/sira10_x64_10m.log`), çıktılar `.../out/`.
+
+- **SONUÇ: PASS (gate_3x güvenlik kapısı)** — `ERRORS=0`, `REPS_MIN_OK=yes`, 70 kayıt (35 VDB + 35 SQLite; 5 warmup dahil) tamamında `cnt=10000000`, `sum=49999995000000`, `chk=16674797380704366099` birebir aynı.
+
+| Motor | p50 (us) | p95 (us) | p99 (us) |
+|---|---:|---:|---:|
+| VDB | 8.470.356 | 8.661.862 | 9.221.013 |
+| SQLite | 5.889.078 | 6.100.993 | 6.222.079 |
+
+- Oran VDB/SQLite: p50 **1.438**, p95 **1.420**, p99 **1.482**; `gate_3x=PASS`. **SKILL33 INSERT (C) açık oran hedefleri KARŞILANMADI** (p50/p95/p99 hedef üstü).
+
+- Sayaçlar (p50): WAL çerçevesi 85.690, WAL yazılan 352.700.060 bayt, fsync 1 (8.670 us), commit 440.150 us, commit_wal 303.151 us, dirty 85.690, checkpoint 0, DB 351.174.656 bayt, WAL 4.096 bayt.
+
+- 1-tekrar probe: VDB 11.234.660 us / SQLite 5.479.047 us, cnt/sum/chk eşleşti (`build/s33/perf/sira10/x64_10m_probe/out`).
+
+## D. Kapsam sınırı ve açık kalanlar
+
+- **Üretim varsayılanı uyarısı:** Ölçüm `VDB_BENCH_WAL_MAX_BYTES=0` (WAL boyu tavanı kapalı) ile yapıldı. Üretim varsayılanı `VDB_WAL_MAX_BYTES=64MB` iken 10M tek tx `DoCommit` içinde `WAL boyu siniri asildi (352700060 > 67108864)` ile reddedilir. Yani bu ek 64-bit'te 512 MB bellek tavanıyla 10M tek tx'in *çalıştığını* kanıtlar; üretim varsayılanıyla 10M tek tx desteği için `WalMaxBytes` / Design D kararı ayrıca verilmelidir. Otomatik parçalama yapılmadı.
+
+- SKILL33 Görev B4 tam 10M bellek profili (RSS/peak RSS/allocation; update, delete, rollback, checkpoint, reopen dahil) bu ekte tamamlanmadı; yalnızca 10M tek tx insert süresi/WAL sayaçları ölçüldü (Sıra 3 `s30_scale64 bigwalbuf` tanı kaydı RSS ~4,73 GB'a işaret eder, resmi değildir).
+
+- Win i386 5M/10M OOM, DELETE/PK-only diğer oran hedefleri, `VerifyEx`/H3 oracle kapsamı, Design D uygulanmadı, build warning'leri, eski ham dosya provenance uyuşmazlıkları, tam 10M 42 fazlı benchmark ve Windows x64 diğer hücreleri açık.
+
+**Genel karar:** Değişmez: **CONDITIONALLY READY**. Sıra 10 kalemi (10M tek tx resmi 30+5, 512 MB CPU64 tampon tavanıyla, `VDB_BENCH_WAL_MAX_BYTES=0`) WSL x86_64 ve Win x64 PASS; üretim varsayılanı WAL boyu tavanı ve B4 tam bellek profili açık olarak belgelenmiştir.
