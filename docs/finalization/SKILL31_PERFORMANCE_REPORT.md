@@ -1008,3 +1008,61 @@ Kod durumu: HEAD `b4f4b6b`; bu turda üretim kodu değiştirilmedi (`VDbPageStor
 - Win i386 5M/10M OOM, DELETE/PK-only diğer oran hedefleri, `VerifyEx`/H3 oracle kapsamı, Design D uygulanmadı, build warning'leri, eski ham dosya provenance uyuşmazlıkları, tam 10M 42 fazlı benchmark ve Windows x64 diğer hücreleri açık.
 
 **Genel karar:** Değişmez: **CONDITIONALLY READY**. Sıra 10 kalemi (10M tek tx resmi 30+5, 512 MB CPU64 tampon tavanıyla, `VDB_BENCH_WAL_MAX_BYTES=0`) WSL x86_64 ve Win x64 PASS; üretim varsayılanı WAL boyu tavanı ve B4 tam bellek profili açık olarak belgelenmiştir.
+
+---
+
+# SKILL33 — Sıra 11: Windows i386 Büyük Transaction OOM Kök Nedeni ve WAL Kurtarma Bellek Düzeltmesi (2027-01-02)
+
+> Önceki SKILL31/SKILL32/SKILL33-G/H/H-x64/Perf-2/Sıra 3-10 kayıtları tarihsel olarak korunmuştur. Bu ek Win i386 5M/10M OOM kalemini ölçümle inceler, 5M OOM kök nedenini giderir ve 32-bit üst sınırı yeniden belirler.
+
+## A. Kök neden (ölçümlü)
+
+- `s32_mem_profile pkonly 4M/5M` (`WalMaxBytes=0`, Durable=1) OOM'u `OOM_PHASE=checkpoint` aşamasında veriyordu. Insert+commit tamamlanıyor (4M post-op RSS 1.122 GB, 5M 1.490 GB), ancak `TVdbPageEngine.Checkpoint` → `FWal.Recover` WAL'i baştan tararken tüm sayfa imajlarını `TPendingArray` içinde biriktiriyor.
+
+- Eski `TPending` kaydı `Data: TVdbPageBuf` (4 KB **satır içi**) tutuyordu. 34-43 bin sayfada geometrik büyüme `SetLength(n*2)` 134-175 MB bitişik diziyi yeni 268-350 MB bloğa kopyalarken eski blok da bellekte kalıyordu (geçici ikinci kopya); 32-bit adres alanında EOutOfMemory. 4M'de tepe 1.525 GB, 5M'de 1.665 GB OOM, 5M OOM anındaki `OOM_PEAK_RSS_BYTES=1.665.175.552`.
+
+## B. Üretim kodu düzeltmesi (`VDbPageWal.pas`)
+
+- `TVdbPageWal.TPending.Data` artık `PVdbPage` (her sayfa için ayrı `GetMem(..., VDB_PAGE_SIZE)` 4 KB blok). `TPendingArray` yalnız `(PageNo, işaretçi)` kayıtları taşır; büyümede büyük bitişik 4 KB'lik veri bloğu kopyalanmaz.
+
+- Yeni `PendingFree`: sahiplik `pending`→`applied` aktarımından sonra ve kurtarma sonunda 4 KB blokları serbest bırakır. `PendingAddTo` hash indeksi büyümesini ayırmadan **önce** yapar (fault hook sonrası sızıntı yok).
+
+- **Anlamsal değişiklik yok:** çerçeveler yine yalnız COMMIT kaydı okunduktan sonra uygulanır, meta sayfa en sonda, dedup/sıra aynı, WAL/fsync/checkpoint/transaction garantileri ve `ecLimit`/otomatik parçalama yasağı korunur. `VDbExecutor.pas` kullanıcı değişikliği dokunulmadı/stage edilmedi.
+
+- Kaynak SHA256 `VDbPageWal.pas` `c72630d64f3689eefd782b80c01c79e7894779995085c8709002250d16947af5`; `VDbPageStore.pas` `581ec1598533eb961db8b583521509bac4a60eeff9e1fffed3d08226c5562225` (Sıra 7). Resmi koşular commit öncesi HEAD `1565f6d` + bu değişiklik (`GIT_DIRTY=yes` durumu); binary'ler taze derlendi: Win i386 `s32_mem_profile.exe` `0da932edd611a0ab935282a5cdaaa9b592d0cd59e841d87fb36f87db9ba34770`, Win i386 `s32_wal_tx_limit.exe` `11d55842b555ab315160803980dcf882d08670eff469ad4a13534385df48de93`, WSL `s32_mem_profile` `9ce632733c22ca8bab3425b965e4750c9d4a309e05854c3b8a12568f8cb2320e`, WSL `s32_wal_tx_limit` `21a0c5064745dd7fbb702c1fa8ebd8e7519f0bc99b80274a55c99a9808729e62`. Win x64 `write_gates.exe` taze derleme `30085d041002c96e8408fdeb88bad1b0c298c21303dac3fee39f9c2eaa3a4da6` (yalnız derleme doğrulaması; x64 resmi koşu tekrarlanmadı).
+
+## C. Windows i386 ölçümü (`s32_mem_profile pkonly`, WalMaxBytes=0, Durable=1)
+
+| N | Sonuç | Tepe RSS (bayt) | Post-op RSS (bayt) | WAL tamponu (bayt) | Kanıt |
+|---|---|---:|---:|---:|---|
+| 4M | **PASS** (önce FAIL OOM) | 1.262.362.624 | 1.122.586.624 | 139.816.424 | `build/s33/perf/sira11/pk4m_nowal/run.log` |
+| 5M | **PASS** (önce FAIL OOM) | 1.665.175.552 | 1.489.920.000 | 175.296.344 | `build/s33/perf/sira11/pk5m_nowal2/run.log` |
+| 6M | FAIL OOM (`insert_commit`) | 1.744.433.152 | — | — | `build/s33/perf/sira11/pk6_nowal/run.log` |
+| 7M | FAIL OOM (`insert_commit`) | 2.020.978.688 | — | — | `build/s33/perf/sira11/pk7_nowal/run.log` |
+| 10M | FAIL OOM (`insert_commit`) | 1.457.074.176 | — | — | `build/s33/perf/sira11/pk10_nowal/run.log` |
+
+- 4M: checkpoint `CHECKPOINT_US=398.254`, `CHECKPOINT_OK=1`, reopen VerifyEx `sayfa=33966 heap=33965 anahtar=4000001`, oracle `COUNT=4000000`, `SUM=7999998000000` PASS.
+
+- 5M: checkpoint `CHECKPOINT_US=462.355`, `CHECKPOINT_OK=1`, reopen VerifyEx `sayfa=42586 heap=42585 anahtar=5000001`, oracle `COUNT=5000000`, `SUM=12499997500000` PASS. **Önceki Sıra 3/B "Win i386 5M OOM" kaydı bu düzeltmeyle PASS olmuştur.**
+
+- 6M/7M/10M artık `checkpoint` değil `insert_commit` aşamasında OOM: heap dizini + heap + WAL çerçeveleri 32-bit adres alanını dolduruyor (~281-300 B/satır; 6M'de tepe 1.744 GB). 10M 32-bit için mimari sınır: hatta tek başına ~1,57 GB heap kullanımı 64-bit'te ölçüldü (aşağıya bakın); 32-bit'te 10M tek tx mümkün değildir ve `FAIL/OOM` olarak kalır.
+
+## D. 64-bit (WSL x86_64) 10M tek tx bellek profili — aynı düzeltmeyle
+
+- `s32_mem_profile pkonly 10000000` (`WalMaxBytes=0`, Durable=1): **PASS** — peak RSS `3.186.016.256` bayt (~3,19 GB), post-op RSS `2.833.301.504` (~2,83 GB), post-op heap kullanımı `1.566.175.232`, WAL tamponu `352.712.408` bayt, `CHECKPOINT_OK=1` (`CHECKPOINT_US=15.821.605`), reopen RSS `550.707.200`, VerifyEx `sayfa=85690 serbest=0 heap=85689 tasma=0 trunk=0 anahtar=10000001 lsn=3 olu=0`, oracle `COUNT=10000000`, `SUM=49999995000000` PASS. Ham log `build/s33/perf/sira11/wsl_pk10m_nowal/run.log`.
+
+- Bu, B4 10M insert bellek profilinin 64-bit tarafını (RSS/peak RSS/WAL/heap) tamamlar; 10M `update_all`/`delete`/`rollback` bellek profilleri Sıra 3/B kayıtlarındaki gibi açık.
+
+## E. Regresyon
+
+- `s32_wal_tx_limit` (WAL sınırı/ecLimit/hayalet satır/crash/reopen/VerifyEx/OOM enjeksiyonu): **WSL 29 PASS / 0 FAIL** (`build/s33/perf/sira11/wtl/run.log`) ve **Win i386 29 PASS / 0 FAIL** (`build/s33/perf/sira11/wtl_win/run/run.log`), RC=0.
+
+- Derlemeler: WSL `s31_group_commit` + `s32_wal_tx_limit` RC=0, Win i386 `s32_mem_profile` + `s32_wal_tx_limit` RC=0, Win x64 `write_gates` RC=0. `s31_group_commit` smoke bu turda yeniden koşulmadı (önceki Sıra 10 smoke PASS; WTL kapsamı yeterli).
+
+## F. Kalan açıklar
+
+- Win i386 10M tek tx 32-bit adres alanı nedeniyle **mimari sınır** (6M'den itibaren OOM; 5M PASS). Varsayılan `WalMaxBytes=64MB` ile 2M tek tx hâlâ `ecLimit` (bilinçli; otomatik parçalama yok); ölçümler `WalMaxBytes=0` iledir.
+
+- SKILL33 INSERT (C) açık oran hedefleri (Sıra 10: 1.438-1.716×) karşılanmadı; DELETE/PK-only diğer oran hedefleri, `VerifyEx`/H3 oracle kapsamı, Design D uygulanmadı, build warning'leri, eski ham dosya provenance uyuşmazlıkları, 10M `update/delete/rollback` bellek profilleri ve tam 42 fazlı benchmark açık.
+
+**Genel karar:** Değişmez: **CONDITIONALLY READY**. Sıra 11, Win i386 5M tek tx OOM kök nedenini giderip 5M'yi PASS'e taşır; 4M de PASS'tir. 32-bit 10M artık kanıtlı mimari sınırdır (OOM). WSL x86_64 10M tek tx bellek profili PASS (tepe ~3,19 GB).

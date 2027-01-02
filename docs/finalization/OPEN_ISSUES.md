@@ -1838,3 +1838,23 @@ Kod durumu: HEAD `0d40cfc` + bu turda `VDbPageWal.pas` `VDB_WAL_BUF_MAX` CPU64 5
 4. **Dürüst sınırlar:** SKILL33 INSERT (C) açık oran hedefleri (1.10/1.20/1.25) karşılanmadı (ratio 1.438-1.716). Ölçüm `VDB_BENCH_WAL_MAX_BYTES=0` iledir; üretim varsayılanı `WalMaxBytes=64MB` iken 10M tek tx reddedilir — bu ayrı tasarım kararı açık. B4 tam 10M bellek profili (RSS/peak RSS, update/delete/rollback/checkpoint/reopen) açık; Win i386 5M/10M OOM, DELETE/PK-only oranları, VerifyEx/H3, Design D, build warning'leri açık.
 
 5. **Final karar değişmez: CONDITIONALLY READY.** `notrun_register.csv` `bench_10m` satırı güncellendi.
+
+---
+
+# SKILL33 — Sıra 11: Windows i386 Büyük Transaction OOM Kök Nedeni ve WAL Kurtarma Bellek Düzeltmesi (2027-01-02)
+
+> Önceki SKILL33-G/H/H-x64/Perf-2/Sıra 3-10 kayıtları tarihsel olarak korunmuştur.
+
+Kod durumu: HEAD `1565f6d` + bu turda `VDbPageWal.pas` WAL kurtarma `TPending.Data` blok işaretçisi düzeltmesi (resmi koşular commit öncesi yapıldı; SHA'lar `SKILL31_PERFORMANCE_REPORT.md` Sıra 11 eki). `VDbExecutor.pas` kullanıcı değişikliği dokunulmadı/stage edilmedi.
+
+## Bulgular
+
+1. **Kök neden:** `TVdbPageWal.Recover` `TPendingArray` içinde satır içi 4 KB `TVDbPageBuf` tutuyordu; `SetLength(n*2)` 134-175 MB diziyi kopyalarken geçici ikinci kopya 32-bit'te checkpoint OOM'una yol açıyordu (`OOM_PHASE=checkpoint`).
+
+2. **Düzeltme:** `TPending.Data` artık `PVdbPage` ayrı 4 KB blok; dizi yalnız işaretçi kaydı taşır; `PendingFree` blokları serbest bırakır. Anlamsal değişiklik yok (commit sonrası uygulama, meta en sonda, dedup/sıra aynı).
+
+3. **Win i386 sonuçları:** 4M **PASS** (tepe 1.262 GB, oracle+VerifyEx), 5M **PASS** (tepe 1.665 GB, oracle+VerifyEx; önceki OOM kapandı), 6M/7M/10M **FAIL OOM (`insert_commit`)** — 32-bit adres alanı mimari sınırı.
+
+4. **WSL x86_64 10M bellek profili PASS:** tepe RSS 3.186.016.256, post 2.833.301.504, heap kullanımı 1.566.175.232, WAL 352.712.408, checkpoint 15.821.605 us, VerifyEx+oracle PASS.
+
+5. **Regresyon:** `s32_wal_tx_limit` WSL 29/29 ve Win i386 29/29 PASS; tüm derlemeler RC=0. Final karar değişmez: **CONDITIONALLY READY**.

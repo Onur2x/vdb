@@ -127,9 +127,15 @@ type
   TVdbPageWal = class
   private
     type
+      { SKILL33 Sira 11: kurtarma bekleyen sayfa imaji ayri 4 KB blok
+        (PVdbPage) olarak tutulur. Eskiden TVDbPageBuf satir ici idi;
+        TPendingArray geometrik buyumesi (n*2) 32-bit'te 100+ MB'lik
+        bitisik diziyi kopyalarken gecici ikinci kopya yaratip
+        checkpoint'te EOutOfMemory'e yol aciyordu. Blok isaretcisi ile
+        dizi yalniz (PageNo, isaretci) tasir; 4 KB bloklar sabit kalir. }
       TPending = record
         PageNo: LongWord;
-        Data: TVDbPageBuf;
+        Data: PVdbPage;
       end;
     var
       FPath: string;
@@ -533,6 +539,22 @@ begin
   M.Idx[h] := AIdx;
 end;
 
+procedure PendingFree(var arr: TPendingArray; var n: Integer);
+var
+  i: Integer;
+begin
+  { SKILL33 Sira 11: ayri 4 KB bloklari serbest birak. Cagiran n=0 yapar;
+    sahiplik tasindiktan sonra (pending -> applied) pending nil'dir. }
+  for i := 0 to n - 1 do
+    if arr[i].Data <> nil then
+    begin
+      FreeMem(arr[i].Data);
+      arr[i].Data := nil;
+    end;
+  n := 0;
+  arr := nil;
+end;
+
 procedure PendingAddTo(var arr: TPendingArray; var n: Integer;
   var M: TPendingIndex; ANo: LongWord; AData: PByte);
 var
@@ -543,22 +565,24 @@ begin
   k := PendingIndexFind(M, ANo);
   if k >= 0 then
   begin
-    Move(AData[0], arr[k].Data, VDB_PAGE_SIZE);
+    Move(AData[0], arr[k].Data^, VDB_PAGE_SIZE);
     Exit;
   end;
   if n >= Length(arr) then
   begin
     { P-70 benzeri geometrik buyume: +64'luk adim 100K sayfada O(N^2)
-      kopya uretiyordu. Yalniz kapasite degisir; icerik/sira aynidir. }
+      kopya uretiyordu. Yalniz kapasite degisir; icerik/sira aynidir.
+      SKILL33 Sira 11: oge artik satir ici 4 KB yerine yalniz isaretci tasir. }
     if n = 0 then
       SetLength(arr, 64)
     else
       SetLength(arr, n * 2);
   end;
-  arr[n].PageNo := ANo;
-  Move(AData[0], arr[n].Data, VDB_PAGE_SIZE);
   if (M.Cap = 0) or ((n + 1) * 4 >= M.Cap * 3) then
     PendingIndexGrow(M);
+  GetMem(arr[n].Data, VDB_PAGE_SIZE);
+  arr[n].PageNo := ANo;
+  Move(AData[0], arr[n].Data^, VDB_PAGE_SIZE);
   PendingIndexRawPut(M, ANo, n);
   Inc(n);
 end;
@@ -1888,8 +1912,8 @@ begin
       begin
         for j := 0 to pendingCount - 1 do
           PendingAddTo(applied, appliedCount, appliedIdx, pending[j].PageNo,
-            @pending[j].Data);
-        pendingCount := 0;
+            PByte(pending[j].Data));
+        PendingFree(pending, pendingCount);
         PendingIndexClear(pendingIdx);
       end;
       Inc(Stats.Commits);
@@ -1933,10 +1957,10 @@ begin
     dosya boyutundan buyuk gorunur. }
   for i := 0 to appliedCount - 1 do
     if (applied[i].PageNo <> VDB_WAL_META_PAGE) and Assigned(Apply) then
-      Apply(applied[i].PageNo, @applied[i].Data);
+      Apply(applied[i].PageNo, applied[i].Data);
   for i := 0 to appliedCount - 1 do
     if (applied[i].PageNo = VDB_WAL_META_PAGE) and Assigned(Apply) then
-      Apply(applied[i].PageNo, @applied[i].Data);
+      Apply(applied[i].PageNo, applied[i].Data);
   Stats.Frames := appliedCount;
   { v3.31: uygulanan sayfa numaralari — delta tazeleme icin. Tekillik zaten
     PendingAddTo'da (SK19-12: hash indeksi) yapildi; yalnizca numaralari
@@ -1944,6 +1968,9 @@ begin
   SetLength(FAppliedPages, appliedCount);
   for i := 0 to appliedCount - 1 do
     FAppliedPages[i] := applied[i].PageNo;
+  { SKILL33 Sira 11: kurtarma tampon bloklari artik serbest. }
+  PendingFree(applied, appliedCount);
+  PendingFree(pending, pendingCount);
   { v3.19: kurtarma sonrasi WAL'de yazilmis sayilan en son LSN, kurtarilan
     son commit'in LSN'idir. R2-C-YENI-1: yalniz YUKARI guncelle - MinLSN
     ile atlanan kayitlar yuzunden degeri geri cekmek, fsync'i atlayan
